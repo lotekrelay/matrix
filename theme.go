@@ -126,8 +126,30 @@ const (
 	backdropFogDark  = 0.69
 )
 
+// Density controls the default spacing of cards and buttons.
+type Density uint8
+
+// DensityComfortable is the default. Explicit component styles take precedence.
+const (
+	DensityComfortable Density = iota
+	DensityCompact
+	DensitySpacious
+)
+
+func (d Density) padding() int {
+	switch d {
+	case DensityCompact:
+		return 1
+	case DensitySpacious:
+		return 3
+	default:
+		return 2
+	}
+}
+
 // ThemeOpts configures perceptual Neo [Theme] generation via [BuildTheme].
 type ThemeOpts struct {
+	Density         Density
 	Name            string
 	Mode            ThemeMode
 	Background      Color // Optional custom seed background (defaults to NeoGrey in dark, NeoWhiteSoft in light)
@@ -141,6 +163,7 @@ type ThemeOpts struct {
 // Theme holds the complete perceptual Neo OKLCH semantic token system, directional light source,
 // and morphonic surface rendering configuration.
 type Theme struct {
+	Density     Density
 	initialized bool
 
 	Name            string
@@ -264,6 +287,7 @@ func BuildTheme(opts ThemeOpts) Theme {
 
 	t := Theme{
 		initialized:     true,
+		Density:         opts.Density,
 		Name:            name,
 		Mode:            opts.Mode,
 		Light:           opts.Light,

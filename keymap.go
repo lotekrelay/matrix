@@ -85,9 +85,7 @@ func UseKeyMap(c *Ctx, bindings ...KeyBinding) []KeyBinding {
 		for i := range bindings {
 			if bindings[i].Handler != nil && bindings[i].Matches(*ev) {
 				bindings[i].Handler(ev)
-				if ev.PropagationStopped() {
-					return
-				}
+				return
 			}
 		}
 	})

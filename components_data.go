@@ -3,10 +3,26 @@ package matrix
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+func fillStyle(st Style) Style {
+	if st.Width.IsAuto() {
+		st.Width = Pct(100)
+	}
+	if st.Height.IsAuto() {
+		st.Height = Pct(100)
+	}
+	return st
+}
+
+func rowBody(rows []Node, click func(*MouseEvent)) Node {
+	return Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip(), OnClick: click}, rows...)
+}
 
 // ScrollViewProps configures a scrollable container [ScrollView] with an optional Neo scrollbar.
 type ScrollViewProps struct {
@@ -21,13 +37,7 @@ type ScrollViewProps struct {
 	OnScroll      func(scrollX, scrollY int)
 }
 
-type scrollViewBag struct {
-	props    ScrollViewProps
-	children []Node
-}
-
-var scrollViewComp = Component(func(c *Ctx, bag scrollViewBag) Node {
-	p := bag.props
+var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 	th := UseTheme(c)
 	nodeRef := UseRef(c, (*HostNode)(nil))
 	scrollYState, setScrollYState := UseState(c, p.ScrollY)
@@ -54,46 +64,32 @@ var scrollViewComp = Component(func(c *Ctx, bag scrollViewBag) Node {
 		}
 	}
 
-	var focusID string
-	focusable := p.Focusable
-	if focusable || p.ID != "" {
-		fh := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
-		focusID = fh.ID
+	// A scroll view needs a focus target, but doesn't render focus styling.
+	autoID := UseID(c)
+	focusID := p.ID
+	if p.Focusable && focusID == "" {
+		focusID = autoID
 	}
+	services := c.services()
+	UseLayoutEffect(c, func() Cleanup {
+		if !p.Focusable || services == nil {
+			return nil
+		}
+		_, _, unregister := services.registerFocus(focusID, p.AutoFocus)
+		return unregister
+	}, focusID, p.Focusable, p.AutoFocus)
 
-	st := p.Style
-	if st.Width.IsAuto() {
-		st.Width = Pct(100)
-	}
-	if st.Height.IsAuto() {
-		st.Height = Pct(100)
-	}
-	st.FlexDirection = FlexRow
+	st := fillStyle(p.Style).Row()
 
 	var bar Node
-	if !p.HideScrollbar && contentH > viewH && viewH > 0 {
-		thumbH := max(1, int(math.Round(float64(viewH)*float64(viewH)/float64(contentH))))
-		maxScroll := max(1, contentH-viewH)
-		thumbTop := min(viewH-thumbH, int(math.Round(float64(curY)/float64(maxScroll)*float64(viewH-thumbH))))
-		cells := make([]Node, viewH)
-		trackFG := Mix(th.BG, th.Border.BlendOver(th.BG), 0.55)
-		thumbFG := Mix(th.BG, th.Primary, 0.70)
-		for i := range viewH {
-			ch := "│"
-			fg := trackFG
-			if i >= thumbTop && i < thumbTop+thumbH {
-				ch = "┃"
-				fg = thumbFG
-			}
-			cells[i] = Text(ch, NewStyle().FGColor(fg).NoWrapText()).Key(fmt.Sprintf("sb-%d", i))
-		}
-		bar = Col(Props{Style: NewStyle().W(1).HPct(100).Fixed()}, cells...)
+	if !p.HideScrollbar {
+		bar = scrollbar(&th, viewH, viewH, contentH, curY)
 	}
 
 	return Row(Props{Style: st},
 		Col(Props{
 			ID:               focusID,
-			Focusable:        focusable,
+			Focusable:        p.Focusable,
 			AutoFocus:        p.AutoFocus,
 			Ref:              nodeRef,
 			ScrollX:          curX,
@@ -113,14 +109,14 @@ var scrollViewComp = Component(func(c *Ctx, bag scrollViewBag) Node {
 					p.OnScroll(sx, sy)
 				}
 			},
-		}, bag.children...),
+		}, c.Children()...),
 		bar,
 	)
 })
 
 // ScrollView renders a scrollable viewport with keyboard/wheel scrolling and a Neo scrollbar indicator.
 func ScrollView(props ScrollViewProps, children ...Node) *Element {
-	return scrollViewComp(scrollViewBag{props: props, children: children})
+	return scrollViewComp(props, children...)
 }
 
 // SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
@@ -151,135 +147,74 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		ratio = p.Ratio
 	}
 
-	minA := max(2, p.MinFirst)
-	minB := max(2, p.MinSecond)
-
-	setClamped := func(next float64) {
-		total := boxRect.W
-		if p.Vertical {
-			total = boxRect.H
+	total, cross := boxRect.W-1, boxRect.H
+	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
+	st := fillStyle(p.Style).Row()
+	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
+	if p.Vertical {
+		total, cross = boxRect.H-1, boxRect.W
+		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
+		st = st.Col()
+		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
+	}
+	minA, minB := max(2, p.MinFirst), max(2, p.MinSecond)
+	if minA+minB > total {
+		minA, minB = min(1, max(0, total/2)), min(1, max(0, total/2))
+	}
+	clamp := func(n int) int { return max(minA, min(total-minB, n)) }
+	resize := func(n int) {
+		if total <= 1 {
+			return
 		}
-		if total > minA+minB+1 {
-			lo := float64(minA) / float64(total-1)
-			hi := 1.0 - float64(minB)/float64(total-1)
-			next = min(hi, max(lo, next))
-		} else {
-			next = min(0.9, max(0.1, next))
-		}
-		if p.Ratio <= 0 {
-			setRatio(next)
+		r := float64(clamp(n)) / float64(total)
+		if p.Ratio <= 0 || p.Ratio >= 1 {
+			setRatio(r)
 		}
 		if p.OnRatioChange != nil {
-			p.OnRatioChange(next)
+			p.OnRatioChange(r)
 		}
 	}
-
-	total := boxRect.W
-	if p.Vertical {
-		total = boxRect.H
+	cells := clamp(int(math.Round(ratio * float64(total))))
+	if total > 0 {
+		first = first.Basis(Cells(cells)).Fixed()
+	} else {
+		first = first.Grow(ratio)
 	}
-	firstCells := 0
-	if total > 3 {
-		firstCells = max(minA, min(total-1-minB, int(math.Round(ratio*float64(total-1)))))
-	}
-
-	handleFG := th.Border.BlendOver(th.BG)
+	fg := th.Border.BlendOver(th.BG)
 	if focus.Focused {
-		handleFG = th.Primary
+		fg = th.Primary
 	}
-
-	var firstBox, dividerBox, secondBox Node
+	glyph := strings.Repeat("│\n", max(0, cross-1)) + "│"
 	if p.Vertical {
-		firstStyle := NewStyle().WPct(100).Clip()
-		if firstCells > 0 {
-			firstStyle = firstStyle.H(firstCells).Fixed()
-		} else {
-			firstStyle = firstStyle.Grow(ratio)
-		}
-		firstBox = Box(Props{Style: firstStyle}, p.First)
-		glyph := strings.Repeat("─", max(3, boxRect.W))
-		dividerBox = Box(Props{
-			ID:        focus.ID,
-			Focusable: true,
-			Style:     NewStyle().WPct(100).H(1).Fixed().CursorShape(MouseShapeResizeNS),
-			OnKeyDown: func(ev *KeyEvent) {
-				switch ev.Key {
-				case KeyUp:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setClamped(ratio - 0.05)
-				case KeyDown:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setClamped(ratio + 0.05)
-				}
-			},
-		}, Text(glyph, NewStyle().FGColor(handleFG).NoWrapText()))
-		secondBox = Box(Props{Style: NewStyle().WPct(100).Grow(1).Clip()}, p.Second)
-	} else {
-		firstStyle := NewStyle().HPct(100).Clip()
-		if firstCells > 0 {
-			firstStyle = firstStyle.W(firstCells).Fixed()
-		} else {
-			firstStyle = firstStyle.Grow(ratio)
-		}
-		firstBox = Box(Props{Style: firstStyle}, p.First)
-		rows := max(1, boxRect.H)
-		colGlyphs := make([]Node, rows)
-		for i := range rows {
-			ch := "│"
-			if i == rows/2 {
-				ch = "┃"
+		glyph = strings.Repeat("─", max(1, cross))
+	}
+	divider := Box(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor),
+		OnKeyDown: func(ev *KeyEvent) {
+			step := max(1, total/20)
+			switch ev.Key {
+			case prev:
+				resize(cells - step)
+			case next:
+				resize(cells + step)
+			default:
+				return
 			}
-			colGlyphs[i] = Text(ch, NewStyle().FGColor(handleFG).NoWrapText()).Key(fmt.Sprintf("sp-%d", i))
-		}
-		dividerBox = Col(Props{
-			ID:        focus.ID,
-			Focusable: true,
-			Style:     NewStyle().W(1).HPct(100).Fixed().CursorShape(MouseShapeResizeEW),
-			OnKeyDown: func(ev *KeyEvent) {
-				switch ev.Key {
-				case KeyLeft:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setClamped(ratio - 0.05)
-				case KeyRight:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setClamped(ratio + 0.05)
-				}
-			},
-		}, colGlyphs...)
-		secondBox = Box(Props{Style: NewStyle().HPct(100).Grow(1).Clip()}, p.Second)
-	}
-
-	st := p.Style
-	if st.Width.IsAuto() {
-		st.Width = Pct(100)
-	}
-	if st.Height.IsAuto() {
-		st.Height = Pct(100)
-	}
-	if p.Vertical {
-		st.FlexDirection = FlexColumn
-	} else {
-		st.FlexDirection = FlexRow
-	}
-
-	return Box(Props{
-		Ref:   measureRef,
-		Style: st,
+			ev.StopPropagation()
+			ev.PreventDefault()
+		},
 		OnMouseMove: func(ev *MouseEvent) {
 			if ev.Action != MouseDrag {
 				return
 			}
-			if p.Vertical && boxRect.H > 2 {
-				setClamped(float64(ev.Y-boxRect.Y) / float64(boxRect.H-1))
-			} else if !p.Vertical && boxRect.W > 2 {
-				setClamped(float64(ev.X-boxRect.X) / float64(boxRect.W-1))
+			ev.StopPropagation()
+			if p.Vertical {
+				resize(ev.Y - boxRect.Y)
+			} else {
+				resize(ev.X - boxRect.X)
 			}
 		},
-	}, firstBox, dividerBox, secondBox)
+	}, Text(glyph, NewStyle().FGColor(fg).NoWrapText()))
+	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, p.First), divider, Box(Props{Style: second.Grow(1).Clip()}, p.Second))
 })
 
 // SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
@@ -299,10 +234,11 @@ type TabItem struct {
 
 // TabsProps configures a morphonic Neo [Tabs] switcher.
 type TabsProps struct {
+	Controlled  bool
 	Items       []TabItem
 	ActiveID    string
 	DefaultID   string
-	KeepMounted bool // Preserve inactive tab subtrees using React 19 <Activity>
+	KeepMounted bool // Preserve state in inactive panels with Activity.
 	Glass       bool
 	Rounded     Radius
 	Role        ColorRole
@@ -319,56 +255,34 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 	if initID == "" && len(p.Items) > 0 {
 		initID = p.Items[0].ID
 	}
-	activeState, setActiveState := UseState(c, initID)
-	prevProp := UseRef(c, p.ActiveID)
-	if p.ActiveID != prevProp.Current {
-		prevProp.Current = p.ActiveID
-		if p.ActiveID != "" {
-			activeState = p.ActiveID
-			setActiveState(p.ActiveID)
-		}
-	} else if p.ActiveID != "" && p.OnChange != nil {
-		activeState = p.ActiveID
-	}
-
-	selectTab := func(id string) {
-		setActiveState(id)
-		if p.OnChange != nil {
-			p.OnChange(id)
-		}
-	}
+	activeState, selectTab := useControlValue(c, p.ActiveID, initID, p.Controlled, p.OnChange)
 
 	triggers := make([]Node, 0, len(p.Items))
 	var activeContent Node
 	var activityPanels []Node
 
-	for i, it := range p.Items {
-		item := it
+	for _, item := range p.Items {
 		isActive := item.ID == activeState
 		lbl := item.Label
 		if item.Badge != "" {
 			lbl = lbl + " (" + item.Badge + ")"
 		}
 		btnProps := ButtonProps{
-			ID:       suffixID(p.ID, "tab-"+item.ID),
-			Label:    lbl,
-			Icon:     item.Icon,
-			Toggle:   true,
+			ID:     suffixID(p.ID, "tab-"+item.ID),
+			Label:  lbl,
+			Icon:   item.Icon,
+			Toggle: true, Controlled: true,
 			Checked:  isActive,
 			Disabled: item.Disabled,
 			Rounded:  p.Rounded,
 			Role:     p.Role,
 			Compact:  false,
-			OnClick: func() {
-				if !item.Disabled {
-					selectTab(item.ID)
-				}
-			},
+			OnClick:  func() { selectTab(item.ID) },
 		}
 		if isActive {
 			btnProps.Elevation = -2
 		} else {
-			btnProps.Text = true
+			btnProps.Variant = ButtonText
 			btnProps.Style = NewStyle().H(3).PadXY(2, 0)
 		}
 		triggers = append(triggers, Button(btnProps).Key("trig-"+item.ID))
@@ -376,7 +290,7 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 		if p.KeepMounted {
 			activityPanels = append(activityPanels, Activity(isActive,
 				Box(Props{Style: NewStyle().WPct(100).Grow(1)}, item.Content),
-			).Key(fmt.Sprintf("panel-%d-%s", i, item.ID)))
+			).Key("panel-"+item.ID))
 		} else if isActive {
 			activeContent = Box(Props{Style: NewStyle().WPct(100).Grow(1)}, item.Content).Key("panel-" + item.ID)
 		}
@@ -408,22 +322,195 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 	return Col(Props{ID: p.ID, Style: st}, bar, activeContent)
 })
 
-// Tabs renders a Neo morphonic tab strip with active carved tab well and optional React 19 <Activity> persistence.
+// Tabs renders a tab strip and the active panel.
 func Tabs(props TabsProps) *Element {
 	return tabsComp(props)
+}
+
+// height is in terminal cells. page, total and top use the same scroll unit
+// (cells for ScrollView, items for VirtualList).
+func scrollbar(th *Theme, height, page, total, top int) Node {
+	if height <= 0 || page <= 0 || total <= page {
+		return nil
+	}
+	size := max(1, int(math.Round(float64(height)*float64(page)/float64(total))))
+	limit := total - page
+	top = max(0, min(top, limit))
+	start := int(math.Round(float64(top) * float64(height-size) / float64(limit)))
+	track := Text("│", NewStyle().FGColor(Mix(th.BG, th.Border.BlendOver(th.BG), 0.55)).NoWrapText())
+	thumb := Text("┃", NewStyle().FGColor(Mix(th.BG, th.Primary, 0.70)).NoWrapText())
+	cells := make([]Node, height)
+	for i := range cells {
+		if i >= start && i < start+size {
+			cells[i] = thumb
+		} else {
+			cells[i] = track
+		}
+	}
+	return Col(Props{Style: NewStyle().W(1).HPct(100).Fixed()}, cells...)
+}
+
+func wheelRows(move func(int)) func(*MouseEvent) {
+	return func(ev *MouseEvent) {
+		delta := 3
+		switch ev.Action {
+		case MouseWheelUp:
+			delta = -delta
+		case MouseWheelDown:
+		default:
+			return
+		}
+		ev.StopPropagation()
+		ev.PreventDefault()
+		move(delta)
+	}
+}
+
+type rowPosition struct {
+	selected, top int
+	prop          int
+	following     bool
+	manual        bool // Wheel scrolling may leave the selection outside the window.
+}
+
+type rowWindow struct {
+	start, end, selected int
+	keyDown              func(*KeyEvent)
+	wheel                func(*MouseEvent)
+	click                func(*MouseEvent)
+}
+
+func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight, selected int, controlled, followEnd bool, focus func(), onSelect, onActivate func(int, T)) rowWindow {
+	last := len(rows) - 1
+	maxTop := max(0, len(rows)-page)
+	clamp := func(i int) int { return max(0, min(i, last)) }
+	reveal := func(top, i int) int { return max(i-page+1, min(top, i)) }
+
+	initial := clamp(selected)
+	if followEnd && !controlled {
+		initial = clamp(last)
+	}
+	prev, set := UseState(c, rowPosition{following: followEnd && !controlled, prop: selected, selected: initial, top: reveal(0, initial)})
+	pos := prev
+	if pos.following && followEnd && !controlled {
+		pos.selected = initial
+		pos.top = maxTop
+	}
+	if selected != pos.prop || (controlled && pos.selected != initial) {
+		pos.prop, pos.selected, pos.manual = selected, initial, false
+	}
+	pos.selected = clamp(pos.selected)
+	pos.top = min(pos.top, maxTop)
+	if !pos.manual {
+		pos.top = reveal(pos.top, pos.selected)
+	}
+	if pos != prev {
+		set(pos)
+	}
+
+	move := func(i int) {
+		if len(rows) == 0 {
+			return
+		}
+		i = clamp(i)
+		if !controlled || i == pos.selected {
+			set(rowPosition{following: followEnd && i == last, prop: selected, selected: i, top: reveal(pos.top, i)})
+		}
+		if onSelect != nil {
+			onSelect(i, rows[i])
+		}
+	}
+	keyDown := func(ev *KeyEvent) {
+		i := pos.selected
+		switch {
+		case ev.Key == KeyUp || ev.Matches("k"):
+			i--
+		case ev.Key == KeyDown || ev.Matches("j"):
+			i++
+		case ev.Key == KeyPageUp:
+			i -= page
+		case ev.Key == KeyPageDown:
+			i += page
+		case ev.Key == KeyHome:
+			i = 0
+		case ev.Key == KeyEnd:
+			i = last
+		case ev.Key == KeyEnter && last >= 0 && onActivate != nil:
+			ev.StopPropagation()
+			ev.PreventDefault()
+			onActivate(i, rows[i])
+			return
+		default:
+			return
+		}
+		ev.StopPropagation()
+		ev.PreventDefault()
+		move(i)
+	}
+	wheel := wheelRows(func(delta int) {
+		next := pos
+		next.top = max(0, min(maxTop, pos.top+delta))
+		next.manual = true
+		next.following = followEnd && next.top == maxTop
+		set(next)
+	})
+	// One delegated click listener per viewport. Each row occupies an exact
+	// number of cells, so scrolling never needs to rebind per-row closures.
+	end := min(len(rows), pos.top+page)
+	click := func(ev *MouseEvent) {
+		i := pos.top + ev.LocalY/itemHeight
+		if ev.LocalY < 0 || i >= end {
+			return
+		}
+		ev.StopPropagation()
+		focus()
+		move(i)
+		if onActivate != nil {
+			onActivate(i, rows[i])
+		}
+	}
+	return rowWindow{
+		start: pos.top, end: end, selected: pos.selected,
+		keyDown: keyDown, wheel: wheel, click: click,
+	}
+}
+
+func rowKey[T any](key func(T) string, row T, index int) string {
+	if key != nil {
+		return key(row)
+	}
+	return strconv.Itoa(index)
 }
 
 // VirtualListProps configures a high-performance windowed [VirtualList].
 type VirtualListProps[T any] struct {
 	Items      []T
-	ItemHeight int // Fixed item height in rows (default 1)
-	Selected   int
+	FollowEnd  bool           // Follow appended items until the user scrolls away.
+	ItemHeight int            // Fixed item height in rows (default 1)
+	Selected   int            // Initial index. Changing it also moves the selection.
+	Controlled bool           // Keep Selected authoritative until the parent accepts OnSelect.
+	ItemKey    func(T) string // Stable unique item key. Defaults to the index.
 	RenderItem func(item T, index int, selected, focused bool) Node
 	ID         string
 	AutoFocus  bool
 	Style      Style
 	OnSelect   func(index int, item T)
 	OnActivate func(index int, item T)
+}
+
+func toLabel[T any](v T) string {
+	if s, ok := any(v).(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+// Cache only plain rows, indexed modulo the visible count. Custom renderers
+// can depend on application state and are always evaluated.
+type listLabel struct {
+	text, key string
+	selected  bool
+	node      *Element
 }
 
 // VirtualList renders only visible items inside a viewport, scaling to 100,000+ entries in O(visible) time.
@@ -434,109 +521,42 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 		measureRef, vpRect := UseMeasure(c)
 
 		itemH := max(1, p.ItemHeight)
-		sel, setSel := UseState(c, max(0, p.Selected))
-		prevSel := UseRef(c, p.Selected)
-		if p.Selected != prevSel.Current {
-			prevSel.Current = p.Selected
-			sel = p.Selected
-			setSel(p.Selected)
-		} else if p.OnSelect != nil && p.Selected >= 0 {
-			sel = p.Selected
-		}
-		if len(p.Items) > 0 {
-			sel = max(0, min(len(p.Items)-1, sel))
-		} else {
-			sel = 0
-		}
-
-		visCount := max(1, vpRect.H/itemH)
+		page := max(1, vpRect.H/itemH)
 		if vpRect.H <= 0 {
-			visCount = 12
+			page = 12
 		}
-		topIdx, setTopIdx := UseState(c, 0)
-		if sel < topIdx {
-			topIdx = sel
-			setTopIdx(topIdx)
-		} else if sel >= topIdx+visCount {
-			topIdx = sel - visCount + 1
-			setTopIdx(topIdx)
-		}
-		maxTop := max(0, len(p.Items)-visCount)
-		topIdx = max(0, min(maxTop, topIdx))
-
-		moveTo := func(idx int) {
-			if len(p.Items) == 0 {
-				return
-			}
-			idx = max(0, min(len(p.Items)-1, idx))
-			setSel(idx)
-			if p.OnSelect != nil {
-				p.OnSelect(idx, p.Items[idx])
-			}
-		}
-
-		endIdx := min(len(p.Items), topIdx+visCount)
-		rows := make([]Node, 0, endIdx-topIdx)
-		for i := topIdx; i < endIdx; i++ {
-			idx := i
-			it := p.Items[idx]
-			isSel := idx == sel
-			var child Node
+		view := useRowWindow(c, p.Items, page, itemH, p.Selected, p.Controlled, p.FollowEnd, focus.Focus, p.OnSelect, p.OnActivate)
+		count := view.end - view.start
+		cache := UseMemo(c, func() []listLabel {
 			if p.RenderItem != nil {
-				child = p.RenderItem(it, idx, isSel, focus.Focused)
-			} else {
-				fg := th.FG
-				bg := NoColor
-				var attrs TextAttr
-				if isSel {
-					fg = th.Primary
-					bg = th.BGInset
-					attrs |= AttrBold
-				}
-				child = Text(fmt.Sprintf("%v", it), Style{FG: fg, BG: bg, Attrs: attrs, TextWrap: WrapTruncate})
+				return nil
 			}
-			rows = append(rows, Box(Props{
-				Style: NewStyle().WPct(100).H(itemH).Fixed().Clip(),
-				OnClick: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					focus.Focus()
-					moveTo(idx)
-					if p.OnActivate != nil {
-						p.OnActivate(idx, it)
-					}
-				},
-			}, child).Key(fmt.Sprintf("vl-%d", idx)))
+			return make([]listLabel, count)
+		}, count, p.RenderItem != nil, itemH, th.FG, th.Primary, th.BGInset)
+		rows := make([]Node, count)
+		stRow := NewStyle().WPct(100).H(itemH).Fixed().Clip()
+		for i := range rows {
+			idx := view.start + i
+			it := p.Items[idx]
+			selected := idx == view.selected
+			key := rowKey(p.ItemKey, it, idx)
+			if p.RenderItem != nil {
+				rows[i] = Box(Props{Key: key, Style: stRow}, p.RenderItem(it, idx, selected, focus.Focused))
+				continue
+			}
+			label := toLabel(it)
+			slot := &cache[idx%count]
+			if slot.node == nil || slot.key != key || slot.text != label || slot.selected != selected {
+				style := stRow.Truncate().FGColor(th.FG)
+				if selected {
+					style = style.FGColor(th.Primary).BGColor(th.BGInset).Bold()
+				}
+				*slot = listLabel{text: label, key: key, selected: selected, node: Text(label, style).Key(key)}
+			}
+			rows[i] = slot.node
 		}
 
-		var bar Node
-		if len(p.Items) > visCount && vpRect.H > 0 {
-			bh := vpRect.H
-			thumbH := max(1, int(math.Round(float64(bh)*float64(visCount)/float64(len(p.Items)))))
-			thumbTop := 0
-			if maxTop > 0 {
-				thumbTop = min(bh-thumbH, int(math.Round(float64(topIdx)/float64(maxTop)*float64(bh-thumbH))))
-			}
-			trackFG := Mix(th.BG, th.Border.BlendOver(th.BG), 0.55)
-			thumbFG := Mix(th.BG, th.Primary, 0.70)
-			cells := make([]Node, bh)
-			for i := range bh {
-				ch, fg := "│", trackFG
-				if i >= thumbTop && i < thumbTop+thumbH {
-					ch, fg = "┃", thumbFG
-				}
-				cells[i] = Text(ch, NewStyle().FGColor(fg).NoWrapText()).Key(fmt.Sprintf("vlsb-%d", i))
-			}
-			bar = Col(Props{Style: NewStyle().W(1).HPct(100).Fixed()}, cells...)
-		}
-
-		st := p.Style
-		if st.Width.IsAuto() {
-			st.Width = Pct(100)
-		}
-		if st.Height.IsAuto() {
-			st.Height = Pct(100)
-		}
-		st.FlexDirection = FlexRow
+		st := fillStyle(p.Style).Row()
 
 		return Row(Props{
 			ID:        focus.ID,
@@ -544,52 +564,11 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			Focusable: true,
 			AutoFocus: p.AutoFocus,
 			Style:     st,
-			OnWheel: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				delta := 3
-				if ev.Action == MouseWheelUp {
-					delta = -3
-				}
-				setTopIdx(max(0, min(maxTop, topIdx+delta)))
-			},
-			OnKeyDown: func(ev *KeyEvent) {
-				switch {
-				case ev.Key == KeyUp || ev.Matches("k"):
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel - 1)
-				case ev.Key == KeyDown || ev.Matches("j"):
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel + 1)
-				case ev.Key == KeyPageUp:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel - visCount)
-				case ev.Key == KeyPageDown:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel + visCount)
-				case ev.Key == KeyHome:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(0)
-				case ev.Key == KeyEnd:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(len(p.Items) - 1)
-				case ev.Key == KeyEnter:
-					if len(p.Items) > 0 && p.OnActivate != nil {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						p.OnActivate(sel, p.Items[sel])
-					}
-				}
-			},
+			OnWheel:   view.wheel,
+			OnKeyDown: view.keyDown,
 		},
-			Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip()}, rows...),
-			bar,
+			rowBody(rows, view.click),
+			scrollbar(&th, vpRect.H, page, len(p.Items), view.start),
 		)
 	})
 }
@@ -609,7 +588,9 @@ type TableColumn[T any] struct {
 type TableProps[T any] struct {
 	Columns    []TableColumn[T]
 	Rows       []T
-	Selected   int
+	Selected   int            // Initial index in display order. Changing it also moves the selection.
+	Controlled bool           // Keep Selected authoritative until the parent accepts OnSelect.
+	RowKey     func(T) string // Stable unique row key. Defaults to the display index.
 	ID         string
 	AutoFocus  bool
 	Style      Style
@@ -627,63 +608,29 @@ func Table[T any](props TableProps[T]) *Element {
 		sortCol, setSortCol := UseState(c, -1)
 		sortDesc, setSortDesc := UseState(c, false)
 
-		sel, setSel := UseState(c, max(0, p.Selected))
-		prevSel := UseRef(c, p.Selected)
-		if p.Selected != prevSel.Current {
-			prevSel.Current = p.Selected
-			sel = p.Selected
-			setSel(p.Selected)
-		} else if p.OnSelect != nil && p.Selected >= 0 {
-			sel = p.Selected
+		var compare func(T, T) int
+		if sortCol >= 0 && sortCol < len(p.Columns) {
+			compare = p.Columns[sortCol].Compare
 		}
-
 		ordered := UseMemo(c, func() []T {
-			if sortCol < 0 || sortCol >= len(p.Columns) || p.Columns[sortCol].Compare == nil {
+			if compare == nil {
 				return p.Rows
 			}
 			cp := slices.Clone(p.Rows)
-			cmpFn := p.Columns[sortCol].Compare
 			slices.SortStableFunc(cp, func(a, b T) int {
-				r := cmpFn(a, b)
 				if sortDesc {
-					return -r
+					return compare(b, a)
 				}
-				return r
+				return compare(a, b)
 			})
 			return cp
-		}, p.Rows, sortCol, sortDesc)
+		}, p.Rows, compare, sortDesc)
 
-		if len(ordered) > 0 {
-			sel = max(0, min(len(ordered)-1, sel))
-		} else {
-			sel = 0
+		page := bodyRect.H
+		if page <= 0 {
+			page = 10
 		}
-
-		visRows := max(1, bodyRect.H)
-		if bodyRect.H <= 0 {
-			visRows = 10
-		}
-		topRow, setTopRow := UseState(c, 0)
-		if sel < topRow {
-			topRow = sel
-			setTopRow(topRow)
-		} else if sel >= topRow+visRows {
-			topRow = sel - visRows + 1
-			setTopRow(topRow)
-		}
-		maxTop := max(0, len(ordered)-visRows)
-		topRow = max(0, min(maxTop, topRow))
-
-		moveTo := func(idx int) {
-			if len(ordered) == 0 {
-				return
-			}
-			idx = max(0, min(len(ordered)-1, idx))
-			setSel(idx)
-			if p.OnSelect != nil {
-				p.OnSelect(idx, ordered[idx])
-			}
-		}
+		view := useRowWindow(c, ordered, page, 1, p.Selected, p.Controlled, false, focus.Focus, p.OnSelect, p.OnActivate)
 
 		colStyle := func(col TableColumn[T]) Style {
 			s := NewStyle().H(1).AlignText(col.Align).Clip()
@@ -700,9 +647,7 @@ func Table[T any](props TableProps[T]) *Element {
 		}
 
 		headerCells := make([]Node, 0, len(p.Columns))
-		for ci, col := range p.Columns {
-			cIdx := ci
-			column := col
+		for cIdx, column := range p.Columns {
 			title := column.Title
 			if sortCol == cIdx {
 				if sortDesc {
@@ -716,6 +661,7 @@ func Table[T any](props TableProps[T]) *Element {
 				cs.MouseShape = MouseShapePointer
 			}
 			headerCells = append(headerCells, Box(Props{
+				Key:   strconv.Itoa(cIdx),
 				Style: cs,
 				OnClick: func(ev *MouseEvent) {
 					if column.Compare == nil {
@@ -729,19 +675,17 @@ func Table[T any](props TableProps[T]) *Element {
 						setSortDesc(false)
 					}
 				},
-			}, Text(title, NewStyle().FGColor(th.FGSecondary).Bold().AlignText(column.Align).Truncate())).Key(fmt.Sprintf("th-%d", cIdx)))
+			}, Text(title, NewStyle().FGColor(th.FGSecondary).Bold().AlignText(column.Align).Truncate())))
 		}
 
 		header := Row(Props{
 			Style: NewStyle().WPct(100).H(1).PadXY(1, 0).GapAll(2).Fixed(),
 		}, headerCells...)
 
-		endRow := min(len(ordered), topRow+visRows)
-		bodyNodes := make([]Node, 0, endRow-topRow)
-		for ri := topRow; ri < endRow; ri++ {
-			rIdx := ri
+		bodyNodes := make([]Node, 0, view.end-view.start)
+		for rIdx := view.start; rIdx < view.end; rIdx++ {
 			rowVal := ordered[rIdx]
-			isSel := rIdx == sel
+			isSel := rIdx == view.selected
 			rowBG := NoColor
 			rowFG := th.FG
 			var rowAttrs TextAttr
@@ -764,7 +708,7 @@ func Table[T any](props TableProps[T]) *Element {
 					}
 					content = Text(txt, Style{FG: rowFG, BG: rowBG, Attrs: rowAttrs, TextAlign: col.Align, TextWrap: WrapTruncate})
 				}
-				cells = append(cells, Box(Props{Style: colStyle(col).BGColor(rowBG)}, content).Key(fmt.Sprintf("td-%d", ci)))
+				cells = append(cells, Box(Props{Key: strconv.Itoa(ci), Style: colStyle(col).BGColor(rowBG)}, content))
 			}
 			bodyNodes = append(bodyNodes, Row(Props{
 				Style: Style{
@@ -775,15 +719,8 @@ func Table[T any](props TableProps[T]) *Element {
 					BG:       rowBG,
 					NoShrink: true,
 				},
-				OnClick: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					focus.Focus()
-					moveTo(rIdx)
-					if p.OnActivate != nil {
-						p.OnActivate(rIdx, rowVal)
-					}
-				},
-			}, cells...).Key(fmt.Sprintf("tr-%d", rIdx)))
+				Key: rowKey(p.RowKey, rowVal, rIdx),
+			}, cells...))
 		}
 
 		st := p.Style
@@ -805,55 +742,15 @@ func Table[T any](props TableProps[T]) *Element {
 			Elevation: 2,
 			Focused:   focus.Focused,
 			Style:     st,
-			OnKeyDown: func(ev *KeyEvent) {
-				switch {
-				case ev.Key == KeyUp || ev.Matches("k"):
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel - 1)
-				case ev.Key == KeyDown || ev.Matches("j"):
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel + 1)
-				case ev.Key == KeyPageUp:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel - visRows)
-				case ev.Key == KeyPageDown:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(sel + visRows)
-				case ev.Key == KeyHome:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(0)
-				case ev.Key == KeyEnd:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					moveTo(len(ordered) - 1)
-				case ev.Key == KeyEnter:
-					if len(ordered) > 0 && p.OnActivate != nil {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						p.OnActivate(sel, ordered[sel])
-					}
-				}
-			},
+			OnKeyDown: view.keyDown,
 		},
 			header,
 			Divider(DividerProps{Elevation: -2}),
 			Col(Props{
-				Ref:   measureRef,
-				Style: NewStyle().WPct(100).Grow(1).Clip(),
-				OnWheel: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					delta := 3
-					if ev.Action == MouseWheelUp {
-						delta = -3
-					}
-					setTopRow(max(0, min(maxTop, topRow+delta)))
-				},
+				Ref:     measureRef,
+				Style:   NewStyle().WPct(100).Grow(1).Clip(),
+				OnWheel: view.wheel,
+				OnClick: view.click,
 			}, bodyNodes...),
 		)
 	})
@@ -870,6 +767,7 @@ type TreeNode struct {
 
 // TreeProps configures an interactive hierarchical [Tree].
 type TreeProps struct {
+	Controlled bool
 	Roots      []TreeNode
 	SelectedID string
 	ID         string
@@ -880,193 +778,123 @@ type TreeProps struct {
 }
 
 type flatTreeRow struct {
-	node        TreeNode
-	depth       int
-	hasChildren bool
-	expanded    bool
+	node          TreeNode
+	depth, parent int
+	expanded      bool
+}
+
+type treeIndex struct {
+	rows []flatTreeRow
+	byID map[string]int
 }
 
 var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
-
-	expMap, setExpMap := UseUpdater(c, func() map[string]bool {
-		m := make(map[string]bool)
-		var seed func(nodes []TreeNode)
-		seed = func(nodes []TreeNode) {
+	ref, bounds := UseMeasure(c)
+	overrides, setOverrides := UseUpdater(c, map[string]bool{})
+	index := UseMemo(c, func() treeIndex {
+		t := treeIndex{byID: make(map[string]int)}
+		var walk func([]TreeNode, int, int)
+		walk = func(nodes []TreeNode, depth, parent int) {
 			for _, n := range nodes {
-				if n.Expanded {
-					m[n.ID] = true
+				expanded, ok := overrides[n.ID]
+				if !ok {
+					expanded = n.Expanded
 				}
-				seed(n.Children)
+				i := len(t.rows)
+				t.byID[n.ID] = i
+				t.rows = append(t.rows, flatTreeRow{n, depth, parent, expanded})
+				if expanded {
+					walk(n.Children, depth+1, i)
+				}
 			}
 		}
-		seed(p.Roots)
-		return m
-	}())
-
-	var flat []flatTreeRow
-	var walk func(nodes []TreeNode, depth int)
-	walk = func(nodes []TreeNode, depth int) {
-		for _, n := range nodes {
-			hasCh := len(n.Children) > 0
-			isExp := expMap[n.ID]
-			flat = append(flat, flatTreeRow{node: n, depth: depth, hasChildren: hasCh, expanded: isExp})
-			if hasCh && isExp {
-				walk(n.Children, depth+1)
-			}
-		}
-	}
-	walk(p.Roots, 0)
-
-	initSel := p.SelectedID
-	if initSel == "" && len(flat) > 0 {
-		initSel = flat[0].node.ID
-	}
-	selID, setSelID := UseState(c, initSel)
-	if p.SelectedID != "" && p.OnSelect != nil {
-		selID = p.SelectedID
-	}
-
-	curIdx := 0
-	for i, r := range flat {
-		if r.node.ID == selID {
-			curIdx = i
-			break
-		}
-	}
-
-	selectRow := func(idx int) {
-		if idx < 0 || idx >= len(flat) {
-			return
-		}
-		n := flat[idx].node
-		setSelID(n.ID)
+		walk(p.Roots, 0, -1)
+		return t
+	}, p.Roots, overrides)
+	sel, setSel := useControlValue(c, p.SelectedID, p.SelectedID, p.Controlled, nil)
+	selectRow := func(_ int, r flatTreeRow) {
+		setSel(r.node.ID)
 		if p.OnSelect != nil {
-			p.OnSelect(n)
+			p.OnSelect(r.node)
 		}
 	}
-
-	toggleExpand := func(id string, force *bool) {
-		setExpMap(func(prev map[string]bool) map[string]bool {
-			cp := make(map[string]bool, len(prev)+1)
-			for k, v := range prev {
-				cp[k] = v
-			}
-			if force != nil {
-				cp[id] = *force
-			} else {
-				cp[id] = !cp[id]
-			}
-			return cp
+	toggle := func(r flatTreeRow) {
+		setOverrides(func(old map[string]bool) map[string]bool {
+			next := maps.Clone(old)
+			next[r.node.ID] = !r.expanded
+			return next
 		})
 	}
-
-	rows := make([]Node, 0, len(flat))
-	for i, r := range flat {
-		idx := i
-		row := r
-		isSel := row.node.ID == selID
-		indent := strings.Repeat("  ", row.depth)
+	activate := func(_ int, r flatTreeRow) {
+		if len(r.node.Children) > 0 {
+			toggle(r)
+		}
+		if p.OnActivate != nil {
+			p.OnActivate(r.node)
+		}
+	}
+	flat := index.rows
+	page := max(1, bounds.H)
+	view := useRowWindow(c, flat, page, 1, index.byID[sel], true, false, focus.Focus, selectRow, activate)
+	keys := func(ev *KeyEvent) {
+		if len(flat) == 0 {
+			return
+		}
+		i := view.selected
+		row := flat[i]
+		switch ev.Key {
+		case KeyRight:
+			if len(row.node.Children) > 0 {
+				if row.expanded {
+					selectRow(i+1, flat[i+1])
+				} else {
+					toggle(row)
+				}
+			}
+		case KeyLeft:
+			if len(row.node.Children) > 0 && row.expanded {
+				toggle(row)
+			} else if row.parent >= 0 {
+				selectRow(row.parent, flat[row.parent])
+			}
+		case KeySpace:
+			activate(i, row)
+		default:
+			view.keyDown(ev)
+			return
+		}
+		ev.StopPropagation()
+		ev.PreventDefault()
+	}
+	rows := make([]Node, view.end-view.start)
+	for j := range rows {
+		i := j + view.start
+		r := flat[i]
 		caret := "  "
-		if row.hasChildren {
-			if row.expanded {
+		if len(r.node.Children) > 0 {
+			if r.expanded {
 				caret = "▾ "
 			} else {
 				caret = "▸ "
 			}
 		}
-		icon := ""
-		if row.node.Icon != "" {
-			icon = row.node.Icon + " "
+		icon := r.node.Icon
+		if icon != "" {
+			icon += " "
 		}
-		fg := th.FG
-		bg := NoColor
-		var attrs TextAttr
-		if isSel {
-			bg = th.BGInset
+		st := NewStyle().WPct(100).H(1).Fixed().Truncate().FGColor(th.FG)
+		if i == view.selected {
+			st = st.BGColor(th.BGInset)
 			if focus.Focused {
-				fg = th.Primary
-				attrs |= AttrBold
+				st = st.FGColor(th.Primary).Bold()
 			}
 		}
-		rows = append(rows, Box(Props{
-			Style: Style{Width: Pct(100), Height: Cells(1), Padding: PadXY(1, 0), BG: bg, NoShrink: true},
-			OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				focus.Focus()
-				selectRow(idx)
-				if row.hasChildren {
-					toggleExpand(row.node.ID, nil)
-				} else if p.OnActivate != nil {
-					p.OnActivate(row.node)
-				}
-			},
-		}, Text(indent+caret+icon+row.node.Label, Style{FG: fg, BG: bg, Attrs: attrs, TextWrap: WrapTruncate})).Key("tree-"+row.node.ID))
+		rows[j] = Text(strings.Repeat(" ", 1+2*r.depth)+caret+icon+r.node.Label, st).Key(r.node.ID)
 	}
-
-	st := p.Style
-	if st.Width.IsAuto() {
-		st.Width = Pct(100)
-	}
-	st.FlexDirection = FlexColumn
-
-	return Col(Props{
-		ID:        focus.ID,
-		Focusable: true,
-		AutoFocus: p.AutoFocus,
-		Style:     st,
-		OnKeyDown: func(ev *KeyEvent) {
-			if len(flat) == 0 {
-				return
-			}
-			switch {
-			case ev.Key == KeyUp || ev.Matches("k"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				selectRow(max(0, curIdx-1))
-			case ev.Key == KeyDown || ev.Matches("j"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				selectRow(min(len(flat)-1, curIdx+1))
-			case ev.Key == KeyRight:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				cur := flat[curIdx]
-				if cur.hasChildren && !cur.expanded {
-					t := true
-					toggleExpand(cur.node.ID, &t)
-				} else if cur.hasChildren && curIdx+1 < len(flat) {
-					selectRow(curIdx + 1)
-				}
-			case ev.Key == KeyLeft:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				cur := flat[curIdx]
-				if cur.hasChildren && cur.expanded {
-					f := false
-					toggleExpand(cur.node.ID, &f)
-				} else if cur.depth > 0 {
-					for j := curIdx - 1; j >= 0; j-- {
-						if flat[j].depth < cur.depth {
-							selectRow(j)
-							break
-						}
-					}
-				}
-			case ev.Key == KeyEnter || ev.Key == KeySpace:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				cur := flat[curIdx]
-				if cur.hasChildren {
-					toggleExpand(cur.node.ID, nil)
-				}
-				if p.OnActivate != nil {
-					p.OnActivate(cur.node)
-				}
-			}
-		},
-	}, rows...)
+	return Row(Props{Style: fillStyle(p.Style), ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnWheel: view.wheel, OnKeyDown: keys},
+		rowBody(rows, view.click), scrollbar(&th, page, page, len(flat), view.start))
 })
 
 // Tree renders an interactive collapsible hierarchical tree view.
@@ -1092,7 +920,7 @@ type AccordionProps struct {
 
 var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 	th := UseTheme(c)
-	openMap, setOpenMap := UseUpdater(c, func() map[string]bool {
+	openMap, setOpenMap := UseUpdaterInit(c, func() map[string]bool {
 		m := make(map[string]bool)
 		for _, it := range p.Items {
 			if it.Expanded {
@@ -1103,11 +931,10 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 			}
 		}
 		return m
-	}())
+	})
 
 	sections := make([]Node, 0, len(p.Items))
-	for _, it := range p.Items {
-		item := it
+	for _, item := range p.Items {
 		isOpen := openMap[item.ID]
 		caret := "▸"
 		if isOpen {
@@ -1117,16 +944,13 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 			ID:      suffixID(p.ID, "acc-"+item.ID),
 			Icon:    caret,
 			Label:   item.Title,
-			Text:    true,
-			Compact: true,
+			Variant: ButtonText,
 			Style:   NewStyle().WPct(100).Justify(JustifyStart),
 			OnClick: func() {
 				setOpenMap(func(prev map[string]bool) map[string]bool {
 					next := make(map[string]bool)
 					if p.Multiple {
-						for k, v := range prev {
-							next[k] = v
-						}
+						maps.Copy(next, prev)
 					}
 					next[item.ID] = !prev[item.ID]
 					return next

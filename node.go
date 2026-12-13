@@ -121,13 +121,13 @@ type HostNode struct {
 	measureSpill    []measureEntry
 	measureSpillGen uint64
 
-	layerBuf         *Buffer
-	layerW           int
-	layerH           int
-	layerBaseBG      Color
-	layerCursor      cursorState
-	lastCompositeBuf *Buffer
-	lastOverlayRects []Rect
+	layerBuf             *Buffer
+	layerW               int
+	layerH               int
+	layerBaseBG, layerFG Color
+	layerCursor          cursorState
+	lastCompositeBuf     *Buffer
+	lastOverlayRects     []Rect
 
 	paintPending bool
 	paintState   paintState
@@ -311,11 +311,14 @@ func newHostNode(kind nodeKind, tag string) *HostNode {
 
 func (n *HostNode) markDirty() {
 	n.markPaintChanged()
+	n.markChildrenDirty()
+}
+
+func (n *HostNode) invalidatePaint() {
+	n.markPaintChanged()
 	for cur := n; cur != nil; cur = cur.parent {
-		cur.dirty = true
 		cur.paintDirty = true
 		cur.paintPending = true
-		cur.intrinsicValid = false
 	}
 }
 
@@ -332,12 +335,7 @@ func (n *HostNode) markLayoutOnlyDirty() {
 	n.dirty = true
 	n.paintPending = true
 	n.intrinsicValid = false
-	for cur := n.parent; cur != nil; cur = cur.parent {
-		cur.dirty = true
-		cur.paintDirty = true
-		cur.paintPending = true
-		cur.intrinsicValid = false
-	}
+	n.parent.markChildrenDirty()
 }
 
 func (n *HostNode) appendChild(child *HostNode) {
@@ -543,78 +541,73 @@ func (h *hostTree) takeAutoFocusIDs() []string {
 	return out
 }
 
-func (h *hostTree) commitBoxUpdate(node *HostNode, prev, next *Props, th Theme, flags fiberFlags, notify bool) {
-	if flags&(flagUpdate|flagCallbacks) == 0 {
-		return
-	}
+func (h *hostTree) commitProps(n *HostNode, prev, next *Props, th Theme, flags fiberFlags, notify, contentResized bool) {
 	if flags&flagUpdate == 0 {
-		node.handlers = next.eventHandlers()
-		node.onLayout = next.OnLayout
-		if next.OnLayout != nil && notify {
-			h.layoutNotify = append(h.layoutNotify, node)
+		if flags&flagCallbacks != 0 {
+			n.handlers = next.eventHandlers()
+			n.onLayout = next.OnLayout
+			if next.OnLayout != nil && notify {
+				h.layoutNotify = append(h.layoutNotify, n)
+			}
 		}
 		return
 	}
-	posOnly := prev != nil && node.theme == th && node.style.Layer && next.Style.Layer && hostPropsOnlyPositionChanged(prev, next)
-	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.ID || node.focusable != next.Focusable
-	applyCommonProps(node, prev, next, th)
-	if posOnly {
-		node.markLayoutOnlyDirty()
-	} else {
-		node.markDirty()
+	h.focusTargetsChanged = h.focusTargetsChanged || n.focusID != next.ID || n.focusable != next.Focusable ||
+		n.focusTrap != next.FocusTrap || n.focusTabIndex != next.TabIndex
+	layout := contentResized || prev == nil || prev.ScrollX != next.ScrollX || prev.ScrollY != next.ScrollY ||
+		prev.ControlledScroll != next.ControlledScroll || !n.style.sameGeometry(&next.Style) ||
+		n.style.borderInsets() != next.Style.borderInsets() || n.style.Shadow != next.Style.Shadow ||
+		n.style.Layer != next.Style.Layer || n.style.Morph != next.Style.Morph
+	move := layout && prev != nil && n.theme == th && n.style.Layer && next.Style.Layer &&
+		n.kind == kindBox && hostPropsOnlyPositionChanged(prev, next)
+	applyCommonProps(n, prev, next, th)
+	switch {
+	case move:
+		n.markLayoutOnlyDirty()
+	case layout:
+		n.markDirty()
+	default:
+		n.invalidatePaint()
+		if notify && n.onLayout != nil {
+			h.layoutNotify = append(h.layoutNotify, n)
+		}
 	}
 }
 
-func (h *hostTree) commitTextUpdate(node *HostNode, prev, next *hostTextPayload, th Theme, flags fiberFlags, notify bool) {
-	if flags&(flagUpdate|flagCallbacks) == 0 {
-		return
-	}
-	if flags&flagUpdate == 0 {
-		node.handlers = next.props.eventHandlers()
-		node.onLayout = next.props.OnLayout
-		if next.props.OnLayout != nil && notify {
-			h.layoutNotify = append(h.layoutNotify, node)
-		}
-		return
-	}
-	var prevP *Props
+func (h *hostTree) commitTextUpdate(n *HostNode, prev, next *hostTextPayload, th Theme, flags fiberFlags, notify bool) {
+	var before *Props
 	if prev != nil {
-		prevP = &prev.props
+		before = &prev.props
 	}
-	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.props.ID || node.focusable != next.props.Focusable
-	node.text = next.text
-	node.spans = next.spans
-	applyCommonProps(node, prevP, &next.props, th)
-	node.markDirty()
+	resized := n.text != next.text || len(n.spans) != len(next.spans)
+	// Replacing a single-line label with one of the same cell width
+	// preserves all its measurements, including cached shrink constraints.
+	if resized && len(n.spans) == 0 && len(next.spans) == 0 && (n.style.TextWrap == WrapNone || n.style.TextWrap == WrapTruncate) {
+		if old, ok := narrowWidth(n.text); ok {
+			width, simple := narrowWidth(next.text)
+			resized = !simple || width != old
+		}
+	}
+	if !resized && flags&flagUpdate != 0 {
+		for i, span := range next.spans {
+			if span.Text != n.spans[i].Text {
+				resized = true
+				break
+			}
+		}
+	}
+	n.text, n.spans = next.text, next.spans
+	h.commitProps(n, before, &next.props, th, flags, notify, resized)
 }
 
-func (h *hostTree) commitPixelsUpdate(node *HostNode, prev, next *hostPixelsPayload, th Theme, flags fiberFlags, notify bool) {
-	if flags&(flagUpdate|flagCallbacks) == 0 {
-		return
-	}
-	node.pixelsDraw = next.draw
-	if flags&flagUpdate == 0 {
-		node.handlers = next.props.eventHandlers()
-		node.onLayout = next.props.OnLayout
-		if next.props.OnLayout != nil && notify {
-			h.layoutNotify = append(h.layoutNotify, node)
-		}
-		return
-	}
-	var prevP *Props
-	dataChanged := true
+func (h *hostTree) commitPixelsUpdate(n *HostNode, prev, next *hostPixelsPayload, th Theme, flags fiberFlags, notify bool) {
+	var before *Props
 	if prev != nil {
-		prevP = &prev.props
-		dataChanged = prev.mode != next.mode || (prev.draw == nil) != (next.draw == nil) || !valuesEqual(prev.data, next.data)
+		before = &prev.props
 	}
-	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.props.ID || node.focusable != next.props.Focusable
-	node.pixelsMode = next.mode
-	node.pixelsData = next.data
-	if dataChanged {
-		node.pixelsDirty = true
-	}
-	applyCommonProps(node, prevP, &next.props, th)
-	node.markDirty()
+	n.pixelsDraw, n.pixelsMode, n.pixelsData = next.draw, next.mode, next.data
+	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0
+	h.commitProps(n, before, &next.props, th, flags, notify, false)
 }
 
 func (h *hostTree) resetAfterCommit() {

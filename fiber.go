@@ -85,6 +85,7 @@ const (
 	flagRef           fiberFlags = 1 << 11
 	flagProfile       fiberFlags = 1 << 12
 	flagProfileMount  fiberFlags = 1 << 13
+	flagRaster        fiberFlags = 1 << 14
 
 	flagStaticMask fiberFlags = flagPortalStatic | flagWindowStatic
 )
@@ -321,6 +322,8 @@ func nodeAsElement(n Node) *Element {
 		return v
 	case TextNode:
 		return Text(string(v))
+	case Stack:
+		return v.element()
 	default:
 		return nil
 	}

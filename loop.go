@@ -3,6 +3,7 @@ package matrix
 import (
 	"bytes"
 	"context"
+	"io"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,6 +25,9 @@ func currentGoroutineID() uint64 {
 }
 
 func (e *Root) runResult() error {
+	if e.writeErr != nil {
+		return e.writeErr
+	}
 	if e.interrupted.Load() {
 		return ErrInterrupted
 	}
@@ -224,6 +228,7 @@ func (e *Root) run() error {
 			stepIfReady()
 
 		case <-e.flushDoneCh:
+			e.publishCompleted()
 			lastFlushDur = time.Duration(e.lastWriteDur.Load())
 			stepIfReady()
 
@@ -322,8 +327,59 @@ func (e *Root) waitFlusherIdle() {
 	}
 }
 
+type outputFrame struct {
+	data  []byte
+	stats FrameStats
+}
+
+func (e *Root) writeFrame(frame outputFrame) FrameStats {
+	stats := frame.stats
+	if len(frame.data) == 0 || e.term == nil || e.abandoned.Load() {
+		return stats
+	}
+	e.termWriteMu.Lock()
+	start := time.Now()
+	stats.BytesWritten, stats.WriteError = e.term.Write(frame.data)
+	stats.FlushDuration = time.Since(start)
+	e.termWriteMu.Unlock()
+	e.lastWriteDur.Store(int64(stats.FlushDuration))
+	if stats.WriteError == nil && stats.BytesWritten != len(frame.data) {
+		stats.WriteError = io.ErrShortWrite
+	}
+	if stats.WriteError != nil {
+		if e.writeErr == nil {
+			e.writeErr = stats.WriteError
+		}
+		e.forceQuit()
+	}
+	return stats
+}
+
+func (e *Root) publishFrame(stats FrameStats) {
+	e.mu.Lock()
+	e.lastStats = stats
+	e.mu.Unlock()
+	if e.opts.OnFrameStats != nil {
+		e.opts.OnFrameStats(stats)
+	}
+}
+
+// At most two frames can be outstanding during startup. Keep callbacks on
+// the render loop, where they can safely schedule application work.
+func (e *Root) publishCompleted() {
+	for {
+		select {
+		case stats := <-e.completed:
+			e.publishFrame(stats)
+		default:
+			return
+		}
+	}
+}
+
 func (e *Root) startFlusher() {
-	e.flushCh = make(chan []byte, 1)
+	e.flushCh = make(chan outputFrame, 1)
+	e.completed = make(chan FrameStats, 2)
 	e.freeBufCh = make(chan []byte, 2)
 	e.flushDoneCh = make(chan struct{}, 1)
 	e.freeBufCh <- make([]byte, 0, 64*1024)
@@ -332,16 +388,9 @@ func (e *Root) startFlusher() {
 	e.flushWG.Add(1)
 	go func() {
 		defer e.flushWG.Done()
-		for b := range e.flushCh {
-			if !e.abandoned.Load() {
-				e.termWriteMu.Lock()
-				wStart := time.Now()
-				_, _ = e.term.Write(b)
-				e.lastWriteDur.Store(int64(time.Since(wStart)))
-				e.termWriteMu.Unlock()
-			}
-
-			if cap(b) <= 8<<20 {
+		for frame := range e.flushCh {
+			e.completed <- e.writeFrame(frame)
+			if b := frame.data; cap(b) > 0 && cap(b) <= 8<<20 {
 				select {
 				case e.freeBufCh <- b[:0]:
 				default:
@@ -412,6 +461,9 @@ func (e *Root) teardown(afterPanic bool) {
 		close(e.flushCh)
 		e.flushWG.Wait()
 		e.flushCh = nil
+		if !afterPanic {
+			e.publishCompleted()
+		}
 	}
 	if !afterPanic {
 		e.drainPendingQueries()
@@ -531,7 +583,7 @@ func (e *Root) layoutFrame() {
 	runLayout := func() {
 		container.style.Width = Cells(w)
 		container.style.Height = Cells(h)
-		ls := computeLayout(container, w, h)
+		ls := e.reconciler.computeLayout(container, w, h)
 		e.work.layout.NodesVisited += ls.NodesVisited
 		e.work.layout.NodesSkipped += ls.NodesSkipped
 		overlayH := h
@@ -539,17 +591,17 @@ func (e *Root) layoutFrame() {
 			overlayH = e.fitInlineBlock(container, h)
 		}
 		for _, p := range e.host.Portals {
-			ps := computePortalLayout(p, w, overlayH)
+			ps := e.reconciler.computeLayout(p, w, overlayH)
 			e.work.layout.NodesVisited += ps.NodesVisited
 			e.work.layout.NodesSkipped += ps.NodesSkipped
 		}
 	}
-	e.reconciler.RunWithUrgentLane(runLayout)
+	runLayout()
 	for pass := 0; pass < maxLayoutPasses && e.reconciler.HasPendingUrgentWork(); pass++ {
 		if !e.reconcile() {
 			break
 		}
-		e.reconciler.RunWithUrgentLane(runLayout)
+		runLayout()
 	}
 	e.work.layoutDur += time.Since(layoutStart)
 }
@@ -608,6 +660,9 @@ func (e *Root) stepFrames(dt time.Duration) {
 }
 
 func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
+	if e.flushCh != nil {
+		e.publishCompleted()
+	}
 	e.stepFrames(dt)
 	e.healGraphics()
 	e.reconcile()
@@ -678,55 +733,41 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 	e.renderer.Cursor = paintRes.Cursor
 	e.renderer.skipScroll = paintRes.PixelsOnly && !committed
 
-	var dStats diffStats
-	if e.flushCh != nil {
-		var raw []byte
-		raw, dStats = e.renderer.diffEncode(forceFull)
-		if len(raw) > 0 {
-			var nextBuf []byte
-			select {
-			case nextBuf = <-e.freeBufCh:
-			default:
-				nextBuf = make([]byte, 0, 64*1024)
-			}
-			e.renderer.out = nextBuf[:0]
-			e.flushInFlight.Add(1)
-			select {
-			case e.flushCh <- raw:
-			case <-e.quitCh:
-				e.flushInFlight.Add(-1)
-			}
-			flushDur = time.Duration(e.lastWriteDur.Load())
-		}
-	} else {
-		var raw []byte
-		raw, dStats = e.renderer.diffEncode(forceFull)
-		if len(raw) > 0 && e.term != nil {
-			e.termWriteMu.Lock()
-			wStart := time.Now()
-			_, _ = e.term.Write(raw)
-			flushDur = time.Since(wStart)
-			e.lastWriteDur.Store(int64(flushDur))
-			e.termWriteMu.Unlock()
-		}
-	}
-
+	raw, dStats := e.renderer.diffEncode(forceFull)
 	stats := FrameStats{
 		ReconcileDuration: recDur,
 		LayoutDuration:    layoutDur,
 		PaintDuration:     paintDur,
 		DiffDuration:      dStats.DiffDuration,
-		FlushDuration:     flushDur,
-		BytesWritten:      dStats.BytesWritten,
+		CellsPainted:      paintRes.CellsPainted,
+		CellsChanged:      dStats.CellsChanged,
+		RowsScrolled:      dStats.RowsScrolled,
+		IncrementalPaint:  paintRes.Incremental,
 		LayoutVisited:     layoutVisited,
 		PixelsOnlyPaint:   paintRes.PixelsOnly,
 		SkippedFrames:     int(e.skippedFrames.Swap(0)),
 	}
-	e.mu.Lock()
-	e.lastStats = stats
-	e.mu.Unlock()
-	if e.opts.OnFrameStats != nil {
-		e.opts.OnFrameStats(stats)
+	frame := outputFrame{data: raw, stats: stats}
+	if e.flushCh == nil {
+		stats = e.writeFrame(frame)
+		flushDur = stats.FlushDuration
+		e.publishFrame(stats)
+	} else {
+		if len(raw) > 0 {
+			select {
+			case nextBuf := <-e.freeBufCh:
+				e.renderer.out = nextBuf[:0]
+			default:
+				e.renderer.out = make([]byte, 0, 64*1024)
+			}
+		}
+		e.flushInFlight.Add(1)
+		select {
+		case e.flushCh <- frame:
+		case <-e.quitCh:
+			e.flushInFlight.Add(-1)
+		}
+		flushDur = time.Duration(e.lastWriteDur.Load())
 	}
 
 	if !e.loopActive.Load() {

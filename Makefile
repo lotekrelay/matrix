@@ -18,10 +18,10 @@ fuzz:
 		go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) ./tests || exit 1; \
 	done
 
-examples:
-	cd examples && go vet ./... && go build ./...
-
 check: vet lint test examples
+
+examples:
+	cd examples && go vet ./... && go test ./... && go build ./...
 
 tidy:
 	go mod tidy

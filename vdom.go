@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Node is any virtual DOM node returned by a component: an [*Element], a [TextNode], or nil.
+// Node is any virtual DOM node returned by a component: an [*Element], a [Stack], a [TextNode], or nil.
 type Node interface {
 	isVNode()
 }
@@ -284,8 +284,7 @@ type KeyboardEnhancements struct {
 	ReportAssociatedText       bool
 }
 
-// WindowProps declaratively configures host terminal state from anywhere in the VDOM tree via [Window]
-// (a composable React 19 metadata-hoisting superset of Bubble Tea v2's tea.View fields).
+// WindowProps declaratively configures host terminal state from anywhere in the tree via [Window].
 // When a [Window] unmounts, the terminal automatically reverts to enclosing Window settings or root defaults.
 type WindowProps struct {
 	Title                 string
@@ -447,8 +446,8 @@ func Component[P any](fn func(c *Ctx, props P) Node) func(props P, children ...N
 // View defines a props-free functional component taking optional children:
 //
 //	var App = matrix.View(func(c *matrix.Ctx) matrix.Node {
-//		count, setCount := matrix.UseState(c, 0)
-//		return matrix.Textf(matrix.NewStyle().Bold(), "Count: %d", count)
+//		count, _ := matrix.UseState(c, 0)
+//		return matrix.Textf("Count: %d", count)
 //	})
 func View(fn func(c *Ctx) Node) func(children ...Node) *Element {
 	mk := makeComponent(kindFunction, funcNameFromPC(funcPointer(fn)), func(c *Ctx, _ struct{}) Node { return fn(c) }, nil)
@@ -474,55 +473,32 @@ func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bo
 	return func(props P, children ...Node) *Element { return mk(props, children) }
 }
 
+// children is already normalized by the constructor.
+func hostBox(tag, name string, props Props, children []Node) *Element {
+	return &Element{kind: kindHostBox, key: props.Key, typeID: tag, name: name, props: props, children: children}
+}
+
 // Box lays out children with CSS Flexbox (vertical column by default) and optional Neo morphonic relief.
 func Box(props Props, children ...Node) *Element {
-	return &Element{
-		kind:     kindHostBox,
-		key:      props.Key,
-		typeID:   "box",
-		name:     "Box",
-		props:    props,
-		children: normalizeChildren(children),
-	}
+	return hostBox("box", "Box", props, normalizeChildren(children))
 }
 
 // Row is a horizontal Flexbox [Box] ([FlexRow]).
 func Row(props Props, children ...Node) *Element {
 	props.Style.FlexDirection = FlexRow
-	return &Element{
-		kind:     kindHostBox,
-		key:      props.Key,
-		typeID:   "row",
-		name:     "Row",
-		props:    props,
-		children: normalizeChildren(children),
-	}
+	return hostBox("row", "Row", props, normalizeChildren(children))
 }
 
 // Col is a vertical Flexbox [Box] ([FlexColumn]).
 func Col(props Props, children ...Node) *Element {
 	props.Style.FlexDirection = FlexColumn
-	return &Element{
-		kind:     kindHostBox,
-		key:      props.Key,
-		typeID:   "col",
-		name:     "Col",
-		props:    props,
-		children: normalizeChildren(children),
-	}
+	return hostBox("col", "Col", props, normalizeChildren(children))
 }
 
 // Grid is a 2D CSS Grid container [Box] ([DisplayGrid]).
 func Grid(props Props, children ...Node) *Element {
 	props.Style.Display = DisplayGrid
-	return &Element{
-		kind:     kindHostBox,
-		key:      props.Key,
-		typeID:   "grid",
-		name:     "Grid",
-		props:    props,
-		children: normalizeChildren(children),
-	}
+	return hostBox("grid", "Grid", props, normalizeChildren(children))
 }
 
 // Spacer expands (`FlexGrow: 1`) to fill remaining main-axis space inside a [Row] or [Col].
@@ -736,7 +712,7 @@ func Profiler(id string, onRender ProfilerCallback, children ...Node) *Element {
 	}
 }
 
-// Resource is a Suspense-compatible async value handle (analogous to a Promise passed to React 19's `use`).
+// Resource is an asynchronous value read with [Use] inside [Suspense].
 type Resource[T any] struct {
 	mu          sync.Mutex
 	done        bool

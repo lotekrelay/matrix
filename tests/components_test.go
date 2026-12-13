@@ -3,12 +3,107 @@ package matrix_test
 import (
 	"cmp"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/tests/utils"
 )
+
+func TestRowWindowNavigation(t *testing.T) {
+	items := make([]string, 50)
+	for i := range items {
+		items[i] = fmt.Sprintf("row-%02d", i)
+	}
+	for _, kind := range []string{"list", "table"} {
+		t.Run(kind, func(t *testing.T) {
+			selected, activated := -1, -1
+			selectRow := func(i int, _ string) { selected = i }
+			activate := func(i int, _ string) { activated = i }
+			render := func(rows []string, index int, controlled bool) matrix.Node {
+				if kind == "list" {
+					return matrix.VirtualList(matrix.VirtualListProps[string]{
+						Items: rows, ItemHeight: 2, AutoFocus: true, Selected: index,
+						Controlled: controlled, OnSelect: selectRow, OnActivate: activate,
+					})
+				}
+				return matrix.Table(matrix.TableProps[string]{
+					Rows: rows, AutoFocus: true, Selected: index,
+					Controlled: controlled, OnSelect: selectRow, OnActivate: activate,
+					Columns: []matrix.TableColumn[string]{{Title: "Name", Render: func(s string) string { return s }}},
+				})
+			}
+			h := utils.Render(t, render(items, 0, false), utils.WithSize(40, 12))
+			h.ExpectText(items[0])
+			for y, line := range strings.Split(h.PlainText(), "\n") {
+				if x := strings.Index(line, items[0]); x >= 0 {
+					h.Wheel(matrix.StringWidth(line[:x]), y, matrix.MouseWheelDown)
+					break
+				}
+			}
+			h.ReRender(render(items, 0, false))
+			h.ExpectText(items[3])
+			if h.Contains(items[0]) || selected != -1 {
+				t.Fatalf("wheel should scroll independently of selection\n%s", h.PlainText())
+			}
+			h.Press("down")
+			h.ExpectText(items[1])
+			h.Press("enter")
+			if selected != 1 || activated != 1 {
+				t.Fatalf("observer changed selection behavior: selected=%d activated=%d", selected, activated)
+			}
+			h.Press("end")
+			h.ExpectText(items[49])
+			h.ReRender(render(items[:2], 0, false))
+			h.ExpectText(items[1])
+			h.ReRender(render(items, 10, true))
+			h.Press("down")
+			h.Press("enter")
+			if selected != 11 || activated != 10 {
+				t.Fatalf("controlled selection: requested=%d activated=%d", selected, activated)
+			}
+			h.ReRender(render(nil, 10, true))
+			h.Press("enter")
+			if activated != 10 {
+				t.Fatal("activated an empty row")
+			}
+		})
+	}
+}
+
+func TestScrollViewFocusChanges(t *testing.T) {
+	view := func(p matrix.ScrollViewProps) matrix.Node {
+		return matrix.ScrollView(p, matrix.Text("content"))
+	}
+	h := utils.Render(t, view(matrix.ScrollViewProps{}))
+	h.ReRender(view(matrix.ScrollViewProps{ID: "scroller", Focusable: true, AutoFocus: true}))
+	if id := h.Root().ActiveFocusID(); id != "scroller" {
+		t.Fatalf("expected scroller to receive focus, got %q", id)
+	}
+	h.ReRender(view(matrix.ScrollViewProps{}))
+	h.ExpectText("content")
+}
+
+func TestLongLineEditing(t *testing.T) {
+	for _, kind := range []string{"input", "textarea"} {
+		t.Run(kind, func(t *testing.T) {
+			var field matrix.Node
+			if kind == "input" {
+				field = matrix.Input(matrix.InputProps{AutoFocus: true})
+			} else {
+				field = matrix.TextArea(matrix.TextAreaProps{AutoFocus: true, Rows: 3})
+			}
+			h := utils.Render(t, field, utils.WithSize(28, 8))
+			h.Paste("start" + strings.Repeat("界", 5000) + "end")
+			h.ExpectText("end")
+			h.Press("home")
+			h.ExpectText("start")
+			h.Press("end")
+			h.ExpectText("end")
+		})
+	}
+}
 
 func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 	var submitted string

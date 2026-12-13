@@ -289,3 +289,6 @@ func (m *Terminal) Close() error {
 	}
 	return nil
 }
+
+// OutputLen reports the number of buffered terminal bytes without copying them.
+func (m *Terminal) OutputLen() int { m.mu.Lock(); defer m.mu.Unlock(); return m.outBuf.Len() }

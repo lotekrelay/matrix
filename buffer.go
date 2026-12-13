@@ -703,23 +703,41 @@ func (b *Buffer) beginRegion(r Rect, bg Color) Rect {
 		b.region, b.regionActive = Rect{}, true
 		return Rect{}
 	}
-	x0, x1 := r.X, r.X+r.W
-	for widened := true; widened; {
-		widened = false
+	// Rebuild whole intersecting placements so their source coordinates, IDs
+	// and stacking order survive a clipped paint. Preserve all other images.
+	for {
+		before := r
+		for _, img := range b.images {
+			if !r.Intersect(img.rect).Empty() {
+				r = r.Union(img.rect)
+			}
+		}
+		x0, x1 := r.X, r.X+r.W
 		for y := r.Y; y < r.Y+r.H; y++ {
 			rowBase := y * b.Width
 			if x0 > 0 && b.Cells[rowBase+x0].Width == 0 && b.Cells[rowBase+x0-1].Width == 2 {
 				x0--
-				widened = true
 			}
 			if x1 < b.Width && b.Cells[rowBase+x1].Width == 0 && b.Cells[rowBase+x1-1].Width == 2 {
 				x1++
-				widened = true
 			}
 		}
+		r.X, r.W = x0, x1-x0
+		if before == r {
+			break
+		}
 	}
-	r.X, r.W = x0, x1-x0
-
+	kept := b.images[:0]
+	for _, img := range b.images {
+		if r.Intersect(img.rect).Empty() {
+			kept = append(kept, img)
+		}
+	}
+	if len(kept) != len(b.images) {
+		clear(b.images[len(kept):])
+		b.images, b.imgIdx.n = kept, -1
+	}
+	x0, x1 := r.X, r.X+r.W
 	blank := blankCell(bg)
 	first := b.Cells[r.Y*b.Width+x0 : r.Y*b.Width+x1]
 	first[0] = blank
@@ -902,6 +920,7 @@ func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
 		if clipped.Empty() {
 			continue
 		}
+		b.notePlacement(shifted)
 		cp := img
 		cp.rect = clipped
 		if clipped != shifted && img.pixels != nil && img.pixels.Width > 0 && img.pixels.Height > 0 {
@@ -961,6 +980,15 @@ func (b *Buffer) At(x, y int) Cell {
 		b.noteRegionRead(x, y)
 	}
 	return b.Cells[y*b.Width+x]
+}
+
+func (b *Buffer) notePlacement(r Rect) {
+	if b.regionActive {
+		r = r.Intersect(Rect{W: b.Width, H: b.Height})
+		if r.Intersect(b.region) != r {
+			b.regionRead = b.regionRead.Union(r)
+		}
+	}
 }
 
 func (b *Buffer) noteRegionRead(x, y int) {
@@ -1481,6 +1509,7 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *Framebuffer, preHa
 		return
 	}
 
+	b.notePlacement(rect)
 	var src pixelRect
 	if vis != rect {
 		src = normalizeSourceRect(img, subSourceRect(pixelRect{W: img.Width, H: img.Height}, rect, vis))

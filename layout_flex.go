@@ -14,7 +14,7 @@ type layoutStats struct {
 	NodesSkipped int
 }
 
-func computeLayout(root *HostNode, width, height int) layoutStats {
+func (r *reconciler) computeLayout(root *HostNode, width, height int) layoutStats {
 	if root == nil || width <= 0 || height <= 0 {
 		return layoutStats{}
 	}
@@ -22,9 +22,13 @@ func computeLayout(root *HostNode, width, height int) layoutStats {
 	root.pendingOnLayout = nil
 	viewport := Rect{X: 0, Y: 0, W: width, H: height}
 	layoutNode(root, 0, 0, width, height, viewport, &lp)
-	for i, n := range lp.pending {
-		lp.pending[i] = nil
-		n.fireLayoutObservers()
+	if len(lp.pending) > 0 {
+		r.RunWithUrgentLane(func() {
+			for i, n := range lp.pending {
+				lp.pending[i] = nil
+				n.fireLayoutObservers()
+			}
+		})
 	}
 	root.pendingOnLayout = lp.pending[:0]
 	return lp.stats
@@ -45,11 +49,9 @@ func (lp *layoutPass) notify(n *HostNode) {
 	}
 }
 
-func computePortalLayout(portal *HostNode, width, height int) layoutStats {
-	return computeLayout(portal, width, height)
-}
-
 func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layoutPass) {
+	x += n.style.TranslateX
+	y += n.style.TranslateY
 	if !n.dirty &&
 		n.lastAvailW == availW && n.lastAvailH == availH &&
 		n.lastX == x && n.lastY == y &&

@@ -15,14 +15,33 @@ const (
 
 func (d *diffRenderer) appendScrolls(buf []byte) ([]byte, int) {
 	dirty := d.Back.dirtyRows
+	// DEC scroll regions span whole lines. Fence off placements on either
+	// side of the diff, including images being removed in this frame.
+	if len(d.Front.images)+len(d.Back.images) > 0 {
+		if cap(d.scrollBlocked) < len(dirty) {
+			d.scrollBlocked = make([]bool, len(dirty))
+		}
+		d.scrollBlocked = d.scrollBlocked[:len(dirty)]
+		clear(d.scrollBlocked)
+		for _, screen := range []*Buffer{d.Front, d.Back} {
+			for _, img := range screen.images {
+				for y := max(0, img.rect.Y); y < min(len(dirty), img.rect.Y+img.rect.H); y++ {
+					d.scrollBlocked[y] = true
+				}
+			}
+		}
+	} else {
+		d.scrollBlocked = d.scrollBlocked[:0]
+	}
+	eligible := func(y int) bool { return dirty[y] && (len(d.scrollBlocked) == 0 || !d.scrollBlocked[y]) }
 	moved := 0
 	for y := 0; y < len(dirty); {
-		if !dirty[y] {
+		if !eligible(y) {
 			y++
 			continue
 		}
 		top := y
-		for y < len(dirty) && dirty[y] {
+		for y < len(dirty) && eligible(y) {
 			y++
 		}
 		if y-top >= minScrollBand {

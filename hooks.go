@@ -1536,77 +1536,58 @@ func (h *optimisticHolder[T, A]) add(a A) {
 	}
 }
 
-// UseEffectEvent returns a stable function wrapper that always invokes the latest fn closure,
-// allowing effects to read current props and state without re-subscribing.
+// Keep the callable stable across renders. Publish the new implementation at
+// commit so interrupted renders cannot leak into input or timer callbacks.
+func useEventWrapper[F any](c *Ctx, fn F, wrap func(*atomic.Pointer[F]) F) F {
+	latest := UseMemo(c, func() *atomic.Pointer[F] { return new(atomic.Pointer[F]) }, OnMount)
+	stable := UseMemo(c, func() F {
+		latest.Store(&fn)
+		return wrap(latest)
+	}, OnMount)
+	UseInsertionEffect(c, func() Cleanup {
+		latest.Store(&fn)
+		return nil
+	})
+	return stable
+}
+
+func eventWithArg[A any](latest *atomic.Pointer[func(A)]) func(A) {
+	return func(arg A) {
+		if f := *latest.Load(); f != nil {
+			f(arg)
+		}
+	}
+}
+
+// UseEffectEvent returns a stable function wrapper that always invokes the latest committed fn.
 func UseEffectEvent[F any](c *Ctx, fn F) F {
 	switch f := any(fn).(type) {
 	case func():
-		cell := UseRef(c, (*atomic.Pointer[func()])(nil))
-		if cell.Current == nil {
-			cell.Current = new(atomic.Pointer[func()])
-			cell.Current.Store(&f)
-		}
-		latest := cell.Current
-		UseInsertionEffect(c, func() Cleanup {
-			latest.Store(&f)
-			return nil
-		})
-		stable := UseRef(c, (func())(nil))
-		if stable.Current == nil {
-			stable.Current = func() {
-				if cur := latest.Load(); cur != nil && *cur != nil {
-					(*cur)()
+		return any(useEventWrapper(c, f, func(latest *atomic.Pointer[func()]) func() {
+			return func() {
+				if fn := *latest.Load(); fn != nil {
+					fn()
 				}
 			}
-		}
-		return any(stable.Current).(F)
+		})).(F)
 	case func(time.Duration):
-		cell := UseRef(c, (*atomic.Pointer[func(time.Duration)])(nil))
-		if cell.Current == nil {
-			cell.Current = new(atomic.Pointer[func(time.Duration)])
-			cell.Current.Store(&f)
-		}
-		latest := cell.Current
-		UseInsertionEffect(c, func() Cleanup {
-			latest.Store(&f)
-			return nil
-		})
-		stable := UseRef(c, (func(time.Duration))(nil))
-		if stable.Current == nil {
-			stable.Current = func(dt time.Duration) {
-				if cur := latest.Load(); cur != nil && *cur != nil {
-					(*cur)(dt)
-				}
-			}
-		}
-		return any(stable.Current).(F)
+		return any(useEventWrapper(c, f, eventWithArg[time.Duration])).(F)
+	case func(*KeyEvent):
+		return any(useEventWrapper(c, f, eventWithArg[*KeyEvent])).(F)
 	}
-	v := reflect.ValueOf(fn)
-	if v.Kind() != reflect.Func {
+	t := reflect.TypeOf(fn)
+	if t == nil || t.Kind() != reflect.Func {
 		panic("matrix: UseEffectEvent needs a function")
 	}
-	cell := UseRef(c, (*atomic.Pointer[reflect.Value])(nil))
-	if cell.Current == nil {
-		cell.Current = new(atomic.Pointer[reflect.Value])
-		cell.Current.Store(&v)
-	}
-	latest := cell.Current
-	UseInsertionEffect(c, func() Cleanup {
-		latest.Store(&v)
-		return nil
-	})
-	stable := UseRef(c, any(nil))
-	if stable.Current == nil {
-		t := v.Type()
-		stable.Current = reflect.MakeFunc(t, func(args []reflect.Value) []reflect.Value {
-			cur := latest.Load()
+	return useEventWrapper(c, fn, func(latest *atomic.Pointer[F]) F {
+		return reflect.MakeFunc(t, func(args []reflect.Value) []reflect.Value {
+			cur := reflect.ValueOf(*latest.Load())
 			if t.IsVariadic() {
 				return cur.CallSlice(args)
 			}
 			return cur.Call(args)
-		}).Interface()
-	}
-	return stable.Current.(F)
+		}).Interface().(F)
+	})
 }
 
 // UseDebugValue records a custom hook debug label in its hook slot.

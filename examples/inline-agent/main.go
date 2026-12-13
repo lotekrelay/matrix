@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -28,10 +29,10 @@ var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
 	})
 
 	streamSteps := []string{
-		"Analyzing fiber tree & OKLCH contrast constraints...",
-		"Synthesizing damage-tracked layout pass (0 imperative bypasses)...",
-		"Verifying Kitty/Sixel SDF perimeter strips & OSC 7501 status...",
-		"Done — committed clean pure-VDOM patch.",
+		"Reading the sample project…",
+		"Collecting changes…",
+		"Preparing a preview…",
+		"Simulation complete. No files changed.",
 	}
 
 	iv := time.Duration(0)
@@ -60,9 +61,7 @@ var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
 		setStreaming(true)
 	}
 
-	keys := matrix.UseKeyMap(c,
-		matrix.NewBinding("esc").WithHelp("esc", "quit").WithAction(app.Quit),
-	)
+	keys := matrix.UseCommands(c, matrix.Command("quit", "Quit", app.Quit, "esc"))
 
 	status := matrix.NewProgramStatus(matrix.StatusIdle, "Ready for prompt")
 	var prog *matrix.ProgressBar
@@ -78,7 +77,7 @@ var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
 
 	statusLine := matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2).Align(matrix.AlignCenter)},
 		matrix.Badge(matrix.BadgeProps{Label: "IDLE", Role: matrix.RoleSuccess}),
-		matrix.Text("Type a task and press Enter to stream output into native terminal scrollback.", matrix.NewStyle().FGColor(th.FGSecondary)),
+		matrix.Text("Type a task and press Enter to simulate a run.", matrix.NewStyle().FGColor(th.FGSecondary)),
 	)
 	if streaming {
 		msg := fmt.Sprintf("Streaming %q (%d/%d)...", activeTopic, stepIdx, len(streamSteps))
@@ -101,11 +100,11 @@ var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
 		}),
 		statusLine,
 		matrix.Input(matrix.InputProps{
-			ID:          "agent-prompt",
-			AutoFocus:   true,
-			Prefix:      "❯",
-			Value:       prompt,
-			Placeholder: "Ask Matrix inline agent (streams above via PrintfAbove)...",
+			ID:        "agent-prompt",
+			AutoFocus: true,
+			Prefix:    "❯",
+			Value:     prompt, Controlled: true,
+			Placeholder: "Try “Summarize my changes”",
 			Disabled:    streaming,
 			OnChange:    setPrompt,
 			OnSubmit:    submit,
@@ -115,8 +114,8 @@ var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
 })
 
 func main() {
-	root := matrix.ThemeProvider(matrix.ThemeProviderProps{SyncRoot: true}, inlineAgent())
-	if err := matrix.Run(root, matrix.WithInline()); err != nil && err != matrix.ErrInterrupted {
+	root := matrix.ThemeProvider(matrix.ThemeProviderProps{}, inlineAgent())
+	if err := matrix.Run(root, matrix.WithInline()); err != nil && !errors.Is(err, matrix.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

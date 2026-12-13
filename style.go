@@ -554,18 +554,19 @@ type Style struct {
 	JustifySelf         AlignItems
 
 	// Box model & positioning
-	Padding       Edges
-	Margin        Edges
-	Position      Position
-	Top           OptInt
-	Right         OptInt
-	Bottom        OptInt
-	Left          OptInt
-	ZIndex        int
-	Overflow      Overflow
-	PointerEvents PointerEvents
-	MouseShape    MouseShape
-	Layer         bool
+	Padding                Edges
+	Margin                 Edges
+	Position               Position
+	Top                    OptInt
+	Right                  OptInt
+	Bottom                 OptInt
+	Left                   OptInt
+	ZIndex                 int
+	TranslateX, TranslateY int
+	Overflow               Overflow
+	PointerEvents          PointerEvents
+	MouseShape             MouseShape
+	Layer                  bool
 
 	// Classic box-drawing border
 	Border           BorderKind
@@ -732,6 +733,9 @@ func (s Style) MarginXY(x, y int) Style { s.Margin = PadXY(x, y); return s }
 
 // MarginTRBL sets explicit top, right, bottom, and left margins.
 func (s Style) MarginTRBL(t, r, b, l int) Style { s.Margin = PadTRBL(t, r, b, l); return s }
+
+// Translate shifts the laid-out box and its hit target in terminal cells without changing flow.
+func (s Style) Translate(x, y int) Style { s.TranslateX, s.TranslateY = x, y; return s }
 
 // Absolute enables `PositionAbsolute` overlay positioning.
 func (s Style) Absolute() Style { s.Position = PositionAbsolute; return s }
@@ -984,8 +988,8 @@ func (s Style) Skeleton(pulsePhase float64) Style {
 	return s
 }
 
-// Equal reports whether s and o specify identical layout, visual, and morphonic properties.
-func (s Style) Equal(o Style) bool {
+// Geometry is independent of paint except for the space reserved by borders and halos.
+func (s *Style) sameGeometry(o *Style) bool {
 	return s.Width == o.Width &&
 		s.Height == o.Height &&
 		s.MinWidth == o.MinWidth &&
@@ -1019,12 +1023,19 @@ func (s Style) Equal(o Style) bool {
 		s.Padding == o.Padding &&
 		s.Margin == o.Margin &&
 		s.Position == o.Position &&
+		s.TranslateX == o.TranslateX && s.TranslateY == o.TranslateY &&
 		s.Top == o.Top &&
 		s.Right == o.Right &&
 		s.Bottom == o.Bottom &&
 		s.Left == o.Left &&
-		s.ZIndex == o.ZIndex &&
 		s.Overflow == o.Overflow &&
+		s.TextWrap == o.TextWrap
+}
+
+// Equal reports whether s and o specify identical layout, visual, and morphonic properties.
+func (s Style) Equal(o Style) bool {
+	return s.sameGeometry(&o) &&
+		s.ZIndex == o.ZIndex &&
 		s.PointerEvents == o.PointerEvents &&
 		s.MouseShape == o.MouseShape &&
 		s.Layer == o.Layer &&
@@ -1064,7 +1075,6 @@ func (s Style) Equal(o Style) bool {
 		s.Shadow == o.Shadow &&
 		s.ShadowColor == o.ShadowColor &&
 		s.TextAlign == o.TextAlign &&
-		s.TextWrap == o.TextWrap &&
 		s.LinkURL == o.LinkURL
 }
 
@@ -1180,6 +1190,12 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.Left.Set {
 		s.Left = over.Left
+	}
+	if over.TranslateX != 0 {
+		s.TranslateX = over.TranslateX
+	}
+	if over.TranslateY != 0 {
+		s.TranslateY = over.TranslateY
 	}
 	if over.ZIndex != 0 {
 		s.ZIndex = over.ZIndex

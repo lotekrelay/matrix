@@ -1719,6 +1719,9 @@ func buildMorphCap(body Rect, cfg morphVisual, ml morphLighting, th *Theme, snap
 
 func paintCurvedTextPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, ml morphLighting, th *Theme, snapshotBG *bgSnapshot) {
 	canvasCol := th.BG
+	if cfg.Opaque && !cfg.Glass {
+		snapshotBG = nil
+	}
 	topLit := ml.ly < 0
 	leftLit := ml.lx < 0
 
@@ -1733,8 +1736,8 @@ func paintCurvedTextPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, ml 
 		}
 		leftBG := snapshotCellBG(snapshotBG, body.X, body.Y, canvasCol)
 		rightBG := snapshotCellBG(snapshotBG, body.X+body.W-1, body.Y, canvasCol)
-		buf.SetCell(body.X, body.Y, Cell{Rune: '', Width: 1, FG: pillOK, BG: leftBG})
-		buf.SetCell(body.X+body.W-1, body.Y, Cell{Rune: '', Width: 1, FG: pillOK, BG: rightBG})
+		buf.SetCell(body.X, body.Y, Cell{Rune: '▐', Width: 1, FG: pillOK, BG: leftBG})
+		buf.SetCell(body.X+body.W-1, body.Y, Cell{Rune: '▌', Width: 1, FG: pillOK, BG: rightBG})
 		return
 	}
 
@@ -1761,8 +1764,8 @@ func paintCurvedTextPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, ml 
 		}
 		lBG := snapshotCellBG(snapshotBG, x0, midY, canvasCol)
 		rBG := snapshotCellBG(snapshotBG, x1, midY, canvasCol)
-		buf.SetCell(x0, midY, Cell{Rune: '', Width: 1, FG: wellCol, BG: lBG})
-		buf.SetCell(x1, midY, Cell{Rune: '', Width: 1, FG: wellCol, BG: rBG})
+		buf.SetCell(x0, midY, Cell{Rune: '▐', Width: 1, FG: wellCol, BG: lBG})
+		buf.SetCell(x1, midY, Cell{Rune: '▌', Width: 1, FG: wellCol, BG: rBG})
 		return
 	}
 
@@ -1812,7 +1815,7 @@ func paintCurvedTextPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, ml 
 	}
 
 	if cfg.Glass {
-		paintCurvedTextGlass(buf, rect, body, cfg, ml, th, bodyOK, snapshotBG)
+		paintCurvedTextGlass(buf, body, cfg, ml, th, bodyOK, snapshotBG)
 		return
 	}
 
@@ -1866,12 +1869,10 @@ func isNestedInsideHorizBar(buf *Buffer, body Rect) bool {
 		isBarRune(buf.At(x0, y1).Rune) && isBarRune(buf.At(x1, y1).Rune)
 }
 
-func paintCurvedTextGlass(buf *Buffer, rect, body Rect, cfg morphVisual, ml morphLighting, th *Theme, bodyOK Color, snapshotBG *bgSnapshot) {
+func paintCurvedTextGlass(buf *Buffer, body Rect, cfg morphVisual, ml morphLighting, th *Theme, bodyOK Color, snapshotBG *bgSnapshot) {
 	canvasCol := th.BG
 	topLit := ml.ly < 0
 	leftLit := ml.lx < 0
-	x0, y0 := body.X, body.Y
-	x1, y1 := body.X+body.W-1, body.Y+body.H-1
 
 	baseBorder := th.Border.BlendOver(th.BG)
 	litRim := th.GlassBorder.BlendOver(bodyOK)
@@ -1885,43 +1886,6 @@ func paintCurvedTextGlass(buf *Buffer, rect, body Rect, cfg morphVisual, ml morp
 	}
 	if cfg.Focused {
 		litRim = th.Primary
-	}
-
-	if !cfg.Shadow && !isCompactCapsule(rect, body) {
-		for y := y0; y <= y1; y++ {
-			for x := x0; x <= x1; x++ {
-				isT, isB, isL, isR := (y == y0), (y == y1), (x == x0), (x == x1)
-				if !isT && !isB && !isL && !isR {
-					continue
-				}
-				isLitCell := (isT && topLit) || (isB && !topLit) || (isL && leftLit) || (isR && !leftLit)
-				if (isT || isB) && (isL || isR) {
-					isLitCell = (isT == topLit) && (isL == leftLit)
-				}
-				bg := snapshotCellBG(snapshotBG, x, y, canvasCol)
-				if !isLitCell {
-					buf.SetCell(x, y, Cell{Rune: ' ', Width: 1, FG: bg, BG: bg})
-					continue
-				}
-				var ch rune
-				switch {
-				case isT && isL:
-					ch = '╭'
-				case isT && isR:
-					ch = '╮'
-				case isB && isL:
-					ch = '╰'
-				case isB && isR:
-					ch = '╯'
-				case isT || isB:
-					ch = '─'
-				default:
-					ch = '│'
-				}
-				buf.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: litRim, BG: bg})
-			}
-		}
-		return
 	}
 
 	shdA := clamp01((0.35 + 0.30*ml.elevNorm) * th.GlassShadowDark.FloatAlpha())

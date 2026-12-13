@@ -71,7 +71,7 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG 
 
 	incremental := fr.buf == buf && buf.retained(fr.token) && !buf.externalDirty &&
 		fr.w == buf.Width && fr.h == buf.Height && fr.baseBG == baseBG && fr.baseFG == baseFG &&
-		fr.caps == buf.Caps && len(buf.images) == 0 && !root.style.Layer
+		fr.caps == buf.Caps && !root.style.Layer
 	if incremental {
 		pixelsOnly := !d.nonPixels && len(fr.damage) > 0
 		incremental = paintDamage(root, overlays, buf, baseBG, baseFG, hl, fr, pixelsOnly, &res)
@@ -188,7 +188,7 @@ func paintRootLayerSurface(root *HostNode, buf *Buffer, res *paintResult, baseBG
 		root.layerW == root.rect.W &&
 		root.layerH == root.rect.H &&
 		root.layerBuf.Caps == buf.Caps &&
-		root.layerBaseBG == baseBG
+		root.layerBaseBG == baseBG && root.layerFG == baseFG
 
 	if valid && !buf.externalDirty && root.lastCompositeBuf == buf && len(root.layerBuf.images) == 0 {
 		res.LayerHits++
@@ -212,7 +212,7 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 	if n == nil || len(buf.images) == 0 || (n.rect.Empty() && !n.childOverflow) {
 		return
 	}
-	vis := n.rect.Intersect(n.clipRect)
+	vis := n.rect.Intersect(n.clipRect).Intersect(buf.Clip())
 	if !vis.Empty() {
 		opaqueBG := n.style.BG.IsSet() && n.style.BG.IsOpaque()
 		switch {
@@ -286,7 +286,7 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 		n.layerW == n.rect.W &&
 		n.layerH == n.rect.H &&
 		n.layerBuf.Caps == buf.Caps &&
-		(!isRoot || n.layerBaseBG == baseBG)
+		n.layerFG == inheritedFG && (!isRoot || n.layerBaseBG == baseBG)
 
 	if valid {
 		res.LayerHits++
@@ -318,7 +318,7 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 
 		n.layerW = n.rect.W
 		n.layerH = n.rect.H
-		n.layerBaseBG = baseBG
+		n.layerBaseBG, n.layerFG = baseBG, inheritedFG
 		n.layerCursor = layerRes.Cursor
 		n.paintDirty = false
 	}

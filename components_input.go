@@ -9,11 +9,62 @@ import (
 	"github.com/rivo/uniseg"
 )
 
+// useControlValue keeps local edits until the parent supplies a different value.
+// In controlled mode only the parent commits changes.
+func useControlValue[T comparable](c *Ctx, value, initial T, controlled bool, onChange func(T)) (T, func(T)) {
+	// Tie local edits to this version of the prop. A replacement discards
+	// those edits immediately, even if the parent later restores an old value.
+	source := UseMemo(c, func() *T { return &value }, value, controlled)
+	type edit struct {
+		source *T
+		local  T
+	}
+	state, set := UseState(c, edit{source, initial})
+	if controlled {
+		if onChange == nil {
+			onChange = func(T) {}
+		}
+		return value, onChange
+	}
+	if state.source != source {
+		state.local = value
+	}
+	return state.local, func(next T) {
+		set(edit{source, next})
+		if onChange != nil {
+			onChange(next)
+		}
+	}
+}
+
+func useTextValue(c *Ctx, value, fallback string, controlled bool, onChange func(string)) (string, func(string)) {
+	initial := value
+	if initial == "" {
+		initial = fallback
+	}
+	return useControlValue(c, value, initial, controlled, onChange)
+}
+
+// ButtonVariant selects one appearance for a button.
+type ButtonVariant uint8
+
+// ButtonDefault uses the theme's standard raised surface.
+const (
+	ButtonDefault ButtonVariant = iota
+	ButtonText
+	ButtonFlat
+	ButtonRaised
+	ButtonSolid
+	ButtonFilled
+)
+
 // ButtonProps configures a tactile Neo morphonic [Button].
 type ButtonProps struct {
-	Label    string
-	Icon     string
-	Children Node
+	Controlled bool          // Keep the supplied value authoritative until the parent accepts edits.
+	Variant    ButtonVariant // Takes precedence over the legacy appearance flags.
+	Label      string
+	Icon       string
+	Children   Node
 
 	Text       bool // Flat borderless text button
 	Flat       bool // Flat 1px rimmed button
@@ -69,56 +120,31 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		}
 	}, OnMount)
 
-	checkedState, setCheckedState := UseState(c, p.Checked)
-	prevChecked := UseRef(c, p.Checked)
-	if p.Checked != prevChecked.Current {
-		prevChecked.Current = p.Checked
-		checkedState = p.Checked
-		setCheckedState(p.Checked)
-	}
+	checkedState, setCheckedState := useControlValue(c, p.Checked, p.Checked, p.Controlled, p.OnChecked)
 
-	waveStep, setWaveStep := UseUpdater(c, 0)
 	wantWave := (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
-	waveIV := time.Duration(0)
-	if wantWave {
-		waveIV = buttonWaveTick
-	}
-	UseInterval(c, waveIV, func() {
-		setWaveStep(func(n int) int { return (n + 1) % buttonWaveSteps })
-	})
+	waveStep := usePhase(c, wantWave, buttonWaveTick, buttonWaveSteps)
+	spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
 
-	spinTick, bumpSpin := UseUpdater(c, 0)
-	spinIV := time.Duration(0)
-	if p.Loading && th.Animations {
-		spinIV = 80 * time.Millisecond
+	variant := p.Variant
+	if variant == ButtonDefault {
+		switch {
+		case p.Text:
+			variant = ButtonText
+		case p.Flat:
+			variant = ButtonFlat
+		case p.Raised:
+			variant = ButtonRaised
+		}
+	} else {
+		p.Solid, p.Filled = variant == ButtonSolid, variant == ButtonFilled
 	}
-	UseInterval(c, spinIV, func() {
-		bumpSpin(func(n int) int { return (n + 1) % len(spinnerFrames) })
-	})
-
-	baseElev := p.Elevation
-	hoverDelta := p.Hover
-	activeElev := p.Active
-	borderless := p.Borderless
-	switch {
-	case p.Text:
+	baseElev, hoverDelta, activeElev := p.Elevation, p.Hover, p.Active
+	borderless := p.Borderless || variant == ButtonText || variant == ButtonRaised
+	switch variant {
+	case ButtonText, ButtonFlat:
 		baseElev = 0
-		if hoverDelta == 0 {
-			hoverDelta = -1
-		}
-		if activeElev == 0 {
-			activeElev = -2
-		}
-		borderless = true
-	case p.Flat:
-		baseElev = 0
-		if hoverDelta == 0 {
-			hoverDelta = -1
-		}
-		if activeElev == 0 {
-			activeElev = -2
-		}
-	case p.Raised:
+	case ButtonRaised:
 		baseElev = 0
 		if hoverDelta == 0 {
 			hoverDelta = 1
@@ -126,17 +152,16 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		if activeElev == 0 {
 			activeElev = -1
 		}
-		borderless = true
 	default:
 		if baseElev == 0 {
 			baseElev = 2
 		}
-		if hoverDelta == 0 {
-			hoverDelta = -1
-		}
-		if activeElev == 0 {
-			activeElev = -2
-		}
+	}
+	if hoverDelta == 0 {
+		hoverDelta = -1
+	}
+	if activeElev == 0 {
+		activeElev = -2
 	}
 
 	isToggled := p.Toggle && checkedState
@@ -164,11 +189,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 			setPressedFlash(false)
 		}
 		if p.Toggle {
-			next := !checkedState
-			setCheckedState(next)
-			if p.OnChecked != nil {
-				p.OnChecked(next)
-			}
+			setCheckedState(!checkedState)
 		}
 		if p.OnClick != nil {
 			p.OnClick()
@@ -204,7 +225,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 
 	icon := p.Icon
 	if p.Loading {
-		icon = spinnerFrames[spinTick%len(spinnerFrames)]
+		icon = spinnerFrames[spinTick]
 	}
 	var parts []Node
 	if icon != "" {
@@ -226,7 +247,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 	if st.AlignSelf == AlignStretch {
 		st.AlignSelf = AlignStart
 	}
-	compact := p.Compact || p.Text
+	compact := p.Compact || variant == ButtonText || th.Density == DensityCompact
 	if st.Height.IsAuto() {
 		if compact {
 			st.Height = Cells(1)
@@ -238,7 +259,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		if compact {
 			st.Padding = PadXY(1, 0)
 		} else {
-			st.Padding = PadXY(2, 0)
+			st.Padding = PadXY(th.Density.padding(), 0)
 		}
 	}
 
@@ -309,8 +330,7 @@ func CloseButton(props CloseButtonProps) *Element {
 	return Button(ButtonProps{
 		ID:        props.ID,
 		Icon:      "✕",
-		Text:      true,
-		Compact:   true,
+		Variant:   ButtonText,
 		Rounded:   RadiusPill,
 		Disabled:  props.Disabled,
 		OnClick:   props.OnClick,
@@ -373,7 +393,14 @@ func splitGraphemes(s string) []string {
 	if s == "" {
 		return nil
 	}
-	var out []string
+	if w, ok := narrowWidth(s); ok && w == len(s) {
+		out := make([]string, w)
+		for i := range out {
+			out[i] = s[i : i+1]
+		}
+		return out
+	}
+	out := make([]string, 0, min(len(s), 4096))
 	g := uniseg.NewGraphemes(s)
 	for g.Next() {
 		out = append(out, g.Str())
@@ -381,16 +408,34 @@ func splitGraphemes(s string) []string {
 	return out
 }
 
-func graphemesWidth(gs []string) int {
-	w := 0
-	for _, g := range gs {
-		w += max(1, StringWidth(g))
+// Scan backwards only as far as the visible prefix, leaving one cell for the cursor.
+func cursorWindow(line []string, cursor, offset, width int) (start, x int) {
+	start = cursor
+	for start > offset {
+		w := max(1, StringWidth(line[start-1]))
+		if x+w >= width {
+			break
+		}
+		start--
+		x += w
 	}
-	return w
+	return start, x
+}
+
+// graphemesFitting also maps a mouse cell offset to a grapheme boundary.
+func graphemesFitting(line []string, width int) int {
+	for i, g := range line {
+		width -= max(1, StringWidth(g))
+		if width < 0 {
+			return i
+		}
+	}
+	return len(line)
 }
 
 // InputProps configures a grapheme-aware single-line Neo [Input].
 type InputProps struct {
+	Controlled   bool // Keep the supplied value authoritative until the parent accepts edits.
 	Value        string
 	DefaultValue string
 	Placeholder  string
@@ -417,21 +462,8 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	hovered, setHovered := UseState(c, false)
 	measureRef, fieldRect := UseMeasure(c)
 
-	initVal := p.Value
-	if initVal == "" && p.DefaultValue != "" {
-		initVal = p.DefaultValue
-	}
-	internalVal, setInternalVal := UseState(c, initVal)
-	prevPropVal := UseRef(c, p.Value)
-	if p.Value != prevPropVal.Current {
-		prevPropVal.Current = p.Value
-		internalVal = p.Value
-		setInternalVal(p.Value)
-	} else if p.OnChange != nil && p.DefaultValue == "" {
-		internalVal = p.Value
-	}
-
-	clusters := splitGraphemes(internalVal)
+	internalVal, setInternalVal := useTextValue(c, p.Value, p.DefaultValue, p.Controlled, p.OnChange)
+	clusters := UseMemo(c, func() []string { return splitGraphemes(internalVal) }, internalVal)
 	cursorIdx, setCursorIdx := UseState(c, len(clusters))
 	scrollOff, setScrollOff := UseState(c, 0)
 	if cursorIdx > len(clusters) {
@@ -445,12 +477,8 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		if p.Disabled || p.ReadOnly {
 			return
 		}
-		nextStr := strings.Join(nextClusters, "")
-		setInternalVal(nextStr)
 		setCursorIdx(max(0, min(len(nextClusters), nextCursor)))
-		if p.OnChange != nil {
-			p.OnChange(nextStr)
-		}
+		setInternalVal(strings.Join(nextClusters, ""))
 	}
 
 	mask := p.MaskRune
@@ -466,32 +494,14 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		}
 	}
 
-	availW := max(4, fieldRect.W)
-	curScroll := min(scrollOff, cursorIdx)
-	if curScroll < 0 {
-		curScroll = 0
-	}
-	for curScroll < cursorIdx && graphemesWidth(displayClusters[curScroll:cursorIdx]) >= availW {
-		curScroll++
-	}
-	if curScroll != scrollOff {
+	availW := max(1, fieldRect.W)
+	curScroll, cursorCellX := cursorWindow(displayClusters, cursorIdx, scrollOff, availW)
+	if curScroll != scrollOff && fieldRect.W > 0 {
 		setScrollOff(curScroll)
 	}
-
-	var visText strings.Builder
-	usedW := 0
-	for i := curScroll; i < len(displayClusters); i++ {
-		gw := max(1, StringWidth(displayClusters[i]))
-		if usedW+gw > availW {
-			break
-		}
-		visText.WriteString(displayClusters[i])
-		usedW += gw
-	}
-	cursorCellX := graphemesWidth(displayClusters[curScroll:cursorIdx])
-
+	visible := displayClusters[curScroll:]
 	fg := th.FG
-	shown := visText.String()
+	shown := strings.Join(visible[:graphemesFitting(visible, availW)], "")
 	if len(clusters) == 0 && p.Placeholder != "" {
 		shown = Truncate(p.Placeholder, availW, "…")
 		fg = th.FGSecondary
@@ -521,18 +531,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 				return
 			}
 			focus.Focus()
-			x := max(0, ev.LocalX)
-			idx := curScroll
-			acc := 0
-			for idx < len(displayClusters) {
-				gw := max(1, StringWidth(displayClusters[idx]))
-				if acc+gw > x {
-					break
-				}
-				acc += gw
-				idx++
-			}
-			setCursorIdx(idx)
+			setCursorIdx(curScroll + graphemesFitting(visible, ev.LocalX))
 		},
 	}, Text(shown, Style{FG: fg, TextWrap: WrapNone}))
 
@@ -594,15 +593,19 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			}
 			ev.StopPropagation()
 			clean := strings.ReplaceAll(strings.ReplaceAll(ev.Text, "\r\n", " "), "\n", " ")
-			ins := splitGraphemes(clean)
-			if len(ins) == 0 {
+			if clean == "" {
 				return
 			}
-			next := make([]string, 0, len(clusters)+len(ins))
-			next = append(next, clusters[:cursorIdx]...)
-			next = append(next, ins...)
-			next = append(next, clusters[cursorIdx:]...)
-			commitValue(next, cursorIdx+len(ins))
+			count, ok := narrowWidth(clean)
+			if !ok {
+				count = uniseg.GraphemeClusterCount(clean)
+			}
+			setCursorIdx(cursorIdx + count)
+			if len(clusters) == 0 {
+				setInternalVal(clean)
+				return
+			}
+			setInternalVal(strings.Join(clusters[:cursorIdx], "") + clean + strings.Join(clusters[cursorIdx:], ""))
 		},
 		OnKeyDown: func(ev *KeyEvent) {
 			if p.Disabled {
@@ -692,6 +695,7 @@ func Input(props InputProps) *Element {
 
 // TextAreaProps configures a multi-line grapheme-aware Neo [TextArea].
 type TextAreaProps struct {
+	Controlled      bool // Keep the supplied value authoritative until the parent accepts edits.
 	Value           string
 	DefaultValue    string
 	Placeholder     string
@@ -712,32 +716,20 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	measureRef, vpRect := UseMeasure(c)
 
-	initVal := p.Value
-	if initVal == "" && p.DefaultValue != "" {
-		initVal = p.DefaultValue
-	}
-	val, setVal := UseState(c, initVal)
-	prevProp := UseRef(c, p.Value)
-	if p.Value != prevProp.Current {
-		prevProp.Current = p.Value
-		val = p.Value
-		setVal(p.Value)
-	} else if p.OnChange != nil && p.DefaultValue == "" {
-		val = p.Value
-	}
-
-	rawLines := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
-	if len(rawLines) == 0 {
-		rawLines = []string{""}
-	}
-	lines := make([][]string, len(rawLines))
-	for i, l := range rawLines {
-		lines[i] = splitGraphemes(l)
-	}
+	val, setVal := useTextValue(c, p.Value, p.DefaultValue, p.Controlled, p.OnChange)
+	lines := UseMemo(c, func() [][]string {
+		raw := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
+		lines := make([][]string, len(raw))
+		for i, line := range raw {
+			lines[i] = splitGraphemes(line)
+		}
+		return lines
+	}, val)
 
 	curRow, setCurRow := UseState(c, len(lines)-1)
 	curCol, setCurCol := UseState(c, len(lines[len(lines)-1]))
 	topRow, setTopRow := UseState(c, 0)
+	manual, setManual := UseState(c, false)
 
 	curRow = max(0, min(len(lines)-1, curRow))
 	curCol = max(0, min(len(lines[curRow]), curCol))
@@ -746,46 +738,55 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	if visRows <= 0 {
 		visRows = max(3, vpRect.H)
 	}
-	if curRow < topRow {
-		topRow = curRow
-		setTopRow(topRow)
-	} else if curRow >= topRow+visRows {
-		topRow = curRow - visRows + 1
-		setTopRow(topRow)
+	if vpRect.H > 0 {
+		visRows = min(visRows, vpRect.H)
 	}
-	topRow = max(0, min(max(0, len(lines)-1), topRow))
+	topRow = max(0, min(len(lines)-visRows, topRow))
+	if !manual {
+		if y := max(curRow-visRows+1, min(curRow, topRow)); y != topRow {
+			topRow = y
+			setTopRow(y)
+		}
+	}
 
 	commitLines := func(next [][]string, r, col int) {
 		if p.Disabled || p.ReadOnly {
 			return
 		}
+		if manual {
+			setManual(false)
+		}
 		strs := make([]string, len(next))
 		for i, cl := range next {
 			strs[i] = strings.Join(cl, "")
 		}
-		joined := strings.Join(strs, "\n")
-		setVal(joined)
 		r = max(0, min(len(next)-1, r))
 		col = max(0, min(len(next[r]), col))
 		setCurRow(r)
 		setCurCol(col)
-		if p.OnChange != nil {
-			p.OnChange(joined)
-		}
+		setVal(strings.Join(strs, "\n"))
 	}
 
 	gutterW := 0
 	if p.ShowLineNumbers {
 		gutterW = len(fmt.Sprintf("%d", max(9, len(lines)))) + 2
 	}
-	availW := max(6, vpRect.W-gutterW)
+	availW := max(1, vpRect.W-gutterW)
+	left, cursorX := cursorWindow(lines[curRow], curCol, 0, availW)
+	visibleLine := func(r int) []string {
+		if r == curRow {
+			return lines[r][left:]
+		}
+		return lines[r]
+	}
 
 	rowNodes := make([]Node, 0, visRows)
 	if val == "" && p.Placeholder != "" {
 		rowNodes = append(rowNodes, Text(Truncate(p.Placeholder, availW, "…"), NewStyle().FGColor(th.FGSecondary).NoWrapText()))
 	} else {
 		for r := topRow; r < min(len(lines), topRow+visRows); r++ {
-			lineStr := Truncate(strings.Join(lines[r], ""), availW, "")
+			line := visibleLine(r)
+			lineStr := strings.Join(line[:graphemesFitting(line, availW)], "")
 			if p.ShowLineNumbers {
 				num := fmt.Sprintf("%*d │", gutterW-2, r+1)
 				numFG := th.FGSecondary
@@ -804,7 +805,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 
 	var hwCursor Cursor
 	if focus.Focused && !p.Disabled && curRow >= topRow && curRow < topRow+visRows {
-		cx := gutterW + graphemesWidth(lines[curRow][:curCol])
+		cx := gutterW + cursorX
 		hwCursor = Cursor{
 			Active: true,
 			X:      min(max(0, vpRect.W-1), cx),
@@ -871,6 +872,12 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		OnKeyDown: func(ev *KeyEvent) {
 			if p.Disabled {
 				return
+			}
+			if manual {
+				switch ev.Key {
+				case KeyUp, KeyDown, KeyLeft, KeyRight, KeyHome, KeyEnd:
+					setManual(false)
+				}
 			}
 			switch {
 			case ev.Key == KeyEnter && (ev.Mod.Has(ModCtrl) || ev.Mod.Has(ModAlt)):
@@ -984,31 +991,23 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		Ref:    measureRef,
 		Cursor: hwCursor,
 		Style:  NewStyle().WPct(100).Grow(1).Clip(),
-		OnWheel: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			delta := 2
-			if ev.Action == MouseWheelUp {
-				delta = -2
-			}
-			setTopRow(max(0, min(max(0, len(lines)-visRows), topRow+delta)))
-		},
+		OnWheel: wheelRows(func(delta int) {
+			setManual(true)
+			setTopRow(max(0, min(len(lines)-visRows, topRow+delta)))
+		}),
 		OnClick: func(ev *MouseEvent) {
 			if p.Disabled {
 				return
 			}
 			focus.Focus()
+			if manual {
+				setManual(false)
+			}
 			r := max(0, min(len(lines)-1, topRow+max(0, ev.LocalY)))
 			x := max(0, ev.LocalX-gutterW)
-			col := 0
-			acc := 0
-			for col < len(lines[r]) {
-				gw := max(1, StringWidth(lines[r][col]))
-				if acc+gw > x {
-					break
-				}
-				acc += gw
-				col++
+			col := graphemesFitting(visibleLine(r), x)
+			if r == curRow {
+				col += left
 			}
 			setCurRow(r)
 			setCurCol(col)
@@ -1023,16 +1022,17 @@ func TextArea(props TextAreaProps) *Element {
 
 // SwitchProps configures a tactile Neo SDF pill toggle [Switch].
 type SwitchProps struct {
-	Checked   bool
-	Label     string
-	Disabled  bool
-	Tinted    bool
-	Elevation int
-	Role      ColorRole
-	ID        string
-	AutoFocus bool
-	Style     Style
-	OnChange  func(bool)
+	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
+	Checked    bool
+	Label      string
+	Disabled   bool
+	Tinted     bool
+	Elevation  int
+	Role       ColorRole
+	ID         string
+	AutoFocus  bool
+	Style      Style
+	OnChange   func(bool)
 }
 
 type switchPixelData struct {
@@ -1128,31 +1128,63 @@ func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
 	})
 }
 
+func useToggle(c *Ctx, value, disabled, controlled bool, onChange func(bool)) (bool, func()) {
+	checked, set := useControlValue(c, value, value, controlled, onChange)
+	return checked, func() {
+		if !disabled {
+			set(!checked)
+		}
+	}
+}
+
+func toggleRow(th *Theme, focus FocusHandle, autoFocus, disabled bool, st Style, label string, indicator Node, toggle func()) Node {
+	var lblNode Node
+	if label != "" {
+		lblFG := th.FG
+		var attrs TextAttr
+		if focus.Focused && !disabled {
+			attrs |= AttrBold
+		}
+		if disabled {
+			lblFG = th.FGDisabled.BlendOver(th.BG)
+			attrs |= AttrDim
+		}
+		lblNode = Text(label, Style{FG: lblFG, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
+	}
+
+	st.FlexDirection = FlexRow
+	st.AlignItems = AlignCenter
+	st.Gap = 1
+	st.NoShrink = true
+	if !disabled {
+		st.MouseShape = MouseShapePointer
+	}
+
+	return Row(Props{
+		ID:        focus.ID,
+		Focusable: !disabled,
+		AutoFocus: autoFocus,
+		Style:     st,
+		OnClick: func(ev *MouseEvent) {
+			ev.StopPropagation()
+			toggle()
+		},
+		OnKeyDown: func(ev *KeyEvent) {
+			if ev.Key == KeySpace || ev.Key == KeyEnter {
+				ev.StopPropagation()
+				ev.PreventDefault()
+				toggle()
+			}
+		},
+	}, indicator, lblNode)
+}
+
 var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 	th := UseTheme(c)
 	caps, usePixels := useWidgetPixels(c, th)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-	checked, setChecked := UseState(c, p.Checked)
-	prev := UseRef(c, p.Checked)
-	if p.Checked != prev.Current {
-		prev.Current = p.Checked
-		checked = p.Checked
-		setChecked(p.Checked)
-	} else if p.OnChange != nil {
-		checked = p.Checked
-	}
-
-	toggle := func() {
-		if p.Disabled {
-			return
-		}
-		next := !checked
-		setChecked(next)
-		if p.OnChange != nil {
-			p.OnChange(next)
-		}
-	}
+	checked, toggle := useToggle(c, p.Checked, p.Disabled, p.Controlled, p.OnChange)
 
 	depth := controlDepth(p.Elevation, switchDefaultDepth)
 	var pillNode Node
@@ -1168,7 +1200,7 @@ var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 			accentOK = th.RoleColor(p.Role)
 		}
 		ml := controlWell(th.BG, 0.25, -2, depth, switchDefaultDepth, &th, th.Light)
-		railCol := ml.bodyOK
+		railCol := Mix(ml.bodyOK, th.FG, .17)
 		if checked {
 			railCol = accentOK
 		}
@@ -1177,75 +1209,25 @@ var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 		}
 		knobCol := th.BG
 		if !p.Disabled && !checked {
-			knobCol = ml.lightPeak
+			knobCol = th.FG
 		}
 		if p.Disabled {
 			railCol = Mix(th.BG, th.FG, 0.12)
 			knobCol = th.FGDisabled.BlendOver(th.BG)
 		}
-		mid := [3]Span{
-			S("●", NewStyle().FGColor(knobCol).BGColor(railCol).Bold()),
-			S("  ", NewStyle().BGColor(railCol)),
-		}
-		var spans []Span
+		knob := S("●", NewStyle().FGColor(knobCol).BGColor(railCol).Bold())
+		space := S("  ", NewStyle().BGColor(railCol))
 		if checked {
-			spans = []Span{
-				S("\ue0b6", NewStyle().FGColor(railCol).BGColor(th.BG)),
-				S("  ", NewStyle().BGColor(railCol)),
-				S("●", NewStyle().FGColor(knobCol).BGColor(railCol).Bold()),
-				S("\ue0b4", NewStyle().FGColor(railCol).BGColor(th.BG)),
-			}
-		} else {
-			spans = []Span{
-				S("\ue0b6", NewStyle().FGColor(railCol).BGColor(th.BG)),
-				mid[0],
-				mid[1],
-				S("\ue0b4", NewStyle().FGColor(railCol).BGColor(th.BG)),
-			}
+			knob, space = space, knob
 		}
-		pillNode = RichText(Props{Style: NewStyle().W(5).H(1).NoWrapText().Fixed()}, spans...)
+		pillNode = RichText(Props{Style: NewStyle().W(5).H(1).NoWrapText().Fixed()},
+			S("▐", NewStyle().FGColor(railCol).BGColor(th.BG)),
+			knob, space,
+			S("▌", NewStyle().FGColor(railCol).BGColor(th.BG)),
+		)
 	}
 
-	var lblNode Node
-	if p.Label != "" {
-		lblFG := th.FG
-		var attrs TextAttr
-		if focus.Focused && !p.Disabled {
-			attrs |= AttrBold
-		}
-		if p.Disabled {
-			lblFG = th.FGDisabled.BlendOver(th.BG)
-			attrs |= AttrDim
-		}
-		lblNode = Text(p.Label, Style{FG: lblFG, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
-	}
-
-	st := p.Style
-	st.FlexDirection = FlexRow
-	st.AlignItems = AlignCenter
-	st.Gap = 1
-	st.NoShrink = true
-	if !p.Disabled {
-		st.MouseShape = MouseShapePointer
-	}
-
-	return Row(Props{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: p.AutoFocus,
-		Style:     st,
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			toggle()
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if ev.Key == KeySpace || ev.Key == KeyEnter {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				toggle()
-			}
-		},
-	}, pillNode, lblNode)
+	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, pillNode, toggle)
 })
 
 // Switch renders a tactile Neo morphonic toggle switch with convex knob and optional label.
@@ -1255,6 +1237,7 @@ func Switch(props SwitchProps) *Element {
 
 // CheckboxProps configures a tactile Neo SDF [Checkbox].
 type CheckboxProps struct {
+	Controlled    bool // Keep the supplied value authoritative until the parent accepts edits.
 	Checked       bool
 	Indeterminate bool
 	Label         string
@@ -1357,26 +1340,7 @@ var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 	caps, usePixels := useWidgetPixels(c, th)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-	checked, setChecked := UseState(c, p.Checked)
-	prev := UseRef(c, p.Checked)
-	if p.Checked != prev.Current {
-		prev.Current = p.Checked
-		checked = p.Checked
-		setChecked(p.Checked)
-	} else if p.OnChange != nil {
-		checked = p.Checked
-	}
-
-	toggle := func() {
-		if p.Disabled {
-			return
-		}
-		next := !checked
-		setChecked(next)
-		if p.OnChange != nil {
-			p.OnChange(next)
-		}
-	}
+	checked, toggle := useToggle(c, p.Checked, p.Disabled, p.Controlled, p.OnChange)
 
 	var boxNode Node
 	if usePixels {
@@ -1387,7 +1351,7 @@ var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 		}, Props{Style: NewStyle().W(3).H(1).Fixed()}, drawCheckboxPixels)
 	} else {
 		ml := resolveMorphLighting(morphVisual{Elevation: -2}, Mix(th.BG, th.ShadowDark, 0.25), &th, th.Light)
-		tileCol := ml.bodyOK
+		tileCol := Mix(ml.bodyOK, th.FG, .16)
 		if focus.Focused && !p.Disabled {
 			tileCol = Mix(tileCol, th.Primary, 0.25)
 		}
@@ -1398,59 +1362,23 @@ var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 		if p.Disabled {
 			accentOK = th.FGDisabled.BlendOver(th.BG)
 		}
-		glyph := " "
+		glyph := "□"
+		if !checked && !p.Indeterminate && !p.Disabled {
+			accentOK = th.FGSecondary
+		}
 		if p.Indeterminate {
 			glyph = "−"
 		} else if checked {
 			glyph = "✓"
 		}
 		boxNode = RichText(Props{Style: NewStyle().W(3).H(1).NoWrapText().Fixed()},
-			S("\ue0b6", NewStyle().FGColor(tileCol).BGColor(th.BG)),
+			S("▐", NewStyle().FGColor(tileCol).BGColor(th.BG)),
 			S(glyph, NewStyle().FGColor(accentOK).BGColor(tileCol).Bold()),
-			S("\ue0b4", NewStyle().FGColor(tileCol).BGColor(th.BG)),
+			S("▌", NewStyle().FGColor(tileCol).BGColor(th.BG)),
 		)
 	}
 
-	var lblNode Node
-	if p.Label != "" {
-		lblFG := th.FG
-		var attrs TextAttr
-		if focus.Focused && !p.Disabled {
-			attrs |= AttrBold
-		}
-		if p.Disabled {
-			lblFG = th.FGDisabled.BlendOver(th.BG)
-			attrs |= AttrDim
-		}
-		lblNode = Text(p.Label, Style{FG: lblFG, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
-	}
-
-	st := p.Style
-	st.FlexDirection = FlexRow
-	st.AlignItems = AlignCenter
-	st.Gap = 1
-	st.NoShrink = true
-	if !p.Disabled {
-		st.MouseShape = MouseShapePointer
-	}
-
-	return Row(Props{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: p.AutoFocus,
-		Style:     st,
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			toggle()
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if ev.Key == KeySpace || ev.Key == KeyEnter {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				toggle()
-			}
-		},
-	}, boxNode, lblNode)
+	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, boxNode, toggle)
 })
 
 // Checkbox renders a tactile Neo morphonic checkbox with vector checkmark or indeterminate bar.
@@ -1467,6 +1395,7 @@ type RadioOption[T comparable] struct {
 
 // RadioGroupProps configures a tactile Neo [RadioGroup].
 type RadioGroupProps[T comparable] struct {
+	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
 	Options    []RadioOption[T]
 	Value      T
 	Horizontal bool
@@ -1555,24 +1484,13 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 		caps, usePixels := useWidgetPixels(c, th)
 		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-		curVal, setCurVal := UseState(c, p.Value)
-		prev := UseRef(c, p.Value)
-		if p.Value != prev.Current {
-			prev.Current = p.Value
-			curVal = p.Value
-			setCurVal(p.Value)
-		} else if p.OnChange != nil {
-			curVal = p.Value
-		}
+		curVal, setCurVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
 
 		selectVal := func(v T) {
 			if p.Disabled {
 				return
 			}
 			setCurVal(v)
-			if p.OnChange != nil {
-				p.OnChange(v)
-			}
 		}
 
 		move := func(delta int) {
@@ -1682,20 +1600,21 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 
 // SliderProps configures a tactile Neo SDF range [Slider].
 type SliderProps struct {
-	Value     float64
-	Min       float64
-	Max       float64
-	Step      float64
-	Ticks     int
-	Elevation int
-	Label     string
-	ShowValue bool
-	Disabled  bool
-	Role      ColorRole
-	ID        string
-	AutoFocus bool
-	Style     Style
-	OnChange  func(float64)
+	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
+	Value      float64
+	Min        float64
+	Max        float64
+	Step       float64
+	Ticks      int
+	Elevation  int
+	Label      string
+	ShowValue  bool
+	Disabled   bool
+	Role       ColorRole
+	ID         string
+	AutoFocus  bool
+	Style      Style
+	OnChange   func(float64)
 }
 
 type sliderPixelData struct {
@@ -1803,15 +1722,7 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		step = (maxV - minV) / 20.0
 	}
 
-	val, setVal := UseState(c, p.Value)
-	prev := UseRef(c, p.Value)
-	if p.Value != prev.Current {
-		prev.Current = p.Value
-		val = p.Value
-		setVal(p.Value)
-	} else if p.OnChange != nil {
-		val = p.Value
-	}
+	val, setVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
 	val = min(maxV, max(minV, val))
 	ratio := clamp01((val - minV) / (maxV - minV))
 
@@ -1825,9 +1736,6 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		}
 		next = min(maxV, max(minV, next))
 		setVal(next)
-		if p.OnChange != nil {
-			p.OnChange(next)
-		}
 	}
 
 	scrubAt := func(localX int) {
@@ -1971,6 +1879,7 @@ type SelectOption[T comparable] struct {
 
 // SelectProps configures a tactile Neo dropdown [Select].
 type SelectProps[T comparable] struct {
+	Controlled  bool // Keep the supplied value authoritative until the parent accepts edits.
 	Options     []SelectOption[T]
 	Value       T
 	Placeholder string
@@ -1994,15 +1903,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 
 		open, setOpen := UseState(c, false)
 		hiIdx, setHiIdx := UseState(c, 0)
-		curVal, setCurVal := UseState(c, p.Value)
-		prev := UseRef(c, p.Value)
-		if p.Value != prev.Current {
-			prev.Current = p.Value
-			curVal = p.Value
-			setCurVal(p.Value)
-		} else if p.OnChange != nil {
-			curVal = p.Value
-		}
+		curVal, setCurVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
 
 		activeLabel := p.Placeholder
 		if activeLabel == "" {
@@ -2023,13 +1924,9 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			if idx < 0 || idx >= len(p.Options) || p.Options[idx].Disabled {
 				return
 			}
-			v := p.Options[idx].Value
-			setCurVal(v)
 			setOpen(false)
 			focus.Focus()
-			if p.OnChange != nil {
-				p.OnChange(v)
-			}
+			setCurVal(p.Options[idx].Value)
 		}
 
 		st := p.Style
@@ -2065,14 +1962,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 
 		var popup Node
 		if open && len(p.Options) > 0 {
-			menuW := max(16, trigRect.W)
-			menuH := min(max(3, win.H-2), len(p.Options)+2)
-			menuX := min(max(0, win.W-menuW), max(0, trigRect.X))
-			menuY := trigRect.Y + max(1, trigRect.H)
-			if menuY+menuH > win.H && trigRect.Y-menuH >= 0 {
-				menuY = trigRect.Y - menuH
-			}
-
+			menu := anchorPanel(win, trigRect, max(16, trigRect.W), len(p.Options)+2, false, false)
 			optNodes := make([]Node, 0, len(p.Options))
 			for i, opt := range p.Options {
 				idx := i
@@ -2129,14 +2019,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 						Elevation: 3,
 						Opaque:    true,
 						Rounded:   RadiusLG,
-						Style: NewStyle().
-							Absolute().
-							LeftOffset(menuX).
-							TopOffset(menuY).
-							W(menuW).
-							MaxH(menuH).
-							Col().
-							Scroll(),
+						Style:     anchoredStyle(menu).Col().Scroll(),
 					}, optNodes...),
 				),
 			)

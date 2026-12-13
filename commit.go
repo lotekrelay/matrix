@@ -219,7 +219,7 @@ func (r *reconciler) commitHostUpdate(f *fiber, inHidden bool) {
 				prev = &p
 			}
 		}
-		r.root.host.commitBoxUpdate(node, prev, &next, r.currentTheme(), f.Flags, !inHidden)
+		r.root.host.commitProps(node, prev, &next, r.currentTheme(), f.Flags, !inHidden, false)
 	case tagHostText:
 		next, _ := f.PendingProps.(hostTextPayload)
 		var prev *hostTextPayload
@@ -630,7 +630,7 @@ func diffHostText(a, b *hostTextPayload, themeChanged bool) fiberFlags {
 func diffHostPixels(a, b *hostPixelsPayload, themeChanged bool) fiberFlags {
 	flags := diffHostProps(&a.props, &b.props, themeChanged)
 	if a.mode != b.mode || (a.draw == nil) != (b.draw == nil) || !valuesEqual(a.data, b.data) {
-		return flagUpdate
+		return flagUpdate | flagRaster
 	}
 	if b.draw != nil {
 		flags |= flagCallbacks
@@ -655,7 +655,8 @@ func hostPropsOnlyPositionChanged(a, b *Props) bool {
 	sa.Right, sb.Right = OptInt{}, OptInt{}
 	sa.Bottom, sb.Bottom = OptInt{}, OptInt{}
 	sa.Left, sb.Left = OptInt{}, OptInt{}
-	sa.ZIndex, sb.ZIndex = 0, 0
+	sa.TranslateX, sb.TranslateX = 0, 0
+	sa.TranslateY, sb.TranslateY = 0, 0
 	return sa.Equal(sb)
 }
 

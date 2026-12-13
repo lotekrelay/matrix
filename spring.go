@@ -111,10 +111,18 @@ func UseSpring(c *Ctx, target float64, cfg ...SpringConfig) float64 {
 	spRef.Current.Config = sc
 
 	settled, setSettled := UseState(c, true)
-	if math.Abs(spRef.Current.Target-target) > sc.Precision {
+	if !UseTheme(c).Animations {
+		spRef.Current = NewSpring(target, sc)
+		if !settled {
+			setSettled(true)
+		}
+		settled = true
+		val = target
+	} else if math.Abs(spRef.Current.Target-target) > sc.Precision {
 		spRef.Current.Target = target
 		if settled {
 			setSettled(false)
+			val = spRef.Current.Value
 			settled = false
 		}
 	}

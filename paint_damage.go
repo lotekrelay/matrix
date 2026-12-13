@@ -286,14 +286,9 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, base
 			r = buf.beginRegion(r, baseBG)
 			var pass paintResult
 			paintNode(root, buf, &pass, false, baseFG)
-			for _, p := range overlays {
-				paintNode(p, buf, &pass, false, baseFG)
-			}
+			paintOverlays(nil, overlays, buf, baseFG, &pass)
 			paintHighlight(buf, highlight)
 			grow := buf.endRegion()
-			if len(buf.images) > 0 {
-				return false
-			}
 			if grow.Empty() {
 				res.LayerHits += pass.LayerHits
 				res.LayerRepaints += pass.LayerRepaints

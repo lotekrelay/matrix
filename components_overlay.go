@@ -11,6 +11,16 @@ import (
 	"unicode"
 )
 
+func useDismiss(c *Ctx, open bool, closeFn func()) {
+	UseKey(c, func(ev *KeyEvent) {
+		if open && ev.Key == KeyEscape && closeFn != nil {
+			ev.StopPropagation()
+			ev.PreventDefault()
+			closeFn()
+		}
+	})
+}
+
 // DialogProps configures a modal Neo morphonic [Dialog] rendered inside a focus-trapped [Portal].
 type DialogProps struct {
 	Open       bool
@@ -28,23 +38,11 @@ type DialogProps struct {
 	OnClose    func()
 }
 
-type dialogBag struct {
-	props    DialogProps
-	children []Node
-}
-
-var dialogComp = Component(func(c *Ctx, bag dialogBag) Node {
-	p := bag.props
+var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	th := UseTheme(c)
 	win := UseWindowSize(c)
 
-	UseKey(c, func(ev *KeyEvent) {
-		if p.Open && ev.Key == KeyEscape && p.OnClose != nil {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			p.OnClose()
-		}
-	})
+	useDismiss(c, p.Open, p.OnClose)
 	if !p.Open {
 		return nil
 	}
@@ -85,7 +83,7 @@ var dialogComp = Component(func(c *Ctx, bag dialogBag) Node {
 		Rounded:   rad,
 		Role:      p.Role,
 		Style:     st,
-	}, bag.children...))
+	}, c.Children()...))
 
 	return PortalWith(PortalProps{ZIndex: 500, FocusTrap: true},
 		Box(Props{
@@ -108,7 +106,7 @@ var dialogComp = Component(func(c *Ctx, bag dialogBag) Node {
 
 // Dialog renders a focus-trapped modal Neo morphonic dialog with backdrop fog and Escape dismissal.
 func Dialog(props DialogProps, children ...Node) *Element {
-	return dialogComp(dialogBag{props: props, children: children})
+	return dialogComp(props, children...)
 }
 
 // DrawerSide selects which viewport edge a [Drawer] anchors to.
@@ -134,13 +132,7 @@ type DrawerProps struct {
 	OnClose func()
 }
 
-type drawerBag struct {
-	props    DrawerProps
-	children []Node
-}
-
-var drawerComp = Component(func(c *Ctx, bag drawerBag) Node {
-	p := bag.props
+var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 	th := UseTheme(c)
 	win := UseWindowSize(c)
 
@@ -148,19 +140,9 @@ var drawerComp = Component(func(c *Ctx, bag drawerBag) Node {
 	if p.Open {
 		target = 1.0
 	}
-	springProg := UseSpring(c, target, SpringSmooth)
-	prog := target
-	if th.Animations {
-		prog = springProg
-	}
+	prog := UseSpring(c, target, SpringSmooth)
 
-	UseKey(c, func(ev *KeyEvent) {
-		if p.Open && ev.Key == KeyEscape && p.OnClose != nil {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			p.OnClose()
-		}
-	})
+	useDismiss(c, p.Open, p.OnClose)
 	if !p.Open && prog <= 0.02 {
 		return nil
 	}
@@ -211,7 +193,7 @@ var drawerComp = Component(func(c *Ctx, bag drawerBag) Node {
 		Opaque:    !p.Glass,
 		Glass:     p.Glass,
 		Style:     cardStyle,
-	}, bag.children...))
+	}, c.Children()...))
 
 	return PortalWith(PortalProps{ZIndex: 450, FocusTrap: p.Open},
 		Box(Props{
@@ -235,7 +217,7 @@ var drawerComp = Component(func(c *Ctx, bag drawerBag) Node {
 
 // Drawer renders an edge-anchored modal Neo morphonic sheet animated smoothly via [UseSpring].
 func Drawer(props DrawerProps, children ...Node) *Element {
-	return drawerComp(drawerBag{props: props, children: children})
+	return drawerComp(props, children...)
 }
 
 // TooltipProps configures a pure VDOM hover/focus [Tooltip].
@@ -277,13 +259,7 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 
 	var bubble Node
 	if visible && !anchor.Empty() {
-		tipW := min(max(8, win.W-2), StringWidth(p.Text)+4)
-		tipX := anchor.X + (anchor.W-tipW)/2
-		tipX = max(0, min(max(0, win.W-tipW), tipX))
-		tipY := anchor.Y - 3
-		if tipY < 0 {
-			tipY = min(max(0, win.H-3), anchor.Y+anchor.H)
-		}
+		tip := anchorPanel(win, anchor, StringWidth(p.Text)+4, 3, true, true)
 		bubble = PortalWith(PortalProps{ZIndex: 650},
 			Surface(SurfaceProps{
 				Elevation: 3,
@@ -291,13 +267,7 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 				Glass:     p.Glass,
 				Rounded:   RadiusLG,
 				Role:      p.Role,
-				Style: NewStyle().
-					Absolute().
-					LeftOffset(tipX).
-					TopOffset(tipY).
-					W(tipW).
-					H(3).
-					PadXY(1, 0).
+				Style: anchoredStyle(tip).PadXY(1, 0).
 					Row().
 					Align(AlignCenter).
 					IgnorePointer(),
@@ -393,15 +363,9 @@ type toastEntry struct {
 	sticky  bool
 }
 
-type toastProviderBag struct {
-	props    ToastViewportProps
-	children []Node
-}
-
 var nextToastSeq atomic.Uint64
 
-var toastProviderComp = Component(func(c *Ctx, bag toastProviderBag) Node {
-	p := bag.props
+var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
 	th := UseTheme(c)
 	app := UseApp(c)
 	entries, setEntries := UseUpdater(c, ([]toastEntry)(nil))
@@ -567,15 +531,15 @@ var toastProviderComp = Component(func(c *Ctx, bag toastProviderBag) Node {
 		)
 	}
 
-	children := make([]Node, 0, len(bag.children)+1)
-	children = append(children, bag.children...)
+	children := make([]Node, 0, len(c.Children())+1)
+	children = append(children, c.Children()...)
 	children = append(children, viewport)
 	return toastContext.Provider(handle, Fragment(children...))
 })
 
 // ToastProvider supplies [UseToast] to descendant components and renders stacked Neo notifications via [Portal].
 func ToastProvider(props ToastViewportProps, children ...Node) *Element {
-	return toastProviderComp(toastProviderBag{props: props, children: children})
+	return toastProviderComp(props, children...)
 }
 
 // CommandItem defines an executable command entry in a [CommandPalette].
@@ -583,7 +547,8 @@ type CommandItem struct {
 	ID       string
 	Title    string
 	Category string
-	Shortcut string
+	Shortcut string   // Display label, also used as the binding when Keys is empty.
+	Keys     []string // Alternative key patterns, in precedence order.
 	Disabled bool
 	Action   func()
 }
@@ -769,7 +734,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Value:       query,
 		Prefix:      "⌘",
 		Placeholder: placeholder,
-		OnChange: func(v string) {
+		Controlled:  true, OnChange: func(v string) {
 			setQuery(v)
 			setSelIdx(0)
 		},

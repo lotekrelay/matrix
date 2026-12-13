@@ -12,10 +12,10 @@ import (
 // GraphicsMode selects how a declarative [Pixels] or [Framebuffer] element is rasterized to the terminal.
 type GraphicsMode uint8
 
-// GraphicsMode constants choose native pixel protocols or lossless Unicode subcell blitters.
+// GraphicsMode constants choose native pixel protocols or Unicode subcell blitters.
 const (
 	// GraphicsAuto negotiates the highest-fidelity protocol supported by the terminal:
-	// Kitty Graphics -> DEC Sixel -> lossless 24-bit HalfBlock 1x2 RGBA.
+	// Kitty Graphics -> DEC Sixel -> HalfBlock 1x2.
 	GraphicsAuto GraphicsMode = iota
 	// GraphicsHalfBlock renders 1x2 24-bit RGBA subpixels per cell using U+2580 / U+2584 (universal).
 	GraphicsHalfBlock
@@ -936,7 +936,7 @@ func (b *Buffer) writeBlitCell(cellRow []Cell, cx, cy int, ch rune, fg, bg Color
 	b.setRune(cx, cy, ch, fg, bg)
 }
 
-// BlitHalfBlock renders fb into rect at lossless 24-bit 1x2 RGBA subpixel resolution using U+2580 / U+2584.
+// BlitHalfBlock renders fb into rect at 1x2 subpixel resolution using U+2580 / U+2584.
 func (b *Buffer) BlitHalfBlock(rect Rect, fb *Framebuffer) {
 	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
 		return
@@ -1015,7 +1015,7 @@ var quadrantGlyphs = [16]rune{
 	'▄', '▙', '▟', '█',
 }
 
-// BlitQuadrant renders fb into rect at lossless 2x2 subcell resolution using Unicode quadrants.
+// BlitQuadrant renders fb into rect at 2x2 subcell resolution using Unicode quadrants.
 func (b *Buffer) BlitQuadrant(rect Rect, fb *Framebuffer) {
 	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
 		return
@@ -1129,7 +1129,7 @@ func sextantRune(mask uint8) rune {
 	}
 }
 
-// BlitSextant renders fb into rect at lossless 2x3 subcell resolution using Unicode 13.0 sextants.
+// BlitSextant renders fb into rect at 2x3 subcell resolution using Unicode 13.0 sextants.
 func (b *Buffer) BlitSextant(rect Rect, fb *Framebuffer) {
 	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
 		return

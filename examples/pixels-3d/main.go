@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -154,12 +155,12 @@ var pixelsApp = matrix.View(func(c *matrix.Ctx) matrix.Node {
 		Style: matrix.NewStyle().WPct(100).HPct(100).PadXY(2, 1).GapAll(1),
 	},
 		matrix.Window(matrix.WindowProps{
-			Title:    "Matrix 60fps Sub-Cell Pixels Viewport",
+			Title:    "Matrix · Wireframe",
 			HasTitle: true,
 		}),
 		matrix.Card(matrix.CardProps{
-			Title:     "Declarative Pixels[D] 3D Viewport",
-			Subtitle:  "Blitter: " + curMode.Name,
+			Title:     "Wireframe",
+			Subtitle:  curMode.Name,
 			Elevation: 3,
 			Style:     matrix.NewStyle().WPct(100).Grow(1),
 			Footer:    matrix.HelpBar(keys),
@@ -175,8 +176,8 @@ var pixelsApp = matrix.View(func(c *matrix.Ctx) matrix.Node {
 })
 
 func main() {
-	root := matrix.ThemeProvider(matrix.ThemeProviderProps{SyncRoot: true}, pixelsApp())
-	if err := matrix.Run(root); err != nil {
+	root := matrix.ThemeProvider(matrix.ThemeProviderProps{}, pixelsApp())
+	if err := matrix.Run(root); err != nil && !errors.Is(err, matrix.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -106,8 +107,7 @@ type reconciler struct {
 
 	scopeMu          sync.Mutex
 	scopes           []laneScope
-	scopeSeq         uint64
-	scopeLane        atomic.Uint32
+	scopeCount       atomic.Int32
 	nextTransLaneBit uint32
 
 	contextStack []contextEntry
@@ -195,14 +195,21 @@ func (r *reconciler) Render(el Node) {
 }
 
 func (r *reconciler) RunWithUrgentLane(fn func()) {
-	id := r.pushLaneScope(syncLane, false)
-	defer r.popLaneScope(id)
+	// While pinned, no other goroutine can borrow this thread. Keep this
+	// scope synchronous and release it even if an event handler panics.
+	if pinUrgent {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
+	scope := r.pushLaneScope(laneScope{urgentOwner(), syncLane})
+	defer r.popLaneScope(scope)
 	fn()
 }
 
 func (r *reconciler) StartTransition(fn func()) {
-	id := r.pushLaneScope(noLanes, true)
-	defer r.popLaneScope(id)
+	// Transitions can block or wait for workers. Never pin those workers.
+	scope := r.pushLaneScope(laneScope{owner: currentGoroutineID()})
+	defer r.popLaneScope(scope)
 	fn()
 }
 
@@ -245,60 +252,75 @@ func (r *reconciler) deferOptimisticClear(c *optimisticClear) bool {
 	return true
 }
 
-func (r *reconciler) inTransition() bool {
-	r.scopeMu.Lock()
-	defer r.scopeMu.Unlock()
-	n := len(r.scopes)
-	return n > 0 && r.scopes[n-1].transition
-}
-
+// Priority is dynamically scoped to the callback's goroutine. A timer or a
+// worker can dispatch concurrently without inheriting an unrelated transition.
 type laneScope struct {
-	id         uint64
-	lane       laneMask
-	transition bool
+	owner uint64
+	lane  laneMask
 }
 
-func (r *reconciler) pushLaneScope(lane laneMask, transition bool) uint64 {
+func (r *reconciler) inTransition() bool {
+	return includesSomeLane(r.RequestUpdateLane(), allTransitionLanes)
+}
+
+func (r *reconciler) pushLaneScope(scope laneScope) laneScope {
 	r.scopeMu.Lock()
 	defer r.scopeMu.Unlock()
-	if transition {
+	if scope.lane == noLanes {
 		for i := len(r.scopes) - 1; i >= 0; i-- {
-			if r.scopes[i].transition {
-				lane = r.scopes[i].lane
+			if s := r.scopes[i]; s.owner == scope.owner && includesSomeLane(s.lane, allTransitionLanes) {
+				scope.lane = s.lane
 				break
 			}
 		}
-		if lane == noLanes {
-			lane = transitionLane1 << (r.nextTransLaneBit % 4)
+		if scope.lane == noLanes {
+			scope.lane = transitionLane1 << (r.nextTransLaneBit % 4)
 			r.nextTransLaneBit++
 		}
 	}
-	r.scopeSeq++
-	id := r.scopeSeq
-	r.scopes = append(r.scopes, laneScope{id: id, lane: lane, transition: transition})
-	r.scopeLane.Store(uint32(lane))
-	return id
+	r.scopes = append(r.scopes, scope)
+	r.scopeCount.Add(1)
+	return scope
 }
 
-func (r *reconciler) popLaneScope(id uint64) {
+func (r *reconciler) popLaneScope(scope laneScope) {
 	r.scopeMu.Lock()
 	defer r.scopeMu.Unlock()
 	for i := len(r.scopes) - 1; i >= 0; i-- {
-		if r.scopes[i].id == id {
+		if r.scopes[i] == scope {
 			r.scopes = append(r.scopes[:i], r.scopes[i+1:]...)
-			break
+			r.scopeCount.Add(-1)
+			return
 		}
 	}
-	top := noLanes
-	if n := len(r.scopes); n > 0 {
-		top = r.scopes[n-1].lane
-	}
-	r.scopeLane.Store(uint32(top))
 }
 
 func (r *reconciler) RequestUpdateLane() laneMask {
-	if lane := laneMask(r.scopeLane.Load()); lane != noLanes {
-		return lane
+	if r.scopeCount.Load() == 0 {
+		return defaultLane
+	}
+	r.scopeMu.Lock()
+	defer r.scopeMu.Unlock()
+	// Resolve the two identity domains lazily. Read the thread ID under
+	// this lock so a migrating worker cannot match a newly registered scope.
+	var urgent, transition uint64
+	for i := len(r.scopes) - 1; i >= 0; i-- {
+		scope := r.scopes[i]
+		if scope.lane == syncLane {
+			if urgent == 0 {
+				urgent = urgentOwner()
+			}
+			if scope.owner == urgent && urgent != 0 {
+				return syncLane
+			}
+		} else {
+			if transition == 0 {
+				transition = currentGoroutineID()
+			}
+			if scope.owner == transition && transition != 0 {
+				return scope.lane
+			}
+		}
 	}
 	return defaultLane
 }

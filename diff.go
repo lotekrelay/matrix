@@ -12,7 +12,6 @@ import (
 type diffStats struct {
 	CellsChanged int
 	TotalCells   int
-	BytesWritten int
 	DiffDuration time.Duration
 	FullRedraw   bool
 	RowsScrolled int
@@ -41,17 +40,18 @@ type diffRenderer struct {
 	KittyStoreBudget int
 	Now              func() time.Time
 
-	out           []byte
-	hasRender     bool
-	syncHeld      bool
-	cursorShown   bool
-	cursorAt      cursorState
-	cursorStyled  bool
-	cursorColored bool
-	cursorColor   Color
-	kitty         kittyStore
-	prevSixel     []prevSixelState
-	sixelStale    bool
+	out                  []byte
+	hasRender            bool
+	syncHeld             bool
+	cursorShown          bool
+	cursorAt             cursorState
+	cursorStyled         bool
+	cursorColored        bool
+	cursorColor          Color
+	kitty                kittyStore
+	prevSixel, nextSixel map[uint32]prevSixelState
+	scrollBlocked        []bool
+	sixelStale           bool
 
 	inlineRows  int
 	inlineRow   int
@@ -222,7 +222,7 @@ func (d *diffRenderer) keepSixelOffLastRow() {
 }
 
 func (d *diffRenderer) clearGraphics(w io.Writer) error {
-	d.prevSixel = d.prevSixel[:0]
+	clear(d.prevSixel)
 	buf := d.out[:0]
 	if d.syncHeld {
 		buf = append(buf, seqEndSyncOutput...)
@@ -296,7 +296,9 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	if d.SyncOutput && !hold {
 		buf = append(buf, seqBeginSyncOutput...)
 	}
-	buf = append(buf, seqHideCursor...)
+	if forceFull || d.cursorShown {
+		buf = append(buf, seqHideCursor...)
+	}
 
 	aboveEmitted := false
 	if len(d.aboveLines) > 0 {
@@ -364,10 +366,20 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	hasGraphics := len(d.Back.images) > 0 || d.kitty.pending() || len(d.prevSixel) > 0
 	graphicsEmitted := false
 	if hasGraphics {
+		clear(d.nextSixel)
+		for i := range d.Back.images {
+			img := &d.Back.images[i]
+			if img.protocol != GraphicsSixel {
+				continue
+			}
+			if d.nextSixel == nil {
+				d.nextSixel = make(map[uint32]prevSixelState)
+			}
+			d.nextSixel[img.id] = prevSixelState{ID: img.id, Rect: img.rect, Hash: img.hash, Src: normalizeSourceRect(img.pixels, img.src)}
+		}
 		if !forceFull {
-			for _, old := range d.prevSixel {
-				cur, found := findSixelPlacement(d.Back.images, old.ID)
-				if !found || cur.rect != old.Rect || cur.hash != old.Hash || normalizeSourceRect(cur.pixels, cur.src) != old.Src {
+			for id, old := range d.prevSixel {
+				if d.nextSixel[id] != old {
 					d.invalidateFrontRect(old.Rect)
 				}
 			}
@@ -380,7 +392,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	}
 
 	rowsScrolled := 0
-	if !forceFull && !d.Inline && !hasGraphics && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
+	if !forceFull && !d.Inline && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
 		buf, rowsScrolled = d.appendScrolls(buf)
 	}
 
@@ -428,17 +440,12 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		buf, kittyEmitted = d.kitty.encode(buf, d.Back.images, d.KittyStoreBudget, now, d.cellsTouched)
 		graphicsEmitted = graphicsEmitted || kittyEmitted
 
-		prevSixel := d.prevSixel
-		var nextSixel []prevSixelState
 		for i := range d.Back.images {
 			img := &d.Back.images[i]
 			if img.protocol != GraphicsSixel {
 				continue
 			}
-			src := normalizeSourceRect(img.pixels, img.src)
-			state := prevSixelState{ID: img.id, Rect: img.rect, Hash: img.hash, Src: src}
-			nextSixel = append(nextSixel, state)
-			if !forceFull && !d.sixelStale && slices.Contains(prevSixel, state) && !d.cellsTouched(img.rect) {
+			if !forceFull && !d.sixelStale && d.prevSixel[img.id] == d.nextSixel[img.id] && !d.cellsTouched(img.rect) {
 				continue
 			}
 			cw, ch := subcellDimensions(GraphicsSixel, d.Back.Caps)
@@ -456,7 +463,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 			}
 			graphicsEmitted = true
 		}
-		d.prevSixel = append(d.prevSixel[:0], nextSixel...)
+		d.prevSixel, d.nextSixel = d.nextSixel, d.prevSixel
 		d.sixelStale = false
 
 		clear(d.Front.images)
@@ -531,7 +538,6 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	stats := diffStats{
 		CellsChanged: changed,
 		TotalCells:   total,
-		BytesWritten: len(out),
 		DiffDuration: time.Since(start),
 		FullRedraw:   fullRedraw,
 		RowsScrolled: rowsScrolled,
@@ -797,15 +803,6 @@ func (d *diffRenderer) cellsTouched(r Rect) bool {
 		}
 	}
 	return false
-}
-
-func findSixelPlacement(imgs []placement, id uint32) (placement, bool) {
-	for _, img := range imgs {
-		if img.id == id && img.protocol == GraphicsSixel {
-			return img, true
-		}
-	}
-	return placement{}, false
 }
 
 const underlineAttrs = AttrUnderline | AttrCurlyUnderline | AttrDottedUnderline | AttrDashedUnderline

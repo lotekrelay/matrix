@@ -65,6 +65,11 @@ type FrameStats struct {
 	FlushDuration     time.Duration
 	BytesWritten      int
 	LayoutVisited     int
+	CellsPainted      int
+	CellsChanged      int
+	RowsScrolled      int
+	IncrementalPaint  bool
+	WriteError        error
 	PixelsOnlyPaint   bool
 	SkippedFrames     int
 }
@@ -172,7 +177,7 @@ func WithStrictMode() Option { return func(o *options) { o.StrictMode = true } }
 // WithDebugHighlight outlines repainted damage rectangles on each frame for visual performance debugging.
 func WithDebugHighlight() Option { return func(o *options) { o.DebugHighlight = true } }
 
-// WithFrameStats registers a callback invoked on the render loop after each rendered frame.
+// WithFrameStats registers a callback invoked on the render loop after each frame finishes writing.
 func WithFrameStats(fn func(FrameStats)) Option {
 	return func(o *options) { o.OnFrameStats = fn }
 }
@@ -267,8 +272,7 @@ type appliedWindowState struct {
 	hasStatus    bool
 }
 
-// Root runs a Matrix application: terminal input, concurrent React fiber reconciliation, Flexbox &
-// CSS Grid layout, Neo morphonic surface rendering, and lossless double-buffered VT diffing.
+// Root coordinates terminal input, fiber reconciliation, layout, painting and VT output.
 type Root struct {
 	opts       options
 	term       Terminal
@@ -334,7 +338,9 @@ type Root struct {
 	execCh        chan execRequest
 	wakeCh        chan struct{}
 	effectCh      chan struct{}
-	flushCh       chan []byte
+	flushCh       chan outputFrame
+	completed     chan FrameStats
+	writeErr      error
 	freeBufCh     chan []byte
 	flushDoneCh   chan struct{}
 	flushInFlight atomic.Int32
@@ -961,7 +967,7 @@ func (e *Root) runExecImmediate(cmd *exec.Cmd, fn func(error)) error {
 	return finalErr
 }
 
-// LastFrameStats returns a thread-safe snapshot of the most recently rendered frame's [FrameStats].
+// LastFrameStats returns a thread-safe snapshot of the most recently completed frame's [FrameStats].
 func (e *Root) LastFrameStats() FrameStats {
 	e.mu.Lock()
 	defer e.mu.Unlock()

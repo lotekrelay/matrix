@@ -220,6 +220,34 @@ func hitTestNode(n *HostNode, x, y int) *HostNode {
 	return n
 }
 
+func (e *Root) scrollAncestor(start *HostNode, dx, dy int) bool {
+	for cur := start; cur != nil; cur = cur.parent {
+		if cur.style.Overflow != OverflowScroll {
+			continue
+		}
+		maxX, maxY := cur.ScrollBounds()
+		nx := min(maxX, max(0, cur.scrollX+dx))
+		ny := min(maxY, max(0, cur.scrollY+dy))
+		if nx == cur.scrollX && ny == cur.scrollY {
+			continue
+		}
+		if !cur.controlledScroll {
+			cur.scrollX = nx
+			cur.scrollY = ny
+			cur.markLayoutOnlyDirty()
+			e.mu.Lock()
+			e.needFrame = true
+			e.mu.Unlock()
+			e.wake()
+		}
+		if cur.handlers.OnScroll != nil {
+			cur.handlers.OnScroll(nx, ny)
+		}
+		return true
+	}
+	return false
+}
+
 func (e *Root) handleEvent(ev inputEvent) {
 	if ge, ok := ev.(kittyGraphicsEvent); ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID)) {
 		e.queueGraphicsReply(ge)
@@ -227,7 +255,6 @@ func (e *Root) handleEvent(ev inputEvent) {
 	}
 	switch ev := ev.(type) {
 	case ResizeEvent:
-		e.clearOverflowTooltip()
 		if ev.Width <= 0 || ev.Height <= 0 {
 			return
 		}
@@ -235,11 +262,15 @@ func (e *Root) handleEvent(ev inputEvent) {
 		e.width = ev.Width
 		e.height = ev.Height
 		e.forceFull = true
-		subs := make([]sizeSub, len(e.sizeSubs))
-		copy(subs, e.sizeSubs)
+		inline := e.renderer.Inline
+		subs := slices.Clone(e.sizeSubs)
+		var resumeSubs []resumeSub
+		if ev.Resumed {
+			resumeSubs = slices.Clone(e.resumeSubs)
+		}
 		e.mu.Unlock()
 
-		if e.opts.Inline {
+		if inline {
 			if ev.Resumed {
 				e.renderer.resetInline()
 			}
@@ -249,6 +280,9 @@ func (e *Root) handleEvent(ev inputEvent) {
 		}
 		if ev.Resumed {
 			e.acknowledgeResume()
+			for _, rs := range resumeSubs {
+				rs.fn()
+			}
 		}
 		e.host.Root.markDirty()
 		r := Rect{W: ev.Width, H: ev.Height}
@@ -257,8 +291,13 @@ func (e *Root) handleEvent(ev inputEvent) {
 		}
 		e.scheduleRootRefresh()
 
+	case windowFocusEvent:
+		e.setWindowFocused(ev.Focused)
+
+	case clipboardEvent:
+		e.deliverClipboard(ev.Text, ev.Primary)
+
 	case KeyEvent:
-		e.clearOverflowTooltip()
 		ke := ev
 		ke.stopped, ke.prevented = false, false
 		focusedNode := findFocusedNode(e.host.Root, e.host.Portals, e.focus.Active())
@@ -291,8 +330,16 @@ func (e *Root) handleEvent(ev inputEvent) {
 			e.MoveFocus(FocusLeft)
 		case e.opts.SpatialNavigation && ke.Mod == ModAlt && ke.Key == KeyRight:
 			e.MoveFocus(FocusRight)
+		case ke.Mod == ModNone && ke.Key == KeyPageUp && focusedNode != nil:
+			page := max(1, focusedNode.contentRect.H-1)
+			e.scrollAncestor(focusedNode, 0, -page)
+		case ke.Mod == ModNone && ke.Key == KeyPageDown && focusedNode != nil:
+			page := max(1, focusedNode.contentRect.H-1)
+			e.scrollAncestor(focusedNode, 0, page)
+		case ke.Matches("ctrl+z"):
+			_ = e.Suspend()
 		case ke.Matches("ctrl+c"):
-			e.quit()
+			e.interrupt()
 		}
 
 	case PasteEvent:
@@ -342,7 +389,6 @@ func (e *Root) handleEvent(ev inputEvent) {
 
 		switch ev.Action {
 		case MousePress:
-			e.clearOverflowTooltip()
 			if ev.Button == MouseLeft {
 				e.mu.Lock()
 				e.capturedNode = target
@@ -371,19 +417,25 @@ func (e *Root) handleEvent(ev inputEvent) {
 				e.showMouseShape(hitTarget)
 			}
 		case MouseMove, MouseDrag:
-			if ev.Action == MouseMove && captured == nil && !e.opts.DisableOverflowTooltips {
-				e.updateOverflowHover(findTruncatedTextAt(hitTarget, ev.X, ev.Y))
-			} else if ev.Action == MouseDrag {
-				e.clearOverflowTooltip()
-			}
 			dispatchMouseEvent(target, &me, mouseMove)
 		case MouseWheelUp, MouseWheelDown, MouseWheelLeft, MouseWheelRight:
-			e.clearOverflowTooltip()
 			dispatchMouseEvent(target, &me, mouseWheel)
+			if !me.DefaultPrevented() {
+				switch ev.Action {
+				case MouseWheelUp:
+					e.scrollAncestor(target, 0, -3)
+				case MouseWheelDown:
+					e.scrollAncestor(target, 0, 3)
+				case MouseWheelLeft:
+					e.scrollAncestor(target, -6, 0)
+				case MouseWheelRight:
+					e.scrollAncestor(target, 6, 0)
+				}
+			}
 		}
 
 	case da1Event, decrpmEvent, kittyKeyboardEvent, kittyGraphicsEvent,
-		xtVersionEvent, backgroundColorEvent, cellSizeEvent, colorSchemeEvent:
+		xtVersionEvent, backgroundColorEvent, foregroundColorEvent, cellSizeEvent, colorSchemeEvent:
 		if e.probeState == nil {
 			e.probeState = newProbeState(e.Capabilities())
 		}
@@ -504,73 +556,6 @@ func commonAncestor(a, b *HostNode) *HostNode {
 		a, b = a.parent, b.parent
 	}
 	return a
-}
-
-const overflowTooltipDelay = 200 * time.Millisecond
-
-func (e *Root) updateOverflowHover(trunc *HostNode) {
-	if trunc == nil {
-		e.clearOverflowTooltip()
-		return
-	}
-	if trunc == e.overflowTarget {
-		return
-	}
-	e.clearOverflowTooltip()
-	e.overflowTarget = trunc
-	id := trunc.id
-
-	e.mu.Lock()
-	e.overflowPendingID = id
-	e.overflowReadyID = 0
-	clk := e.clock
-	e.overflowStop = clk.AfterFunc(overflowTooltipDelay, func() {
-		e.mu.Lock()
-		if e.overflowPendingID != id {
-			e.mu.Unlock()
-			return
-		}
-		e.overflowReadyID = id
-		e.needFrame = true
-		e.mu.Unlock()
-		e.wake()
-	})
-	e.mu.Unlock()
-}
-
-func (e *Root) clearOverflowTooltip() {
-	e.overflowTarget = nil
-	e.mu.Lock()
-	wasVisible := e.overflowReadyID != 0
-	e.overflowPendingID = 0
-	e.overflowReadyID = 0
-	stop := e.overflowStop
-	e.overflowStop = nil
-	if wasVisible {
-		e.needFrame = true
-	}
-	e.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
-	if wasVisible {
-		e.wake()
-	}
-}
-
-func findTruncatedTextAt(n *HostNode, x, y int) *HostNode {
-	if n == nil {
-		return nil
-	}
-	if n.kind == kindText && n.truncated && n.clipRect.Contains(x, y) {
-		return n
-	}
-	for i := len(n.children) - 1; i >= 0; i-- {
-		if found := findTruncatedTextAt(n.children[i], x, y); found != nil {
-			return found
-		}
-	}
-	return nil
 }
 
 func isNodeMounted(root *HostNode, portals []*HostNode, target *HostNode) bool {

@@ -1,8 +1,14 @@
 # Matrix
 
-**React 19 for the terminal, in Go — one import, zero compromises.**
+**React 19 + Perceptual OKLCH Morphonic UI for the Terminal, in Go — one flat package, zero VDOM bypasses.**
 
-Matrix brings the full React 19 concurrent component model (`Component`, `Memo`, `UseState`, `UseEffect`, `Use`, `Suspense`, `UseAsyncTransition`, `UseOptimistic`, `Portal`, `ErrorBoundary`, and DOM-style capture/bubble events) together with a real CSS Flexbox & 2D CSS Grid layout solver, perceptual OKLCH color blending, retained regional damage painting, VT102 `DECSTBM` hardware scroll optimization, and native Kitty/Sixel pixel graphics — all under a **single import**.
+Matrix replaces fragmented multi-module Elm-loop TUI stacks (and heavyweight desktop wrappers) with a **single flat Go package** (`package matrix`) uniting:
+
+- **Pure React 19 Concurrent Fiber VDOM (`UI = f(state)`)** — `Component`, `View`, `Memo`, `MemoBy`, `Fragment`, `Portal`, `Suspense`, `Activity`, `ErrorBoundary`, `Profiler`, `StrictMode`, `Window`, and the complete React 19 hook suite (`UseState`, `UseUpdater`, `UseReducer`, `UseEffect`, `UseLayoutEffect`, `UseInsertionEffect`, `UseEffectEvent`, `UseMemo`, `UseCallback`, `UseRef`, `UseContext`, `Use`, `UseTransition`, `UseAsyncTransition`, `UseDeferredValue`, `UseActionState`, `UseOptimistic`, `UseSyncExternalStore`, `UseSpring`).
+- **First-Class Neo Morphonic Design System** — Native CSS Color 4 perceptual **OKLCH** color space, `BuildTheme(ThemeOpts)` deriving 45+ accessible tokens from one background seed, 4-corner directional `LightSource`, analytic **SDF Gaussian (`erfc`)** 4-strip Kitty/Sixel perimeter shaders with automatic curved OKLCH text-mode parity, and fluent immutable `NewStyle()` builder.
+- **2D CSS Flexbox, CSS Grid & Sticky Positioning** — Intrinsic content measurement, `fr` tracks, spans, sticky headers, z-ordered `Portal` compositing, and exact sub-region damage tracking with cell-level occlusion.
+- **Modern Terminal Protocol Superset** — Declarative `<Window>` metadata hoisting (title, dynamic `ScreenAlt` ↔ `ScreenInline`, `MouseMode`, `OSC 9;4` native tab progress, `OSC 7501` agent/program status, `OSC 10`/`11` colors, Kitty keyboard protocol), `OSC 12` + `DECSCUSR` hardware cursor color/shape/blink, `OSC 52` system & primary clipboard read/write, DEC Mode 2026 sync output, DEC Mode 2027 Unicode Core, DEC Mode 2031 live dark/light switching, `/dev/tty` (`CONIN$`) pipe fallback, zero-stolen-keystroke `Exec` / `Suspend` (`Ctrl+Z`), and inline `PrintAbove`.
+- **Complete Tactile VDOM Component Suite** — `ThemeProvider`, `Surface`, `Card`, `Divider`, `Pill`, `Badge`, `Progress`, `Spinner`, `LoadingMatrix`, `Button`, `CloseButton`, `ButtonGroup`, `Input`, `TextArea`, `Switch`, `Checkbox`, `RadioGroup[T]`, `Slider`, `Select[T]`, `ScrollView`, `SplitPane`, `Tabs`, `VirtualList[T]`, `Table[T]`, `Tree`, `Accordion`, `HelpBar`, `Dialog`, `Drawer`, `Tooltip`, `ToastProvider`, and `CommandPalette`.
 
 ```bash
 go get github.com/nickheyer/matrix
@@ -10,132 +16,110 @@ go get github.com/nickheyer/matrix
 
 ---
 
-## Quickstart (Single Import, ~30 Lines)
+## Quickstart
 
 ```go
 package main
 
 import (
-	"log"
+	"fmt"
+	"os"
 
-	ui "github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix"
 )
 
-var Counter = ui.Component0(func(c *ui.Ctx) ui.Node {
-	count, setCount := ui.UseState(c, 0)
-	theme := ui.Use(c, ui.ThemeContext)
-	app := ui.UseApp(c)
+var Counter = matrix.View(func(c *matrix.Ctx) matrix.Node {
+	app := matrix.UseApp(c)
+	count, setCount := matrix.UseState(c, 42)
+	smooth := matrix.UseSpring(c, float64(count), matrix.SpringSnappy)
 
-	ui.UseKey(c, func(e *ui.KeyEvent) {
-		switch {
-		case e.Matches("up"), e.Matches("k"):
-			setCount(count + 1)
-		case e.Matches("down"), e.Matches("j"):
-			setCount(count - 1)
-		case e.Matches("q"), e.Matches("ctrl+c"):
-			app.Quit()
-		}
-	})
+	keys := matrix.UseKeyMap(c,
+		matrix.NewBinding("up", "k", "+").WithHelp("↑/+", "increment").WithAction(func() {
+			setCount(min(100, count+5))
+		}),
+		matrix.NewBinding("down", "j", "-").WithHelp("↓/-", "decrement").WithAction(func() {
+			setCount(max(0, count-5))
+		}),
+		matrix.NewBinding("q", "esc").WithHelp("q", "quit").WithAction(app.Quit),
+	)
 
-	return ui.Col(ui.Props{Style: ui.Style{
-		Padding: ui.PadXY(2, 1),
-		Gap:     1,
-		Border:  ui.BorderRounded,
-	}},
-		ui.Textf(ui.Style{FG: theme.Accent, Attrs: ui.AttrBold}, "Count: %d", count),
-		ui.Text("up/k +1   down/j -1   q quit", ui.Style{FG: theme.TextMuted}),
+	return matrix.Col(matrix.Props{
+		Style: matrix.NewStyle().WPct(100).HPct(100).Justify(matrix.JustifyCenter).Align(matrix.AlignCenter),
+	},
+		matrix.Window(matrix.WindowProps{
+			Title:    fmt.Sprintf("Counter (%d%%)", count),
+			HasTitle: true,
+			Progress: matrix.NewProgressBar(matrix.ProgressDefault, count),
+		}),
+		matrix.Card(matrix.CardProps{
+			Title:     "Matrix Counter",
+			Subtitle:  "Pure React 19 Fiber • Perceptual OKLCH Neo Surfaces",
+			Elevation: 3,
+			Shadow:    true,
+			Style:     matrix.NewStyle().W(54),
+			Footer:    matrix.HelpBar(keys),
+		},
+			matrix.Textf("Value: %d%% (Spring: %.1f%%)", count, smooth),
+			matrix.Progress(matrix.ProgressProps{Value: smooth / 100.0, ShowPercent: true}),
+			matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2)},
+				matrix.Button(matrix.ButtonProps{Label: "−5", OnClick: func() { setCount(max(0, count-5)) }}),
+				matrix.Button(matrix.ButtonProps{
+					Label:     "+5",
+					Role:      matrix.RolePrimary,
+					AutoFocus: true,
+					OnClick:   func() { setCount(min(100, count+5)) },
+				}),
+			),
+		),
 	)
 })
 
 func main() {
-	if err := ui.Run(Counter(), ui.WithTitle("counter")); err != nil {
-		log.Fatal(err)
+	root := matrix.ThemeProvider(matrix.ThemeProviderProps{SyncRoot: true}, Counter())
+	if err := matrix.Run(root); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 ```
 
 ---
 
-## Why Matrix?
+## Architecture Highlights
 
-- **One Import (`github.com/nickheyer/matrix`)**: Components, hooks, styling, CSS Flexbox & Grid tracks, OKLCH colors, themes, key/mouse constants, pixel framebuffers, and SSH/stream adapters live in one cohesive package.
-- **True Concurrent Fiber Reconciler**: Time-sliced priority lanes keep typing and pointer dragging at 60fps while heavy background renders yield mid-tree; `Suspense`, `Resource[T]`, `UseAsyncTransition`, and `UseOptimistic` make streaming AI & async CLIs effortless.
-- **Real CSS Flexbox, 2D CSS Grid & Sticky Headers**: Fractional `Fr(1)` and `MinMax` grid tracks, `PositionSticky` scrollport clamping, `PositionAbsolute` z-stacked layers, and a 4-slot `widthRange` intrinsic cache.
-- **Native Kitty + Sixel + Subcell Pixel Graphics**: `PixelCanvas` automatically negotiates Kitty Graphics -> DEC Sixel -> Unicode `HalfBlock` (plus `Quadrant`, `Sextant`, `Braille`, `ASCII`) and **automatically crops native images around overlapping `Portal` modals** without flicker.
-- **Inline Below-Prompt OR Full-Screen Alt-Screen**: Pass `ui.WithInlineMode()` to render interactive streaming blocks directly under the user's shell prompt without clearing scrollback, or run full-screen apps locally and over SSH/WebSockets via `ui.NewStreamTerminal`.
-- **Zero-TTY Deterministic Component Testing (`matrix/tests/utils`)**: Inspired by `net/http/httptest` and React Testing Library — mount any component, type keys, click coordinates, advance virtual timers, and assert screen text in microseconds.
-
----
-
-## React 19 to Matrix Cheatsheet
-
-| React 19 Concept | Matrix API (`ui "github.com/nickheyer/matrix"`) |
+| Domain | Capabilities |
 | :--- | :--- |
-| Function component | `var Card = ui.Component(func(c *ui.Ctx, p CardProps) ui.Node { ... })` |
-| Props-free component | `var Header = ui.Component0(func(c *ui.Ctx) ui.Node { ... })` |
-| `React.memo` | `ui.Memo(fn, optionalEq...)` / `ui.Memo0(fn)` |
-| `props.children` | `c.Children()` |
-| `useState` / `useReducer` | `ui.UseState(c, init)` / `ui.UseStateFunc(c, init)` / `ui.UseReducer(c, fn, init)` |
-| `useEffect` / `useLayoutEffect` | `ui.UseEffect(c, fn, deps...)` (`ui.OnMount`, `ui.EveryRender`, or explicit values) |
-| `use(Context)` / `use(Promise)` | `ui.Use(c, ThemeContext)` / `ui.Use(c, resource)` |
-| `useTransition` / `useOptimistic` | `ui.UseTransition(c)` / `ui.UseAsyncTransition(c)` / `ui.UseOptimistic(c, base, fn)` |
-| `createPortal` | `ui.Portal(ui.PortalProps{ZIndex: 100, FocusTrap: true}, children...)` |
-| `<Suspense>` / `<ErrorBoundary>` | `ui.Suspense(fallback, children...)` / `ui.ErrorBoundary(props, children...)` |
-| DOM Capture & Bubble Events | `Props{OnKeyDown, OnKeyDownCapture, OnClick, OnMouseMove, OnFocus, OnPaste, ...}` |
-| Timers & App Controls | `ui.UseInterval(c, d, fn)` / `ui.UseTimeout(c, d, fn)` / `ui.UseApp(c)` |
+| **VDOM & Fiber** | Keyed fiber reconciliation, 31-lane priority scheduler, `Memo` bailout, `Suspense` + `NewResource`/`Use`, `<Activity>` offscreen state preservation, `ErrorBoundary` render & effect recovery, DOM capture/bubble events. |
+| **Neo OKLCH Styling** | `OKLCH(L, C, H)`, `Hex`, `RGB`, `BlendOver`, `ContrastRatio`, `EnsureContrast`, `BuildTheme(ThemeOpts)`, directional lighting (`LightTL`/`TR`/`BL`/`BR`), elevation `-5..+5`, glass, convex bevels, analytic SDF pixel strips & curved text borders. |
+| **Layout & Graphics** | CSS Flexbox, 2D CSS Grid (`Fr`, `Cells`, `Pct`, `Repeat`, `GridSpan`), `PositionSticky`, `Pixels[D]` / `PixelsMode[D]` declarative `*Framebuffer` memoization across Kitty, Sixel, Sextant (2×3), Quadrant (2×2), Half-Block (1×2), Braille (2×4), and ASCII. |
+| **Terminal Runtime** | `<Window>` hoisting, `WithInline()`, `PrintAbove`/`PrintfAbove`, `Exec` & `Suspend` (`InputPauser` zero-stolen-keystroke reader parking), `UseClipboard`, `UseWindowFocus`, `UseWindowSize`, `UseBeforeQuit`, `UseResume`, VT102 `DECSTBM` scroll optimization. |
 
 ---
 
-## Deterministic Component Testing (`tests/utils`)
+## Showcase Examples
 
-`github.com/nickheyer/matrix/tests/utils` follows Go's standard `net/http/httptest` pattern so your production binary never imports test helpers while your `_test.go` suite tests interactive components without a physical TTY:
-
-```go
-func TestCounter(t *testing.T) {
-	h := utils.Render(t, Counter(), utils.WithSize(40, 8))
-	h.ExpectText("Count: 0")
-
-	h.Press("up")
-	h.Press("k")
-	h.ExpectText("Count: 2")
-}
-```
-
----
-
-## Runnable Showcase Examples
-
-`examples/` is isolated in its own Go module so `pkg.go.dev` stays clean. Run any demo directly from `examples/`:
-
-| Example | Command | Highlights |
-| :--- | :--- | :--- |
-| **Counter** | `cd examples && go run ./counter` | Minimal ~30-line single-import quickstart |
-| **Inline Agent** | `cd examples && go run ./inline-agent` | Below-prompt streaming AI agent (`WithInlineMode`, `Suspense`, `UseAsyncTransition`, `UseOptimistic`) |
-| **Workbench** | `cd examples && go run ./workbench` | CSS Grid DevOps dashboard, draggable split divider, sticky log header, `Portal` modal & live theme cycling |
-| **Pixel Canvas** | `cd examples && go run ./pixel-canvas` | 60fps OKLCH `PixelCanvas` (Kitty -> Sixel -> HalfBlock) with draggable translucent `Portal` overlay occlusion |
-
----
-
-## Packages
-
-| Import Path | Purpose |
-| :--- | :--- |
-| `github.com/nickheyer/matrix` | Complete runtime, components, hooks, CSS Flexbox/Grid layout, OKLCH styling/themes, pixel canvas & terminal drivers |
-| `github.com/nickheyer/matrix/tests/utils` | Deterministic virtual `Clock`, in-memory `Terminal`, `Harness` and live event-loop runner for headless component tests, plus the `VT` and `KittySim` terminal emulators |
-
----
-
-## Development
+Run any example from `examples/`:
 
 ```bash
-make check   # go vet, golangci-lint (with GoDoc checks), go test -race, and examples build
-make fuzz    # every fuzz target for FUZZTIME (default 5s) each
+cd examples
+go run ./counter       # Minimal React 19 + Neo tactile starter
+go run ./neo-studio    # Interactive OKLCH & Analytic SDF Morphonic Design Studio
+go run ./inline-agent  # Inline CLI streaming agent (PrintfAbove + OSC 7501 + OSC 9;4)
+go run ./workbench     # Desktop-class IDE/ops workbench (SplitPane, Tabs, 50k VirtualList, Ctrl+K Palette)
+go run ./pixels-3d     # 60fps declarative Pixels[D] 3D shader & wireframe viewport
 ```
 
-The library is tested through its exported API only:
+---
 
-| Directory | Contents |
-| :--- | :--- |
-| `tests/unit` | One test file per source file (`color.go` -> `tests/unit/color_test.go`) |
-| `tests/integration` | Cross-cutting properties, such as a re-rendered application matching a fresh mount of the same tree |
-| `tests/utils` | The test utilities both of them, and applications built on Matrix, use |
+## Verification
+
+All tests live strictly in `tests/` (with deterministic virtual-clock & Kitty graphics simulation utilities in `tests/utils/`):
+
+```bash
+make check             # go vet, golangci-lint, go test -race, and examples build
+make fuzz FUZZTIME=5s  # FuzzInputParser and FuzzDiffRenderer
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

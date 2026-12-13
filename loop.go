@@ -1,11 +1,34 @@
 package matrix
 
 import (
+	"bytes"
 	"context"
+	"runtime"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	field := bytes.TrimPrefix(buf[:n], []byte("goroutine "))
+	idx := bytes.IndexByte(field, ' ')
+	if idx <= 0 {
+		return 0
+	}
+	id, _ := strconv.ParseUint(string(field[:idx]), 10, 64)
+	return id
+}
+
+func (e *Root) runResult() error {
+	if e.interrupted.Load() {
+		return ErrInterrupted
+	}
+	return nil
+}
 
 func (e *Root) run() error {
 	defer e.runDoneOnce.Do(func() { close(e.runDone) })
@@ -20,11 +43,16 @@ func (e *Root) run() error {
 		} else {
 			_ = e.term.Close()
 		}
-		return nil
+		return e.runResult()
 	default:
 	}
+	e.loopGID.Store(currentGoroutineID())
 	e.loopActive.Store(true)
-	defer e.loopActive.Store(false)
+	defer func() {
+		e.loopActive.Store(false)
+		e.loopGID.Store(0)
+	}()
+
 	if gate, ok := e.term.(OutputGate); ok {
 		gate.GateOutputOnSuspend()
 	}
@@ -44,7 +72,7 @@ func (e *Root) run() error {
 		already := e.tornDown
 		e.mu.Unlock()
 		if !already {
-			e.quit()
+			e.forceQuit()
 			e.teardown(true)
 		}
 	}()
@@ -172,7 +200,7 @@ func (e *Root) run() error {
 			select {
 			case <-e.quitCh:
 				e.shutdown()
-				return nil
+				return e.runResult()
 			default:
 			}
 			if flushed, flushDur := e.stepFrame(0); flushed {
@@ -186,13 +214,17 @@ func (e *Root) run() error {
 		select {
 		case <-e.quitCh:
 			e.shutdown()
-			return nil
+			return e.runResult()
+
+		case req := <-e.execCh:
+			stopTicker()
+			err := e.runExecImmediate(req.cmd, req.fn)
+			req.done <- err
+			lastTick = time.Now()
+			stepIfReady()
 
 		case <-e.flushDoneCh:
 			lastFlushDur = time.Duration(e.lastWriteDur.Load())
-			stepIfReady()
-
-		case <-e.frameAckCh:
 			stepIfReady()
 
 		case <-e.events.ready:
@@ -210,6 +242,7 @@ func (e *Root) run() error {
 			}
 
 		case <-e.wakeCh:
+			e.drainExecRequests()
 			if !active && !e.frameBackpressured() {
 				now := time.Now()
 				if wait := frameInterval - now.Sub(lastTick); wait > 0 && !lastFrameDone.IsZero() {
@@ -257,6 +290,18 @@ func (e *Root) run() error {
 	}
 }
 
+func (e *Root) drainExecRequests() {
+	for {
+		select {
+		case req := <-e.execCh:
+			err := e.runExecImmediate(req.cmd, req.fn)
+			req.done <- err
+		default:
+			return
+		}
+	}
+}
+
 func (e *Root) canWorkAhead(backgroundCommitted bool) bool {
 	if e.frameBackpressured() || e.events.pending() > 0 {
 		return false
@@ -267,150 +312,14 @@ func (e *Root) canWorkAhead(backgroundCommitted bool) bool {
 	return !backgroundCommitted && e.reconciler.HasOnlyBackgroundWork()
 }
 
-const (
-	frameAckTimeout           = 500 * time.Millisecond
-	maxUnackedDiscoveryProbes = 3
-	maxConsecutiveAckTimeouts = 4
-)
-
-func (e *Root) shouldSendFrameAck() bool {
-	if !e.loopActive.Load() || e.opts.MaxInFlightFrames <= 0 || !e.probeDone.Load() || e.ackSuspended.Load() {
-		return false
-	}
-	if !e.opts.FramePacingSet && !e.Capabilities().Probed {
-		return false
-	}
-	if e.ackSupported.Load() {
-		return true
-	}
-	e.ackMu.Lock()
-	ok := e.ackProbesSent < maxUnackedDiscoveryProbes
-	e.ackMu.Unlock()
-	return ok
-}
-
-func (e *Root) recordFrameSent(now time.Time) {
-	e.ackMu.Lock()
-	if !e.ackSupported.Load() {
-		e.ackProbesSent++
-	}
-	if len(e.ackSent) >= 16 {
-		copy(e.ackSent, e.ackSent[1:])
-		e.ackSent = e.ackSent[:len(e.ackSent)-1]
-	}
-	e.ackSent = append(e.ackSent, now)
-	e.ackMu.Unlock()
-}
-
-func (e *Root) recordFrameAck() {
-	now := time.Now()
-	e.ackMu.Lock()
-	e.ackSupported.Store(true)
-	e.ackSuspended.Store(false)
-	e.ackTimeouts = 0
-	if len(e.ackSent) > 0 {
-		sent := e.ackSent[0]
-		copy(e.ackSent, e.ackSent[1:])
-		e.ackSent = e.ackSent[:len(e.ackSent)-1]
-		e.lastTerminalRTT.Store(int64(now.Sub(sent)))
-	}
-	e.ackMu.Unlock()
-	select {
-	case e.frameAckCh <- struct{}{}:
-	default:
-	}
-}
-
 func (e *Root) frameBackpressured() bool {
-	if e.flushInFlight.Load() > 0 {
-		return true
-	}
-	if e.opts.MaxInFlightFrames <= 0 || !e.ackSupported.Load() || e.ackSuspended.Load() {
-		return false
-	}
-	e.ackMu.Lock()
-	defer e.ackMu.Unlock()
-	if len(e.ackSent) < e.opts.MaxInFlightFrames {
-		return false
-	}
-	if time.Since(e.ackSent[0]) >= frameAckTimeout {
-		copy(e.ackSent, e.ackSent[1:])
-		e.ackSent = e.ackSent[:len(e.ackSent)-1]
-		e.ackTimeouts++
-		if e.ackTimeouts >= maxConsecutiveAckTimeouts {
-			e.ackSuspended.Store(true)
-		}
-		return len(e.ackSent) >= e.opts.MaxInFlightFrames && !e.ackSuspended.Load()
-	}
-	return true
+	return e.flushInFlight.Load() > 0
 }
 
-type adaptiveBlit struct {
-	level        uint8
-	overCount    uint8
-	underCount   uint16
-	backoff      uint8
-	stableFrames uint16
-}
-
-var adaptiveBlitTiers = [4]struct {
-	quality BlitQuality
-	tol     uint8
-}{
-	{BlitExact, 0},
-	{BlitBalanced, 3},
-	{BlitCompact, 5},
-	{BlitCompact, 10},
-}
-
-func (a *adaptiveBlit) current() (BlitQuality, uint8) {
-	tier := adaptiveBlitTiers[a.level]
-	return tier.quality, tier.tol
-}
-
-func (a *adaptiveBlit) observe(load, budget time.Duration, skipped int) {
-	if budget <= 0 {
-		return
+func (e *Root) waitFlusherIdle() {
+	for deadline := time.Now().Add(250 * time.Millisecond); e.flushInFlight.Load() > 0 && time.Now().Before(deadline); {
+		time.Sleep(250 * time.Microsecond)
 	}
-	if skipped > 0 || load > budget*85/100 {
-		a.underCount = 0
-		a.overCount++
-		if a.overCount >= 2 && a.level < uint8(len(adaptiveBlitTiers)-1) {
-			if a.stableFrames < 120 && a.backoff < 4 {
-				a.backoff++
-			}
-			a.level++
-			a.overCount = 0
-			a.stableFrames = 0
-		}
-		return
-	}
-	a.overCount = 0
-	if a.stableFrames < 600 {
-		a.stableFrames++
-		if a.stableFrames >= 180 {
-			a.backoff = 0
-		}
-	}
-	if load > 0 && load < budget*50/100 {
-		a.underCount++
-		threshold := uint16(45) << a.backoff
-		if a.underCount >= threshold && a.level > 0 {
-			a.level--
-			a.underCount = 0
-			a.stableFrames = 0
-		}
-	}
-}
-
-func (e *Root) framesInFlight() int {
-	if !e.ackSupported.Load() {
-		return 0
-	}
-	e.ackMu.Lock()
-	n := len(e.ackSent)
-	e.ackMu.Unlock()
-	return n
 }
 
 func (e *Root) startFlusher() {
@@ -452,7 +361,7 @@ func (e *Root) abortStart() {
 	e.mu.Lock()
 	e.tornDown = true
 	e.mu.Unlock()
-	e.quit()
+	e.forceQuit()
 	e.cancel()
 	e.workerMu.Lock()
 	e.workersClosed = true
@@ -465,20 +374,53 @@ func (e *Root) abortStart() {
 
 func (e *Root) shutdown() { e.teardown(false) }
 
+func (e *Root) drainPendingQueries() {
+	if !e.queryPending.Swap(false) || e.abandoned.Load() {
+		return
+	}
+	caps := e.Capabilities()
+	if caps.NoInput || !caps.Probed {
+		return
+	}
+	e.termWriteMu.Lock()
+	_, err := e.term.Write([]byte(seqQueryDA1))
+	e.termWriteMu.Unlock()
+	if err != nil {
+		return
+	}
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		for _, ev := range e.events.drain() {
+			if _, ok := ev.(da1Event); ok {
+				return
+			}
+		}
+		select {
+		case <-e.events.ready:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
 func (e *Root) teardown(afterPanic bool) {
 	e.mu.Lock()
 	e.tornDown = true
 	e.mu.Unlock()
-	e.clearOverflowTooltip()
 	if e.flushCh != nil {
 		close(e.flushCh)
 		e.flushWG.Wait()
 		e.flushCh = nil
 	}
+	if !afterPanic {
+		e.drainPendingQueries()
+	}
 	if !e.abandoned.Load() {
 		e.setMouseShape(MouseShapeAuto)
 		e.termWriteMu.Lock()
 		_ = e.renderer.clearGraphics(e.term)
+		e.resetWindowOverridesLocked()
 		e.termWriteMu.Unlock()
 	}
 	e.cancel()
@@ -570,8 +512,9 @@ func (e *Root) reconcile() bool {
 		}
 		w.committed = true
 	}
-	if committed && (e.host.takeFocusTargetsChanged() || e.focus.needsRepair()) {
-		e.focus.repair(e.host.Root, e.host.Portals)
+	autoFocusIDs := e.host.takeAutoFocusIDs()
+	if committed && (len(autoFocusIDs) > 0 || e.host.takeFocusTargetsChanged() || e.focus.needsRepair()) {
+		e.focus.repair(e.host.Root, e.host.Portals, autoFocusIDs)
 	}
 	return committed
 }
@@ -582,6 +525,7 @@ func (e *Root) layoutFrame() {
 	layoutStart := time.Now()
 	e.mu.Lock()
 	w, h := e.width, e.height
+	inline := e.renderer.Inline
 	e.mu.Unlock()
 	container := e.host.Root
 	runLayout := func() {
@@ -591,7 +535,7 @@ func (e *Root) layoutFrame() {
 		e.work.layout.NodesVisited += ls.NodesVisited
 		e.work.layout.NodesSkipped += ls.NodesSkipped
 		overlayH := h
-		if e.opts.Inline {
+		if inline {
 			overlayH = e.fitInlineBlock(container, h)
 		}
 		for _, p := range e.host.Portals {
@@ -627,6 +571,7 @@ func (e *Root) flushDiscreteUpdates() {
 		return
 	}
 	if e.reconcile() {
+		e.syncWindows()
 		e.layoutFrame()
 		if !e.loopActive.Load() {
 			e.reconciler.FlushPassiveEffects()
@@ -662,45 +607,40 @@ func (e *Root) stepFrames(dt time.Duration) {
 	e.frameSubSnap = e.frameSubSnap[:0]
 }
 
-func (e *Root) drainDirtyNodes() bool {
-	e.mu.Lock()
-	if len(e.dirtyNodes) == 0 {
-		e.mu.Unlock()
-		return false
-	}
-	nodes := e.dirtyNodes
-	e.dirtyNodes = nil
-	e.mu.Unlock()
-
-	dirty := false
-	for _, n := range nodes {
-		if isNodeMounted(e.host.Root, e.host.Portals, n) {
-			n.markPaintDirty()
-			dirty = true
-		}
-	}
-	return dirty
-}
-
 func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
 	e.stepFrames(dt)
 	e.healGraphics()
 	e.reconcile()
-	dirty := e.drainDirtyNodes()
+	screenSwitched := e.syncWindows()
 
 	e.mu.Lock()
-	forceFull := e.forceFull
+	if e.terminalReleased {
+		e.mu.Unlock()
+		return false, 0
+	}
+	forceFull := e.forceFull || screenSwitched
 	needFrame := e.needFrame
 	e.forceFull, e.needFrame = false, false
 	th := e.theme
+	var above []string
+	if len(e.abovePending) > 0 {
+		above = slices.Clone(e.abovePending)
+		e.abovePending = e.abovePending[:0]
+	}
+	hl := e.debugHighlight
 	e.mu.Unlock()
 
-	if !e.work.committed && !forceFull && !needFrame && !dirty {
+	if len(above) > 0 {
+		e.renderer.queueAboveLines(above)
+		needFrame = true
+	}
+
+	if !e.work.committed && !forceFull && !needFrame {
 		return false, 0
 	}
 
 	committed := e.work.committed
-	if committed || forceFull {
+	if committed || forceFull || needFrame {
 		e.layoutFrame()
 	}
 
@@ -714,55 +654,35 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 	if forceFull {
 		e.renderer.Back.externalDirty = true
 	}
-	autoQ, autoTol := e.adaptive.current()
 	e.renderer.Back.Caps = e.Capabilities()
-	e.renderer.Back.BlitQuality = e.opts.BlitQuality
-	e.renderer.Back.autoBlitQuality = autoQ
-	e.renderer.Back.usedBlitAuto = false
+
 	baseBG := DefaultColor
-	if th != nil && th.Canvas.IsSet() && !e.opts.Inline {
-		baseBG = th.Canvas
-	}
-	paintStart := time.Now()
-	paintRes := paintTree(container, portals, e.renderer.Back, baseBG, nil)
-	if !e.opts.DisableOverflowTooltips {
-		e.mu.Lock()
-		readyID := e.overflowReadyID
-		e.mu.Unlock()
-		if readyID != 0 && e.overflowTarget != nil && e.overflowTarget.id == readyID {
-			if e.overflowTarget.truncated && e.overflowTarget.text != "" && !e.overflowTarget.rect.Empty() &&
-				isNodeMounted(container, portals, e.overflowTarget) {
-				paintOverflowTooltip(e.renderer.Back, e.overflowTarget.rect, e.overflowTarget.displayText(), th)
-			} else {
-				e.clearOverflowTooltip()
-			}
+	baseFG := DefaultColor
+	if th.initialized {
+		if th.FG.IsSet() {
+			baseFG = th.FG
+		}
+		if th.BG.IsSet() && !e.renderer.Inline {
+			baseBG = th.BG
 		}
 	}
+
+	if e.opts.DebugHighlight && container.frame != nil && len(container.frame.damage) > 0 {
+		r := container.frame.damage[0]
+		hl = &r
+	}
+
+	paintStart := time.Now()
+	paintRes := paintTree(container, portals, e.renderer.Back, baseBG, baseFG, hl)
 	paintDur := time.Since(paintStart)
 	e.renderer.Cursor = paintRes.Cursor
-	e.renderer.skipScroll = paintRes.CanvasOnly && !committed
-	usingAuto := e.opts.BlitQuality == BlitAuto || e.renderer.Back.usedBlitAuto
-	tol := e.opts.ColorTolerance
-	if tol == 0 && paintRes.CanvasOnly && usingAuto {
-		tol = autoTol
-	}
-	e.renderer.ColorTolerance = tol
-	maxBytes := 0
-	if e.loopActive.Load() || e.opts.MaxFrameBytesSet {
-		maxBytes = e.opts.MaxFrameBytes
-	}
-	e.renderer.MaxFrameBytes = maxBytes
+	e.renderer.skipScroll = paintRes.PixelsOnly && !committed
 
 	var dStats diffStats
 	if e.flushCh != nil {
 		var raw []byte
 		raw, dStats = e.renderer.diffEncode(forceFull)
 		if len(raw) > 0 {
-			if e.shouldSendFrameAck() {
-				raw = append(raw, seqQueryDSRStatus...)
-				e.recordFrameSent(time.Now())
-				dStats.BytesWritten = len(raw)
-			}
 			var nextBuf []byte
 			select {
 			case nextBuf = <-e.freeBufCh:
@@ -782,42 +702,28 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 		var raw []byte
 		raw, dStats = e.renderer.diffEncode(forceFull)
 		if len(raw) > 0 && e.term != nil {
+			e.termWriteMu.Lock()
 			wStart := time.Now()
 			_, _ = e.term.Write(raw)
 			flushDur = time.Since(wStart)
 			e.lastWriteDur.Store(int64(flushDur))
+			e.termWriteMu.Unlock()
 		}
 	}
 
-	effQuality := e.opts.BlitQuality
-	if usingAuto {
-		effQuality = autoQ
-	} else if effQuality == BlitDefault {
-		effQuality = BlitExact
-	}
 	stats := FrameStats{
-		ReconcileDuration:    recDur,
-		LayoutDuration:       layoutDur,
-		PaintDuration:        paintDur,
-		DiffDuration:         dStats.DiffDuration,
-		FlushDuration:        flushDur,
-		BytesWritten:         dStats.BytesWritten,
-		LayoutVisited:        layoutVisited,
-		CanvasOnlyPaint:      paintRes.CanvasOnly,
-		SkippedFrames:        int(e.skippedFrames.Swap(0)),
-		TerminalRTT:          time.Duration(e.lastTerminalRTT.Load()),
-		FramesInFlight:       e.framesInFlight(),
-		EffectiveBlitQuality: effQuality,
-	}
-	if usingAuto {
-		budget := time.Second / time.Duration(max(1, e.opts.TargetFPS))
-		e.adaptive.observe(max(stats.TerminalRTT, stats.FlushDuration), budget, stats.SkippedFrames)
+		ReconcileDuration: recDur,
+		LayoutDuration:    layoutDur,
+		PaintDuration:     paintDur,
+		DiffDuration:      dStats.DiffDuration,
+		FlushDuration:     flushDur,
+		BytesWritten:      dStats.BytesWritten,
+		LayoutVisited:     layoutVisited,
+		PixelsOnlyPaint:   paintRes.PixelsOnly,
+		SkippedFrames:     int(e.skippedFrames.Swap(0)),
 	}
 	e.mu.Lock()
 	e.lastStats = stats
-	if dStats.Incomplete {
-		e.needFrame = true
-	}
 	e.mu.Unlock()
 	if e.opts.OnFrameStats != nil {
 		e.opts.OnFrameStats(stats)
@@ -900,14 +806,22 @@ func (e *Root) injectEvent(ev inputEvent) {
 
 func (e *Root) flushSync() {
 	if e.flushing {
-		// An effect or a handler asked for a flush from inside one: the flush that is running
-		// goes on until nothing is pending, which includes whatever was just scheduled.
 		return
 	}
 	e.flushing = true
 	defer func() { e.flushing = false }()
-	for i := 0; i < 16; i++ {
-		e.step(0)
+	for range 16 {
+		var dt time.Duration
+		if e.hasFrameSubs.Load() && e.clock != nil {
+			now := e.clock.Now()
+			e.mu.Lock()
+			if !e.lastHeadlessFrame.IsZero() && now.After(e.lastHeadlessFrame) {
+				dt = now.Sub(e.lastHeadlessFrame)
+			}
+			e.lastHeadlessFrame = now
+			e.mu.Unlock()
+		}
+		e.step(dt)
 		if !e.reconciler.HasPendingWork() {
 			break
 		}
@@ -949,12 +863,6 @@ func (e *Root) inputLoop() {
 	stalled := false
 
 	push := func(ev inputEvent) {
-		if _, ok := ev.(dsrAckEvent); ok {
-			if e.probeDone.Load() {
-				e.recordFrameAck()
-			}
-			return
-		}
 		if ge, ok := ev.(kittyGraphicsEvent); ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID)) {
 			e.queueGraphicsReply(ge)
 			return
@@ -962,7 +870,8 @@ func (e *Root) inputLoop() {
 		if ke, ok := ev.(KeyEvent); ok && !ke.Release && ke.Matches("ctrl+c") {
 			now := time.Now()
 			if now.Sub(lastCtrlC) < 400*time.Millisecond {
-				e.quit()
+				e.interrupted.Store(true)
+				e.forceQuit()
 				e.armEmergencyExit()
 				return
 			}
@@ -1001,7 +910,7 @@ func (e *Root) inputLoop() {
 						push(ev)
 					}
 				}
-				e.quit()
+				e.forceQuit()
 				return
 			}
 			events := parser.feed(chunk, false)
@@ -1076,9 +985,7 @@ func (e *Root) acknowledgeResume() {
 	if !ok {
 		return
 	}
-	for deadline := time.Now().Add(100 * time.Millisecond); e.flushInFlight.Load() > 0 && time.Now().Before(deadline); {
-		time.Sleep(100 * time.Microsecond)
-	}
+	e.waitFlusherIdle()
 	gate.ResumeOutput()
 }
 
@@ -1089,7 +996,10 @@ func (e *Root) runActiveProbe() []inputEvent {
 		return nil
 	}
 	e.probeState = newProbeState(base)
-	if _, err := e.term.Write([]byte(seq)); err != nil {
+	e.termWriteMu.Lock()
+	_, err := e.term.Write([]byte(seq))
+	e.termWriteMu.Unlock()
+	if err != nil {
 		return nil
 	}
 
@@ -1130,17 +1040,17 @@ func (e *Root) runActiveProbe() []inputEvent {
 	}
 }
 
-func (e *Root) autoThemeFor(isDark bool) *Theme {
+func (e *Root) autoThemeFor(isDark bool) Theme {
 	if isDark {
-		if e.opts.DarkTheme != nil {
+		if e.opts.DarkTheme.initialized {
 			return e.opts.DarkTheme
 		}
-		return &TokyoNight
+		return DefaultDarkTheme()
 	}
-	if e.opts.LightTheme != nil {
+	if e.opts.LightTheme.initialized {
 		return e.opts.LightTheme
 	}
-	return &GitHubLight
+	return DefaultLightTheme()
 }
 
 func (e *Root) applyProbedCapabilities(caps Capabilities, scheduleRefresh bool) {
@@ -1167,7 +1077,7 @@ func (e *Root) applyProbedCapabilities(caps Capabilities, scheduleRefresh bool) 
 	themeChanged := false
 	if autoTheme && caps.HasBackground {
 		desired := e.autoThemeFor(caps.BackgroundIsDark)
-		if desired != nil && desired != curTheme {
+		if desired != curTheme {
 			e.mu.Lock()
 			if !e.manualTheme {
 				e.theme = desired
@@ -1193,13 +1103,11 @@ func (e *Root) hasPendingActivity() bool {
 		return true
 	}
 	e.mu.Lock()
-	force := e.forceFull || e.needFrame || len(e.dirtyNodes) > 0 || len(e.gfxErrIDs) > 0 || e.gfxHealDue || len(e.focusQ) > 0
+	force := e.forceFull || e.needFrame || len(e.abovePending) > 0 || len(e.gfxErrIDs) > 0 || e.gfxHealDue || len(e.focusQ) > 0
 	e.mu.Unlock()
 	return force
 }
 
-// engineRealClock supervises wall-clock timers and tickers under Root's worker group so
-// shutdown never leaks goroutines and panicking callbacks do not crash the process.
 type engineRealClock struct {
 	engine *Root
 }
@@ -1247,8 +1155,6 @@ func (c *engineRealClock) Every(d time.Duration, fn func()) Cleanup {
 	return func() { cancel() }
 }
 
-// eventQueue carries input events from the reader goroutine to the render loop with motion/resize
-// coalescing, bounded-memory backpressure, and automatic burst buffer compaction.
 type eventQueue struct {
 	mu     sync.Mutex
 	items  []inputEvent

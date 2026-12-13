@@ -63,6 +63,18 @@ func valuesEqual(a, b any) bool {
 	case struct{}:
 		_, ok := b.(struct{})
 		return ok
+	case Color:
+		bv, ok := b.(Color)
+		return ok && av == bv
+	case Style:
+		bv, ok := b.(Style)
+		return ok && av.Equal(bv)
+	case Span:
+		bv, ok := b.(Span)
+		return ok && av.Text == bv.Text && av.Style.Equal(bv.Style)
+	case []Span:
+		bv, ok := b.([]Span)
+		return ok && (av == nil) == (bv == nil) && spansEqual(av, bv)
 	case []Node:
 		bv, ok := b.([]Node)
 		if !ok || (av == nil) != (bv == nil) || len(av) != len(bv) {

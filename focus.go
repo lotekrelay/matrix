@@ -143,22 +143,42 @@ func (fm *focusManager) SetFocus(id string) {
 	fm.notify()
 }
 
+func (fm *focusManager) Blur() {
+	fm.SetFocus("")
+}
+
 func (fm *focusManager) needsRepair() bool {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
 	return fm.unchecked
 }
 
-func (fm *focusManager) repair(root *HostNode, portals []*HostNode) {
+func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs []string) {
+	candidates, trapped := collectFocusableIDs(root, portals)
+	for i := len(autoFocusIDs) - 1; i >= 0; i-- {
+		cand := autoFocusIDs[i]
+		if slices.Contains(candidates, cand) {
+			fm.SetFocus(cand)
+			return
+		}
+	}
+
 	fm.mu.Lock()
 	id := fm.activeID
 	fm.unchecked = false
-	exists := id == "" || slices.Contains(fm.order, id)
+	exists := id == "" && !trapped
+	if id != "" {
+		if trapped {
+			exists = slices.Contains(candidates, id)
+		} else {
+			exists = slices.Contains(fm.order, id) || slices.Contains(candidates, id) || findFocusedNode(root, portals, id) != nil
+		}
+	}
 	fm.mu.Unlock()
-	if exists || findFocusedNode(root, portals, id) != nil {
+	if exists {
 		return
 	}
-	candidates, trapped := collectFocusableIDs(root, portals)
+
 	fm.mu.Lock()
 	if fm.activeID != id {
 		fm.mu.Unlock()
@@ -174,8 +194,11 @@ func (fm *focusManager) repair(root *HostNode, portals []*HostNode) {
 	default:
 		fm.activeID = ""
 	}
+	changed := fm.activeID != id
 	fm.mu.Unlock()
-	fm.notify()
+	if changed {
+		fm.notify()
+	}
 }
 
 func (fm *focusManager) Cycle(root *HostNode, portals []*HostNode, delta int) {

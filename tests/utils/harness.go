@@ -255,25 +255,29 @@ func (h *Harness) Resize(w, hgt int) {
 	h.Dispatch(matrix.ResizeEvent{Width: w, Height: hgt})
 }
 
-// Advance moves the deterministic virtual clock forward by d, flushing renders and passive
-// effects at each intermediate timer deadline so chained timers and state-reading intervals
-// execute identically to a live frame loop.
+// Advance moves the deterministic virtual clock forward by d, flushing renders, passive effects,
+// and 60fps [matrix.UseFrame]/[matrix.UseSpring] ticks at each intermediate deadline so animations
+// and chained timers execute identically to a live frame loop.
 func (h *Harness) Advance(d time.Duration) {
 	if d <= 0 {
 		h.clock.Advance(d)
 		h.Flush()
 		return
 	}
+	const frameSlice = 16 * time.Millisecond
 	target := h.clock.Now().Add(d)
 	const maxSteps = 100_000
 	for range maxSteps {
-		next, ok := h.clock.NextDeadline()
-		if !ok || next.After(target) {
+		now := h.clock.Now()
+		rem := target.Sub(now)
+		if rem <= 0 {
 			break
 		}
-		step := next.Sub(h.clock.Now())
-		if step < 0 {
-			step = 0
+		step := min(rem, frameSlice)
+		if next, ok := h.clock.NextDeadline(); ok && !next.After(target) {
+			if toTimer := next.Sub(now); toTimer < step {
+				step = max(0, toTimer)
+			}
 		}
 		h.clock.Advance(step)
 		h.Flush()
@@ -309,44 +313,52 @@ func (h *Harness) Unmount() {
 	h.root.Unmount()
 }
 
-// Stage is a headless root whose only element is a canvas spanning the terminal's width, for
-// tests that put arbitrary cells and images on screen with the [matrix.Buffer] API and assert what
-// the terminal makes of them.
+// Stage drives a headless VDOM root paired with a [VT] terminal emulator so tests can render
+// arbitrary VDOM elements or declarative [matrix.Image] framebuffers and verify exact VT screen
+// convergence and hardware [matrix.Cursor] state.
 type Stage struct {
 	// Harness drives the root. It is nil until the first Frame.
 	Harness *Harness
 	// VT emulates the terminal: Frame, Redraw and Sync feed it everything the root writes.
 	VT *VT
-	// Buffer is what the canvas shows. It is blitted onto the frame each time the canvas is
-	// painted and its height is the height of the canvas; draw into it with the Buffer API.
-	Buffer *matrix.Buffer
-	// Draw, when set, paints onto the frame after Buffer has been blitted, for content that is
-	// produced per frame such as images.
-	Draw func(frame *matrix.Buffer, rect matrix.Rect)
-	// Cursor is the hardware cursor requested by the canvas.
-	Cursor matrix.CursorRequest
+	// Element is the declarative VDOM node rendered inside the stage when non-nil.
+	Element matrix.Node
+	// Framebuffer is rendered via [matrix.Image] when Element is nil and Framebuffer is non-nil.
+	Framebuffer *matrix.Framebuffer
+	// Mode selects the graphics mode used for Framebuffer (default [matrix.GraphicsAuto]).
+	Mode matrix.GraphicsMode
+	// Height sets the stage container height in cells (defaults to VT.H).
+	Height int
+	// Cursor is the hardware cursor requested by the stage container.
+	Cursor matrix.Cursor
 
 	tb   TB
 	opts []Option
 }
 
-// NewStage returns a stage with a blank Buffer for a terminal emulated by vt, both of vt's size.
-// Nothing is rendered until the first [Stage.Frame].
+// NewStage returns a stage paired with vt. Nothing is rendered until the first [Stage.Frame].
 func NewStage(tb TB, vt *VT, opts ...Option) *Stage {
-	return &Stage{VT: vt, Buffer: matrix.NewBuffer(vt.W, vt.H), tb: tb, opts: opts}
+	return &Stage{VT: vt, Height: vt.H, tb: tb, opts: opts}
+}
+
+func (s *Stage) stageHeight() int {
+	if s.Height > 0 {
+		return s.Height
+	}
+	return s.VT.H
 }
 
 func (s *Stage) element() matrix.Node {
-	draw := func(frame *matrix.Buffer, rect matrix.Rect) {
-		frame.Blit(s.Buffer, rect.X, rect.Y)
-		if s.Draw != nil {
-			s.Draw(frame, rect)
-		}
+	child := s.Element
+	if child == nil && s.Framebuffer != nil {
+		child = matrix.Image(s.Framebuffer, s.Mode, matrix.Props{
+			Style: matrix.NewStyle().WPct(100).H(s.stageHeight()),
+		})
 	}
-	return matrix.Canvas(draw, matrix.Props{
-		Style:  matrix.Style{Width: matrix.Pct(100), Height: matrix.Cells(s.Buffer.Height)},
+	return matrix.Box(matrix.Props{
+		Style:  matrix.NewStyle().WPct(100).H(s.stageHeight()),
 		Cursor: s.Cursor,
-	})
+	}, child)
 }
 
 // Frame renders the canvas (mounting the root the first time) and returns what the root wrote.
@@ -394,10 +406,11 @@ func (s *Stage) Mismatch(top int) string {
 }
 
 // ShowsCursor reports whether the last frame shows the hardware cursor: Cursor is active and
-// inside both the canvas and the frame.
+// inside both the stage and the frame.
 func (s *Stage) ShowsCursor() bool {
 	frame := s.Harness.Screen()
-	return s.Cursor.Active && s.Cursor.X < frame.Width && s.Cursor.Y < min(frame.Height, s.Buffer.Height)
+	return s.Cursor.Active && s.Cursor.X >= 0 && s.Cursor.Y >= 0 &&
+		s.Cursor.X < frame.Width && s.Cursor.Y < min(frame.Height, s.stageHeight())
 }
 
 // Live is a mounted application running its real event loop ([matrix.Root.Run]) on a background
@@ -591,6 +604,7 @@ var namedKeys = map[string]matrix.Key{
 	"pgup":      matrix.KeyPageUp,
 	"pageup":    matrix.KeyPageUp,
 	"pgdn":      matrix.KeyPageDown,
+	"pgdown":    matrix.KeyPageDown,
 	"pagedown":  matrix.KeyPageDown,
 	"insert":    matrix.KeyInsert,
 	"ins":       matrix.KeyInsert,
@@ -608,4 +622,16 @@ var namedKeys = map[string]matrix.Key{
 	"f10":       matrix.KeyF10,
 	"f11":       matrix.KeyF11,
 	"f12":       matrix.KeyF12,
+	"f13":       matrix.KeyF13,
+	"f14":       matrix.KeyF14,
+	"f15":       matrix.KeyF15,
+	"f16":       matrix.KeyF16,
+	"f17":       matrix.KeyF17,
+	"f18":       matrix.KeyF18,
+	"f19":       matrix.KeyF19,
+	"f20":       matrix.KeyF20,
+	"f21":       matrix.KeyF21,
+	"f22":       matrix.KeyF22,
+	"f23":       matrix.KeyF23,
+	"f24":       matrix.KeyF24,
 }

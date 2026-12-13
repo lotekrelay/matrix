@@ -1,335 +1,437 @@
 package matrix
 
-import "strings"
+// ThemeMode selects light or dark perceptual theme polarity.
+type ThemeMode uint8
 
-// Theme defines a semantic surface, border, typography, and status palette for Matrix applications.
+// ThemeMode constants enumerate supported Neo perceptual modes.
+const (
+	ModeDark ThemeMode = iota
+	ModeLight
+)
+
+// String returns `"dark"` or `"light"`.
+func (m ThemeMode) String() string {
+	if m == ModeLight {
+		return "light"
+	}
+	return "dark"
+}
+
+// Toggle flips between [ModeDark] and [ModeLight].
+func (m ThemeMode) Toggle() ThemeMode {
+	if m == ModeLight {
+		return ModeDark
+	}
+	return ModeLight
+}
+
+// LightSource selects the directional light origin used to compute raised/inset bevel highlights
+// and dual Gaussian shadows across all morphonic surfaces.
+type LightSource uint8
+
+// LightSource constants enumerate the four directional light corners.
+const (
+	LightTopLeft LightSource = iota
+	LightTopRight
+	LightBottomRight
+	LightBottomLeft
+)
+
+// String returns the CSS light-source name (`"top-left"`, `"top-right"`, `"bottom-right"`, `"bottom-left"`).
+func (s LightSource) String() string {
+	switch s {
+	case LightTopRight:
+		return "top-right"
+	case LightBottomRight:
+		return "bottom-right"
+	case LightBottomLeft:
+		return "bottom-left"
+	default:
+		return "top-left"
+	}
+}
+
+// Next returns the next [LightSource] clockwise around the viewport.
+func (s LightSource) Next() LightSource { return LightSource((uint8(s) + 1) % 4) }
+
+// Angle returns the clockwise rotation angle in degrees (0, 90, 180, 270).
+func (s LightSource) Angle() int { return int(s) * 90 }
+
+// SurfaceRenderMode selects how morphonic surfaces and tactile controls rasterize directional
+// soft shadows, rounded corners, and specular bevels.
+type SurfaceRenderMode uint8
+
+// SurfaceRenderMode constants enumerate morphonic rendering backends.
+const (
+	// RenderAuto uses native pixel-shader frames when the terminal supports Kitty Graphics or
+	// cell-aligned DEC Sixel, and the curved directional OKLCH text renderer otherwise.
+	RenderAuto SurfaceRenderMode = iota
+	// RenderPixels explicitly requests native pixel-shader frames (falling back to RenderText if unsupported).
+	RenderPixels
+	// RenderText forces the unified curve-first directional OKLCH text renderer across every terminal.
+	RenderText
+)
+
+// String returns `"auto"`, `"pixels"`, or `"text"`.
+func (m SurfaceRenderMode) String() string {
+	switch m {
+	case RenderPixels:
+		return "pixels"
+	case RenderText:
+		return "text"
+	default:
+		return "auto"
+	}
+}
+
+// Next cycles `auto -> pixels -> text -> auto`.
+func (m SurfaceRenderMode) Next() SurfaceRenderMode { return SurfaceRenderMode((uint8(m) + 1) % 3) }
+
+// ColorRole selects a semantic Neo accent role for surfaces and components.
+type ColorRole uint8
+
+// ColorRole constants enumerate semantic Neo color roles.
+const (
+	RoleDefault ColorRole = iota
+	RolePrimary
+	RoleSecondary
+	RoleSuccess
+	RoleWarning
+	RoleDanger
+)
+
+// String returns the semantic role name.
+func (r ColorRole) String() string {
+	switch r {
+	case RolePrimary:
+		return "primary"
+	case RoleSecondary:
+		return "secondary"
+	case RoleSuccess:
+		return "success"
+	case RoleWarning:
+		return "warning"
+	case RoleDanger:
+		return "danger"
+	default:
+		return "default"
+	}
+}
+
+// DefaultShadowIntensity is the canonical Neo morphonic OKLCH shadow lightness delta (0.06).
+const DefaultShadowIntensity = 0.06
+
+const (
+	backdropFogLight = 0.70
+	backdropFogDark  = 0.69
+)
+
+// ThemeOpts configures perceptual Neo [Theme] generation via [BuildTheme].
+type ThemeOpts struct {
+	Name            string
+	Mode            ThemeMode
+	Background      Color // Optional custom seed background (defaults to NeoGrey in dark, NeoWhiteSoft in light)
+	Text            Color // Optional custom seed text (defaults to NeoWhiteSoft in dark, NeoGreyDark in light)
+	Light           LightSource
+	Render          SurfaceRenderMode
+	ShadowIntensity float64
+	DisableMotion   bool
+}
+
+// Theme holds the complete perceptual Neo OKLCH semantic token system, directional light source,
+// and morphonic surface rendering configuration.
 type Theme struct {
-	Name         string
-	IsDark       bool
-	BorderPreset BorderKind
+	initialized bool
 
-	// Surfaces (layered elevation hierarchy)
-	Canvas          Color // Base terminal background
-	Surface         Color // Standard card / panel surface
-	SurfaceElevated Color // Raised surface (modals, headers, toolbars)
-	SurfaceOverlay  Color // Floating overlays (palettes, popovers, tooltips)
-	SurfaceHover    Color // Hover highlight
-	SurfaceActive   Color // Active / pressed state
+	Name            string
+	Mode            ThemeMode
+	Light           LightSource
+	Render          SurfaceRenderMode
+	ShadowIntensity float64
+	Animations      bool
 
-	// Borders
-	Border        Color // Default hairline border
-	BorderSubtle  Color // Low-contrast divider
-	BorderFocused Color // Active focus ring / border
+	// Surfaces & Backgrounds
+	BG               Color
+	BGHover          Color
+	BGTinted         Color
+	BGTintedHover    Color
+	BGSecondary      Color
+	BGSecondaryHover Color
+	BGInset          Color
+	Backdrop         Color
+	BackdropFilled   Color
+
+	// Morphonic Directional Lighting Shadows
+	ShadowLight Color
+	ShadowDark  Color
 
 	// Typography
-	TextPrimary   Color
-	TextSecondary Color
-	TextMuted     Color
-	TextInverse   Color
+	FG                   Color
+	FGInverse            Color
+	FGHighlight          Color
+	FGHighlightStrong    Color
+	FGSecondary          Color
+	FGSecondaryHover     Color
+	FGSecondaryHighlight Color
+	FGHover              Color
+	FGHoverActive        Color
+	FGActive             Color
+	FGDisabled           Color
+	FGHighlightBG        Color
+
+	// Borders
+	Border          Color
+	BorderFocused   Color
+	BorderHighlight Color
+	BorderDisabled  Color
+	FilledBorder    Color
+
+	// Glass Tokens
+	GlassBG                  Color
+	GlassBGHover             Color
+	GlassBGTinted            Color
+	GlassBGTintedHover       Color
+	GlassShadowLight         Color
+	GlassShadowDark          Color
+	GlassBorder              Color
+	GlassBorderFlat          Color
+	GlassBorderFlatHighlight Color
 
 	// Semantic Brand & Status
-	Accent        Color
-	AccentHover   Color
-	AccentSubtle  Color
-	Secondary     Color
-	Success       Color
-	SuccessSubtle Color
-	Warning       Color
-	WarningSubtle Color
-	Danger        Color
-	DangerSubtle  Color
-	Info          Color
-	InfoSubtle    Color
+	Primary          Color
+	Primary50        Color
+	Secondary        Color
+	Error            Color
+	Error50          Color
+	Error75          Color
+	ErrorHighlight   Color
+	Warning          Color
+	Success          Color
+	Success50        Color
+	SuccessHighlight Color
+	Default          Color
 
-	// Selection & Effects
-	SelectionBG   Color
-	SelectionFG   Color
-	Shadow        Color
-	Backdrop      Color
-	GradientStart Color
-	GradientEnd   Color
+	// Close Affordance
+	Close          Color
+	CloseHover     Color
+	CloseFocused   Color
+	CloseBGHover   Color
+	CloseBGFocused Color
+
+	// Skeleton & Scrollbar
+	Skeleton      Color
+	GlassSkeleton Color
+	Scrollbar     Color
 }
 
-// ThemeContext provides the active application [*Theme], defaulting to [TokyoNight].
-// Components read it via Use(c, ThemeContext) and update it via UseApp(c).SetTheme.
-var ThemeContext = CreateContext(&TokyoNight)
-
-// TokyoNight is the default signature dark theme: crisp slate-navy surfaces with electric sapphire and violet accents.
-var TokyoNight = Theme{
-	Name:            "Tokyo Night",
-	IsDark:          true,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#16161e"),
-	Surface:         Hex("#1a1b26"),
-	SurfaceElevated: Hex("#24283b"),
-	SurfaceOverlay:  Hex("#1f2335"),
-	SurfaceHover:    Hex("#292e42"),
-	SurfaceActive:   Hex("#333a54"),
-	Border:          Hex("#3b4261"),
-	BorderSubtle:    Hex("#292e42"),
-	BorderFocused:   Hex("#7aa2f7"),
-	TextPrimary:     Hex("#c0caf5"),
-	TextSecondary:   Hex("#a9b1d6"),
-	TextMuted:       Hex("#565f89"),
-	TextInverse:     Hex("#15161e"),
-	Accent:          Hex("#7aa2f7"),
-	AccentHover:     Hex("#89b4fa"),
-	AccentSubtle:    Hex("#283457"),
-	Secondary:       Hex("#bb9af7"),
-	Success:         Hex("#9ece6a"),
-	SuccessSubtle:   Hex("#24332a"),
-	Warning:         Hex("#e0af68"),
-	WarningSubtle:   Hex("#362f23"),
-	Danger:          Hex("#f7768e"),
-	DangerSubtle:    Hex("#3c222a"),
-	Info:            Hex("#7dcfff"),
-	InfoSubtle:      Hex("#203344"),
-	SelectionBG:     Hex("#33467c"),
-	SelectionFG:     Hex("#c0caf5"),
-	Shadow:          RGBA(5, 6, 12, 160),
-	Backdrop:        RGBA(10, 12, 20, 175),
-	GradientStart:   Hex("#7aa2f7"),
-	GradientEnd:     Hex("#bb9af7"),
+// DefaultDarkTheme returns the canonical perceptual Neo dark [Theme] seeded from [NeoGrey] and [NeoWhiteSoft].
+func DefaultDarkTheme() Theme {
+	return defaultDarkThemeVal
 }
 
-// CatppuccinMocha offers warm pastel accents over velvety dark surfaces.
-var CatppuccinMocha = Theme{
-	Name:            "Catppuccin Mocha",
-	IsDark:          true,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#11111b"),
-	Surface:         Hex("#1e1e2e"),
-	SurfaceElevated: Hex("#28283c"),
-	SurfaceOverlay:  Hex("#242436"),
-	SurfaceHover:    Hex("#313244"),
-	SurfaceActive:   Hex("#45475a"),
-	Border:          Hex("#45475a"),
-	BorderSubtle:    Hex("#313244"),
-	BorderFocused:   Hex("#cba6f7"),
-	TextPrimary:     Hex("#cdd6f4"),
-	TextSecondary:   Hex("#bac2de"),
-	TextMuted:       Hex("#6c7086"),
-	TextInverse:     Hex("#11111b"),
-	Accent:          Hex("#cba6f7"),
-	AccentHover:     Hex("#d9bcfb"),
-	AccentSubtle:    Hex("#362b4d"),
-	Secondary:       Hex("#89b4fa"),
-	Success:         Hex("#a6e3a1"),
-	SuccessSubtle:   Hex("#243929"),
-	Warning:         Hex("#f9e2af"),
-	WarningSubtle:   Hex("#3d3626"),
-	Danger:          Hex("#f38ba8"),
-	DangerSubtle:    Hex("#412430"),
-	Info:            Hex("#89dceb"),
-	InfoSubtle:      Hex("#223842"),
-	SelectionBG:     Hex("#45475a"),
-	SelectionFG:     Hex("#cdd6f4"),
-	Shadow:          RGBA(8, 8, 14, 165),
-	Backdrop:        RGBA(10, 10, 18, 180),
-	GradientStart:   Hex("#cba6f7"),
-	GradientEnd:     Hex("#f5c2e7"),
+// DefaultLightTheme returns the canonical perceptual Neo light [Theme] seeded from [NeoWhiteSoft] and [NeoGreyDark].
+func DefaultLightTheme() Theme {
+	return defaultLightThemeVal
 }
 
-// RosePine features moody pine charcoal paired with soft gold, iris, and rose tones.
-var RosePine = Theme{
-	Name:            "Rose Pine",
-	IsDark:          true,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#14121f"),
-	Surface:         Hex("#191724"),
-	SurfaceElevated: Hex("#26233a"),
-	SurfaceOverlay:  Hex("#1f1d2e"),
-	SurfaceHover:    Hex("#2a273f"),
-	SurfaceActive:   Hex("#393552"),
-	Border:          Hex("#403d52"),
-	BorderSubtle:    Hex("#2a273f"),
-	BorderFocused:   Hex("#c4a7e7"),
-	TextPrimary:     Hex("#e0def4"),
-	TextSecondary:   Hex("#908caa"),
-	TextMuted:       Hex("#6e6a86"),
-	TextInverse:     Hex("#191724"),
-	Accent:          Hex("#ebbcba"),
-	AccentHover:     Hex("#f2cdcd"),
-	AccentSubtle:    Hex("#3f2e38"),
-	Secondary:       Hex("#c4a7e7"),
-	Success:         Hex("#9ccfd8"),
-	SuccessSubtle:   Hex("#23373f"),
-	Warning:         Hex("#f6c177"),
-	WarningSubtle:   Hex("#3f3224"),
-	Danger:          Hex("#eb6f92"),
-	DangerSubtle:    Hex("#412232"),
-	Info:            Hex("#31748f"),
-	InfoSubtle:      Hex("#1d2f3a"),
-	SelectionBG:     Hex("#403d52"),
-	SelectionFG:     Hex("#e0def4"),
-	Shadow:          RGBA(8, 6, 14, 170),
-	Backdrop:        RGBA(12, 10, 20, 180),
-	GradientStart:   Hex("#ebbcba"),
-	GradientEnd:     Hex("#c4a7e7"),
-}
-
-// Nord delivers crisp arctic blue-gray surfaces with frost cyan accents.
-var Nord = Theme{
-	Name:            "Nord",
-	IsDark:          true,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#242933"),
-	Surface:         Hex("#2e3440"),
-	SurfaceElevated: Hex("#3b4252"),
-	SurfaceOverlay:  Hex("#333a47"),
-	SurfaceHover:    Hex("#434c5e"),
-	SurfaceActive:   Hex("#4c566a"),
-	Border:          Hex("#4c566a"),
-	BorderSubtle:    Hex("#3b4252"),
-	BorderFocused:   Hex("#88c0d0"),
-	TextPrimary:     Hex("#eceff4"),
-	TextSecondary:   Hex("#d8dee9"),
-	TextMuted:       Hex("#7b88a1"),
-	TextInverse:     Hex("#2e3440"),
-	Accent:          Hex("#88c0d0"),
-	AccentHover:     Hex("#8fbcbb"),
-	AccentSubtle:    Hex("#2e444f"),
-	Secondary:       Hex("#81a1c1"),
-	Success:         Hex("#a3be8c"),
-	SuccessSubtle:   Hex("#314034"),
-	Warning:         Hex("#ebcb8b"),
-	WarningSubtle:   Hex("#443d31"),
-	Danger:          Hex("#bf616a"),
-	DangerSubtle:    Hex("#422c32"),
-	Info:            Hex("#81a1c1"),
-	InfoSubtle:      Hex("#2e3c4c"),
-	SelectionBG:     Hex("#434c5e"),
-	SelectionFG:     Hex("#eceff4"),
-	Shadow:          RGBA(16, 20, 26, 165),
-	Backdrop:        RGBA(20, 24, 32, 175),
-	GradientStart:   Hex("#88c0d0"),
-	GradientEnd:     Hex("#81a1c1"),
-}
-
-// MatrixNeon is the signature obsidian-and-emerald cyberpunk theme.
-var MatrixNeon = Theme{
-	Name:            "Matrix Neon",
-	IsDark:          true,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#070b0a"),
-	Surface:         Hex("#0c1311"),
-	SurfaceElevated: Hex("#121e1b"),
-	SurfaceOverlay:  Hex("#0f1917"),
-	SurfaceHover:    Hex("#172823"),
-	SurfaceActive:   Hex("#1e362f"),
-	Border:          Hex("#1f4036"),
-	BorderSubtle:    Hex("#142923"),
-	BorderFocused:   Hex("#00f5a0"),
-	TextPrimary:     Hex("#d9fff2"),
-	TextSecondary:   Hex("#8ecbb8"),
-	TextMuted:       Hex("#477366"),
-	TextInverse:     Hex("#050a08"),
-	Accent:          Hex("#00f5a0"),
-	AccentHover:     Hex("#3bffb8"),
-	AccentSubtle:    Hex("#0d3629"),
-	Secondary:       Hex("#00d9f5"),
-	Success:         Hex("#00f5a0"),
-	SuccessSubtle:   Hex("#0c3326"),
-	Warning:         Hex("#f5c400"),
-	WarningSubtle:   Hex("#362e0c"),
-	Danger:          Hex("#ff4d6d"),
-	DangerSubtle:    Hex("#3d141d"),
-	Info:            Hex("#00d9f5"),
-	InfoSubtle:      Hex("#0b2f38"),
-	SelectionBG:     Hex("#144536"),
-	SelectionFG:     Hex("#d9fff2"),
-	Shadow:          RGBA(0, 4, 3, 185),
-	Backdrop:        RGBA(3, 8, 6, 190),
-	GradientStart:   Hex("#00f5a0"),
-	GradientEnd:     Hex("#00d9f5"),
-}
-
-// GitHubLight is a clean, high-contrast light theme for bright terminals.
-var GitHubLight = Theme{
-	Name:            "GitHub Light",
-	IsDark:          false,
-	BorderPreset:    BorderRounded,
-	Canvas:          Hex("#f6f8fa"),
-	Surface:         Hex("#ffffff"),
-	SurfaceElevated: Hex("#f0f3f6"),
-	SurfaceOverlay:  Hex("#ffffff"),
-	SurfaceHover:    Hex("#eaeef2"),
-	SurfaceActive:   Hex("#dce3ea"),
-	Border:          Hex("#d0d7de"),
-	BorderSubtle:    Hex("#e5e9ee"),
-	BorderFocused:   Hex("#0969da"),
-	TextPrimary:     Hex("#1f2328"),
-	TextSecondary:   Hex("#424a53"),
-	TextMuted:       Hex("#6e7781"),
-	TextInverse:     Hex("#ffffff"),
-	Accent:          Hex("#0969da"),
-	AccentHover:     Hex("#0550ae"),
-	AccentSubtle:    Hex("#ddf4ff"),
-	Secondary:       Hex("#8250df"),
-	Success:         Hex("#1a7f37"),
-	SuccessSubtle:   Hex("#dafbe1"),
-	Warning:         Hex("#9a6700"),
-	WarningSubtle:   Hex("#fff8c5"),
-	Danger:          Hex("#cf222e"),
-	DangerSubtle:    Hex("#ffebe9"),
-	Info:            Hex("#0969da"),
-	InfoSubtle:      Hex("#ddf4ff"),
-	SelectionBG:     Hex("#b6e3ff"),
-	SelectionFG:     Hex("#1f2328"),
-	Shadow:          RGBA(31, 35, 40, 60),
-	Backdrop:        RGBA(31, 35, 40, 110),
-	GradientStart:   Hex("#0969da"),
-	GradientEnd:     Hex("#8250df"),
-}
-
-var builtinThemes = []*Theme{
-	&TokyoNight,
-	&CatppuccinMocha,
-	&RosePine,
-	&Nord,
-	&MatrixNeon,
-	&GitHubLight,
-}
-
-// AllThemes returns a fresh slice of pointers to Matrix's built-in themes.
-func AllThemes() []*Theme {
-	out := make([]*Theme, len(builtinThemes))
-	copy(out, builtinThemes)
-	return out
-}
-
-func normalizeThemeName(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if r == ' ' || r == '-' || r == '_' {
-			continue
-		}
-		b.WriteRune(r)
+// BuildTheme derives all 45+ perceptual Neo surface, shadow, glass, border, typography, and semantic
+// tokens from opts using exact CSS Color 4 OKLCH relative transforms and premultiplied sRGB color-mix ratios.
+func BuildTheme(opts ThemeOpts) Theme {
+	intensity := opts.ShadowIntensity
+	if intensity <= 0 {
+		intensity = DefaultShadowIntensity
 	}
-	return b.String()
+	isDark := opts.Mode == ModeDark
+	bg := NeoWhiteSoft
+	fg := NeoGreyDark
+	name := "Neo Light"
+	if isDark {
+		bg = NeoGrey
+		fg = NeoWhiteSoft
+		name = "Neo Dark"
+	}
+	if opts.Name != "" {
+		name = opts.Name
+	}
+	if opts.Background.IsSet() {
+		l, c, h, _ := opts.Background.ToOKLCH()
+		bg = OKLCH(l, c, h)
+	}
+	if opts.Text.IsSet() {
+		l, c, h, _ := opts.Text.ToOKLCH()
+		fg = OKLCH(l, c, h)
+	}
+
+	t := Theme{
+		initialized:     true,
+		Name:            name,
+		Mode:            opts.Mode,
+		Light:           opts.Light,
+		Render:          opts.Render,
+		ShadowIntensity: normZero(intensity),
+		Animations:      !opts.DisableMotion,
+		BG:              bg,
+		FG:              fg,
+	}
+
+	if !isDark {
+		t.Primary = NeoBlue
+		t.Secondary = NeoPurple
+		t.Error = NeoRed
+		t.Warning = NeoOrange
+		t.Success = NeoGreen
+		t.Default = NeoGreyDark
+
+		t.FGInverse = NeoWhiteSoft
+		t.FGHighlight = fg.DeltaL(-0.15)
+		t.FGSecondary = Mix(fg, NeoWhite, 0.20)
+		t.FGHover = fg.DeltaL(0.075)
+		t.FGDisabled = fg.Alpha(0.60)
+		t.FGHighlightBG = fg.DeltaL(0.30).Alpha(0.20)
+
+		t.BGHover = bg.DeltaL(-0.01)
+		t.BGTinted = Mix(bg, fg, 0.02)
+		t.BGTintedHover = Mix(bg, fg, 0.03)
+		t.BGSecondary = Mix(bg, NeoBlack, 0.05)
+		t.BGSecondaryHover = Mix(bg, NeoBlack, 0.08)
+
+		t.ShadowLight = bg.DeltaL(intensity)
+		t.ShadowDark = bg.DeltaL(-intensity - 0.03)
+		t.BGInset = Mix(bg, t.ShadowDark, 0.28)
+		t.Backdrop = bg.Alpha(backdropFogLight)
+		t.BackdropFilled = Mix(bg, fg, 0.01)
+
+		t.Border = fg.Alpha(0.20)
+		t.BorderFocused = Mix(t.Border, t.Primary, 0.50)
+		t.BorderHighlight = fg.Alpha(0.40)
+		t.BorderDisabled = fg.Alpha(0.10)
+
+		t.GlassShadowLight = t.ShadowLight.Alpha(0.60)
+		t.GlassShadowDark = NeoBlack.Alpha(0.08)
+		t.GlassBorder = Mix(t.ShadowLight.Alpha(0.10), fg, 0.05)
+		t.GlassBorderFlat = Mix(t.GlassShadowDark, fg, 0.10)
+		t.GlassBorderFlatHighlight = Mix(t.GlassShadowDark, fg, 0.30)
+
+		t.Skeleton = fg.Alpha(0.60)
+		t.GlassSkeleton = fg.Alpha(0.40)
+		t.Scrollbar = fg.Alpha(0.30)
+	} else {
+		t.Primary = NeoBlueDark
+		t.Secondary = NeoPurpleLight
+		t.Error = NeoRedLight
+		t.Warning = NeoOrangeLight
+		t.Success = NeoGreenLight
+		t.Default = NeoWhiteSoft
+
+		t.FGInverse = NeoGrey
+		t.FGHighlight = fg.DeltaL(0.15)
+		t.FGSecondary = Mix(fg, NeoBlack, 0.20)
+		t.FGHover = fg.DeltaL(-0.075)
+		t.FGDisabled = fg.Alpha(0.40)
+		t.FGHighlightBG = fg.DeltaL(0.30).Alpha(0.20)
+
+		t.BGHover = bg.DeltaL(-0.005)
+		t.BGTinted = Mix(bg, fg, 0.02)
+		t.BGTintedHover = Mix(bg, fg, 0.03)
+		t.BGSecondary = Mix(bg, NeoWhite, 0.05)
+		t.BGSecondaryHover = Mix(bg, NeoWhite, 0.08)
+
+		t.ShadowLight = bg.DeltaL(intensity + 0.03)
+		t.ShadowDark = bg.DeltaL(-intensity - 0.015)
+		t.BGInset = Mix(bg, t.ShadowDark, 0.42)
+		t.Backdrop = bg.Alpha(backdropFogDark)
+		t.BackdropFilled = Mix(bg, fg, 0.01)
+
+		t.Border = fg.Alpha(0.20)
+		t.BorderFocused = Mix(t.Border, t.Primary, 0.40)
+		t.BorderHighlight = fg.Alpha(0.30)
+		t.BorderDisabled = fg.Alpha(0.10)
+
+		t.GlassShadowLight = t.ShadowLight.Alpha(0.60)
+		t.GlassShadowDark = NeoBlack.Alpha(0.18)
+		t.GlassBorder = Mix(t.ShadowLight.Alpha(0.10), fg, 0.05)
+		t.GlassBorderFlat = Mix(t.GlassShadowLight, fg, 0.10)
+		t.GlassBorderFlatHighlight = Mix(t.GlassShadowLight, fg, 0.30)
+
+		t.Skeleton = fg.Alpha(0.30)
+		t.GlassSkeleton = fg.Alpha(0.20)
+		t.Scrollbar = fg.Alpha(0.40)
+	}
+
+	t.GlassBG = fg.Alpha(0.01)
+	t.GlassBGHover = fg.Alpha(0.02)
+	t.GlassBGTinted = fg.Alpha(0.05)
+	t.GlassBGTintedHover = fg.Alpha(0.04)
+	t.FilledBorder = t.ShadowLight
+
+	t.Primary50 = t.Primary.Alpha(0.50)
+	t.Error50 = t.Error.Alpha(0.50)
+	t.Error75 = t.Error.Alpha(0.75)
+	t.Success50 = t.Success.Alpha(0.50)
+	t.ErrorHighlight = t.Error.DeltaL(-0.15)
+	t.SuccessHighlight = t.Success.DeltaL(-0.15)
+
+	toward, hl := NeoWhite, 0.10
+	if isDark {
+		toward, hl = NeoBlack, 0.20
+		t.FGHighlightStrong = fg.DeltaL(1)
+	} else {
+		t.FGHighlightStrong = fg.DeltaL(-1)
+	}
+	t.FGActive = Mix(fg, toward, 0.10)
+	t.FGHoverActive = Mix(t.FGHover, toward, 0.10)
+	t.FGSecondaryHover = Mix(fg, toward, 0.10)
+	t.FGSecondaryHighlight = Mix(t.FGHighlight, toward, hl)
+
+	t.Close = t.Error
+	t.CloseHover = t.Error.Alpha(0.75)
+	t.CloseFocused = t.Error.Alpha(0.50)
+	t.CloseBGFocused = t.Error.Alpha(0.05)
+	if isDark {
+		t.CloseBGHover = t.Error.Alpha(0.10)
+	} else {
+		t.CloseBGHover = t.Error.Alpha(0.07)
+	}
+
+	return t
 }
 
-// ThemeByName finds a built-in theme ignoring case, spaces, dashes, and underscores,
-// defaulting to [TokyoNight] if unmatched.
-func ThemeByName(name string) *Theme {
-	needle := normalizeThemeName(name)
-	for _, t := range builtinThemes {
-		if normalizeThemeName(t.Name) == needle {
-			return t
-		}
+// RoleColor returns the semantic [Color] token corresponding to role.
+func (t Theme) RoleColor(role ColorRole) Color {
+	switch role {
+	case RolePrimary:
+		return t.Primary
+	case RoleSecondary:
+		return t.Secondary
+	case RoleSuccess:
+		return t.Success
+	case RoleWarning:
+		return t.Warning
+	case RoleDanger:
+		return t.Error
+	default:
+		return t.FG
 	}
-	return &TokyoNight
 }
 
-// NextTheme returns the built-in theme following cur (wrapping around to [TokyoNight]).
-func NextTheme(cur *Theme) *Theme {
-	if len(builtinThemes) == 0 {
-		return &TokyoNight
-	}
-	for i, t := range builtinThemes {
-		if cur != nil && (t == cur || normalizeThemeName(t.Name) == normalizeThemeName(cur.Name)) {
-			return builtinThemes[(i+1)%len(builtinThemes)]
-		}
-	}
-	return builtinThemes[0]
+// WithLight returns a copy of t with its directional [LightSource] set to src.
+func (t Theme) WithLight(src LightSource) Theme {
+	t.Light = src
+	return t
 }
+
+// WithRenderMode returns a copy of t with its [SurfaceRenderMode] set to rm.
+func (t Theme) WithRenderMode(rm SurfaceRenderMode) Theme {
+	t.Render = rm
+	return t
+}
+
+var (
+	defaultDarkThemeVal  = BuildTheme(ThemeOpts{Mode: ModeDark})
+	defaultLightThemeVal = BuildTheme(ThemeOpts{Mode: ModeLight})
+
+	// ThemeContext propagates the active perceptual Neo [Theme] down the VDOM tree (and across [Portal] layers).
+	ThemeContext = NewContext(defaultDarkThemeVal)
+
+	themeContextDepsSlice = []uint64{ThemeContext.id}
+)

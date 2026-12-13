@@ -10,15 +10,16 @@ const defaultProbeTimeout = 120 * time.Millisecond
 
 const (
 	seqQuerySyncOutput        = "\x1b[?2026$p"
+	seqQueryUnicodeCore       = "\x1b[?2027$p"
 	seqQueryColorSchemeNotify = "\x1b[?2031$p"
 	seqQueryColorScheme       = "\x1b[?996n"
+	seqQueryOSC10Foreground   = "\x1b]10;?\x07"
 	seqQueryOSC11Background   = "\x1b]11;?\x07"
 	seqQueryKittyKeyboard     = "\x1b[?u"
 	seqQueryKittyGraphics     = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
 	seqQueryXTVersion         = "\x1b[>0q"
 	seqQueryCellSize          = "\x1b[16t"
 	seqQueryDA1               = "\x1b[c"
-	seqQueryDSRStatus         = "\x1b[5n"
 )
 
 type da1Event struct {
@@ -100,14 +101,16 @@ func canProbeKittyGraphics(base Capabilities) bool {
 }
 
 func probeSequence(base Capabilities) string {
-	if !base.MouseSGR {
+	if !base.MouseSGR || base.NoInput {
 		return ""
 	}
 	var sb strings.Builder
-	sb.Grow(160)
+	sb.Grow(192)
 	sb.WriteString(seqQuerySyncOutput)
+	sb.WriteString(seqQueryUnicodeCore)
 	sb.WriteString(seqQueryColorSchemeNotify)
 	sb.WriteString(seqQueryColorScheme)
+	sb.WriteString(seqQueryOSC10Foreground)
 	sb.WriteString(seqQueryOSC11Background)
 	sb.WriteString(seqQueryKittyKeyboard)
 	sb.WriteString(seqQueryCellSize)
@@ -164,6 +167,8 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		case 2026:
 			s.sawSyncOut = true
 			s.caps.SyncOutput = e.supported()
+		case 2027:
+			s.caps.UnicodeCore = e.supported()
 		case 2031:
 			s.caps.ColorSchemeNotify = e.supported()
 		}
@@ -191,6 +196,12 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		s.caps.Probed = true
 		s.caps.TerminalName = e.Name
 		applyXTVersionHints(&s.caps, e.Name)
+		return true, false
+
+	case foregroundColorEvent:
+		s.caps.Probed = true
+		s.caps.ForegroundColor = e.Color
+		s.caps.HasForeground = true
 		return true, false
 
 	case backgroundColorEvent:

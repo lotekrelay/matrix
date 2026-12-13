@@ -1,187 +1,123 @@
-// Command inline-agent demonstrates a below-prompt streaming AI coding agent CLI
-// using WithInlineMode, Suspense, NewResource, UseAsyncTransition, and UseOptimistic.
 package main
 
 import (
-	"context"
 	"fmt"
-	"log"
-	"strconv"
+	"os"
+	"strings"
 	"time"
-	"unicode/utf8"
 
-	ui "github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix"
 )
 
-type turnStep struct {
-	Tool   string
-	Detail string
-	Done   bool
-}
+var inlineAgent = matrix.View(func(c *matrix.Ctx) matrix.Node {
+	app := matrix.UseApp(c)
+	th := matrix.UseTheme(c)
 
-type chatTurn struct {
-	Prompt     string
-	Steps      []turnStep
-	Answer     string
-	Optimistic bool
-}
+	prompt, setPrompt := matrix.UseState(c, "")
+	streaming, setStreaming := matrix.UseState(c, false)
+	stepIdx, setStepIdx := matrix.UseState(c, 0)
+	activeTopic, setActiveTopic := matrix.UseState(c, "")
+	confirmExit, setConfirmExit := matrix.UseState(c, false)
 
-var workspaceResource = ui.NewResource(context.Background(), func(ctx context.Context) (string, error) {
-	select {
-	case <-time.After(180 * time.Millisecond):
-		return "matrix (39 Go files · 0 warnings · branch main)", nil
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-})
-
-var WorkspaceHeader = ui.Component0(func(c *ui.Ctx) ui.Node {
-	theme := ui.Use(c, ui.ThemeContext)
-	summary := ui.Use(c, workspaceResource)
-	return ui.Row(ui.Props{Style: ui.Style{Gap: 1}},
-		ui.Text("●", ui.Style{FG: theme.Success, Attrs: ui.AttrBold}),
-		ui.Text("Workspace:", ui.Style{FG: theme.TextSecondary}),
-		ui.Text(summary, ui.Style{FG: theme.Accent}),
-	)
-})
-
-var presets = []string{
-	"Audit layout intrinsic cache hit rates",
-	"Add OKLCH perceptual ramp to sparkline",
-	"Write utils.Render harness for modal focus trap",
-}
-
-var InlineAgent = ui.Component0(func(c *ui.Ctx) ui.Node {
-	theme := ui.Use(c, ui.ThemeContext)
-	app := ui.UseApp(c)
-
-	input, setInput := ui.UseState(c, presets[0])
-	presetIdx, setPresetIdx := ui.UseState(c, 0)
-	history, setHistory := ui.UseStateFunc(c, []chatTurn(nil))
-	pending, startAsync := ui.UseAsyncTransition(c)
-
-	turns, addOptimistic := ui.UseOptimistic(c, history, func(cur []chatTurn, draft string) []chatTurn {
-		cp := make([]chatTurn, len(cur), len(cur)+1)
-		copy(cp, cur)
-		return append(cp, chatTurn{
-			Prompt:     draft,
-			Steps:      []turnStep{{Tool: "plan", Detail: "Analyzing AST & scheduling tool calls..."}},
-			Optimistic: true,
-		})
+	matrix.UseBeforeQuit(c, func() bool {
+		if streaming && !confirmExit {
+			setConfirmExit(true)
+			return false
+		}
+		return true
 	})
 
-	submit := func(prompt string) {
-		if prompt == "" || pending {
+	streamSteps := []string{
+		"Analyzing fiber tree & OKLCH contrast constraints...",
+		"Synthesizing damage-tracked layout pass (0 imperative bypasses)...",
+		"Verifying Kitty/Sixel SDF perimeter strips & OSC 7501 status...",
+		"Done — committed clean pure-VDOM patch.",
+	}
+
+	iv := time.Duration(0)
+	if streaming {
+		iv = 450 * time.Millisecond
+	}
+	matrix.UseInterval(c, iv, func() {
+		if stepIdx < len(streamSteps) {
+			app.PrintfAbove("  • [%s] %s", activeTopic, streamSteps[stepIdx])
+			setStepIdx(stepIdx + 1)
 			return
 		}
-		setInput("")
-		startAsync(func(ctx context.Context) {
-			addOptimistic(prompt)
-			plan := []turnStep{
-				{Tool: "read_file", Detail: "node.go, layout_flex.go"},
-				{Tool: "go test", Detail: "go test -race ./... (42 passed)"},
-				{Tool: "synthesize", Detail: "Formatting minimal patch summary"},
-			}
-			active := chatTurn{Prompt: prompt}
-			for i := range plan {
-				select {
-				case <-time.After(220 * time.Millisecond):
-				case <-ctx.Done():
-					return
-				}
-				step := plan[i]
-				step.Done = true
-				active.Steps = append(append([]turnStep(nil), active.Steps...), step)
-			}
-			active.Answer = fmt.Sprintf("Completed %q with zero regressions.", prompt)
-			setHistory(func(prev []chatTurn) []chatTurn {
-				next := append([]chatTurn(nil), prev...)
-				if len(next) >= 2 {
-					next = next[len(next)-1:]
-				}
-				return append(next, active)
-			})
-		})
-	}
-
-	ui.UseKey(c, func(e *ui.KeyEvent) {
-		switch {
-		case e.Matches("ctrl+c"), e.Key == ui.KeyEscape:
-			app.Quit()
-		case e.Key == ui.KeyEnter:
-			submit(input)
-		case e.Key == ui.KeyTab:
-			next := (presetIdx + 1) % len(presets)
-			setPresetIdx(next)
-			setInput(presets[next])
-		case e.Key == ui.KeyBackspace:
-			if len(input) > 0 {
-				_, sz := utf8.DecodeLastRuneInString(input)
-				setInput(input[:len(input)-sz])
-			}
-		case e.Key == ui.KeySpace:
-			setInput(input + " ")
-		case e.Key == ui.KeyRune && (e.Mod == ui.ModNone || e.Mod == ui.ModShift):
-			setInput(input + string(e.Rune))
-		}
+		setStreaming(false)
+		setConfirmExit(false)
 	})
 
-	var turnNodes []ui.Node
-	for i, turn := range turns {
-		var stepNodes []ui.Node
-		for j, st := range turn.Steps {
-			glyph, color := "⋯", theme.Warning
-			if st.Done {
-				glyph, color = "✓", theme.Success
-			}
-			stepNodes = append(stepNodes, ui.Row(ui.Props{Style: ui.Style{Gap: 1}},
-				ui.Text("  "+glyph, ui.Style{FG: color}),
-				ui.Text(st.Tool, ui.Style{FG: theme.Secondary, Attrs: ui.AttrBold}),
-				ui.Text(st.Detail, ui.Style{FG: theme.TextMuted}),
-			).Key(strconv.Itoa(j)))
+	submit := func(raw string) {
+		q := strings.TrimSpace(raw)
+		if q == "" || streaming {
+			return
 		}
-		if turn.Answer != "" {
-			stepNodes = append(stepNodes, ui.Text("  → "+turn.Answer, ui.Style{FG: theme.TextPrimary}))
-		}
-		badge := ""
-		if turn.Optimistic {
-			badge = " (streaming...)"
-		}
-		turnNodes = append(turnNodes, ui.Col(ui.Props{},
-			ui.Text("❯ "+turn.Prompt+badge, ui.Style{FG: theme.Accent, Attrs: ui.AttrBold}),
-			ui.Col(ui.Props{}, stepNodes...),
-		).Key(strconv.Itoa(i)))
+		app.PrintfAbove("❯ %s", q)
+		setPrompt("")
+		setActiveTopic(q)
+		setStepIdx(0)
+		setStreaming(true)
 	}
 
-	status := "Ready · Enter run · Tab cycle preset · Esc exit"
-	if pending {
-		status = "Agent working · UI remains 100% responsive · Esc exit"
+	keys := matrix.UseKeyMap(c,
+		matrix.NewBinding("esc").WithHelp("esc", "quit").WithAction(app.Quit),
+	)
+
+	status := matrix.NewProgramStatus(matrix.StatusIdle, "Ready for prompt")
+	var prog *matrix.ProgressBar
+	if streaming {
+		pct := min(100, (stepIdx*100)/len(streamSteps))
+		status = &matrix.ProgramStatus{
+			State:   matrix.StatusWorking,
+			Message: "Streaming agent turn",
+			Percent: pct,
+		}
+		prog = matrix.NewProgressBar(matrix.ProgressDefault, pct)
 	}
 
-	return ui.Col(ui.Props{
-		Style: ui.Style{
-			Border:      ui.BorderRounded,
-			BorderColor: theme.BorderFocused,
-			BorderTitle: " matrix inline-agent ",
-			Padding:     ui.PadXY(2, 0),
-			Gap:         0,
-		},
+	statusLine := matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2).Align(matrix.AlignCenter)},
+		matrix.Badge(matrix.BadgeProps{Label: "IDLE", Role: matrix.RoleSuccess}),
+		matrix.Text("Type a task and press Enter to stream output into native terminal scrollback.", matrix.NewStyle().FGColor(th.FGSecondary)),
+	)
+	if streaming {
+		msg := fmt.Sprintf("Streaming %q (%d/%d)...", activeTopic, stepIdx, len(streamSteps))
+		if confirmExit {
+			msg = "Stream in progress — press Ctrl+C or Esc again to abort."
+		}
+		statusLine = matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2).Align(matrix.AlignCenter)},
+			matrix.Spinner(matrix.SpinnerProps{Label: msg, Role: matrix.RolePrimary}),
+		)
+	}
+
+	return matrix.Col(matrix.Props{
+		Style: matrix.NewStyle().WPct(100).PadXY(1, 0).GapAll(1),
 	},
-		ui.Suspense(ui.Text("Indexing repository...", ui.Style{FG: theme.TextMuted}), WorkspaceHeader()),
-		ui.Col(ui.Props{}, turnNodes...),
-		ui.Row(ui.Props{
-			Style:  ui.Style{Gap: 1},
-			Cursor: ui.CursorRequest{Active: true, X: 2 + ui.StringWidth(input), Y: 0, Shape: ui.CursorBar},
-		},
-			ui.Text("›", ui.Style{FG: theme.Accent, Attrs: ui.AttrBold}),
-			ui.Text(input, ui.Style{FG: theme.TextPrimary}),
-		),
-		ui.Text(status, ui.Style{FG: theme.TextMuted, Attrs: ui.AttrDim}),
+		matrix.Window(matrix.WindowProps{
+			Title:    "Matrix Inline Agent",
+			HasTitle: true,
+			Status:   status,
+			Progress: prog,
+		}),
+		statusLine,
+		matrix.Input(matrix.InputProps{
+			ID:          "agent-prompt",
+			AutoFocus:   true,
+			Prefix:      "❯",
+			Value:       prompt,
+			Placeholder: "Ask Matrix inline agent (streams above via PrintfAbove)...",
+			Disabled:    streaming,
+			OnChange:    setPrompt,
+			OnSubmit:    submit,
+		}),
+		matrix.HelpBar(keys),
 	)
 })
 
 func main() {
-	if err := ui.Run(InlineAgent(), ui.WithInlineMode()); err != nil {
-		log.Fatal(err)
+	root := matrix.ThemeProvider(matrix.ThemeProviderProps{SyncRoot: true}, inlineAgent())
+	if err := matrix.Run(root, matrix.WithInline()); err != nil && err != matrix.ErrInterrupted {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }

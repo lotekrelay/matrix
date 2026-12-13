@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,12 +78,28 @@ const (
 	KeyF10
 	KeyF11
 	KeyF12
+	KeyF13
+	KeyF14
+	KeyF15
+	KeyF16
+	KeyF17
+	KeyF18
+	KeyF19
+	KeyF20
+	KeyF21
+	KeyF22
+	KeyF23
+	KeyF24
 )
 
-// KeyEvent represents a keyboard press, repeat, or release event with capture/bubble propagation.
+// KeyEvent represents a keyboard press, repeat, or release event with capture/bubble propagation
+// and full Kitty keyboard protocol alternate/base key metadata.
 type KeyEvent struct {
 	Key           Key
 	Rune          rune
+	ShiftedRune   rune
+	BaseRune      rune
+	Text          string
 	Mod           ModMask
 	Repeat        bool
 	Release       bool
@@ -103,7 +120,7 @@ func (k *KeyEvent) StopPropagation() { k.stopped = true }
 // PropagationStopped reports whether [KeyEvent.StopPropagation] has been called.
 func (k *KeyEvent) PropagationStopped() bool { return k.stopped }
 
-// PreventDefault cancels the runtime's default action (focus cycling or Ctrl+C quit) for the key.
+// PreventDefault cancels the runtime's default action (focus cycling, scrolling, Ctrl+Z, or Ctrl+C quit).
 func (k *KeyEvent) PreventDefault() { k.prevented = true }
 
 // DefaultPrevented reports whether [KeyEvent.PreventDefault] has been called.
@@ -134,70 +151,48 @@ func (k KeyEvent) String() string {
 	}
 
 	var name string
-	switch k.Key {
-	case KeyRune:
+	switch {
+	case k.Key == KeyRune:
 		if isUpperASCII {
 			name = string(k.Rune + ('a' - 'A'))
 		} else {
 			name = string(k.Rune)
 		}
-	case KeyEnter:
+	case k.Key == KeyEnter:
 		name = "enter"
-	case KeyTab:
+	case k.Key == KeyTab:
 		name = "tab"
-	case KeyBackTab:
+	case k.Key == KeyBackTab:
 		parts = append(parts, "shift")
 		name = "tab"
-	case KeyBackspace:
+	case k.Key == KeyBackspace:
 		name = "backspace"
-	case KeyEscape:
+	case k.Key == KeyEscape:
 		name = "esc"
-	case KeySpace:
+	case k.Key == KeySpace:
 		name = "space"
-	case KeyUp:
+	case k.Key == KeyUp:
 		name = "up"
-	case KeyDown:
+	case k.Key == KeyDown:
 		name = "down"
-	case KeyLeft:
+	case k.Key == KeyLeft:
 		name = "left"
-	case KeyRight:
+	case k.Key == KeyRight:
 		name = "right"
-	case KeyHome:
+	case k.Key == KeyHome:
 		name = "home"
-	case KeyEnd:
+	case k.Key == KeyEnd:
 		name = "end"
-	case KeyPageUp:
+	case k.Key == KeyPageUp:
 		name = "pgup"
-	case KeyPageDown:
+	case k.Key == KeyPageDown:
 		name = "pgdown"
-	case KeyInsert:
+	case k.Key == KeyInsert:
 		name = "insert"
-	case KeyDelete:
+	case k.Key == KeyDelete:
 		name = "delete"
-	case KeyF1:
-		name = "f1"
-	case KeyF2:
-		name = "f2"
-	case KeyF3:
-		name = "f3"
-	case KeyF4:
-		name = "f4"
-	case KeyF5:
-		name = "f5"
-	case KeyF6:
-		name = "f6"
-	case KeyF7:
-		name = "f7"
-	case KeyF8:
-		name = "f8"
-	case KeyF9:
-		name = "f9"
-	case KeyF10:
-		name = "f10"
-	case KeyF11:
-		name = "f11"
-	case KeyF12:
-		name = "f12"
+	case k.Key >= KeyF1 && k.Key <= KeyF24:
+		name = "f" + strconv.Itoa(int(k.Key-KeyF1)+1)
 	default:
 		name = "unknown"
 	}
@@ -209,10 +204,54 @@ func (k KeyEvent) String() string {
 // except single uppercase ASCII letters which match "shift+<letter>").
 func (k KeyEvent) Matches(pattern string) bool {
 	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return false
+	}
 	if len(p) == 1 && p[0] >= 'A' && p[0] <= 'Z' {
 		return k.String() == "shift+"+string(p[0]+('a'-'A'))
 	}
-	return strings.EqualFold(k.String(), p)
+	canon := canonicalizeKeyPattern(p)
+	if strings.EqualFold(k.String(), canon) {
+		return true
+	}
+	if k.BaseRune != 0 && k.BaseRune != k.Rune {
+		alt := k
+		alt.Rune = k.BaseRune
+		if strings.EqualFold(alt.String(), canon) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalizeKeyPattern(p string) string {
+	idx := strings.LastIndexByte(p, '+')
+	prefix := ""
+	tail := p
+	if idx >= 0 && idx < len(p)-1 {
+		prefix = p[:idx+1]
+		tail = p[idx+1:]
+	}
+	switch strings.ToLower(tail) {
+	case "escape":
+		return prefix + "esc"
+	case "return":
+		return prefix + "enter"
+	case "pageup":
+		return prefix + "pgup"
+	case "pgdn", "pagedown":
+		return prefix + "pgdown"
+	case "del":
+		return prefix + "delete"
+	case "ins":
+		return prefix + "insert"
+	case "backtab":
+		if prefix == "" {
+			return "shift+tab"
+		}
+		return prefix + "tab"
+	}
+	return p
 }
 
 // MouseButton identifies which physical mouse button was pressed or released.
@@ -339,6 +378,19 @@ type windowFocusEvent struct {
 
 func (windowFocusEvent) isInputEvent() {}
 
+type clipboardEvent struct {
+	Text    string
+	Primary bool
+}
+
+func (clipboardEvent) isInputEvent() {}
+
+type foregroundColorEvent struct {
+	Color Color
+}
+
+func (foregroundColorEvent) isInputEvent() {}
+
 // ParseDroppedPaths extracts existing regular file paths from pasted text delivered when files
 // are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs, and
 // leading ~ home directory expansion).
@@ -359,12 +411,8 @@ func ParseDroppedPaths(text string) []string {
 	return out
 }
 
-// backslashEscapes is false where the backslash separates path elements (Windows): terminals
-// there quote a dropped path that needs it instead of escaping its characters.
 const backslashEscapes = os.PathSeparator != '\\'
 
-// fileURIPath returns the file a file:// URI path names. On Windows file:///C:/dir/file names
-// C:\dir\file.
 func fileURIPath(path string) string {
 	if os.PathSeparator == '\\' && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
 		return filepath.FromSlash(path[1:])

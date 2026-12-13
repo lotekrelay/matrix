@@ -24,9 +24,7 @@ func computeLayout(root *HostNode, width, height int) layoutStats {
 	layoutNode(root, 0, 0, width, height, viewport, &lp)
 	for i, n := range lp.pending {
 		lp.pending[i] = nil
-		if n.onLayout != nil {
-			n.onLayout(n.rect)
-		}
+		n.fireLayoutObservers()
 	}
 	root.pendingOnLayout = lp.pending[:0]
 	return lp.stats
@@ -41,7 +39,7 @@ type layoutPass struct {
 }
 
 func (lp *layoutPass) notify(n *HostNode) {
-	if lp != nil && n.onLayout != nil && n.layoutGen != lp.gen {
+	if lp != nil && n.hasLayoutListeners() && n.layoutGen != lp.gen {
 		n.layoutGen = lp.gen
 		lp.pending = append(lp.pending, n)
 	}
@@ -795,6 +793,21 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	switch n.kind {
 	case kindText:
 		availTextW := max(1, innerMaxW)
+		if len(n.spans) > 0 {
+			lines := wrapStyledSpans(n.spans, n.style, availTextW, s.TextWrap)
+			maxLineW := 0
+			for _, ln := range lines {
+				if ln.width > maxLineW {
+					maxLineW = ln.width
+				}
+			}
+			w = maxLineW + extraW
+			h = max(1, len(lines)) + extraH
+			if s.TextWrap == WrapNone {
+				cr = anyWidth
+			}
+			break
+		}
 		text := n.displayText()
 		if !strings.ContainsRune(text, '\n') {
 			tw := StringWidth(text)
@@ -827,7 +840,7 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 			cr = widthRange{rawW, math.MaxInt}
 		}
 
-	case kindCanvas:
+	case kindPixels:
 		w = extraW
 		h = extraH
 		cr = anyWidth

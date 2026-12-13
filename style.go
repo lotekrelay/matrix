@@ -2,6 +2,67 @@ package matrix
 
 import "slices"
 
+// Rect defines an axis-aligned rectangle in terminal cell coordinates.
+type Rect struct {
+	X, Y, W, H int
+}
+
+// Empty reports whether the rectangle has zero or negative area.
+func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
+
+// Right returns the exclusive right edge X + W.
+func (r Rect) Right() int { return r.X + r.W }
+
+// Bottom returns the exclusive bottom edge Y + H.
+func (r Rect) Bottom() int { return r.Y + r.H }
+
+// Contains reports whether cell coordinate (x, y) lies within r.
+func (r Rect) Contains(x, y int) bool {
+	return x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
+}
+
+// Intersect returns the overlapping rectangle of r and o, or the zero [Rect] if disjoint.
+func (r Rect) Intersect(o Rect) Rect {
+	x1 := max(r.X, o.X)
+	y1 := max(r.Y, o.Y)
+	x2 := min(r.X+r.W, o.X+o.W)
+	y2 := min(r.Y+r.H, o.Y+o.H)
+	if x2 <= x1 || y2 <= y1 {
+		return Rect{}
+	}
+	return Rect{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+}
+
+// Union returns the smallest bounding rectangle enclosing both r and o. Empty operands are ignored.
+func (r Rect) Union(o Rect) Rect {
+	if r.Empty() {
+		return o
+	}
+	if o.Empty() {
+		return r
+	}
+	x1 := min(r.X, o.X)
+	y1 := min(r.Y, o.Y)
+	x2 := max(r.X+r.W, o.X+o.W)
+	y2 := max(r.Y+r.H, o.Y+o.H)
+	return Rect{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+}
+
+// Inset shrinks r by edge insets e, clamping width and height to zero.
+func (r Rect) Inset(e Edges) Rect {
+	return Rect{
+		X: r.X + e.Left,
+		Y: r.Y + e.Top,
+		W: max(0, r.W-e.Horizontal()),
+		H: max(0, r.H-e.Vertical()),
+	}
+}
+
+// InsetAll shrinks r uniformly by n cells on all four sides, clamping width and height to zero.
+func (r Rect) InsetAll(n int) Rect {
+	return r.Inset(Pad(n))
+}
+
 // TextAttr is a bitmask of character text attributes and underline decorations.
 type TextAttr uint16
 
@@ -21,11 +82,9 @@ const (
 )
 
 // Has reports whether all bits in flag are present in a.
-func (a TextAttr) Has(flag TextAttr) bool {
-	return a&flag == flag
-}
+func (a TextAttr) Has(flag TextAttr) bool { return a&flag == flag }
 
-// BorderKind selects the box-drawing glyph preset for a container border.
+// BorderKind selects the box-drawing glyph preset for a classic non-morphonic container border.
 type BorderKind uint8
 
 // BorderKind constants select the box-drawing preset for container borders.
@@ -40,7 +99,7 @@ const (
 	BorderHidden
 )
 
-// BorderSides controls which edges of a container border are drawn.
+// BorderSides controls which edges of a classic container border are drawn.
 // The zero value [BorderAll] draws all four sides whenever Border != [BorderNone].
 type BorderSides uint8
 
@@ -92,6 +151,44 @@ func (b BorderKind) glyphs() borderGlyphs {
 	}
 }
 
+// Radius selects the Neo corner rounding preset for morphonic frames.
+type Radius uint8
+
+// Radius constants enumerate Neo corner rounding presets.
+const (
+	RadiusMD Radius = iota // Default 0.5rem Neo corner rounding
+	RadiusNone
+	RadiusSM
+	RadiusLG
+	RadiusPill
+)
+
+// String returns the radius preset name.
+func (r Radius) String() string {
+	switch r {
+	case RadiusNone:
+		return "none"
+	case RadiusSM:
+		return "sm"
+	case RadiusLG:
+		return "lg"
+	case RadiusPill:
+		return "pill"
+	default:
+		return "md"
+	}
+}
+
+// SurfaceTweenFrom captures the origin interaction state during a smooth morphonic transition.
+type SurfaceTweenFrom struct {
+	Set       bool
+	Elevation int
+	Pressed   bool
+	Hovered   bool
+	Focused   bool
+	Active    bool
+}
+
 type unitKind uint8
 
 const (
@@ -133,25 +230,30 @@ func (d Dimension) Resolve(parent int) (int, bool) {
 	}
 }
 
+func dimSmallerThan(d Dimension, minCells int) bool {
+	return d.unit == unitCells && int(d.value) < minCells
+}
+
+func resolvedCells(d Dimension) (int, bool) {
+	if d.unit == unitCells {
+		return int(d.value), true
+	}
+	return 0, false
+}
+
 // Edges represents top, right, bottom, and left spacing in terminal cells.
 type Edges struct {
 	Top, Right, Bottom, Left int
 }
 
 // Pad creates uniform spacing across all four sides.
-func Pad(all int) Edges {
-	return Edges{Top: all, Right: all, Bottom: all, Left: all}
-}
+func Pad(all int) Edges { return Edges{Top: all, Right: all, Bottom: all, Left: all} }
 
 // PadXY creates symmetric horizontal (x) and vertical (y) spacing.
-func PadXY(x, y int) Edges {
-	return Edges{Top: y, Right: x, Bottom: y, Left: x}
-}
+func PadXY(x, y int) Edges { return Edges{Top: y, Right: x, Bottom: y, Left: x} }
 
 // PadTRBL creates explicit top, right, bottom, and left spacing.
-func PadTRBL(t, r, b, l int) Edges {
-	return Edges{Top: t, Right: r, Bottom: b, Left: l}
-}
+func PadTRBL(t, r, b, l int) Edges { return Edges{Top: t, Right: r, Bottom: b, Left: l} }
 
 // Horizontal returns Left + Right.
 func (e Edges) Horizontal() int { return e.Left + e.Right }
@@ -208,7 +310,6 @@ const (
 )
 
 // AlignItems aligns items along the cross axis (or grid cell axis).
-// The zero value [AlignAuto] inherits from the parent (or defaults to [AlignStretch] on containers).
 type AlignItems uint8
 
 // AlignItems constants align items along the cross axis (or grid cell axis).
@@ -249,35 +350,18 @@ type GridTrack struct {
 }
 
 // TrackAuto creates an auto-sized CSS Grid track fitted to its content.
-func TrackAuto() GridTrack {
-	return GridTrack{kind: trackKindAuto}
-}
+func TrackAuto() GridTrack { return GridTrack{kind: trackKindAuto} }
 
 // TrackCells creates a fixed n-cell CSS Grid track.
-func TrackCells(n int) GridTrack {
-	if n < 0 {
-		n = 0
-	}
-	return GridTrack{kind: trackKindCells, value: float64(n)}
-}
+func TrackCells(n int) GridTrack { return GridTrack{kind: trackKindCells, value: float64(max(0, n))} }
 
 // TrackPct creates a percentage-sized CSS Grid track in [0, 100].
-func TrackPct(p float64) GridTrack {
-	if p < 0 {
-		p = 0
-	}
-	return GridTrack{kind: trackKindPct, value: p}
-}
+func TrackPct(p float64) GridTrack { return GridTrack{kind: trackKindPct, value: max(0, p)} }
 
-// Fr creates a flexible fractional CSS Grid track (for example, Fr(1), Fr(2)).
-func Fr(weight float64) GridTrack {
-	if weight < 0 {
-		weight = 0
-	}
-	return GridTrack{kind: trackKindFr, value: weight}
-}
+// Fr creates a flexible fractional CSS Grid track (for example, `Fr(1)`, `Fr(2)`).
+func Fr(weight float64) GridTrack { return GridTrack{kind: trackKindFr, value: max(0, weight)} }
 
-// MinMax creates a CSS Grid minmax(minTrack, maxTrack) track definition.
+// MinMax creates a CSS Grid `minmax(minTrack, maxTrack)` track definition.
 func MinMax(minTrack, maxTrack GridTrack) GridTrack {
 	return GridTrack{
 		kind:    trackKindMinMax,
@@ -288,7 +372,7 @@ func MinMax(minTrack, maxTrack GridTrack) GridTrack {
 	}
 }
 
-// Repeat repeats a track pattern count times, mirroring CSS Grid repeat(N, ...).
+// Repeat repeats a track pattern count times, mirroring CSS Grid `repeat(N, ...)`.
 func Repeat(count int, tracks ...GridTrack) []GridTrack {
 	if count <= 0 || len(tracks) == 0 {
 		return nil
@@ -300,10 +384,8 @@ func Repeat(count int, tracks ...GridTrack) []GridTrack {
 	return out
 }
 
-// Tracks constructs a []GridTrack slice from variadic track arguments.
-func Tracks(tracks ...GridTrack) []GridTrack {
-	return tracks
-}
+// Tracks constructs a `[]GridTrack` slice from variadic track arguments.
+func Tracks(tracks ...GridTrack) []GridTrack { return tracks }
 
 // GridAutoFlow controls how auto-placed grid items fill rows and columns.
 type GridAutoFlow uint8
@@ -317,18 +399,12 @@ const (
 )
 
 // IsColumn reports whether auto-placement fills columns before rows.
-func (f GridAutoFlow) IsColumn() bool {
-	return f == GridFlowColumn || f == GridFlowColumnDense
-}
+func (f GridAutoFlow) IsColumn() bool { return f == GridFlowColumn || f == GridFlowColumnDense }
 
 // IsDense reports whether auto-placement backfills earlier holes in the occupancy grid.
-func (f GridAutoFlow) IsDense() bool {
-	return f == GridFlowRowDense || f == GridFlowColumnDense
-}
+func (f GridAutoFlow) IsDense() bool { return f == GridFlowRowDense || f == GridFlowColumnDense }
 
-func tracksEqual(a, b []GridTrack) bool {
-	return slices.Equal(a, b)
-}
+func tracksEqual(a, b []GridTrack) bool { return slices.Equal(a, b) }
 
 // Position controls normal flow, absolute overlay, or scroll-pinned sticky positioning.
 type Position uint8
@@ -435,7 +511,9 @@ type OptInt struct {
 // Int constructs a set [OptInt] holding v.
 func Int(v int) OptInt { return OptInt{Val: v, Set: true} }
 
-// Style specifies layout, spacing, border, color, and typography properties for a node.
+// Style specifies layout, spacing, border, Neo morphonic relief, color, and typography properties
+// for a virtual DOM node. It supports both declarative struct literals and fluent immutable chaining
+// via [NewStyle].
 type Style struct {
 	// Sizing
 	Width     Dimension
@@ -453,16 +531,16 @@ type Style struct {
 	FlexWrap       FlexWrap
 	JustifyContent JustifyContent
 	AlignItems     AlignItems
-	AlignSelf      AlignItems // AlignAuto inherits parent AlignItems
+	AlignSelf      AlignItems
 	FlexGrow       float64
-	FlexShrink     float64 // 0 (unset) uses CSS default 1 unless NoShrink is true
-	NoShrink       bool    // Forces flex-shrink: 0
+	FlexShrink     float64
+	NoShrink       bool
 	FlexBasis      Dimension
 	Gap            int
 	RowGap         int
 	ColGap         int
 
-	// CSS Grid container & item properties
+	// 2D CSS Grid container & item properties
 	GridTemplateColumns []GridTrack
 	GridTemplateRows    []GridTrack
 	GridAutoColumns     GridTrack
@@ -472,14 +550,12 @@ type Style struct {
 	GridRow             int
 	ColSpan             int
 	RowSpan             int
-	JustifyItems        AlignItems // AlignAuto defaults to AlignStretch
-	JustifySelf         AlignItems // AlignAuto inherits parent JustifyItems
+	JustifyItems        AlignItems
+	JustifySelf         AlignItems
 
-	// Box model
-	Padding Edges
-	Margin  Edges
-
-	// Positioning & Layering
+	// Box model & positioning
+	Padding       Edges
+	Margin        Edges
 	Position      Position
 	Top           OptInt
 	Right         OptInt
@@ -491,33 +567,425 @@ type Style struct {
 	MouseShape    MouseShape
 	Layer         bool
 
-	// Visuals
+	// Classic box-drawing border
 	Border           BorderKind
 	BorderSides      BorderSides
 	BorderColor      Color
 	BorderTitle      string
 	BorderTitleAlign TextAlign
-	FG               Color
-	BG               Color
-	Attrs            TextAttr
-	UnderlineColor   Color
-	GradientFrom     Color
-	GradientTo       Color
-	Shadow           bool
-	ShadowColor      Color
 
-	// Text formatting
-	TextAlign TextAlign
-	TextWrap  TextWrap
-	LinkURL   string
+	// Native Neo morphonic directional relief
+	Morph               bool
+	SurfaceElevation    int
+	SurfacePressed      bool
+	SurfaceConvex       bool
+	SurfaceGlass        bool
+	SurfaceFilled       bool
+	SurfaceOpaque       bool
+	SurfaceTinted       bool
+	SurfaceBorderless   bool
+	SurfaceShadow       bool
+	SurfaceRadius       Radius
+	SurfaceRole         ColorRole
+	SurfaceHovered      bool
+	SurfaceFocused      bool
+	SurfaceActive       bool
+	SurfaceSkeleton     bool
+	SurfacePulsePhase   float64
+	SurfaceWave         float64
+	SurfaceWaveElev     int
+	SurfaceWaveCoalesce bool
+	SurfaceTween        SurfaceTweenFrom
+	SurfaceTweenT       float64
+
+	// Colors, gradients, shadows & typography
+	FG             Color
+	BG             Color
+	Attrs          TextAttr
+	UnderlineColor Color
+	GradientFrom   Color
+	GradientTo     Color
+	Shadow         bool
+	ShadowColor    Color
+	TextAlign      TextAlign
+	TextWrap       TextWrap
+	LinkURL        string
 }
 
-// Equal performs an exact value comparison of two [Style] structs.
-func (s Style) Equal(o Style) bool {
-	if !tracksEqual(s.GridTemplateColumns, o.GridTemplateColumns) ||
-		!tracksEqual(s.GridTemplateRows, o.GridTemplateRows) {
-		return false
+// NewStyle returns a blank immutable [Style] ready for fluent method chaining:
+//
+//	st := matrix.NewStyle().PadXY(2, 1).GapAll(1).Raised(2).Rounded(matrix.RadiusLG)
+func NewStyle() Style { return Style{} }
+
+// W sets fixed width in terminal cells.
+func (s Style) W(cells int) Style { s.Width = Cells(cells); return s }
+
+// H sets fixed height in terminal cells.
+func (s Style) H(cells int) Style { s.Height = Cells(cells); return s }
+
+// WPct sets percentage width in [0, 100].
+func (s Style) WPct(pct float64) Style { s.Width = Pct(pct); return s }
+
+// HPct sets percentage height in [0, 100].
+func (s Style) HPct(pct float64) Style { s.Height = Pct(pct); return s }
+
+// WAuto resets width to intrinsic [Auto] sizing.
+func (s Style) WAuto() Style { s.Width = Auto(); return s }
+
+// HAuto resets height to intrinsic [Auto] sizing.
+func (s Style) HAuto() Style { s.Height = Auto(); return s }
+
+// MinW sets minimum width in cells.
+func (s Style) MinW(cells int) Style { s.MinWidth = cells; return s }
+
+// MaxW sets maximum width in cells.
+func (s Style) MaxW(cells int) Style { s.MaxWidth = cells; return s }
+
+// MinH sets minimum height in cells.
+func (s Style) MinH(cells int) Style { s.MinHeight = cells; return s }
+
+// MaxH sets maximum height in cells.
+func (s Style) MaxH(cells int) Style { s.MaxHeight = cells; return s }
+
+// Grow sets `FlexGrow`.
+func (s Style) Grow(g float64) Style { s.FlexGrow = g; return s }
+
+// Shrink sets `FlexShrink` (or disables shrinking when sh <= 0).
+func (s Style) Shrink(sh float64) Style {
+	if sh <= 0 {
+		s.NoShrink = true
+		s.FlexShrink = 0
+	} else {
+		s.NoShrink = false
+		s.FlexShrink = sh
 	}
+	return s
+}
+
+// Fixed disables flex shrinking (`NoShrink = true`).
+func (s Style) Fixed() Style { s.NoShrink = true; return s }
+
+// Basis sets `FlexBasis`.
+func (s Style) Basis(d Dimension) Style { s.FlexBasis = d; return s }
+
+// Row configures horizontal Flexbox layout ([FlexRow]).
+func (s Style) Row() Style { s.Display = DisplayFlex; s.FlexDirection = FlexRow; return s }
+
+// Col configures vertical Flexbox layout ([FlexColumn]).
+func (s Style) Col() Style { s.Display = DisplayFlex; s.FlexDirection = FlexColumn; return s }
+
+// Grid configures 2D CSS Grid layout with column tracks cols.
+func (s Style) Grid(cols ...GridTrack) Style {
+	s.Display = DisplayGrid
+	s.GridTemplateColumns = cols
+	return s
+}
+
+// GridRows sets explicit CSS Grid row tracks.
+func (s Style) GridRows(rows ...GridTrack) Style {
+	s.Display = DisplayGrid
+	s.GridTemplateRows = rows
+	return s
+}
+
+// AutoFlow sets CSS Grid automatic placement flow.
+func (s Style) AutoFlow(flow GridAutoFlow) Style { s.GridAutoFlow = flow; return s }
+
+// Place positions an item at 1-based CSS Grid column and row indices.
+func (s Style) Place(col, row int) Style { s.GridColumn, s.GridRow = col, row; return s }
+
+// Span sets CSS Grid column and row spans.
+func (s Style) Span(colSpan, rowSpan int) Style { s.ColSpan, s.RowSpan = colSpan, rowSpan; return s }
+
+// WrapItems enables Flexbox multi-line wrapping.
+func (s Style) WrapItems() Style { s.FlexWrap = Wrap; return s }
+
+// GapAll sets uniform row and column gap in cells.
+func (s Style) GapAll(cells int) Style { s.Gap = cells; return s }
+
+// GapXY sets explicit column (x) and row (y) gaps in cells.
+func (s Style) GapXY(colGap, rowGap int) Style { s.ColGap, s.RowGap = colGap, rowGap; return s }
+
+// Justify sets `JustifyContent`.
+func (s Style) Justify(j JustifyContent) Style { s.JustifyContent = j; return s }
+
+// Align sets `AlignItems`.
+func (s Style) Align(a AlignItems) Style { s.AlignItems = a; return s }
+
+// SelfAlign sets `AlignSelf`.
+func (s Style) SelfAlign(a AlignItems) Style { s.AlignSelf = a; return s }
+
+// PadAll sets uniform padding on all four sides.
+func (s Style) PadAll(all int) Style { s.Padding = Pad(all); return s }
+
+// PadXY sets horizontal (x) and vertical (y) padding.
+func (s Style) PadXY(x, y int) Style { s.Padding = PadXY(x, y); return s }
+
+// PadTRBL sets explicit top, right, bottom, and left padding.
+func (s Style) PadTRBL(t, r, b, l int) Style { s.Padding = PadTRBL(t, r, b, l); return s }
+
+// MarginAll sets uniform margin on all four sides.
+func (s Style) MarginAll(all int) Style { s.Margin = Pad(all); return s }
+
+// MarginXY sets horizontal (x) and vertical (y) margins.
+func (s Style) MarginXY(x, y int) Style { s.Margin = PadXY(x, y); return s }
+
+// MarginTRBL sets explicit top, right, bottom, and left margins.
+func (s Style) MarginTRBL(t, r, b, l int) Style { s.Margin = PadTRBL(t, r, b, l); return s }
+
+// Absolute enables `PositionAbsolute` overlay positioning.
+func (s Style) Absolute() Style { s.Position = PositionAbsolute; return s }
+
+// Sticky enables `PositionSticky` scroll-pinned positioning.
+func (s Style) Sticky() Style { s.Position = PositionSticky; return s }
+
+// TopOffset sets the top offset in cells.
+func (s Style) TopOffset(n int) Style { s.Top = Int(n); return s }
+
+// RightOffset sets the right offset in cells.
+func (s Style) RightOffset(n int) Style { s.Right = Int(n); return s }
+
+// BottomOffset sets the bottom offset in cells.
+func (s Style) BottomOffset(n int) Style { s.Bottom = Int(n); return s }
+
+// LeftOffset sets the left offset in cells.
+func (s Style) LeftOffset(n int) Style { s.Left = Int(n); return s }
+
+// Z sets `ZIndex`.
+func (s Style) Z(z int) Style { s.ZIndex = z; return s }
+
+// Clip sets `OverflowHidden`.
+func (s Style) Clip() Style { s.Overflow = OverflowHidden; return s }
+
+// Scroll sets `OverflowScroll`.
+func (s Style) Scroll() Style { s.Overflow = OverflowScroll; return s }
+
+// WithLayer caches the subtree's painted cells in a dedicated compositor layer.
+func (s Style) WithLayer() Style { s.Layer = true; return s }
+
+// CursorShape sets the OSC 22 CSS mouse pointer shape while hovered.
+func (s Style) CursorShape(shape MouseShape) Style { s.MouseShape = shape; return s }
+
+// IgnorePointer makes the box itself transparent to mouse hit-testing (`PointerNone`).
+func (s Style) IgnorePointer() Style { s.PointerEvents = PointerNone; return s }
+
+// FGColor sets foreground color.
+func (s Style) FGColor(c Color) Style { s.FG = c; return s }
+
+// BGColor sets background color.
+func (s Style) BGColor(c Color) Style { s.BG = c; return s }
+
+// Bold enables bold text (`AttrBold`).
+func (s Style) Bold() Style { s.Attrs |= AttrBold; return s }
+
+// Dim enables faint/dim text (`AttrDim`).
+func (s Style) Dim() Style { s.Attrs |= AttrDim; return s }
+
+// Italic enables italic text (`AttrItalic`).
+func (s Style) Italic() Style { s.Attrs |= AttrItalic; return s }
+
+// Underline enables single underline (`AttrUnderline`).
+func (s Style) Underline() Style { s.Attrs |= AttrUnderline; return s }
+
+// CurlyUnderline enables wavy underline (`AttrCurlyUnderline`, SGR 4:3).
+func (s Style) CurlyUnderline() Style { s.Attrs |= AttrCurlyUnderline; return s }
+
+// DottedUnderline enables dotted underline (`AttrDottedUnderline`, SGR 4:4).
+func (s Style) DottedUnderline() Style { s.Attrs |= AttrDottedUnderline; return s }
+
+// DashedUnderline enables dashed underline (`AttrDashedUnderline`, SGR 4:5).
+func (s Style) DashedUnderline() Style { s.Attrs |= AttrDashedUnderline; return s }
+
+// Strikethrough enables strikethrough (`AttrStrikethrough`).
+func (s Style) Strikethrough() Style { s.Attrs |= AttrStrikethrough; return s }
+
+// Reverse enables inverse video (`AttrReverse`).
+func (s Style) Reverse() Style { s.Attrs |= AttrReverse; return s }
+
+// WithUnderlineColor sets SGR 58 custom underline color.
+func (s Style) WithUnderlineColor(c Color) Style { s.UnderlineColor = c; return s }
+
+// Gradient sets a horizontal perceptual color gradient across backgrounds or borders.
+func (s Style) Gradient(from, to Color) Style { s.GradientFrom, s.GradientTo = from, to; return s }
+
+// AlignText sets horizontal text alignment ([TextLeft], [TextCenter], [TextRight]).
+func (s Style) AlignText(a TextAlign) Style { s.TextAlign = a; return s }
+
+// WrapMode sets text wrapping behavior ([WrapWord], [WrapNone], [WrapChar], [WrapTruncate]).
+func (s Style) WrapMode(w TextWrap) Style { s.TextWrap = w; return s }
+
+// NoWrapText disables automatic line wrapping (`WrapNone`).
+func (s Style) NoWrapText() Style { s.TextWrap = WrapNone; return s }
+
+// Truncate truncates single-line overflowing text with an ellipsis (`WrapTruncate`).
+func (s Style) Truncate() Style { s.TextWrap = WrapTruncate; return s }
+
+// Link attaches an OSC 8 clickable hyperlink URL.
+func (s Style) Link(url string) Style { s.LinkURL = url; return s }
+
+// WithBorder configures a classic box-drawing border (disabling morphonic surface mode).
+func (s Style) WithBorder(kind BorderKind, sides ...BorderSides) Style {
+	s.Morph = false
+	s.Border = kind
+	if len(sides) > 0 {
+		s.BorderSides = sides[0]
+	}
+	return s
+}
+
+// WithBorderColor sets the classic border color.
+func (s Style) WithBorderColor(c Color) Style { s.BorderColor = c; return s }
+
+// WithBorderTitle sets a title along the top border edge.
+func (s Style) WithBorderTitle(title string, align ...TextAlign) Style {
+	s.BorderTitle = title
+	if len(align) > 0 {
+		s.BorderTitleAlign = align[0]
+	}
+	return s
+}
+
+// Surface enables native Neo morphonic rendering on this box (elevation 0 flat rim by default).
+func (s Style) Surface() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	return s
+}
+
+// Elevation enables Neo morphonic relief at signed elevation level in [-5, +5].
+func (s Style) Elevation(level int) Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceElevation = CoerceElevation(level, MinElevation, MaxElevation)
+	return s
+}
+
+// Raised enables raised Neo morphonic relief at level in [1, 5].
+func (s Style) Raised(level int) Style {
+	return s.Elevation(max(1, absInt(level)))
+}
+
+// Inset enables carved inset Neo morphonic relief at depth in [1, 5].
+func (s Style) Inset(depth int) Style {
+	s.SurfacePressed = false
+	return s.Elevation(-max(1, absInt(depth)))
+}
+
+// Pressed enables combined outer-raised + inner-carved pressed Neo relief at depth in [1, 5].
+func (s Style) Pressed(depth ...int) Style {
+	d := 2
+	if len(depth) > 0 && depth[0] != 0 {
+		d = absInt(depth[0])
+	}
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfacePressed = true
+	s.SurfaceElevation = -CoerceElevation(d, 1, MaxElevation)
+	return s
+}
+
+// Convex enables dome-lit convex Neo relief (positive elevation with inverted inner bevels).
+func (s Style) Convex() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceConvex = true
+	if s.SurfaceElevation <= 0 {
+		s.SurfaceElevation = 2
+	}
+	return s
+}
+
+// Glass enables translucent frosted-glass Neo material and lit-edge specular hairline.
+func (s Style) Glass() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceGlass = true
+	return s
+}
+
+// Filled enables high-contrast solid accent/foreground fill.
+func (s Style) Filled() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceFilled = true
+	return s
+}
+
+// Opaque enables opaque filled-border hairline lighting on elevated panels.
+func (s Style) Opaque() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceOpaque = true
+	return s
+}
+
+// Tinted mixes 2-5% of the active role/text accent into the surface material.
+func (s Style) Tinted() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceTinted = true
+	return s
+}
+
+// Borderless hides the 1px border hairline while keeping full directional shadow relief.
+func (s Style) Borderless() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceBorderless = true
+	return s
+}
+
+// ShadowHalo reserves a 1-cell outer shadow halo around multi-row surfaces so deep +3..+5
+// cast shadows decay completely over surrounding backdrop cells.
+func (s Style) ShadowHalo() Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceShadow = true
+	return s
+}
+
+// Rounded sets the Neo corner rounding preset (defaulting to [RadiusLG] if called without args).
+func (s Style) Rounded(r ...Radius) Style {
+	s.Morph = true
+	s.Border = BorderNone
+	if len(r) > 0 {
+		s.SurfaceRadius = r[0]
+	} else {
+		s.SurfaceRadius = RadiusLG
+	}
+	return s
+}
+
+// Pill configures full semicircular capsule/pill corner rounding ([RadiusPill]).
+func (s Style) Pill() Style {
+	return s.Rounded(RadiusPill)
+}
+
+// Role sets the semantic Neo accent role ([RolePrimary], [RoleSecondary], [RoleSuccess], [RoleWarning], [RoleDanger]).
+func (s Style) Role(role ColorRole) Style {
+	s.SurfaceRole = role
+	return s
+}
+
+// InteractionState annotates morphonic hovered, focused, and active states for dynamic lighting & focus rings.
+func (s Style) InteractionState(hovered, focused, active bool) Style {
+	s.SurfaceHovered = hovered
+	s.SurfaceFocused = focused
+	s.SurfaceActive = active
+	return s
+}
+
+// Skeleton renders the surface as an animated Neo skeleton placeholder at normalized cycle phase in [0, 1).
+func (s Style) Skeleton(pulsePhase float64) Style {
+	s.Morph = true
+	s.Border = BorderNone
+	s.SurfaceSkeleton = true
+	s.SurfacePulsePhase = normZero(pulsePhase)
+	return s
+}
+
+// Equal reports whether s and o specify identical layout, visual, and morphonic properties.
+func (s Style) Equal(o Style) bool {
 	return s.Width == o.Width &&
 		s.Height == o.Height &&
 		s.MinWidth == o.MinWidth &&
@@ -537,6 +1005,8 @@ func (s Style) Equal(o Style) bool {
 		s.Gap == o.Gap &&
 		s.RowGap == o.RowGap &&
 		s.ColGap == o.ColGap &&
+		tracksEqual(s.GridTemplateColumns, o.GridTemplateColumns) &&
+		tracksEqual(s.GridTemplateRows, o.GridTemplateRows) &&
 		s.GridAutoColumns == o.GridAutoColumns &&
 		s.GridAutoRows == o.GridAutoRows &&
 		s.GridAutoFlow == o.GridAutoFlow &&
@@ -563,6 +1033,28 @@ func (s Style) Equal(o Style) bool {
 		s.BorderColor == o.BorderColor &&
 		s.BorderTitle == o.BorderTitle &&
 		s.BorderTitleAlign == o.BorderTitleAlign &&
+		s.Morph == o.Morph &&
+		s.SurfaceElevation == o.SurfaceElevation &&
+		s.SurfacePressed == o.SurfacePressed &&
+		s.SurfaceConvex == o.SurfaceConvex &&
+		s.SurfaceGlass == o.SurfaceGlass &&
+		s.SurfaceFilled == o.SurfaceFilled &&
+		s.SurfaceOpaque == o.SurfaceOpaque &&
+		s.SurfaceTinted == o.SurfaceTinted &&
+		s.SurfaceBorderless == o.SurfaceBorderless &&
+		s.SurfaceShadow == o.SurfaceShadow &&
+		s.SurfaceRadius == o.SurfaceRadius &&
+		s.SurfaceRole == o.SurfaceRole &&
+		s.SurfaceHovered == o.SurfaceHovered &&
+		s.SurfaceFocused == o.SurfaceFocused &&
+		s.SurfaceActive == o.SurfaceActive &&
+		s.SurfaceSkeleton == o.SurfaceSkeleton &&
+		floatsIdentical(s.SurfacePulsePhase, o.SurfacePulsePhase) &&
+		floatsIdentical(s.SurfaceWave, o.SurfaceWave) &&
+		s.SurfaceWaveElev == o.SurfaceWaveElev &&
+		s.SurfaceWaveCoalesce == o.SurfaceWaveCoalesce &&
+		s.SurfaceTween == o.SurfaceTween &&
+		floatsIdentical(s.SurfaceTweenT, o.SurfaceTweenT) &&
 		s.FG == o.FG &&
 		s.BG == o.BG &&
 		s.Attrs == o.Attrs &&
@@ -706,6 +1198,7 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.Border != 0 {
 		s.Border = over.Border
+		s.Morph = false
 	}
 	if over.BorderSides != 0 {
 		s.BorderSides = over.BorderSides
@@ -719,6 +1212,31 @@ func (s Style) Merge(over Style) Style {
 	if over.BorderTitleAlign != 0 {
 		s.BorderTitleAlign = over.BorderTitleAlign
 	}
+	if over.Morph {
+		s.Morph = true
+		s.Border = BorderNone
+		s.SurfaceElevation = over.SurfaceElevation
+		s.SurfacePressed = over.SurfacePressed
+		s.SurfaceConvex = over.SurfaceConvex
+		s.SurfaceGlass = over.SurfaceGlass
+		s.SurfaceFilled = over.SurfaceFilled
+		s.SurfaceOpaque = over.SurfaceOpaque
+		s.SurfaceTinted = over.SurfaceTinted
+		s.SurfaceBorderless = over.SurfaceBorderless
+		s.SurfaceShadow = over.SurfaceShadow
+		s.SurfaceRadius = over.SurfaceRadius
+		s.SurfaceRole = over.SurfaceRole
+		s.SurfaceHovered = over.SurfaceHovered
+		s.SurfaceFocused = over.SurfaceFocused
+		s.SurfaceActive = over.SurfaceActive
+		s.SurfaceSkeleton = over.SurfaceSkeleton
+		s.SurfacePulsePhase = over.SurfacePulsePhase
+		s.SurfaceWave = over.SurfaceWave
+		s.SurfaceWaveElev = over.SurfaceWaveElev
+		s.SurfaceWaveCoalesce = over.SurfaceWaveCoalesce
+		s.SurfaceTween = over.SurfaceTween
+		s.SurfaceTweenT = over.SurfaceTweenT
+	}
 	if over.FG.IsSet() {
 		s.FG = over.FG
 	}
@@ -726,7 +1244,7 @@ func (s Style) Merge(over Style) Style {
 		s.BG = over.BG
 	}
 	if over.Attrs != 0 {
-		s.Attrs = over.Attrs
+		s.Attrs |= over.Attrs
 	}
 	if over.UnderlineColor.IsSet() {
 		s.UnderlineColor = over.UnderlineColor
@@ -780,6 +1298,9 @@ func (s Style) effectiveColGap() int {
 }
 
 func (s Style) borderInsets() Edges {
+	if s.Morph {
+		return s.morphInsets()
+	}
 	if s.Border == BorderNone {
 		return Edges{}
 	}
@@ -797,4 +1318,52 @@ func (s Style) borderInsets() Edges {
 		e.Left = 1
 	}
 	return e
+}
+
+func (s Style) morphInsets() Edges {
+	halo := 0
+	minDim := 5
+	if s.SurfaceBorderless {
+		minDim = 3
+	}
+	fitsDeclared := !dimSmallerThan(s.Height, minDim) && !dimSmallerThan(s.Width, minDim) &&
+		(s.MaxWidth <= 0 || s.MaxWidth >= minDim) && (s.MaxHeight <= 0 || s.MaxHeight >= minDim)
+	if s.SurfaceShadow && fitsDeclared {
+		halo = 1
+	}
+
+	var bt, bb, bl, br int
+	hasRelief := s.SurfaceElevation != 0 || (s.SurfaceTween.Set && s.SurfaceTween.Elevation != 0)
+	if s.SurfaceBorderless && hasRelief {
+		if h, ok := resolvedCells(s.Height); !ok || h >= 3 {
+			if s.Padding.Top == 0 {
+				bt = 1
+			}
+			if s.Padding.Bottom == 0 {
+				bb = 1
+			}
+			if s.Padding.Left == 0 {
+				bl = 1
+			}
+			if s.Padding.Right == 0 {
+				br = 1
+			}
+		}
+	}
+	if !s.SurfaceBorderless {
+		if h, ok := resolvedCells(s.Height); ok && h <= 1 {
+			if w, okW := resolvedCells(s.Width); !okW || w >= 4 {
+				bl, br = 1, 1
+			}
+		} else {
+			bt, bb, bl, br = 1, 1, 1, 1
+		}
+	}
+
+	return Edges{
+		Top:    halo + bt,
+		Right:  halo + br,
+		Bottom: halo + bb,
+		Left:   halo + bl,
+	}
 }

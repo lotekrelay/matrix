@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"math/bits"
 	"runtime/debug"
+	"slices"
 	"time"
-	"unsafe"
 )
 
 func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
@@ -34,8 +34,10 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	clear(r.insertionEffects)
 	r.insertionEffects = r.insertionEffects[:0]
 
+	r.contextStack = r.contextStack[:0]
 	r.hostSync = r.hostSync[:0]
 	r.commitMutationEffects(finishedWork, false)
+	r.contextStack = r.contextStack[:0]
 	for _, hp := range r.hostSync {
 		r.syncHostChildren(hp)
 	}
@@ -45,10 +47,14 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	r.portalScratch = r.portalScratch[:0]
 	collectPortals(finishedWork, &r.portalScratch)
 
+	r.windowScratch = r.windowScratch[:0]
+	collectWindows(finishedWork, &r.windowScratch)
+
 	r.mu.Lock()
 	r.commitSeq = r.renderSeq
 	r.root.current = finishedWork
 	r.root.host.setPortals(r.portalScratch)
+	r.root.host.setWindows(r.windowScratch)
 	remaining := mergeLanes(finishedWork.Lanes, finishedWork.ChildLanes)
 	for _, s := range r.pendingSchedules {
 		remaining = mergeLanes(remaining, s.lane)
@@ -67,6 +73,7 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	}
 	r.mu.Unlock()
 	clear(r.portalScratch)
+	clear(r.windowScratch)
 
 	r.root.host.resetAfterCommit()
 
@@ -103,6 +110,19 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 	if f == nil {
 		return
 	}
+
+	pushedCtx := false
+	if f.Tag == tagContextProvider {
+		if p, ok := f.PendingProps.(contextProviderProps); ok {
+			r.contextStack = append(r.contextStack, contextEntry{id: p.ContextID, value: p.Value})
+			pushedCtx = true
+		}
+	}
+	defer func() {
+		if pushedCtx && len(r.contextStack) > 0 {
+			r.contextStack = r.contextStack[:len(r.contextStack)-1]
+		}
+	}()
 
 	if f.Flags&flagChildDeletion != 0 {
 		for _, del := range f.Deletions {
@@ -152,7 +172,7 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 		r.profiled = append(r.profiled, f)
 	}
 
-	if f.Flags&(flagUpdate|flagCallbacks|flagRepaint) != 0 {
+	if f.Flags&(flagUpdate|flagCallbacks) != 0 {
 		r.commitHostUpdate(f, inHidden)
 	}
 
@@ -186,17 +206,38 @@ func (r *reconciler) commitHostUpdate(f *fiber, inHidden bool) {
 	if !ok || node == nil {
 		return
 	}
-	switch props := f.PendingProps.(type) {
-	case PortalProps:
-		if f.Flags&flagUpdate != 0 {
+	switch f.Tag {
+	case tagPortal:
+		if props, ok := f.PendingProps.(PortalProps); ok && f.Flags&flagUpdate != 0 {
 			r.root.host.updatePortal(node, props)
 		}
-	case Props:
+	case tagHostBox:
+		next, _ := f.PendingProps.(Props)
 		var prev *Props
 		if f.Alternate != nil {
-			prev, _ = hostPropsView(f.Alternate.MemoizedProps)
+			if p, ok := f.Alternate.MemoizedProps.(Props); ok {
+				prev = &p
+			}
 		}
-		r.root.host.commitUpdate(node, prev, &props, f.Flags, !inHidden)
+		r.root.host.commitBoxUpdate(node, prev, &next, r.currentTheme(), f.Flags, !inHidden)
+	case tagHostText:
+		next, _ := f.PendingProps.(hostTextPayload)
+		var prev *hostTextPayload
+		if f.Alternate != nil {
+			if p, ok := f.Alternate.MemoizedProps.(hostTextPayload); ok {
+				prev = &p
+			}
+		}
+		r.root.host.commitTextUpdate(node, prev, &next, r.currentTheme(), f.Flags, !inHidden)
+	case tagHostPixels:
+		next, _ := f.PendingProps.(hostPixelsPayload)
+		var prev *hostPixelsPayload
+		if f.Alternate != nil {
+			if p, ok := f.Alternate.MemoizedProps.(hostPixelsPayload); ok {
+				prev = &p
+			}
+		}
+		r.root.host.commitPixelsUpdate(node, prev, &next, r.currentTheme(), f.Flags, !inHidden)
 	}
 }
 
@@ -215,6 +256,13 @@ func (r *reconciler) reappearSubtreeEffects(f *fiber) {
 			continue
 		}
 		r.reappearSubtreeEffects(ch)
+	}
+	if f.Tag != tagPortal && hostPropsRef(f.PendingProps) != nil {
+		if node, ok := f.StateNode.(*HostNode); ok && node != nil {
+			if _, attached := r.attachedRefs[node]; !attached && !slices.Contains(r.refAttach, f) {
+				r.refAttach = append(r.refAttach, f)
+			}
+		}
 	}
 	for hk := f.memoizedState; hk != nil; hk = hk.next {
 		eff, ok := hk.memoizedState.(*effect)
@@ -248,9 +296,9 @@ func (r *reconciler) collectSubtreeCleanups(f *fiber, unmount bool) {
 		if f.Alternate != nil {
 			f.Alternate.unmounted = true
 		}
-		if node, ok := f.StateNode.(*HostNode); ok && f.Tag != tagPortal {
-			r.detachRef(node)
-		}
+	}
+	if node, ok := f.StateNode.(*HostNode); ok && f.Tag != tagPortal {
+		r.detachRef(node)
 	}
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
 		r.collectSubtreeCleanups(ch, unmount)
@@ -260,8 +308,6 @@ func (r *reconciler) collectSubtreeCleanups(f *fiber, unmount bool) {
 			hk.queue.kill()
 		}
 		if eff, ok := hk.memoizedState.(*effect); ok && eff != nil && eff.state != nil {
-			// Hiding an Activity suspends its layout and passive effects only: nothing brings
-			// an insertion effect back when the Activity is shown again.
 			if !unmount && eff.kind == effectInsertion {
 				continue
 			}
@@ -287,7 +333,7 @@ func (r *reconciler) collectSubtreeCleanups(f *fiber, unmount bool) {
 func (r *reconciler) markHostSync(f *fiber) {
 	for cur := f; cur != nil; cur = cur.Return {
 		switch cur.Tag {
-		case tagHostComponent, tagPortal, tagHostRoot:
+		case tagHostBox, tagPortal, tagHostRoot:
 			if cur.hostSyncSeq != r.passSeq {
 				cur.hostSyncSeq = r.passSeq
 				r.hostSync = append(r.hostSync, cur)
@@ -319,7 +365,7 @@ func collectDirectHostChildren(f *fiber, out *[]*HostNode) {
 			continue
 		}
 		switch ch.Tag {
-		case tagHostComponent, tagHostText, tagHostCanvas:
+		case tagHostBox, tagHostText, tagHostPixels:
 			if hn, ok := ch.StateNode.(*HostNode); ok {
 				*out = append(*out, hn)
 			}
@@ -348,6 +394,26 @@ func collectPortals(f *fiber, out *[]*HostNode) {
 	}
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
 		collectPortals(ch, out)
+	}
+}
+
+func collectWindows(f *fiber, out *[]WindowProps) {
+	if f == nil {
+		return
+	}
+	if f.Tag == tagOffscreen && f.Hidden {
+		return
+	}
+	if f.Tag == tagWindow {
+		if wp, ok := f.PendingProps.(WindowProps); ok {
+			*out = append(*out, wp)
+		}
+	}
+	if f.SubtreeFlags&flagWindowStatic == 0 {
+		return
+	}
+	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		collectWindows(ch, out)
 	}
 }
 
@@ -447,6 +513,9 @@ func (r *reconciler) callCreate(eff *effect) (cl Cleanup, ok bool) {
 }
 
 func (r *reconciler) callCleanup(owner *fiber, fn Cleanup) {
+	if fn == nil {
+		return
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.captureEffectError(owner, rec)
@@ -459,14 +528,15 @@ func (r *reconciler) captureEffectError(owner *fiber, rec any) {
 	if r.unmounting.Load() {
 		return
 	}
-	err, ok := rec.(error)
-	if !ok {
+	var err error
+	if e, ok := rec.(error); ok {
+		err = e
+	} else {
 		err = fmt.Errorf("%v", rec)
 	}
-	stack := string(debug.Stack())
-
+	ee := effectError{owner: owner, err: err, stack: string(debug.Stack())}
 	r.mu.Lock()
-	r.pendingErrors = append(r.pendingErrors, effectError{owner: owner, err: err, stack: stack})
+	r.pendingErrors = append(r.pendingErrors, ee)
 	r.markRootUpdated(syncLane)
 	cb := r.onSchedule
 	r.mu.Unlock()
@@ -477,14 +547,11 @@ func (r *reconciler) captureEffectError(owner *fiber, rec any) {
 
 func (r *reconciler) routeEffectError(e effectError) {
 	for cur := e.owner; cur != nil; cur = cur.Return {
-		if cur.Tag != tagErrorBoundary || cur.unmounted {
-			continue
-		}
-		if cur.CapturedError != nil || (cur.Alternate != nil && cur.Alternate.CapturedError != nil) {
-			if props, ok := cur.PendingProps.(ErrorBoundaryProps); ok && props.OnError != nil {
-				props.OnError(e.err, e.stack)
-			}
+		if cur.unmounted {
 			return
+		}
+		if cur.Tag != tagErrorBoundary || cur.CapturedError != nil {
+			continue
 		}
 		cur.CapturedError = e.err
 		cur.CapturedStack = e.stack
@@ -492,7 +559,7 @@ func (r *reconciler) routeEffectError(e effectError) {
 			cur.Alternate.CapturedError = e.err
 			cur.Alternate.CapturedStack = e.stack
 		}
-		if props, ok := cur.PendingProps.(ErrorBoundaryProps); ok && props.OnError != nil {
+		if props, ok := cur.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
 			props.OnError(e.err, e.stack)
 		}
 		markUpdateLaneFromFiberToRoot(cur, syncLane)
@@ -511,8 +578,6 @@ func (r *reconciler) Unmount() {
 	if cur != nil {
 		r.collectSubtreeCleanups(cur, true)
 	}
-	// The walk above detached the refs of the committed tree in tree order; what is left
-	// belongs to nodes that are not part of it.
 	for node := range r.attachedRefs {
 		r.detachRef(node)
 	}
@@ -531,60 +596,58 @@ func safeCallCleanup(fn Cleanup) {
 	fn()
 }
 
-var (
-	hostPropsSample any = Props{}
-	hostPropsType       = (*[2]unsafe.Pointer)(unsafe.Pointer(&hostPropsSample))[0]
-	noHostProps     Props
-)
-
-func hostPropsView(v any) (props *Props, ok bool) {
-	words := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))
-	if words[0] != hostPropsType {
-		return &noHostProps, false
-	}
-	return (*Props)(words[1]), true
-}
-
-func diffHostProps(a, b *Props) fiberFlags {
-	if a.Text != b.Text ||
+func diffHostProps(a, b *Props, themeChanged bool) fiberFlags {
+	if themeChanged ||
 		a.ScrollX != b.ScrollX ||
 		a.ScrollY != b.ScrollY ||
+		a.ControlledScroll != b.ControlledScroll ||
 		a.ID != b.ID ||
 		a.Focusable != b.Focusable ||
+		a.AutoFocus != b.AutoFocus ||
 		a.TabIndex != b.TabIndex ||
 		a.FocusTrap != b.FocusTrap ||
 		a.Cursor != b.Cursor ||
+		a.Tooltip != b.Tooltip ||
 		!a.Style.Equal(b.Style) {
 		return flagUpdate
 	}
 	if a.OnLayout == nil && b.OnLayout != nil {
 		return flagUpdate
 	}
-	var flags fiberFlags
-	if a.CanvasDraw != nil || b.CanvasDraw != nil {
-		flags |= flagCallbacks
-		if b.CanvasVersion == 0 || a.CanvasVersion != b.CanvasVersion || (a.CanvasDraw == nil) != (b.CanvasDraw == nil) {
-			flags |= flagRepaint
-		}
+	if a.hasHandlers() || b.hasHandlers() || a.OnLayout != nil || b.OnLayout != nil {
+		return flagCallbacks
 	}
-	if a.hasHandlers() || b.hasHandlers() ||
-		a.OnLayout != nil || b.OnLayout != nil ||
-		a.CanvasOcclude != nil || b.CanvasOcclude != nil {
+	return flagNone
+}
+
+func diffHostText(a, b *hostTextPayload, themeChanged bool) fiberFlags {
+	if a.text != b.text || !spansEqual(a.spans, b.spans) {
+		return flagUpdate
+	}
+	return diffHostProps(&a.props, &b.props, themeChanged)
+}
+
+func diffHostPixels(a, b *hostPixelsPayload, themeChanged bool) fiberFlags {
+	flags := diffHostProps(&a.props, &b.props, themeChanged)
+	if a.mode != b.mode || (a.draw == nil) != (b.draw == nil) || !valuesEqual(a.data, b.data) {
+		return flagUpdate
+	}
+	if b.draw != nil {
 		flags |= flagCallbacks
 	}
 	return flags
 }
 
 func hostPropsOnlyPositionChanged(a, b *Props) bool {
-	if a.Text != b.Text ||
-		a.ScrollX != b.ScrollX ||
+	if a.ScrollX != b.ScrollX ||
 		a.ScrollY != b.ScrollY ||
+		a.ControlledScroll != b.ControlledScroll ||
 		a.ID != b.ID ||
 		a.Focusable != b.Focusable ||
 		a.TabIndex != b.TabIndex ||
 		a.FocusTrap != b.FocusTrap ||
 		a.Cursor != b.Cursor ||
-		a.CanvasDraw != nil || b.CanvasDraw != nil {
+		a.Tooltip != b.Tooltip {
 		return false
 	}
 	sa, sb := a.Style, b.Style
@@ -594,6 +657,31 @@ func hostPropsOnlyPositionChanged(a, b *Props) bool {
 	sa.Left, sb.Left = OptInt{}, OptInt{}
 	sa.ZIndex, sb.ZIndex = 0, 0
 	return sa.Equal(sb)
+}
+
+func spansEqual(a, b []Span) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Text != b[i].Text || !a[i].Style.Equal(b[i].Style) {
+			return false
+		}
+	}
+	return true
+}
+
+func hostPropsRef(v any) any {
+	switch p := v.(type) {
+	case Props:
+		return p.Ref
+	case hostTextPayload:
+		return p.props.Ref
+	case hostPixelsPayload:
+		return p.props.Ref
+	default:
+		return nil
+	}
 }
 
 type attachedRef struct {
@@ -608,12 +696,12 @@ func refChanged(prev, next any) bool {
 
 func (r *reconciler) attachRef(f *fiber) {
 	node, ok := f.StateNode.(*HostNode)
-	props, _ := hostPropsView(f.PendingProps)
-	if !ok || node == nil || props.Ref == nil {
+	refVal := hostPropsRef(f.PendingProps)
+	if !ok || node == nil || refVal == nil {
 		return
 	}
-	at := attachedRef{ref: props.Ref, owner: f}
-	switch ref := props.Ref.(type) {
+	at := attachedRef{ref: refVal, owner: f}
+	switch ref := refVal.(type) {
 	case *Ref[*HostNode]:
 		ref.Current = node
 	case func(*HostNode):
@@ -681,7 +769,7 @@ func (r *reconciler) collectInsertionEffects(f *fiber) {
 }
 
 func (r *reconciler) reportProfile(f *fiber) {
-	props, _ := f.PendingProps.(ProfilerProps)
+	props, _ := f.PendingProps.(profilerProps)
 	if props.OnRender == nil {
 		return
 	}

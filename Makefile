@@ -13,9 +13,9 @@ lint:
 FUZZTIME ?= 5s
 
 fuzz:
-	@for target in $$(grep -ho '^func Fuzz[A-Za-z0-9_]*' tests/unit/*_test.go | cut -d' ' -f2); do \
+	@for target in $$(grep -ho '^func Fuzz[A-Za-z0-9_]*' tests/*_test.go | cut -d' ' -f2); do \
 		echo "fuzzing $$target for $(FUZZTIME)"; \
-		go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) ./tests/unit || exit 1; \
+		go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) ./tests || exit 1; \
 	done
 
 examples:

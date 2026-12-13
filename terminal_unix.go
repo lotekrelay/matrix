@@ -16,23 +16,29 @@ import (
 )
 
 type unixTerminal struct {
-	in       *os.File
-	out      *os.File
-	orig     *unix.Termios
-	mu       sync.Mutex
-	modes    modeTracker
-	caps     Capabilities
-	resizeCh chan ResizeEvent
-	sigCh    chan os.Signal
-	endCh    chan os.Signal
-	endGrace time.Duration
-	ended    atomic.Bool
-	stopCh   chan struct{}
-	sigOnce  sync.Once
-	wakeR    *os.File
-	wakeW    *os.File
-	readWG   sync.WaitGroup
-	closed   bool
+	in             *os.File
+	out            *os.File
+	ownsIn         bool
+	orig           *unix.Termios
+	mu             sync.Mutex
+	modes          modeTracker
+	caps           Capabilities
+	withoutSignals bool
+	sigActive      bool
+	sigLoopStarted bool
+	resizeCh       chan ResizeEvent
+	sigCh          chan os.Signal
+	endCh          chan os.Signal
+	endGrace       time.Duration
+	ended          atomic.Bool
+	stopCh         chan struct{}
+	wakeR          *os.File
+	wakeW          *os.File
+	readWG         sync.WaitGroup
+	inputPaused    atomic.Bool
+	pauseAckCh     chan struct{}
+	resumeCh       chan struct{}
+	closed         bool
 
 	outMu sync.Mutex
 	gated bool
@@ -54,8 +60,33 @@ var errTerminalEnded = errors.New("matrix: terminal was handed back to the shell
 
 var saveCursorBytes = []byte(seqSaveCursor)
 
+func isFileTTY(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
+	return err == nil
+}
+
 func openDefaultTTY() (Terminal, error) {
-	return OpenTTY(os.Stdin, os.Stdout)
+	in := os.Stdin
+	out := os.Stdout
+	ownsIn := false
+	if !isFileTTY(in) {
+		if tty, err := os.OpenFile("/dev/tty", os.O_RDONLY, 0); err == nil {
+			in = tty
+			ownsIn = true
+		}
+	}
+	t, err := newUnixTerminal(in, out)
+	if err != nil {
+		if ownsIn {
+			_ = in.Close()
+		}
+		return nil, err
+	}
+	t.ownsIn = ownsIn
+	return t, nil
 }
 
 // OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
@@ -69,24 +100,74 @@ func newUnixTerminal(in, out *os.File) (*unixTerminal, error) {
 		wakeR, wakeW = nil, nil
 	}
 	return &unixTerminal{
-		in:       in,
-		out:      out,
-		modes:    modeTracker{AltScreen: true},
-		caps:     DetectCapabilities(),
-		resizeCh: make(chan ResizeEvent, 8),
-		sigCh:    make(chan os.Signal, 8),
-		endCh:    make(chan os.Signal, 4),
-		endGrace: defaultEndGrace,
-		stopCh:   make(chan struct{}),
-		wakeR:    wakeR,
-		wakeW:    wakeW,
+		in:         in,
+		out:        out,
+		modes:      newModeTracker(true),
+		caps:       DetectCapabilities(),
+		resizeCh:   make(chan ResizeEvent, 8),
+		sigCh:      make(chan os.Signal, 8),
+		endCh:      make(chan os.Signal, 4),
+		endGrace:   defaultEndGrace,
+		stopCh:     make(chan struct{}),
+		wakeR:      wakeR,
+		wakeW:      wakeW,
+		pauseAckCh: make(chan struct{}, 1),
+		resumeCh:   make(chan struct{}),
 	}, nil
+}
+
+func (t *unixTerminal) TTYFiles() (*os.File, *os.File) {
+	return t.in, t.out
+}
+
+func (t *unixTerminal) SetWithoutSignals(without bool) {
+	t.mu.Lock()
+	t.withoutSignals = without
+	t.mu.Unlock()
+}
+
+func (t *unixTerminal) syncModesLocked() {
+	if !t.modes.Raw {
+		return
+	}
+	if seq := t.modes.syncCapabilities(t.caps); seq != "" {
+		_, _ = t.writeControl(seq)
+	}
 }
 
 func (t *unixTerminal) SetAltScreen(enabled bool) {
 	t.mu.Lock()
 	t.modes.AltScreen = enabled
 	t.inline.Store(!enabled)
+	t.syncModesLocked()
+	t.mu.Unlock()
+}
+
+func (t *unixTerminal) SetMouseMode(mode MouseMode) {
+	t.mu.Lock()
+	t.modes.Mouse = mode
+	t.syncModesLocked()
+	t.mu.Unlock()
+}
+
+func (t *unixTerminal) SetBracketedPaste(enabled bool) {
+	t.mu.Lock()
+	t.modes.BracketedPaste = enabled
+	t.syncModesLocked()
+	t.mu.Unlock()
+}
+
+func (t *unixTerminal) SetFocusReporting(enabled bool) {
+	t.mu.Lock()
+	t.modes.FocusReporting = enabled
+	t.syncModesLocked()
+	t.mu.Unlock()
+}
+
+func (t *unixTerminal) SetKittyKeyboardFlags(flags int) {
+	t.mu.Lock()
+	t.modes.KittyFlags = flags
+	t.syncModesLocked()
 	t.mu.Unlock()
 }
 
@@ -106,9 +187,7 @@ func (t *unixTerminal) ApplyCapabilities(caps Capabilities) {
 		caps.CellHeightPx = t.caps.CellHeightPx
 	}
 	t.caps = caps
-	if seq := t.modes.syncCapabilities(caps); seq != "" {
-		_, _ = t.writeControl(seq)
-	}
+	t.syncModesLocked()
 }
 
 func (t *unixTerminal) writeControl(seq string) (int, error) {
@@ -133,17 +212,20 @@ func (t *unixTerminal) EnterRaw() error {
 		t.mu.Unlock()
 		return err
 	}
-	t.mu.Unlock()
-
-	t.sigOnce.Do(func() {
+	if !t.withoutSignals && !t.sigActive {
 		signal.Notify(t.sigCh, unix.SIGWINCH, unix.SIGTSTP, unix.SIGCONT)
 		for _, sig := range endSignals {
 			if !signal.Ignored(sig) {
 				signal.Notify(t.endCh, sig)
 			}
 		}
-		go t.signalLoop()
-	})
+		t.sigActive = true
+		if !t.sigLoopStarted {
+			t.sigLoopStarted = true
+			go t.signalLoop()
+		}
+	}
+	t.mu.Unlock()
 	return nil
 }
 
@@ -254,10 +336,13 @@ func (t *unixTerminal) handBack(sig os.Signal) {
 		_, _ = t.writeControl(seq)
 	}
 	_ = t.restoreLocked()
+	if t.sigActive {
+		signal.Stop(t.sigCh)
+		signal.Stop(t.endCh)
+		t.sigActive = false
+	}
 	t.mu.Unlock()
 
-	signal.Stop(t.sigCh)
-	signal.Stop(t.endCh)
 	if raise := raiseSignal.Load(); raise != nil {
 		(*raise)(sig)
 		return
@@ -265,6 +350,17 @@ func (t *unixTerminal) handBack(sig os.Signal) {
 	if s, ok := sig.(unix.Signal); ok {
 		_ = unix.Kill(os.Getpid(), s)
 	}
+}
+
+func (t *unixTerminal) SuspendProcess() error {
+	t.mu.Lock()
+	noSig := t.withoutSignals
+	t.mu.Unlock()
+	if noSig {
+		return nil
+	}
+	t.suspend()
+	return nil
 }
 
 func (t *unixTerminal) suspend() {
@@ -311,6 +407,39 @@ func (t *unixTerminal) ResumeOutput() {
 	t.outMu.Unlock()
 }
 
+func (t *unixTerminal) PauseInput() {
+	t.mu.Lock()
+	if t.closed || t.inputPaused.Load() {
+		t.mu.Unlock()
+		return
+	}
+	t.resumeCh = make(chan struct{})
+	t.inputPaused.Store(true)
+	wakeW := t.wakeW
+	t.mu.Unlock()
+
+	if wakeW != nil {
+		_, _ = wakeW.Write([]byte{2})
+		select {
+		case <-t.pauseAckCh:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (t *unixTerminal) ResumeInput() {
+	t.mu.Lock()
+	if !t.inputPaused.Swap(false) {
+		t.mu.Unlock()
+		return
+	}
+	ch := t.resumeCh
+	t.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
 func (t *unixTerminal) emitCurrentSize(resumed bool) {
 	if w, h, err := t.Size(); err == nil {
 		sendLatestResize(t.resizeCh, ResizeEvent{Width: w, Height: h, Resumed: resumed})
@@ -320,15 +449,21 @@ func (t *unixTerminal) emitCurrentSize(resumed bool) {
 func (t *unixTerminal) Restore() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	signal.Stop(t.sigCh)
-	signal.Stop(t.endCh)
+	if t.sigActive {
+		signal.Stop(t.sigCh)
+		signal.Stop(t.endCh)
+		t.sigActive = false
+	}
 	return t.restoreLocked()
 }
 
 func (t *unixTerminal) Size() (int, int, error) {
 	ws, err := unix.IoctlGetWinsize(int(t.out.Fd()), unix.TIOCGWINSZ)
 	if err != nil {
-		return 80, 24, err
+		ws, err = unix.IoctlGetWinsize(int(t.in.Fd()), unix.TIOCGWINSZ)
+		if err != nil {
+			return 80, 24, err
+		}
 	}
 	w, h := int(ws.Col), int(ws.Row)
 	if w <= 0 {
@@ -378,7 +513,33 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if fds[1].Revents != 0 {
-			return 0, io.EOF
+			var cmd [8]byte
+			n, _ := t.wakeR.Read(cmd[:])
+			for i := range n {
+				if cmd[i] == 1 {
+					return 0, io.EOF
+				}
+			}
+			if t.inputPaused.Load() {
+				select {
+				case t.pauseAckCh <- struct{}{}:
+				default:
+				}
+				t.mu.Lock()
+				resCh := t.resumeCh
+				stopCh := t.stopCh
+				t.mu.Unlock()
+				select {
+				case <-resCh:
+					continue
+				case <-stopCh:
+					return 0, io.EOF
+				}
+			}
+			if t.closed {
+				return 0, io.EOF
+			}
+			continue
 		}
 		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
 			n, err := inFile.Read(p)
@@ -423,12 +584,22 @@ func (t *unixTerminal) CopyClipboard(text string) error {
 	if !osc52 {
 		return nil
 	}
-	return t.writeIfLive(formatOSC52Clipboard(text))
+	return t.writeIfLive(formatOSC52Selection("c", text))
+}
+
+func (t *unixTerminal) CopyPrimaryClipboard(text string) error {
+	t.mu.Lock()
+	osc52 := t.caps.OSC52
+	t.mu.Unlock()
+	if !osc52 {
+		return nil
+	}
+	return t.writeIfLive(formatOSC52Selection("p", text))
 }
 
 func (t *unixTerminal) Close() error {
 	t.mu.Lock()
-	var wakeR, wakeW *os.File
+	var wakeR, wakeW, ownedIn *os.File
 	justClosed := false
 	if !t.closed {
 		t.closed = true
@@ -436,6 +607,10 @@ func (t *unixTerminal) Close() error {
 		close(t.stopCh)
 		wakeR, wakeW = t.wakeR, t.wakeW
 		t.wakeR, t.wakeW = nil, nil
+		if t.ownsIn {
+			ownedIn = t.in
+			t.ownsIn = false
+		}
 	}
 	t.mu.Unlock()
 
@@ -449,5 +624,9 @@ func (t *unixTerminal) Close() error {
 			_ = wakeR.Close()
 		}
 	}
-	return t.Restore()
+	err := t.Restore()
+	if ownedIn != nil {
+		_ = ownedIn.Close()
+	}
+	return err
 }

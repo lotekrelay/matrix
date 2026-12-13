@@ -12,7 +12,7 @@ const (
 	sixelExactTableMask = sixelExactTableSize - 1
 )
 
-func sixelAppendImage(dst []byte, pb *PixelBuffer) []byte {
+func sixelAppendImage(dst []byte, pb *Framebuffer) []byte {
 	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || len(pb.Pix) < pb.Width*pb.Height*4 {
 		return dst
 	}
@@ -189,7 +189,7 @@ func (sc *sixelQuantScratch) release() {
 	sixelScratchPool.Put(sc)
 }
 
-func (sc *sixelQuantScratch) quantize(pb *PixelBuffer) ([][3]uint8, []int16) {
+func (sc *sixelQuantScratch) quantize(pb *Framebuffer) ([][3]uint8, []int16) {
 	total := pb.Width * pb.Height
 	if cap(sc.indices) < total {
 		sc.indices = make([]int16, total)

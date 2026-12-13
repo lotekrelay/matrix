@@ -126,12 +126,10 @@ type reconciler struct {
 	hostSync      []*fiber
 	hostScratch   []*HostNode
 	portalScratch []*HostNode
+	windowScratch []WindowProps
 
 	fatal      *effectError
 	unmounting atomic.Bool
-	// committing is set while commitRoot runs. Effects and ref callbacks run inside it, and a
-	// render one of them asks for has to wait: the commit is still using the pass's scratch
-	// state and, until it is done, the tree a render starts from is the one being replaced.
 	committing bool
 
 	asyncMu     sync.Mutex
@@ -433,6 +431,20 @@ func (r *reconciler) now() time.Time {
 	return time.Now()
 }
 
+func (r *reconciler) currentTheme() Theme {
+	if val, ok := r.readContext(ThemeContext.id); ok {
+		if th, ok2 := val.(Theme); ok2 && th.initialized {
+			return th
+		}
+	}
+	if r.Services != nil {
+		if th := r.Services.Theme(); th.initialized {
+			return th
+		}
+	}
+	return DefaultDarkTheme()
+}
+
 func (r *reconciler) markStarvedLanesAsExpired(lanes laneMask, now time.Time) {
 	for lanes != noLanes {
 		idx := bits.TrailingZeros32(uint32(lanes))
@@ -629,6 +641,14 @@ func (r *reconciler) performUnitOfWork(unit *fiber, stats *renderStats) {
 	r.completeUnitOfWork(unit)
 }
 
+func subscribeFiberToThemeContext(wip *fiber) {
+	id := ThemeContext.id
+	wip.contextMask |= contextBit(id)
+	if len(wip.ContextDeps) == 0 {
+		wip.ContextDeps = themeContextDepsSlice
+	}
+}
+
 func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats *renderStats) *fiber {
 	if (wip.Tag == tagErrorBoundary || wip.Tag == tagSuspense) && wip.Flags&flagDidCapture == 0 {
 		wip.queueMark = len(r.passQueues)
@@ -638,7 +658,7 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		return r.updateOffscreenComponent(current, wip, renderLanes, stats)
 	}
 
-	hasWork := includesSomeLane(wip.Lanes, renderLanes)
+	hasWork := includesSomeLane(wip.Lanes, renderLanes) || wip.mustRender
 
 	if wip.Tag == tagSuspense && current != nil && current.Suspended && wip.Flags&flagDidCapture == 0 && !hasWork {
 		if p := current.Child; p != nil && includesSomeLane(mergeLanes(p.Lanes, p.ChildLanes), renderLanes) {
@@ -685,16 +705,25 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		wip.Child = r.reconcileOnlyChild(wip, childOf(current), rootEl, renderLanes)
 		return wip.Child
 
-	case tagHostComponent, tagHostText, tagHostCanvas, tagFragment, tagPortal, tagSuspenseList:
+	case tagHostBox, tagHostText, tagHostPixels:
+		wip.mustRender = false
+		subscribeFiberToThemeContext(wip)
+		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+		return wip.Child
+
+	case tagFragment, tagPortal, tagWindow, tagSuspenseList:
+		wip.mustRender = false
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
 
 	case tagProfiler:
+		wip.mustRender = false
 		wip.Mode |= modeProfile
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
 
 	case tagContextProvider:
+		wip.mustRender = false
 		if p, ok := wip.PendingProps.(contextProviderProps); ok {
 			r.contextStack = append(r.contextStack, contextEntry{id: p.ContextID, value: p.Value})
 			if current != nil {
@@ -708,7 +737,8 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		return wip.Child
 
 	case tagErrorBoundary:
-		props, _ := wip.PendingProps.(ErrorBoundaryProps)
+		wip.mustRender = false
+		props, _ := wip.PendingProps.(errorBoundaryProps)
 		if wip.CapturedError != nil {
 			var fallbackNode Node
 			if props.Fallback != nil {
@@ -732,9 +762,11 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		return wip.Child
 
 	case tagSuspense:
+		wip.mustRender = false
 		return r.updateSuspenseComponent(current, wip, renderLanes)
 
 	case tagStrictMode:
+		wip.mustRender = false
 		wip.Mode |= modeStrict
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
@@ -747,7 +779,7 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 }
 
 func (r *reconciler) reconcileOnlyChild(wip, currentFirstChild *fiber, child Node, renderLanes laneMask) *fiber {
-	if child == nil {
+	if isNilNode(child) {
 		return reconcileChildFibers(wip, currentFirstChild, nil, renderLanes)
 	}
 	r.oneChild[0] = child
@@ -761,15 +793,11 @@ func (r *reconciler) updateSuspenseComponent(current, wip *fiber, renderLanes la
 	suspended := wip.Flags&flagDidCapture != 0 || wip.forceFallback
 	wip.Suspended = suspended
 
-	mode := ActivityVisible
-	if suspended {
-		mode = ActivityHidden
-	}
 	primary := &Element{
 		kind:     kindOffscreen,
 		typeID:   suspensePrimaryType,
 		name:     "Suspense.Content",
-		props:    activityProps{Mode: mode},
+		props:    activityProps{Visible: !suspended},
 		children: wip.PendingChild,
 	}
 	if !suspended {
@@ -781,8 +809,8 @@ func (r *reconciler) updateSuspenseComponent(current, wip *fiber, renderLanes la
 		typeID: suspenseFallbackType,
 		name:   "Suspense.Fallback",
 	}
-	if props.Fallback != nil {
-		fallback.children = []Node{props.Fallback}
+	if !isNilNode(props.Fallback) {
+		fallback.children = normalizeChildren([]Node{props.Fallback})
 	}
 	wip.Child = reconcileChildFibers(wip, childOf(current), []Node{primary, fallback}, renderLanes)
 	return wip.Child
@@ -790,13 +818,14 @@ func (r *reconciler) updateSuspenseComponent(current, wip *fiber, renderLanes la
 
 func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes laneMask, stats *renderStats) *fiber {
 	props, _ := wip.PendingProps.(activityProps)
-	nextHidden := props.Mode == ActivityHidden
+	nextHidden := !props.Visible
 	wasHidden := current != nil && current.Hidden
 	wip.Hidden = nextHidden
 	suspended := wip.TypeID == suspensePrimaryType
 	wip.deferredLanes = noLanes
 
-	ownWork := current == nil || !wip.ClonedWithoutUpdate || includesSomeLane(wip.Lanes, renderLanes)
+	ownWork := current == nil || !wip.ClonedWithoutUpdate || includesSomeLane(wip.Lanes, renderLanes) || wip.mustRender
+	wip.mustRender = false
 	wip.Lanes = removeLanes(wip.Lanes, renderLanes)
 
 	if nextHidden {
@@ -834,7 +863,7 @@ func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes l
 	return wip.Child
 }
 
-var errFewerHooks = errors.New("matrix/fiber: rendered fewer hooks than during the previous render (hooks must be called unconditionally in the same order)")
+var errFewerHooks = errors.New("matrix: rendered fewer hooks than during the previous render (hooks must be called unconditionally in the same order)")
 
 func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, isMount bool) (stateChanged bool, rendered Node, caughtStack string, suspended bool, suspSig suspenseSignal, caughtErr error) {
 	ctx := &r.renderCtx
@@ -862,7 +891,7 @@ func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, 
 	}
 	clear(wip.effects)
 	wip.effects = wip.effects[:0]
-	wip.Flags &^= flagPassive | flagLayout
+	wip.Flags &^= flagPassive | flagLayout | flagInsertion
 	if isMount {
 		wip.memoizedState = nil
 	}
@@ -953,7 +982,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 			r.unwindTo(wip, eb)
 			eb.CapturedError = caughtErr
 			eb.CapturedStack = caughtStack
-			if props, ok := eb.PendingProps.(ErrorBoundaryProps); ok && props.OnError != nil {
+			if props, ok := eb.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
 				props.OnError(caughtErr, caughtStack)
 			}
 			r.wip = eb
@@ -970,7 +999,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 		}
 		clear(wip.effects)
 		wip.effects = wip.effects[:0]
-		wip.Flags &^= flagPassive | flagLayout
+		wip.Flags &^= flagPassive | flagLayout | flagInsertion
 		stats.FibersBailed++
 		return r.bailoutOnAlreadyFinishedWork(current, wip, renderLanes)
 	}
@@ -1011,7 +1040,7 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 	r.truncatePassQueues(queueMark)
 	clear(wip.effects)
 	wip.effects = wip.effects[:0]
-	wip.Flags &^= flagPassive | flagLayout
+	wip.Flags &^= flagPassive | flagLayout | flagInsertion
 	if current != nil {
 		wip.memoizedState = current.memoizedState
 		wip.hookCount = current.hookCount
@@ -1046,7 +1075,7 @@ func (r *reconciler) bailoutOnAlreadyFinishedWork(current, wip *fiber, renderLan
 
 func cloneChildFibers(current, wip *fiber) {
 	if current != nil && wip.Child != current.Child {
-		panic("matrix/fiber: cloneChildFibers called with already-cloned workInProgress children")
+		panic("matrix: cloneChildFibers called with already-cloned workInProgress children")
 	}
 	if wip.Child == nil {
 		return
@@ -1093,32 +1122,68 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 	case tagOffscreen:
 		r.popSubtreeLanes(wip)
 
-	case tagHostComponent, tagHostText, tagHostCanvas:
+	case tagHostBox:
+		th := r.currentTheme()
+		props, _ := wip.PendingProps.(Props)
 		if current != nil && wip.StateNode != nil {
-			if !wip.ClonedWithoutUpdate {
-				props, _ := hostPropsView(wip.PendingProps)
-				prevProps, _ := hostPropsView(current.MemoizedProps)
-				wip.Flags |= diffHostProps(prevProps, props)
+			node, _ := wip.StateNode.(*HostNode)
+			themeChanged := node != nil && node.theme != th
+			if !wip.ClonedWithoutUpdate || themeChanged {
+				prevProps, _ := current.MemoizedProps.(Props)
+				wip.Flags |= diffHostProps(&prevProps, &props, themeChanged)
 				if refChanged(prevProps.Ref, props.Ref) {
 					wip.Flags |= flagRef
 				}
 			}
 		} else {
-			props, _ := wip.PendingProps.(Props)
-			typ := "box"
-			switch wip.Tag {
-			case tagHostText:
-				typ = "text"
-			case tagHostCanvas:
-				typ = "canvas"
-			}
-			node := r.root.host.createInstance(typ, props)
-			node.tag = wip.Name
+			node := r.root.host.createBox(wip.Name, props, th)
 			wip.StateNode = node
 			if props.Ref != nil {
 				wip.Flags |= flagRef
 			}
 			appendInitialHostChildren(node, wip)
+		}
+
+	case tagHostText:
+		th := r.currentTheme()
+		payload, _ := wip.PendingProps.(hostTextPayload)
+		if current != nil && wip.StateNode != nil {
+			node, _ := wip.StateNode.(*HostNode)
+			themeChanged := node != nil && node.theme != th
+			if !wip.ClonedWithoutUpdate || themeChanged {
+				prevPayload, _ := current.MemoizedProps.(hostTextPayload)
+				wip.Flags |= diffHostText(&prevPayload, &payload, themeChanged)
+				if refChanged(prevPayload.props.Ref, payload.props.Ref) {
+					wip.Flags |= flagRef
+				}
+			}
+		} else {
+			node := r.root.host.createText(wip.Name, payload, th)
+			wip.StateNode = node
+			if payload.props.Ref != nil {
+				wip.Flags |= flagRef
+			}
+		}
+
+	case tagHostPixels:
+		th := r.currentTheme()
+		payload, _ := wip.PendingProps.(hostPixelsPayload)
+		if current != nil && wip.StateNode != nil {
+			node, _ := wip.StateNode.(*HostNode)
+			themeChanged := node != nil && node.theme != th
+			if !wip.ClonedWithoutUpdate || themeChanged {
+				prevPayload, _ := current.MemoizedProps.(hostPixelsPayload)
+				wip.Flags |= diffHostPixels(&prevPayload, &payload, themeChanged)
+				if refChanged(prevPayload.props.Ref, payload.props.Ref) {
+					wip.Flags |= flagRef
+				}
+			}
+		} else {
+			node := r.root.host.createPixels(wip.Name, payload, th)
+			wip.StateNode = node
+			if payload.props.Ref != nil {
+				wip.Flags |= flagRef
+			}
 		}
 
 	case tagPortal:
@@ -1286,7 +1351,7 @@ func childOf(f *fiber) *fiber {
 }
 
 func (r *reconciler) arrangeSuspenseList(list *fiber) {
-	props, _ := list.PendingProps.(SuspenseListProps)
+	order, _ := list.PendingProps.(RevealOrder)
 	var boundaries []*fiber
 	var collect func(f *fiber)
 	collect = func(f *fiber) {
@@ -1303,7 +1368,7 @@ func (r *reconciler) arrangeSuspenseList(list *fiber) {
 	natural := func(b *fiber) bool { return b.Suspended && !b.forceFallback }
 	for i, b := range boundaries {
 		gated := false
-		switch props.RevealOrder {
+		switch order {
 		case RevealForwards:
 			for _, o := range boundaries[:i] {
 				gated = gated || o.Suspended

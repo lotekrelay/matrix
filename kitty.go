@@ -87,7 +87,7 @@ func kittyAppendChunks(dst, header, payload []byte) []byte {
 	}
 }
 
-func kittyAppendTransmit(dst []byte, pb *PixelBuffer, id uint32, compress bool) []byte {
+func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) []byte {
 	if id == 0 || pb == nil || pb.Width <= 0 || pb.Height <= 0 || len(pb.Pix) < pb.Width*pb.Height*4 {
 		return dst
 	}

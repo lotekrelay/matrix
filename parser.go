@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
@@ -25,7 +26,10 @@ const (
 	discardCSI
 )
 
-const maxStringSequence = 4096
+const (
+	maxStringSequence = 4096
+	maxOSC52Sequence  = 1 << 20
+)
 
 type stringOverflow struct{ kind stringDiscard }
 
@@ -313,6 +317,10 @@ func parseEscEsc(b []byte, flush bool) (inputEvent, int, bool) {
 }
 
 func parseOSC(b []byte) (inputEvent, int, bool) {
+	limit := maxStringSequence
+	if len(b) >= 5 && b[2] == '5' && b[3] == '2' && b[4] == ';' {
+		limit = maxOSC52Sequence
+	}
 	for i := 2; i < len(b); i++ {
 		c := b[i]
 		if c == 0x07 {
@@ -329,7 +337,7 @@ func parseOSC(b []byte) (inputEvent, int, bool) {
 			}
 			return nil, i, false
 		}
-		if i >= maxStringSequence {
+		if i >= limit {
 			return stringOverflow{kind: discardOSC}, i, false
 		}
 	}
@@ -359,10 +367,35 @@ func parseStringSequence(b []byte, isAPC bool) (inputEvent, int, bool) {
 }
 
 func parseOSCPayload(payload string) inputEvent {
-	if strings.HasPrefix(payload, "11;") {
+	switch {
+	case strings.HasPrefix(payload, "10;"):
+		if c, ok := parseOSC11Color(payload[3:]); ok {
+			return foregroundColorEvent{Color: c}
+		}
+	case strings.HasPrefix(payload, "11;"):
 		if c, ok := parseOSC11Color(payload[3:]); ok {
 			return backgroundColorEvent{Color: c}
 		}
+	case strings.HasPrefix(payload, "52;"):
+		rest := payload[3:]
+		idx := strings.IndexByte(rest, ';')
+		if idx < 0 {
+			return nil
+		}
+		sel := rest[:idx]
+		b64 := strings.TrimSpace(rest[idx+1:])
+		if b64 == "?" {
+			return nil
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(b64, "="))
+			if err != nil {
+				return nil
+			}
+		}
+		isPrimary := strings.Contains(sel, "p") && !strings.Contains(sel, "c")
+		return clipboardEvent{Text: string(decoded), Primary: isPrimary}
 	}
 	return nil
 }
@@ -668,6 +701,19 @@ var tildeKeys = map[int]Key{
 	5: KeyPageUp, 6: KeyPageDown,
 	11: KeyF1, 12: KeyF2, 13: KeyF3, 14: KeyF4, 15: KeyF5, 17: KeyF6, 18: KeyF7,
 	19: KeyF8, 20: KeyF9, 21: KeyF10, 23: KeyF11, 24: KeyF12,
+	25: KeyF13, 26: KeyF14, 28: KeyF15, 29: KeyF16,
+	31: KeyF17, 32: KeyF18, 33: KeyF19, 34: KeyF20,
+}
+
+func parseKittyRuneSub(s string) rune {
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v <= 0 || v > utf8.MaxRune || !utf8.ValidRune(rune(v)) {
+		return 0
+	}
+	return rune(v)
 }
 
 func parseKittyKey(params string) inputEvent {
@@ -675,15 +721,23 @@ func parseKittyKey(params string) inputEvent {
 	if len(parts) == 0 {
 		return nil
 	}
-	cpPart := strings.Split(parts[0], ":")[0]
+	cpSub := strings.Split(parts[0], ":")
 	// A code too large for an int stays the largest int, which is no character either.
-	cp, err := strconv.Atoi(cpPart)
+	cp, err := strconv.Atoi(cpSub[0])
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return nil
 	}
+	var shiftedRune, baseRune rune
+	if len(cpSub) >= 2 {
+		shiftedRune = parseKittyRuneSub(cpSub[1])
+	}
+	if len(cpSub) >= 3 {
+		baseRune = parseKittyRuneSub(cpSub[2])
+	}
+
 	var mod ModMask
 	repeat, release := false, false
-	if len(parts) >= 2 {
+	if len(parts) >= 2 && parts[1] != "" {
 		sub := strings.Split(parts[1], ":")
 		modVal, _ := strconv.Atoi(sub[0])
 		mod = decodeXtermMods(modVal)
@@ -693,18 +747,54 @@ func parseKittyKey(params string) inputEvent {
 			release = evType == 3
 		}
 	}
+
+	var assocText string
+	if len(parts) >= 3 && parts[2] != "" {
+		var sb strings.Builder
+		for _, tok := range strings.Split(parts[2], ":") {
+			if r := parseKittyRuneSub(tok); r != 0 {
+				sb.WriteRune(r)
+			}
+		}
+		assocText = sb.String()
+	}
+
 	ev := kittyKeyEvent(cp, mod, repeat)
-	if ke, ok := ev.(KeyEvent); ok && release {
-		ke.Release = true
+	if ke, ok := ev.(KeyEvent); ok {
+		ke.ShiftedRune = shiftedRune
+		ke.BaseRune = baseRune
+		ke.Text = assocText
+		ke.Release = release
 		return ke
 	}
 	return ev
 }
 
 const (
+	kittyFuncEsc = 57344
+	kittyFuncEnd = 57357
+	kittyFuncF1  = 57364
+	kittyFuncF24 = 57387
 	kittyKP0     = 57399
 	kittyKPBegin = 57427
 )
+
+var kittyFunctionalKeys = [...]Key{
+	KeyEscape,    // 57344
+	KeyEnter,     // 57345
+	KeyTab,       // 57346
+	KeyBackspace, // 57347
+	KeyInsert,    // 57348
+	KeyDelete,    // 57349
+	KeyLeft,      // 57350
+	KeyRight,     // 57351
+	KeyUp,        // 57352
+	KeyDown,      // 57353
+	KeyPageUp,    // 57354
+	KeyPageDown,  // 57355
+	KeyHome,      // 57356
+	KeyEnd,       // 57357
+}
 
 var kittyKeypadKeys = [...]KeyEvent{
 	{Key: KeyRune, Rune: '.'}, {Key: KeyRune, Rune: '/'}, {Key: KeyRune, Rune: '*'},
@@ -733,6 +823,13 @@ func kittyKeyEvent(cp int, mod ModMask, repeat bool) inputEvent {
 		ke.Key, ke.Rune = KeySpace, ' '
 	case cp == 127 || cp == 8:
 		ke.Key = KeyBackspace
+	case cp >= kittyFuncEsc && cp <= kittyFuncEnd:
+		ke.Key = kittyFunctionalKeys[cp-kittyFuncEsc]
+		if ke.Key == KeyTab && mod.Has(ModShift) {
+			ke.Key = KeyBackTab
+		}
+	case cp >= kittyFuncF1 && cp <= kittyFuncF24:
+		ke.Key = KeyF1 + Key(cp-kittyFuncF1)
 	case cp >= kittyKP0 && cp < kittyKP0+10:
 		ke.Key, ke.Rune = KeyRune, rune('0'+cp-kittyKP0)
 	case cp >= kittyKP0+10 && cp <= kittyKPBegin:

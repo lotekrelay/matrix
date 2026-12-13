@@ -1,0 +1,363 @@
+package matrix_test
+
+import (
+	"cmp"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix/tests/utils"
+)
+
+func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
+	var submitted string
+	var switched, checked bool
+	var radioVal string
+	var sliderVal float64
+
+	app := matrix.View(func(c *matrix.Ctx) matrix.Node {
+		tc := matrix.UseThemeControls(c)
+		txt, setTxt := matrix.UseState(c, "")
+		sw, setSw := matrix.UseState(c, false)
+		cb, setCb := matrix.UseState(c, false)
+		rad, setRad := matrix.UseState(c, "go")
+		sl, setSl := matrix.UseState(c, 20.0)
+		sel, setSel := matrix.UseState(c, "kitty")
+		area, setArea := matrix.UseState(c, "line1")
+
+		switched, checked, radioVal, sliderVal = sw, cb, rad, sl
+
+		bindings := matrix.UseKeyMap(c,
+			matrix.NewBinding("alt+m").WithHelp("alt+m", "toggle mode").WithAction(tc.ToggleMode),
+			matrix.NewBinding("alt+l").WithHelp("alt+l", "cycle light").WithAction(tc.CycleLight),
+		)
+
+		return matrix.Card(matrix.CardProps{
+			Title:    fmt.Sprintf("Studio-%s-%s-%s", tc.Mode, tc.Light, sel),
+			Subtitle: "Neo Tactile Controls",
+		},
+			matrix.ButtonGroup(matrix.ButtonGroupProps{},
+				matrix.Button(matrix.ButtonProps{
+					ID:    "btn-mode",
+					Label: "FlipMode",
+					OnClick: func() {
+						tc.ToggleMode()
+					},
+				}),
+				matrix.Badge(matrix.BadgeProps{Count: 120, Max: 99, Filled: true}),
+				matrix.Pill(matrix.PillProps{Label: "OKLCH", Tinted: true}),
+			),
+			matrix.Divider(matrix.DividerProps{Label: "Inputs"}),
+			matrix.Input(matrix.InputProps{
+				ID:          "inp",
+				AutoFocus:   true,
+				Value:       txt,
+				Placeholder: "Enter name",
+				OnChange:    setTxt,
+				OnSubmit:    func(v string) { submitted = v },
+			}),
+			matrix.Switch(matrix.SwitchProps{
+				ID:       "sw",
+				Label:    "MorphSwitch",
+				Checked:  sw,
+				OnChange: setSw,
+			}),
+			matrix.Checkbox(matrix.CheckboxProps{
+				ID:       "cb",
+				Label:    "MorphCheck",
+				Checked:  cb,
+				OnChange: setCb,
+			}),
+			matrix.RadioGroup(matrix.RadioGroupProps[string]{
+				ID:         "rad",
+				Horizontal: true,
+				Value:      rad,
+				Options: []matrix.RadioOption[string]{
+					{Label: "Go", Value: "go"},
+					{Label: "Rust", Value: "rust"},
+				},
+				OnChange: setRad,
+			}),
+			matrix.Slider(matrix.SliderProps{
+				ID:        "sl",
+				Label:     "Gain",
+				Value:     sl,
+				Min:       0,
+				Max:       100,
+				Step:      10,
+				ShowValue: true,
+				OnChange:  setSl,
+			}),
+			matrix.Select(matrix.SelectProps[string]{
+				ID:      "sel",
+				Compact: true,
+				Value:   sel,
+				Options: []matrix.SelectOption[string]{
+					{Label: "Kitty Graphics", Value: "kitty"},
+					{Label: "DEC Sixel", Value: "sixel"},
+				},
+				OnChange: setSel,
+			}),
+			matrix.TextArea(matrix.TextAreaProps{
+				ID:              "ta",
+				Rows:            2,
+				ShowLineNumbers: true,
+				Value:           area,
+				OnChange:        setArea,
+			}),
+			matrix.Progress(matrix.ProgressProps{Value: 0.5, ShowPercent: true}),
+			matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2)},
+				matrix.Spinner(matrix.SpinnerProps{Label: "Syncing"}),
+				matrix.LoadingMatrix(matrix.LoadingMatrixProps{Size: 3}),
+			),
+			matrix.HelpBar(bindings),
+		)
+	})
+
+	h := utils.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
+		InitialMode: matrix.ModeDark,
+	}, app()), utils.WithSize(90, 34))
+
+	h.ExpectText("Studio-dark-top-left-kitty")
+	h.ExpectText("99+")
+
+	// Type grapheme text + emoji into auto-focused Input and submit!
+	h.Type("Nick🚀\n")
+	if submitted != "Nick🚀" {
+		t.Fatalf("expected grapheme input submit 'Nick🚀', got %q", submitted)
+	}
+
+	// Toggle theme mode & light source via UseKeyMap bindings.
+	h.Press("alt+m")
+	h.ExpectText("Studio-light-top-left-kitty")
+	h.Press("alt+l")
+	h.ExpectText("Studio-light-top-right-kitty")
+
+	// Focus and toggle Switch, Checkbox, RadioGroup, Slider, and Select via keyboard!
+	h.Root().SetFocus("sw")
+	h.Flush()
+	h.Press("space")
+	if !switched {
+		t.Fatalf("expected Switch toggled on")
+	}
+
+	h.Root().SetFocus("cb")
+	h.Flush()
+	h.Press("space")
+	if !checked {
+		t.Fatalf("expected Checkbox toggled on")
+	}
+
+	h.Root().SetFocus("rad")
+	h.Flush()
+	h.Press("right")
+	if radioVal != "rust" {
+		t.Fatalf("expected RadioGroup moved to 'rust', got %q", radioVal)
+	}
+
+	h.Root().SetFocus("sl")
+	h.Flush()
+	h.Press("right")
+	if sliderVal != 30 {
+		t.Fatalf("expected Slider incremented to 30, got %v", sliderVal)
+	}
+
+	h.Root().SetFocus("sel")
+	h.Flush()
+	h.Press("enter")
+	h.ExpectText("DEC Sixel")
+	h.Press("down")
+	h.Press("enter")
+	h.ExpectText("Studio-light-top-right-sixel")
+}
+
+func TestDataViewsTabsOverlaysToastsAndCommandPalette(t *testing.T) {
+	type procRow struct {
+		Name string
+		CPU  int
+	}
+	rows := []procRow{
+		{Name: "worker", CPU: 42},
+		{Name: "agent", CPU: 88},
+		{Name: "proxy", CPU: 15},
+	}
+	virtualItems := make([]string, 5000)
+	for i := range virtualItems {
+		virtualItems[i] = fmt.Sprintf("VRow-%04d", i)
+	}
+
+	var activatedRow string
+	var paletteExecuted string
+
+	inner := matrix.View(func(c *matrix.Ctx) matrix.Node {
+		toast := matrix.UseToast(c)
+		showDialog, setShowDialog := matrix.UseState(c, false)
+		showDrawer, setShowDrawer := matrix.UseState(c, false)
+		showPalette, setShowPalette := matrix.UseState(c, false)
+
+		matrix.UseKey(c, func(ev *matrix.KeyEvent) {
+			switch {
+			case ev.Matches("ctrl+k"):
+				setShowPalette(true)
+			case ev.Matches("alt+d"):
+				setShowDialog(true)
+			case ev.Matches("alt+w"):
+				setShowDrawer(true)
+			case ev.Matches("alt+t"):
+				toast.Success("Deployed", "Build v2.0 live")
+			}
+		})
+
+		tabView := matrix.Tabs(matrix.TabsProps{
+			ID:          "main-tabs",
+			KeepMounted: true,
+			Items: []matrix.TabItem{
+				{
+					ID:    "table",
+					Label: "Processes",
+					Content: matrix.Table(matrix.TableProps[procRow]{
+						ID: "proc-table",
+						Columns: []matrix.TableColumn[procRow]{
+							{Title: "Name", Width: 14, Render: func(r procRow) string { return r.Name }},
+							{
+								Title:   "CPU%",
+								Width:   8,
+								Render:  func(r procRow) string { return fmt.Sprintf("%d%%", r.CPU) },
+								Compare: func(a, b procRow) int { return cmp.Compare(a.CPU, b.CPU) },
+							},
+						},
+						Rows: rows,
+						OnActivate: func(_ int, r procRow) {
+							activatedRow = r.Name
+						},
+					}),
+				},
+				{
+					ID:    "vlist",
+					Label: "Logs",
+					Content: matrix.VirtualList(matrix.VirtualListProps[string]{
+						ID:    "vlog",
+						Items: virtualItems,
+						Style: matrix.NewStyle().H(8),
+					}),
+				},
+				{
+					ID:    "tree",
+					Label: "Explorer",
+					Content: matrix.SplitPane(matrix.SplitPaneProps{
+						Style: matrix.NewStyle().H(10),
+						First: matrix.Tree(matrix.TreeProps{
+							ID: "fs-tree",
+							Roots: []matrix.TreeNode{
+								{
+									ID:       "src",
+									Label:    "src",
+									Expanded: true,
+									Children: []matrix.TreeNode{{ID: "main", Label: "main.go"}},
+								},
+							},
+						}),
+						Second: matrix.ScrollView(matrix.ScrollViewProps{},
+							matrix.Accordion(matrix.AccordionProps{
+								Items: []matrix.AccordionItem{
+									{ID: "a1", Title: "Details", Expanded: true, Content: matrix.Text("AccordionBody")},
+								},
+							}),
+						),
+					}),
+				},
+			},
+		})
+
+		return matrix.Col(matrix.Props{Style: matrix.NewStyle().WPct(100).HPct(100)},
+			matrix.Tooltip(matrix.TooltipProps{Text: "HoverTip", Delay: 50 * time.Millisecond},
+				matrix.Text("BrandHeader"),
+			),
+			tabView,
+			matrix.Dialog(matrix.DialogProps{
+				Open:    showDialog,
+				Title:   "ConfirmAction",
+				OnClose: func() { setShowDialog(false) },
+			}, matrix.Text("DialogContent")),
+			matrix.Drawer(matrix.DrawerProps{
+				Open:    showDrawer,
+				Side:    matrix.DrawerRight,
+				Title:   "InspectorDrawer",
+				OnClose: func() { setShowDrawer(false) },
+			}, matrix.Text("DrawerBody")),
+			matrix.CommandPalette(matrix.CommandPaletteProps{
+				Open:    showPalette,
+				OnClose: func() { setShowPalette(false) },
+				Commands: []matrix.CommandItem{
+					{ID: "fmt", Title: "Format Document", Category: "Editor", Action: func() { paletteExecuted = "fmt" }},
+					{ID: "rel", Title: "Release Production", Category: "Deploy", Action: func() { paletteExecuted = "rel" }},
+				},
+			}),
+		)
+	})
+
+	h := utils.Render(t, matrix.ToastProvider(matrix.ToastViewportProps{}, inner()), utils.WithSize(90, 28))
+	h.ExpectText("Processes")
+	h.ExpectText("worker")
+
+	// Activate second row in Table via keyboard!
+	h.Root().SetFocus("proc-table")
+	h.Flush()
+	h.Press("down")
+	h.Press("enter")
+	if activatedRow != "agent" {
+		t.Fatalf("expected Table row activation 'agent', got %q", activatedRow)
+	}
+
+	// Switch to 5,000-item VirtualList tab and jump to end!
+	h.Root().SetFocus("main-tabs-tab-vlist")
+	h.Flush()
+	h.Press("enter")
+	h.ExpectText("VRow-0000")
+	h.Root().SetFocus("vlog")
+	h.Flush()
+	h.Press("end")
+	h.ExpectText("VRow-4999")
+
+	// Switch to Tree + SplitPane + Accordion tab.
+	h.Root().SetFocus("main-tabs-tab-tree")
+	h.Flush()
+	h.Press("enter")
+	h.ExpectText("main.go")
+	h.ExpectText("AccordionBody")
+
+	// Toast notification pushes and auto-dismisses on virtual clock advance!
+	h.Press("alt+t")
+	h.ExpectText("Deployed")
+	h.Advance(5 * time.Second)
+	if h.Contains("Deployed") {
+		t.Fatalf("expected Toast to auto-dismiss after 5s")
+	}
+
+	// Dialog opens with FocusTrap and closes on Escape.
+	h.Press("alt+d")
+	h.ExpectText("ConfirmAction")
+	h.Press("esc")
+	if h.Contains("ConfirmAction") {
+		t.Fatalf("expected Dialog to close on Escape")
+	}
+
+	// Drawer spring-animates open and closes on Escape.
+	h.Press("alt+w")
+	h.Advance(500 * time.Millisecond)
+	h.ExpectText("InspectorDrawer")
+	h.Press("esc")
+	h.Advance(500 * time.Millisecond)
+	if h.Contains("InspectorDrawer") {
+		t.Fatalf("expected Drawer to close on Escape")
+	}
+
+	// CommandPalette fuzzy-matches "relp" -> "Release Production" and executes on Enter!
+	h.Press("ctrl+k")
+	h.ExpectText("Format Document")
+	h.Type("relp\n")
+	if paletteExecuted != "rel" {
+		t.Fatalf("expected CommandPalette fuzzy match to execute 'rel', got %q", paletteExecuted)
+	}
+}

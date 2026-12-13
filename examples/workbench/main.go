@@ -1,378 +1,326 @@
-// Command workbench is a CSS Grid + Flexbox DevOps observability dashboard showcasing
-// draggable split panes, sticky scroll headers, OKLCH telemetry ramps, Portal modals
-// with FocusTrap, and live theme switching.
 package main
 
 import (
+	"cmp"
 	"fmt"
-	"log"
-	"math"
-	"strconv"
-	"strings"
+	"os"
 	"time"
-	"unicode/utf8"
 
-	ui "github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix"
 )
 
-type serviceInfo struct {
+type serviceRow struct {
 	Name    string
 	Region  string
-	RPS     int
+	CPU     int
 	Latency int
-	Load    float64
+	Status  string
 }
 
-var baseServices = []serviceInfo{
-	{Name: "edge-gateway", Region: "us-east", RPS: 14820, Latency: 4, Load: 0.34},
-	{Name: "auth-reconciler", Region: "us-west", RPS: 6210, Latency: 9, Load: 0.51},
-	{Name: "vector-indexer", Region: "eu-central", RPS: 3190, Latency: 27, Load: 0.82},
-	{Name: "billing-ledger", Region: "us-east", RPS: 940, Latency: 12, Load: 0.22},
-	{Name: "telemetry-sink", Region: "ap-south", RPS: 22400, Latency: 6, Load: 0.67},
+var servicesData = []serviceRow{
+	{Name: "edge-gateway", Region: "us-west", CPU: 18, Latency: 4, Status: "healthy"},
+	{Name: "fiber-scheduler", Region: "us-east", CPU: 62, Latency: 9, Status: "healthy"},
+	{Name: "oklch-shader", Region: "eu-central", CPU: 34, Latency: 12, Status: "healthy"},
+	{Name: "kitty-compositor", Region: "ap-northeast", CPU: 79, Latency: 19, Status: "scaling"},
+	{Name: "audit-ingestor", Region: "us-west", CPU: 11, Latency: 6, Status: "healthy"},
+	{Name: "telemetry-bus", Region: "eu-west", CPU: 47, Latency: 14, Status: "healthy"},
 }
 
-var palettes = []*ui.Theme{
-	&ui.TokyoNight,
-	&ui.CatppuccinMocha,
-	&ui.RosePine,
-	&ui.Nord,
-	&ui.MatrixNeon,
-	&ui.GitHubLight,
-}
-
-var sparkBars = []rune("▁▂▃▄▅▆▇█")
-
-var Workbench = ui.Component0(func(c *ui.Ctx) ui.Node {
-	theme := ui.Use(c, ui.ThemeContext)
-	app := ui.UseApp(c)
-	ws := ui.UseWindowSize(c)
-
-	selected, setSelected := ui.UseState(c, 0)
-	sidebarW, setSidebarW := ui.UseState(c, 28)
-	dragging, setDragging := ui.UseState(c, false)
-	scrollY, setScrollY := ui.UseState(c, 0)
-	tick, setTick := ui.UseState(c, 0)
-	themeIdx, setThemeIdx := ui.UseState(c, 0)
-	modalOpen, setModalOpen := ui.UseState(c, false)
-	query, setQuery := ui.UseState(c, "")
-
-	scrollRef := ui.UseRef[*ui.HostNode](c, nil)
-
-	ui.UseInterval(c, 250*time.Millisecond, func() {
-		setTick(tick + 1)
-	})
-
-	cycleTheme := func() {
-		next := (themeIdx + 1) % len(palettes)
-		setThemeIdx(next)
-		app.SetTheme(palettes[next])
+var logStream = func() []string {
+	out := make([]string, 50_000)
+	levels := []string{"INFO", "INFO", "DEBUG", "WARN", "OK"}
+	for i := range out {
+		lvl := levels[i%len(levels)]
+		out[i] = fmt.Sprintf("[%05d] %-5s  commit=%04x  lane=sync  damage_cells=%d", i, lvl, (i*2654435761)&0xffff, (i*7)%32)
 	}
+	return out
+}()
 
-	clampScroll := func(next int) {
-		maxY := 24
-		if scrollRef.Current != nil {
-			maxY = scrollRef.Current.MaxScrollY()
-		}
-		setScrollY(max(0, min(maxY, next)))
-	}
+var workbenchBody = matrix.View(func(c *matrix.Ctx) matrix.Node {
+	app := matrix.UseApp(c)
+	tc := matrix.UseThemeControls(c)
+	th := tc.Theme
+	toast := matrix.UseToast(c)
 
-	ui.UseKey(c, func(e *ui.KeyEvent) {
-		if modalOpen {
-			switch {
-			case e.Key == ui.KeyEscape, e.Matches("ctrl+k"):
-				setModalOpen(false)
-			case e.Key == ui.KeyEnter:
-				for i, sv := range baseServices {
-					if query == "" || strings.Contains(strings.ToLower(sv.Name), strings.ToLower(query)) {
-						setSelected(i)
-						break
-					}
-				}
-				setModalOpen(false)
-			case e.Key == ui.KeyBackspace:
-				if len(query) > 0 {
-					_, sz := utf8.DecodeLastRuneInString(query)
-					setQuery(query[:len(query)-sz])
-				}
-			case e.Key == ui.KeyRune && (e.Mod == ui.ModNone || e.Mod == ui.ModShift):
-				setQuery(query + string(e.Rune))
-			}
-			return
-		}
-		switch {
-		case e.Matches("q"), e.Matches("ctrl+c"):
-			app.Quit()
-		case e.Matches("ctrl+k"), e.Matches("/"):
-			setQuery("")
-			setModalOpen(true)
-		case e.Matches("t"):
-			cycleTheme()
-		case e.Key == ui.KeyUp:
-			setSelected((selected - 1 + len(baseServices)) % len(baseServices))
-		case e.Key == ui.KeyDown:
-			setSelected((selected + 1) % len(baseServices))
-		case e.Matches("j"):
-			clampScroll(scrollY + 1)
-		case e.Matches("k"):
-			clampScroll(scrollY - 1)
-		case e.Key == ui.KeyPageDown:
-			clampScroll(scrollY + 6)
-		case e.Key == ui.KeyPageUp:
-			clampScroll(scrollY - 6)
-		}
-	})
+	activeTab, setActiveTab := matrix.UseState(c, "services")
+	selectedNode, setSelectedNode := matrix.UseState(c, "prod-cluster")
+	showPalette, setShowPalette := matrix.UseState(c, false)
+	showDialog, setShowDialog := matrix.UseState(c, false)
+	showDrawer, setShowDrawer := matrix.UseState(c, false)
 
-	// Build service list cards.
-	var serviceNodes []ui.Node
-	for i, sv := range baseServices {
-		wave := 0.08 * math.Sin(float64(tick)*0.4+float64(i))
-		load := max(0.05, min(0.99, sv.Load+wave))
-		loadColor := theme.Success.LerpOKLCH(theme.Danger, load)
-		rowBG := ui.NoColor
-		if i == selected {
-			rowBG = theme.SurfaceHover
-		}
-		idx := i
-		serviceNodes = append(serviceNodes, ui.Row(ui.Props{
-			ID:        fmt.Sprintf("svc-%d", i),
-			Focusable: true,
-			OnClick:   func(*ui.MouseEvent) { setSelected(idx) },
-			Style: ui.Style{
-				JustifyContent: ui.JustifySpaceBetween,
-				Padding:        ui.PadXY(1, 0),
-				BG:             rowBG,
-				MouseShape:     ui.MouseShapePointer,
-			},
-		},
-			ui.Text(sv.Name, ui.Style{FG: theme.TextPrimary, Attrs: ui.AttrBold}),
-			ui.Textf(ui.Style{FG: loadColor}, "%2.0f%%", load*100),
-		).Key(sv.Name))
-	}
+	keys := matrix.UseKeyMap(c,
+		matrix.NewBinding("ctrl+k").WithHelp("ctrl+k", "command palette").WithAction(func() {
+			setShowPalette(true)
+		}),
+		matrix.NewBinding("alt+i").WithHelp("alt+i", "inspector drawer").WithAction(func() {
+			setShowDrawer(!showDrawer)
+		}),
+		matrix.NewBinding("alt+d").WithHelp("alt+d", "deploy dialog").WithAction(func() {
+			setShowDialog(true)
+		}),
+		matrix.NewBinding("alt+m").WithHelp("alt+m", "toggle theme").WithAction(tc.ToggleMode),
+		matrix.NewBinding("q").WithHelp("q", "quit").WithAction(app.Quit),
+	)
 
-	active := baseServices[selected]
-	var spark strings.Builder
-	for x := 0; x < 32; x++ {
-		v := 0.5 + 0.45*math.Sin(float64(tick+x)*0.35+float64(selected))
-		idx := max(0, min(len(sparkBars)-1, int(v*float64(len(sparkBars)))))
-		spark.WriteRune(sparkBars[idx])
-	}
-
-	// Build scrollable log table with a sticky header row.
-	logChildren := []ui.Node{
-		ui.Row(ui.Props{
-			Style: ui.Style{
-				Position:       ui.PositionSticky,
-				Top:            ui.Int(0),
-				ZIndex:         2,
-				BG:             theme.SurfaceElevated,
-				Padding:        ui.PadXY(1, 0),
-				JustifyContent: ui.JustifySpaceBetween,
-			},
-		},
-			ui.Text("SEQ   EVENT STREAM ("+active.Name+")", ui.Style{FG: theme.Accent, Attrs: ui.AttrBold}),
-			ui.Textf(ui.Style{FG: theme.TextMuted}, "scroll=%d", scrollY),
-		).Key("sticky-hdr"),
-	}
-	for row := 0; row < 36; row++ {
-		ms := active.Latency + ((row*7 + tick) % 19)
-		sevColor := theme.Success
-		sev := "OK  "
-		if ms > 28 {
-			sevColor = theme.Warning
-			sev = "SLOW"
-		}
-		logChildren = append(logChildren, ui.Row(ui.Props{
-			Style: ui.Style{Padding: ui.PadXY(1, 0), Gap: 2},
-		},
-			ui.Textf(ui.Style{FG: theme.TextMuted}, "#%03d", row+1),
-			ui.Text(sev, ui.Style{FG: sevColor, Attrs: ui.AttrBold}),
-			ui.Textf(ui.Style{FG: theme.TextPrimary, TextWrap: ui.WrapTruncate},
-				"region=%s trace_id=%04x-%02d p99=%dms rps=%d",
-				active.Region, (selected+1)*0x1a3+row, tick%99, ms, active.RPS+(row*13)%120),
-		).Key(strconv.Itoa(row)))
-	}
-
-	var modalNode ui.Node
-	if modalOpen {
-		var matches []ui.Node
-		for i, sv := range baseServices {
-			if query != "" && !strings.Contains(strings.ToLower(sv.Name), strings.ToLower(query)) {
-				continue
-			}
-			idx := i
-			matches = append(matches, ui.Row(ui.Props{
-				ID:        fmt.Sprintf("cmd-%d", i),
-				Focusable: true,
-				OnClick: func(*ui.MouseEvent) {
-					setSelected(idx)
-					setModalOpen(false)
-				},
-				Style: ui.Style{
-					JustifyContent: ui.JustifySpaceBetween,
-					Padding:        ui.PadXY(1, 0),
-					MouseShape:     ui.MouseShapePointer,
-				},
-			},
-				ui.Text(sv.Name, ui.Style{FG: theme.TextPrimary}),
-				ui.Text(sv.Region, ui.Style{FG: theme.TextMuted}),
-			).Key(sv.Name))
-		}
-		cardW := min(50, max(28, ws.W-8))
-		modalNode = ui.Portal(ui.PortalProps{ZIndex: 100, FocusTrap: true},
-			ui.Box(ui.Props{
-				OnClick: func(*ui.MouseEvent) { setModalOpen(false) },
-				Style: ui.Style{
-					Position: ui.PositionAbsolute,
-					Left:     ui.Int(0),
-					Top:      ui.Int(0),
-					Width:    ui.Cells(ws.W),
-					Height:   ui.Cells(ws.H),
-					BG:       ui.RGBA(0, 0, 0, 130),
-				},
-			}),
-			ui.Col(ui.Props{
-				Style: ui.Style{
-					Position:    ui.PositionAbsolute,
-					Left:        ui.Int(max(2, (ws.W-cardW)/2)),
-					Top:         ui.Int(max(2, ws.H/5)),
-					Width:       ui.Cells(cardW),
-					BG:          theme.SurfaceOverlay,
-					Border:      ui.BorderRounded,
-					BorderColor: theme.BorderFocused,
-					BorderTitle: " Jump to Service (Esc close) ",
-					Padding:     ui.PadXY(2, 1),
-					Gap:         1,
-					Shadow:      true,
-					Layer:       true,
-				},
-			},
-				ui.Text("Filter: "+query+"▌", ui.Style{FG: theme.Accent, Attrs: ui.AttrBold}),
-				ui.Col(ui.Props{}, matches...),
-			),
-		)
-	}
-
-	dividerColor := theme.BorderSubtle
-	if dragging {
-		dividerColor = theme.Accent
-	}
-
-	return ui.Grid(ui.Props{
-		Style: ui.Style{
-			Width:               ui.Cells(ws.W),
-			Height:              ui.Cells(ws.H),
-			BG:                  theme.Canvas,
-			GridTemplateRows:    ui.Tracks(ui.TrackCells(3), ui.Fr(1), ui.TrackCells(1)),
-			GridTemplateColumns: ui.Tracks(ui.TrackCells(sidebarW), ui.TrackCells(1), ui.Fr(1)),
-		},
+	sidebar := matrix.Card(matrix.CardProps{
+		Title:     "Clusters",
+		Elevation: 1,
+		Style:     matrix.NewStyle().WPct(100).HPct(100),
 	},
-		// Header spanning all 3 columns
-		ui.Row(ui.Props{
-			Style: ui.Style{
-				ColSpan:        3,
-				BG:             theme.SurfaceElevated,
-				Border:         ui.BorderSingle,
-				BorderColor:    theme.Border,
-				Padding:        ui.PadXY(2, 0),
-				AlignItems:     ui.AlignCenter,
-				JustifyContent: ui.JustifySpaceBetween,
+		matrix.Tree(matrix.TreeProps{
+			ID:         "cluster-tree",
+			SelectedID: selectedNode,
+			OnSelect: func(n matrix.TreeNode) {
+				setSelectedNode(n.ID)
+				toast.Info("Cluster Selected", n.Label)
 			},
-		},
-			ui.Text("MATRIX WORKBENCH", ui.Style{
-				GradientFrom: theme.GradientStart,
-				GradientTo:   theme.GradientEnd,
-				Attrs:        ui.AttrBold,
-			}),
-			ui.Textf(ui.Style{FG: theme.TextSecondary}, "Theme: %s (t)  ·  Palette: Ctrl+K", theme.Name),
-		),
-
-		// Left Sidebar
-		ui.Col(ui.Props{
-			Style: ui.Style{
-				BG:          theme.Surface,
-				Border:      ui.BorderRounded,
-				BorderColor: theme.Border,
-				BorderTitle: " Services ",
-				Padding:     ui.PadXY(1, 0),
-			},
-		}, serviceNodes...),
-
-		// Draggable Split Divider (pointer-captured automatically during drag)
-		ui.Box(ui.Props{
-			OnMouseDown: func(*ui.MouseEvent) { setDragging(true) },
-			OnMouseUp:   func(*ui.MouseEvent) { setDragging(false) },
-			OnMouseMove: func(ev *ui.MouseEvent) {
-				if ev.Action == ui.MouseDrag {
-					setSidebarW(max(18, min(ws.W-26, ev.X)))
-				}
-			},
-			Style: ui.Style{
-				BG:         dividerColor,
-				MouseShape: ui.MouseShapeResizeEW,
+			Roots: []matrix.TreeNode{
+				{
+					ID:       "prod-cluster",
+					Label:    "production",
+					Expanded: true,
+					Children: []matrix.TreeNode{
+						{ID: "us-west", Label: "us-west-1"},
+						{ID: "us-east", Label: "us-east-1"},
+						{ID: "eu-central", Label: "eu-central-1"},
+					},
+				},
+				{
+					ID:       "staging-cluster",
+					Label:    "staging",
+					Expanded: true,
+					Children: []matrix.TreeNode{
+						{ID: "stg-canary", Label: "canary-v2"},
+					},
+				},
 			},
 		}),
+	)
 
-		// Main Telemetry + Sticky Log Stream
-		ui.Col(ui.Props{Style: ui.Style{Gap: 1}},
-			ui.Row(ui.Props{
-				Style: ui.Style{
-					Height:         ui.Cells(4),
-					BG:             theme.Surface,
-					Border:         ui.BorderRounded,
-					BorderColor:    theme.Border,
-					BorderTitle:    " Live Telemetry ",
-					Padding:        ui.PadXY(2, 0),
-					AlignItems:     ui.AlignCenter,
-					JustifyContent: ui.JustifySpaceBetween,
-				},
+	mainTabs := matrix.Tabs(matrix.TabsProps{
+		ID:          "wb-tabs",
+		ActiveID:    activeTab,
+		KeepMounted: true,
+		OnChange:    setActiveTab,
+		Style:       matrix.NewStyle().WPct(100).HPct(100),
+		Items: []matrix.TabItem{
+			{
+				ID:    "services",
+				Label: "Services",
+				Content: matrix.Table(matrix.TableProps[serviceRow]{
+					ID:        "svc-table",
+					AutoFocus: true,
+					Style:     matrix.NewStyle().WPct(100).Grow(1),
+					Rows:      servicesData,
+					Columns: []matrix.TableColumn[serviceRow]{
+						{
+							Title:   "Service",
+							Width:   20,
+							Render:  func(r serviceRow) string { return r.Name },
+							Compare: func(a, b serviceRow) int { return cmp.Compare(a.Name, b.Name) },
+						},
+						{
+							Title:   "Region",
+							Width:   14,
+							Render:  func(r serviceRow) string { return r.Region },
+							Compare: func(a, b serviceRow) int { return cmp.Compare(a.Region, b.Region) },
+						},
+						{
+							Title:   "CPU",
+							Width:   8,
+							Align:   matrix.TextRight,
+							Render:  func(r serviceRow) string { return fmt.Sprintf("%d%%", r.CPU) },
+							Compare: func(a, b serviceRow) int { return cmp.Compare(a.CPU, b.CPU) },
+						},
+						{
+							Title:   "p99",
+							Width:   8,
+							Align:   matrix.TextRight,
+							Render:  func(r serviceRow) string { return fmt.Sprintf("%dms", r.Latency) },
+							Compare: func(a, b serviceRow) int { return cmp.Compare(a.Latency, b.Latency) },
+						},
+						{
+							Title:  "State",
+							Width:  12,
+							Render: func(r serviceRow) string { return r.Status },
+						},
+					},
+					OnActivate: func(_ int, r serviceRow) {
+						toast.Success("Inspecting "+r.Name, fmt.Sprintf("Region %s • CPU %d%%", r.Region, r.CPU))
+					},
+				}),
 			},
-				ui.Textf(ui.Style{FG: theme.TextPrimary, Attrs: ui.AttrBold},
-					"%s (%s) · %d req/s · p99 %dms", active.Name, active.Region, active.RPS, active.Latency),
-				ui.Text(spark.String(), ui.Style{FG: theme.Accent}),
-			),
-			ui.Col(ui.Props{
-				Ref:     scrollRef,
-				ScrollY: scrollY,
-				OnWheel: func(ev *ui.MouseEvent) {
-					if ev.Action == ui.MouseWheelUp {
-						clampScroll(scrollY - 2)
-					} else if ev.Action == ui.MouseWheelDown {
-						clampScroll(scrollY + 2)
-					}
-				},
-				Style: ui.Style{
-					FlexGrow:    1,
-					Overflow:    ui.OverflowScroll,
-					BG:          theme.Surface,
-					Border:      ui.BorderRounded,
-					BorderColor: theme.Border,
-				},
-			}, logChildren...),
-		),
-
-		// Footer spanning all 3 columns
-		ui.Row(ui.Props{
-			Style: ui.Style{
-				ColSpan:        3,
-				BG:             theme.SurfaceElevated,
-				Padding:        ui.PadXY(2, 0),
-				JustifyContent: ui.JustifySpaceBetween,
+			{
+				ID:    "logs",
+				Label: "50k Virtual Logs",
+				Content: matrix.VirtualList(matrix.VirtualListProps[string]{
+					ID:    "virtual-logs",
+					Items: logStream,
+					Style: matrix.NewStyle().WPct(100).Grow(1),
+				}),
+			},
+			{
+				ID:    "architecture",
+				Label: "Diagnostics",
+				Content: matrix.Accordion(matrix.AccordionProps{
+					Multiple: true,
+					Items: []matrix.AccordionItem{
+						{
+							ID:       "react19",
+							Title:    "React 19 Concurrent Fiber & <Activity>",
+							Expanded: true,
+							Content:  matrix.Text("Inactive tabs stay mounted offscreen with preserved scroll & selection state at zero layout/paint cost."),
+						},
+						{
+							ID:       "damage",
+							Title:    "Lossless Sub-Region Damage Compositor",
+							Expanded: true,
+							Content:  matrix.Text("Modals, drawers, toasts, and tooltips composite in z-ordered portals with exact cell occlusion tracking."),
+						},
+					},
+				}),
 			},
 		},
-			ui.Text("↑/↓ service  ·  j/k/wheel scroll logs  ·  drag divider  ·  / or Ctrl+K search", ui.Style{FG: theme.TextMuted}),
-			ui.Text("t theme  ·  q quit", ui.Style{FG: theme.TextSecondary}),
+	})
+
+	commands := []matrix.CommandItem{
+		{
+			ID:       "tab-svc",
+			Title:    "Switch to Services Table",
+			Category: "View",
+			Action:   func() { setActiveTab("services") },
+		},
+		{
+			ID:       "tab-logs",
+			Title:    "Switch to 50,000-Row Virtual Logs",
+			Category: "View",
+			Action:   func() { setActiveTab("logs") },
+		},
+		{
+			ID:       "deploy",
+			Title:    "Trigger Production Rollout",
+			Category: "Ops",
+			Shortcut: "Alt+D",
+			Action:   func() { setShowDialog(true) },
+		},
+		{
+			ID:       "drawer",
+			Title:    "Open Telemetry Inspector Drawer",
+			Category: "Ops",
+			Shortcut: "Alt+I",
+			Action:   func() { setShowDrawer(true) },
+		},
+		{
+			ID:       "theme",
+			Title:    "Toggle Light / Dark Perceptual Theme",
+			Category: "Theme",
+			Shortcut: "Alt+M",
+			Action:   tc.ToggleMode,
+		},
+		{
+			ID:       "light",
+			Title:    "Rotate Directional Light Source",
+			Category: "Theme",
+			Action:   tc.CycleLight,
+		},
+	}
+
+	return matrix.Col(matrix.Props{
+		Style: matrix.NewStyle().WPct(100).HPct(100).PadXY(1, 0).GapAll(1),
+	},
+		matrix.Window(matrix.WindowProps{
+			Title:    "Matrix Operations Workbench",
+			HasTitle: true,
+		}),
+		matrix.Row(matrix.Props{
+			Style: matrix.NewStyle().WPct(100).Justify(matrix.JustifySpaceBetween).Align(matrix.AlignCenter),
+		},
+			matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2).Align(matrix.AlignCenter)},
+				matrix.Tooltip(matrix.TooltipProps{
+					Text:  "Pure VDOM Desktop-Class Terminal Workbench",
+					Delay: 150 * time.Millisecond,
+				}, matrix.Text("MATRIX WORKBENCH", matrix.NewStyle().Bold().FGColor(th.Primary))),
+				matrix.Badge(matrix.BadgeProps{Label: selectedNode, Role: matrix.RolePrimary}),
+			),
+			matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(1)},
+				matrix.Button(matrix.ButtonProps{
+					ID:      "btn-palette",
+					Label:   "⌘ Commands (Ctrl+K)",
+					Flat:    true,
+					OnClick: func() { setShowPalette(true) },
+				}),
+				matrix.Button(matrix.ButtonProps{
+					ID:      "btn-deploy",
+					Label:   "Deploy",
+					Role:    matrix.RolePrimary,
+					OnClick: func() { setShowDialog(true) },
+				}),
+			),
 		),
-		modalNode,
+		matrix.SplitPane(matrix.SplitPaneProps{
+			ID:           "wb-split",
+			InitialRatio: 0.26,
+			MinFirst:     20,
+			MinSecond:    36,
+			Style:        matrix.NewStyle().WPct(100).Grow(1),
+			First:        sidebar,
+			Second:       mainTabs,
+		}),
+		matrix.HelpBar(keys),
+		matrix.Dialog(matrix.DialogProps{
+			ID:       "deploy-dialog",
+			Open:     showDialog,
+			Title:    "Confirm Production Rollout",
+			Subtitle: "Cluster: " + selectedNode,
+			OnClose:  func() { setShowDialog(false) },
+			Footer: matrix.Row(matrix.Props{Style: matrix.NewStyle().GapAll(2).Justify(matrix.JustifyEnd)},
+				matrix.Button(matrix.ButtonProps{
+					ID:      "dlg-cancel",
+					Label:   "Cancel",
+					Flat:    true,
+					OnClick: func() { setShowDialog(false) },
+				}),
+				matrix.Button(matrix.ButtonProps{
+					ID:        "dlg-confirm",
+					Label:     "Roll Out Now",
+					Role:      matrix.RoleSuccess,
+					AutoFocus: true,
+					OnClick: func() {
+						setShowDialog(false)
+						toast.Success("Rollout Started", "Deploying v2.4 to "+selectedNode)
+					},
+				}),
+			),
+		},
+			matrix.Text("Zero-downtime blue/green rollout will update 6 services across "+selectedNode+"."),
+		),
+		matrix.Drawer(matrix.DrawerProps{
+			ID:      "inspector-drawer",
+			Open:    showDrawer,
+			Side:    matrix.DrawerRight,
+			Title:   "Cluster Telemetry",
+			OnClose: func() { setShowDrawer(false) },
+		},
+			matrix.Text("Active target: "+selectedNode, matrix.NewStyle().Bold()),
+			matrix.Progress(matrix.ProgressProps{Value: 0.74, ShowPercent: true, Role: matrix.RoleSuccess}),
+			matrix.Text("Frame budget: 16.6ms (60 FPS locked)", matrix.NewStyle().FGColor(th.FGSecondary)),
+		),
+		matrix.CommandPalette(matrix.CommandPaletteProps{
+			ID:       "wb-palette",
+			Open:     showPalette,
+			Commands: commands,
+			OnClose:  func() { setShowPalette(false) },
+		}),
 	)
 })
 
 func main() {
-	if err := ui.Run(
-		Workbench(),
-		ui.WithTitle("Matrix Workbench"),
-		ui.WithAutoTheme(&ui.TokyoNight, &ui.GitHubLight),
-		ui.WithSpatialNavigation(),
-	); err != nil {
-		log.Fatal(err)
+	root := matrix.ThemeProvider(
+		matrix.ThemeProviderProps{SyncRoot: true},
+		matrix.ToastProvider(matrix.ToastViewportProps{}, workbenchBody()),
+	)
+	if err := matrix.Run(root); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }

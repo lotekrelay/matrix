@@ -3,6 +3,7 @@ package matrix
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"reflect"
 	"slices"
 	"sync"
@@ -53,27 +54,6 @@ const (
 	hookLayoutEffect
 	hookID
 )
-
-func (k hookKind) String() string {
-	switch k {
-	case hookState:
-		return "State"
-	case hookReducer:
-		return "Reducer"
-	case hookRef:
-		return "Ref"
-	case hookMemo:
-		return "Memo"
-	case hookEffect:
-		return "Effect"
-	case hookLayoutEffect:
-		return "LayoutEffect"
-	case hookID:
-		return "Id"
-	default:
-		return "Hook"
-	}
-}
 
 // Ref holds a mutable value that persists across renders without scheduling re-renders.
 type Ref[T any] struct {
@@ -274,19 +254,30 @@ func (c *Ctx) processQueue(hk *hook) {
 type runtimeServices interface {
 	WindowSize() Rect
 	subscribeWindowSize(fn func(Rect)) Cleanup
+	WindowFocused() bool
+	subscribeWindowFocus(fn func(bool)) Cleanup
 	registerFocus(id string, autoFocus bool) (focused bool, focusFn func(), unregister Cleanup)
+	subscribeFocus(fn func(activeID string)) Cleanup
 	ActiveFocusID() string
 	SetFocus(id string)
+	Blur()
 	MoveFocus(dir FocusDirection) bool
 	subscribeKey(fn func(*KeyEvent)) Cleanup
+	registerFrame(fn func(dt time.Duration)) Cleanup
+	registerBeforeQuit(guard func() bool) Cleanup
+	subscribeResume(fn func()) Cleanup
 	spawnWorker(ctx context.Context, fn func(context.Context))
 	Clock() Clock
 	Capabilities() Capabilities
-	copyClipboard(text string)
-	readClipboard() (string, bool)
-	SetTheme(th *Theme)
-	Theme() *Theme
-	SetTitle(title string)
+	copyClipboard(text string, primary bool)
+	requestClipboardRead(primary bool)
+	readClipboard(primary bool) (string, bool)
+	subscribeClipboard(fn func(text string, primary bool)) Cleanup
+	SetTheme(th Theme)
+	Theme() Theme
+	PrintAbove(lines ...string)
+	Suspend() error
+	Exec(cmd *exec.Cmd, fn func(error)) error
 	quit()
 }
 
@@ -304,7 +295,7 @@ type Ctx struct {
 	catchUp          bool
 }
 
-// Children returns the child elements passed to the component by its caller.
+// Children returns the child [Node] slice passed to this component by its caller.
 func (c *Ctx) Children() []Node {
 	if c == nil || c.workInProgress == nil {
 		return nil
@@ -341,7 +332,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 		cur = c.currentHook.next
 	}
 	if cur == nil {
-		panic("matrix/fiber: rendered more hooks than during the previous render (hooks must be called unconditionally in the same order)")
+		panic("matrix: rendered more hooks than during the previous render (hooks must be called unconditionally in the same order)")
 	}
 	c.currentHook = cur
 
@@ -384,14 +375,14 @@ func UseState[T any](c *Ctx, initial T) (T, func(T)) {
 	return useState(c, initial, nil)
 }
 
-// UseStateInit is [UseState] with a lazy initializer called only when the component mounts.
+// UseStateInit is [UseState] with a lazy initializer evaluated only when the component mounts.
 func UseStateInit[T any](c *Ctx, init func() T) (T, func(T)) {
 	var zero T
 	return useState(c, zero, init)
 }
 
 func useState[T any](c *Ctx, initial T, lazy func() T) (T, func(T)) {
-	val, setFn := useStateFunc(c, initial, lazy, nil)
+	val, setFn := useUpdater(c, initial, lazy, nil)
 	q := c.workInProgressHk.queue
 	set, ok := q.setValueFn.(func(T))
 	if !ok {
@@ -403,18 +394,18 @@ func useState[T any](c *Ctx, initial T, lazy func() T) (T, func(T)) {
 	return val, set
 }
 
-// UseStateFunc declares component state paired with a pure functional updater `func(prev T) T`.
-func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
-	return useStateFunc(c, initial, nil, nil)
+// UseUpdater declares component state paired with a pure functional updater `func(prev T) T`.
+func UseUpdater[T any](c *Ctx, initial T) (T, func(func(T) T)) {
+	return useUpdater(c, initial, nil, nil)
 }
 
-// UseStateFuncInit is [UseStateFunc] with a lazy initializer called only on mount.
-func UseStateFuncInit[T any](c *Ctx, init func() T) (T, func(func(T) T)) {
+// UseUpdaterInit is [UseUpdater] with a lazy initializer evaluated only on mount.
+func UseUpdaterInit[T any](c *Ctx, init func() T) (T, func(func(T) T)) {
 	var zero T
-	return useStateFunc(c, zero, init, nil)
+	return useUpdater(c, zero, init, nil)
 }
 
-func useStateFunc[T any](c *Ctx, initial T, lazy func() T, reducer any) (T, func(func(T) T)) {
+func useUpdater[T any](c *Ctx, initial T, lazy func() T, reducer any) (T, func(func(T) T)) {
 	hk, mounted := c.nextHook()
 	if mounted {
 		if lazy != nil {
@@ -466,7 +457,7 @@ func UseReducerInit[S, A, I any](c *Ctx, reducer func(S, A) S, initialArg I, ini
 }
 
 func useReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S, lazy func() S) (S, func(A)) {
-	state, setFn := useStateFunc(c, initial, lazy, reducer)
+	state, setFn := useUpdater(c, initial, lazy, reducer)
 	hk := c.workInProgressHk
 	hk.kind = hookReducer
 	q := hk.queue
@@ -608,21 +599,36 @@ func UseContext[T any](c *Ctx, key Context[T]) T {
 		}
 		c.workInProgress.contextMask |= contextBit(id)
 	}
-	if val, ok := c.reconciler.readContext(key.id); ok {
-		if typed, ok2 := val.(T); ok2 {
-			return typed
+	if c != nil && c.reconciler != nil {
+		if val, ok := c.reconciler.readContext(key.id); ok {
+			if typed, ok2 := val.(T); ok2 {
+				return typed
+			}
 		}
 	}
 	return key.DefaultValue()
 }
 
-// UseTheme returns the active [*Theme] from [ThemeContext].
-func UseTheme(c *Ctx) *Theme {
-	t := UseContext(c, ThemeContext)
-	if t == nil {
-		return &TokyoNight
+// UseTheme returns the active perceptual Neo [Theme] from [ThemeContext] (or the [Root] runtime theme).
+func UseTheme(c *Ctx) Theme {
+	if c != nil && c.workInProgress != nil {
+		id := ThemeContext.id
+		found := false
+		for _, existing := range c.workInProgress.ContextDeps {
+			if existing == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.workInProgress.ContextDeps = append(c.workInProgress.ContextDeps, id)
+		}
+		c.workInProgress.contextMask |= contextBit(id)
 	}
-	return t
+	if c != nil && c.reconciler != nil {
+		return c.reconciler.currentTheme()
+	}
+	return DefaultDarkTheme()
 }
 
 // UseTransition returns `(isPending, startTransition)` for scheduling interruptible low-priority
@@ -646,7 +652,7 @@ func UseTransition(c *Ctx) (bool, func(func())) {
 // UseAsyncTransition runs long-lived async work on a supervised background goroutine while keeping
 // `isPending` true and holding [UseOptimistic] updates until the goroutine finishes.
 func UseAsyncTransition(c *Ctx) (bool, func(func(context.Context))) {
-	pending, setPending := UseStateFunc(c, 0)
+	pending, setPending := UseUpdater(c, 0)
 	startRef := UseRef(c, (func(func(context.Context)))(nil))
 	if startRef.Current == nil {
 		rec, services := c.reconciler, c.services()
@@ -733,7 +739,7 @@ func UseSyncExternalStoreWithEqual[T any](
 ) T {
 	value := getSnapshot()
 	rec := c.reconciler
-	_, forceUpdate := UseStateFunc(c, uint64(0))
+	_, forceUpdate := UseUpdater(c, uint64(0))
 	stRef := UseRef(c, (*syncStoreState[T])(nil))
 	if stRef.Current == nil {
 		st := &syncStoreState[T]{}
@@ -789,6 +795,140 @@ func UseSyncExternalStoreWithEqual[T any](
 	return value
 }
 
+// AsyncState holds the reactive state of a declarative [UseAsync] task.
+type AsyncState[T any] struct {
+	Data    T
+	Err     error
+	Loading bool
+	Reload  func()
+}
+
+type asyncSnap[T any] struct {
+	data    T
+	err     error
+	loading bool
+}
+
+// UseAsync runs load on a supervised background goroutine whenever deps change (or Reload is called),
+// cancelling any prior in-flight request automatically on re-run or component unmount.
+func UseAsync[T any](c *Ctx, load func(ctx context.Context) (T, error), deps ...any) AsyncState[T] {
+	snap, setSnap := UseState(c, asyncSnap[T]{loading: load != nil})
+	epoch, bumpEpoch := UseUpdater(c, uint64(0))
+	genRef := UseRef(c, (*atomic.Uint64)(nil))
+	if genRef.Current == nil {
+		genRef.Current = new(atomic.Uint64)
+	}
+	loadFn := UseEffectEvent(c, func(ctx context.Context) (T, error) {
+		if load == nil {
+			var zero T
+			return zero, nil
+		}
+		return load(ctx)
+	})
+	services := c.services()
+
+	effDeps := make([]any, 0, len(deps)+1)
+	effDeps = append(effDeps, epoch)
+	if len(deps) == 0 {
+		effDeps = append(effDeps, OnMount)
+	} else {
+		effDeps = append(effDeps, deps...)
+	}
+
+	UseEffect(c, func() Cleanup {
+		if load == nil {
+			var zero T
+			setSnap(asyncSnap[T]{data: zero, loading: false})
+			return nil
+		}
+		gen := genRef.Current.Add(1)
+		setSnap(asyncSnap[T]{data: snap.data, loading: true})
+		taskCtx, cancel := context.WithCancel(context.Background())
+		run := func(parentCtx context.Context) {
+			mergedCtx, mergedCancel := context.WithCancel(taskCtx)
+			defer mergedCancel()
+			stop := context.AfterFunc(parentCtx, mergedCancel)
+			defer stop()
+
+			data, err := runResourceLoader(mergedCtx, loadFn)
+			if mergedCtx.Err() != nil || genRef.Current.Load() != gen {
+				return
+			}
+			setSnap(asyncSnap[T]{data: data, err: err, loading: false})
+		}
+		if services != nil {
+			services.spawnWorker(taskCtx, run)
+		} else {
+			go run(taskCtx)
+		}
+		return func() {
+			genRef.Current.Add(1)
+			cancel()
+		}
+	}, effDeps...)
+
+	reloadRef := UseRef(c, (func())(nil))
+	if reloadRef.Current == nil {
+		reloadRef.Current = func() { bumpEpoch(incrementCounter) }
+	}
+	return AsyncState[T]{
+		Data:    snap.data,
+		Err:     snap.err,
+		Loading: snap.loading,
+		Reload:  reloadRef.Current,
+	}
+}
+
+// UseStream subscribes to values arriving on ch and returns the latest received value (starting at initial).
+func UseStream[T any](c *Ctx, ch <-chan T, initial T) T {
+	val, setVal := UseState(c, initial)
+	services := c.services()
+	UseEffect(c, func() Cleanup {
+		if ch == nil {
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		run := func(parentCtx context.Context) {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-parentCtx.Done():
+					return
+				case v, ok := <-ch:
+					if !ok {
+						return
+					}
+					setVal(v)
+				}
+			}
+		}
+		if services != nil {
+			services.spawnWorker(ctx, run)
+		} else {
+			go run(ctx)
+		}
+		return cancel
+	}, ch)
+	return val
+}
+
+// UseMeasure returns a stable callback ref (assignable to [Props.Ref]) and the host element's
+// latest committed layout [Rect], re-rendering automatically whenever its geometry changes.
+func UseMeasure(c *Ctx) (func(*HostNode) Cleanup, Rect) {
+	rect, setRect := UseState(c, Rect{})
+	ref := UseRef(c, (func(*HostNode) Cleanup)(nil))
+	if ref.Current == nil {
+		ref.Current = func(node *HostNode) Cleanup {
+			if node == nil {
+				return nil
+			}
+			return node.observeLayout(setRect)
+		}
+	}
+	return ref.Current, rect
+}
+
 // UseWindowSize subscribes to terminal viewport dimensions and re-renders on resize.
 func UseWindowSize(c *Ctx) Rect {
 	services := c.services()
@@ -801,17 +941,34 @@ func UseWindowSize(c *Ctx) Rect {
 		if services == nil {
 			return nil
 		}
-		unsub := services.subscribeWindowSize(func(r Rect) {
-			setSize(r)
-		})
+		unsub := services.subscribeWindowSize(setSize)
 		setSize(services.WindowSize())
 		return unsub
 	}, OnMount)
 	return size
 }
 
+// UseWindowFocus reports whether the host terminal window currently has OS focus (DECSET 1004).
+func UseWindowFocus(c *Ctx) bool {
+	services := c.services()
+	initial := true
+	if services != nil {
+		initial = services.WindowFocused()
+	}
+	focused, setFocused := UseState(c, initial)
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		unsub := services.subscribeWindowFocus(setFocused)
+		setFocused(services.WindowFocused())
+		return unsub
+	}, OnMount)
+	return focused
+}
+
 func useLiveBool(c *Ctx, rendered bool, read func() bool) (report func(now bool)) {
-	_, bump := UseStateFunc(c, uint64(0))
+	_, bump := UseUpdater(c, uint64(0))
 	ref := UseRef(c, (*liveBool)(nil))
 	lb := ref.Current
 	if lb == nil {
@@ -849,28 +1006,35 @@ type FocusHandle struct {
 	ID      string
 	Focused bool
 	Focus   func()
+	Blur    func()
 	Move    func(dir FocusDirection) bool
-}
-
-type focusSubscriber interface {
-	subscribeFocus(fn func(activeID string)) Cleanup
 }
 
 // UseFocus registers a focusable target with the runtime focus manager and re-renders when its
 // focused state flips.
-func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
+func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
+	var o FocusOpts
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	autoID := UseID(c)
-	id := opts.ID
+	id := o.ID
 	if id == "" {
 		id = autoID
 	}
 	services := c.services()
 	focused := false
 	focusFn := func() {}
+	blurFn := func() {}
 	moveFn := func(FocusDirection) bool { return false }
 	if services != nil {
 		focused = services.ActiveFocusID() == id
 		focusFn = func() { services.SetFocus(id) }
+		blurFn = func() {
+			if services.ActiveFocusID() == id {
+				services.Blur()
+			}
+		}
 		moveFn = services.MoveFocus
 	}
 	report := useLiveBool(c, focused, func() bool {
@@ -880,13 +1044,10 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 		if services == nil {
 			return nil
 		}
-		_, _, unreg := services.registerFocus(id, opts.AutoFocus)
-		var unsub Cleanup
-		if fs, ok := services.(focusSubscriber); ok {
-			unsub = fs.subscribeFocus(func(activeID string) {
-				report(activeID == id)
-			})
-		}
+		_, _, unreg := services.registerFocus(id, o.AutoFocus)
+		unsub := services.subscribeFocus(func(activeID string) {
+			report(activeID == id)
+		})
 		report(services.ActiveFocusID() == id)
 		return func() {
 			if unsub != nil {
@@ -894,78 +1055,151 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 			}
 			unreg()
 		}
-	}, id, opts.AutoFocus)
-	return FocusHandle{ID: id, Focused: focused, Focus: focusFn, Move: moveFn}
+	}, id, o.AutoFocus)
+	return FocusHandle{ID: id, Focused: focused, Focus: focusFn, Blur: blurFn, Move: moveFn}
 }
 
 // UseKey subscribes fn to every key event that reaches the root (newest subscriber first).
 func UseKey(c *Ctx, fn func(*KeyEvent)) {
-	fnRef := UseRef(c, fn)
-	fnRef.Current = fn
+	onKey := UseEffectEvent(c, func(ev *KeyEvent) {
+		if fn != nil {
+			fn(ev)
+		}
+	})
 	services := c.services()
 	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
 			return nil
 		}
-		return services.subscribeKey(func(ev *KeyEvent) {
-			if f := fnRef.Current; f != nil {
-				f(ev)
-			}
-		})
+		return services.subscribeKey(onKey)
 	}, OnMount)
 }
 
-// ClipboardHandle provides terminal clipboard write (OSC 52) and session/test read access.
+// ClipboardHandle provides OSC 52 system and primary selection read/write access.
 type ClipboardHandle struct {
-	Text string
-	Copy func(text string)
-	Read func() (string, bool)
+	Text        string
+	Primary     string
+	Copy        func(text string)
+	CopyPrimary func(text string)
+	RequestRead func(primary ...bool)
+	Read        func(primary ...bool) (string, bool)
 }
 
-// UseClipboard exposes terminal clipboard operations to components.
+// UseClipboard exposes OSC 52 terminal clipboard read/write operations to components,
+// automatically updating Text and Primary when OSC 52 clipboard replies arrive from the terminal.
 func UseClipboard(c *Ctx) ClipboardHandle {
 	services := c.services()
-	initial := ""
+	initSys, initPri := "", ""
 	if services != nil {
-		if txt, ok := services.readClipboard(); ok {
-			initial = txt
+		if txt, ok := services.readClipboard(false); ok {
+			initSys = txt
+		}
+		if txt, ok := services.readClipboard(true); ok {
+			initPri = txt
 		}
 	}
-	text, setText := UseState(c, initial)
+	text, setText := UseState(c, initSys)
+	primary, setPrimary := UseState(c, initPri)
 
-	copyFn := func(s string) {
-		if services != nil {
-			services.copyClipboard(s)
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
 		}
-		setText(s)
-	}
-	readFn := func() (string, bool) {
-		if services != nil {
-			if txt, ok := services.readClipboard(); ok {
-				return txt, true
+		return services.subscribeClipboard(func(val string, isPrimary bool) {
+			if isPrimary {
+				setPrimary(val)
+			} else {
+				setText(val)
 			}
-		}
-		if text != "" {
-			return text, true
-		}
-		return "", false
-	}
+		})
+	}, OnMount)
 
 	return ClipboardHandle{
-		Text: text,
-		Copy: copyFn,
-		Read: readFn,
+		Text:    text,
+		Primary: primary,
+		Copy: func(s string) {
+			if services != nil {
+				services.copyClipboard(s, false)
+			}
+			setText(s)
+		},
+		CopyPrimary: func(s string) {
+			if services != nil {
+				services.copyClipboard(s, true)
+			}
+			setPrimary(s)
+		},
+		RequestRead: func(pri ...bool) {
+			if services != nil {
+				services.requestClipboardRead(len(pri) > 0 && pri[0])
+			}
+		},
+		Read: func(pri ...bool) (string, bool) {
+			isPri := len(pri) > 0 && pri[0]
+			if services != nil {
+				if txt, ok := services.readClipboard(isPri); ok {
+					return txt, true
+				}
+			}
+			if isPri && primary != "" {
+				return primary, true
+			}
+			if !isPri && text != "" {
+				return text, true
+			}
+			return "", false
+		},
 	}
+}
+
+// UseBeforeQuit registers a quit guard that runs when Quit or Ctrl+C is triggered; returning
+// false vetoes quitting (allowing unsaved-changes confirmation dialogs).
+func UseBeforeQuit(c *Ctx, guard func() bool) {
+	onGuard := UseEffectEvent(c, func() bool {
+		if guard == nil {
+			return true
+		}
+		return guard()
+	})
+	services := c.services()
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		return services.registerBeforeQuit(onGuard)
+	}, OnMount)
+}
+
+// UseResume runs fn whenever the terminal session resumes after [Root.Suspend] (Ctrl+Z / SIGCONT)
+// or an interactive [Root.Exec] subprocess.
+func UseResume(c *Ctx, fn func()) {
+	onResume := UseEffectEvent(c, func() {
+		if fn != nil {
+			fn()
+		}
+	})
+	services := c.services()
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		return services.subscribeResume(onResume)
+	}, OnMount)
 }
 
 // AppHandle provides access to application-level runtime controls from any component via [UseApp].
 type AppHandle struct {
 	Quit         func()
-	SetTheme     func(*Theme)
-	Theme        func() *Theme
-	SetTitle     func(string)
+	Suspend      func() error
+	Exec         func(cmd *exec.Cmd, fn func(error)) error
+	PrintAbove   func(lines ...string)
+	PrintfAbove  func(format string, args ...any)
+	SetTheme     func(Theme)
+	Theme        func() Theme
 	Capabilities func() Capabilities
 	MoveFocus    func(dir FocusDirection) bool
+	SetFocus     func(id string)
+	Blur         func()
 	Clock        func() Clock
 }
 
@@ -978,23 +1212,40 @@ func UseApp(c *Ctx) AppHandle {
 				services.quit()
 			}
 		},
-		SetTheme: func(th *Theme) {
+		Suspend: func() error {
+			if services != nil {
+				return services.Suspend()
+			}
+			return nil
+		},
+		Exec: func(cmd *exec.Cmd, fn func(error)) error {
+			if services != nil {
+				return services.Exec(cmd, fn)
+			}
+			return nil
+		},
+		PrintAbove: func(lines ...string) {
+			if services != nil && len(lines) > 0 {
+				services.PrintAbove(lines...)
+			}
+		},
+		PrintfAbove: func(format string, args ...any) {
+			if services != nil {
+				services.PrintAbove(fmt.Sprintf(format, args...))
+			}
+		},
+		SetTheme: func(th Theme) {
 			if services != nil {
 				services.SetTheme(th)
 			}
 		},
-		Theme: func() *Theme {
+		Theme: func() Theme {
 			if services != nil {
-				if th := services.Theme(); th != nil {
+				if th := services.Theme(); th.initialized {
 					return th
 				}
 			}
-			return &TokyoNight
-		},
-		SetTitle: func(title string) {
-			if services != nil {
-				services.SetTitle(title)
-			}
+			return DefaultDarkTheme()
 		},
 		Capabilities: func() Capabilities {
 			if services != nil {
@@ -1008,6 +1259,16 @@ func UseApp(c *Ctx) AppHandle {
 			}
 			return false
 		},
+		SetFocus: func(id string) {
+			if services != nil {
+				services.SetFocus(id)
+			}
+		},
+		Blur: func() {
+			if services != nil {
+				services.Blur()
+			}
+		},
 		Clock: func() Clock {
 			if services != nil {
 				return services.Clock()
@@ -1017,13 +1278,8 @@ func UseApp(c *Ctx) AppHandle {
 	}
 }
 
-type frameRegistrar interface {
-	registerFrame(fn func(dt time.Duration)) Cleanup
-}
-
-// UseFrame registers fn to run on every rendered frame while active is true, receiving the
-// elapsed duration dt since the previous frame. Because fn is wrapped via [UseEffectEvent],
-// it always observes current component state without re-registering on every render.
+// UseFrame registers fn to run before VDOM reconciliation on every active frame tick, receiving
+// elapsed duration dt so state updates inside fn reconcile and commit smoothly on that frame.
 func UseFrame(c *Ctx, active bool, fn func(dt time.Duration)) {
 	onFrame := UseEffectEvent(c, func(dt time.Duration) {
 		if fn != nil {
@@ -1035,16 +1291,11 @@ func UseFrame(c *Ctx, active bool, fn func(dt time.Duration)) {
 		if !active || services == nil {
 			return nil
 		}
-		if fr, ok := services.(frameRegistrar); ok {
-			return fr.registerFrame(onFrame)
-		}
-		return nil
+		return services.registerFrame(onFrame)
 	}, active)
 }
 
-// UseInterval runs fn repeatedly every d on the active [Root] [Clock] while the component is mounted
-// and d > 0. Because fn is wrapped via [UseEffectEvent], it always observes current component state
-// without restarting the interval on every render.
+// UseInterval runs fn repeatedly every d on the active [Root] [Clock] while mounted and d > 0.
 func UseInterval(c *Ctx, d time.Duration, fn func()) {
 	onTick := UseEffectEvent(c, func() {
 		if fn != nil {
@@ -1064,8 +1315,7 @@ func UseInterval(c *Ctx, d time.Duration, fn func()) {
 	}, d)
 }
 
-// UseTimeout schedules fn to run once after d on the active [Root] [Clock] while the component is
-// mounted and d >= 0 (pass a negative duration to disable).
+// UseTimeout schedules fn to run once after d on the active [Root] [Clock] while mounted and d >= 0.
 func UseTimeout(c *Ctx, d time.Duration, fn func()) {
 	onFire := UseEffectEvent(c, func() {
 		if fn != nil {
@@ -1083,6 +1333,57 @@ func UseTimeout(c *Ctx, d time.Duration, fn func()) {
 		}
 		return clk.AfterFunc(d, onFire)
 	}, d)
+}
+
+// UseDebounce delays propagating changes to value until delay has elapsed without another change.
+func UseDebounce[T any](c *Ctx, value T, delay time.Duration) T {
+	debounced, setDebounced := UseState(c, value)
+	services := c.services()
+	UseEffect(c, func() Cleanup {
+		if delay <= 0 || services == nil {
+			setDebounced(value)
+			return nil
+		}
+		clk := services.Clock()
+		if clk == nil {
+			setDebounced(value)
+			return nil
+		}
+		return clk.AfterFunc(delay, func() {
+			setDebounced(value)
+		})
+	}, value, delay)
+	return debounced
+}
+
+// UseThrottle propagates changes to value at most once per interval (emitting trailing updates cleanly).
+func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
+	throttled, setThrottled := UseState(c, value)
+	services := c.services()
+	lastRef := UseRef(c, time.Time{})
+	UseEffect(c, func() Cleanup {
+		if interval <= 0 || services == nil {
+			setThrottled(value)
+			return nil
+		}
+		clk := services.Clock()
+		if clk == nil {
+			setThrottled(value)
+			return nil
+		}
+		now := clk.Now()
+		elapsed := now.Sub(lastRef.Current)
+		if lastRef.Current.IsZero() || elapsed >= interval {
+			lastRef.Current = now
+			setThrottled(value)
+			return nil
+		}
+		return clk.AfterFunc(interval-elapsed, func() {
+			lastRef.Current = clk.Now()
+			setThrottled(value)
+		})
+	}, value, interval)
+	return throttled
 }
 
 // UseImperativeHandle assigns `create()` to `ref.Current` during commit and resets it on unmount.
@@ -1125,7 +1426,7 @@ func (as *actionState[S, P]) currentAction() func(context.Context, S, P) S {
 // UseActionState serializes asynchronous actions off the render goroutine, returning `(state, dispatch, isPending)`.
 func UseActionState[S, P any](c *Ctx, action func(ctx context.Context, prev S, payload P) S, initial S) (S, func(P), bool) {
 	state, setState := UseState(c, initial)
-	pending, setPending := UseStateFunc(c, 0)
+	pending, setPending := UseUpdater(c, 0)
 	holder := UseRef(c, (*actionState[S, P])(nil))
 	if holder.Current == nil {
 		as := &actionState[S, P]{latest: initial}
@@ -1173,7 +1474,7 @@ type optimisticState[T, A any] struct {
 // UseOptimistic overlays temporary optimistic updates onto passthrough through reducer until the
 // enclosing transition settles or passthrough advances.
 func UseOptimistic[T, A any](c *Ctx, passthrough T, reducer func(current T, optimistic A) T) (T, func(A)) {
-	st, setSt := UseStateFunc(c, optimisticState[T, A]{})
+	st, setSt := UseUpdater(c, optimisticState[T, A]{})
 	holder := UseRef(c, (*optimisticHolder[T, A])(nil))
 	if holder.Current == nil {
 		holder.Current = newOptimisticHolder(c.reconciler, passthrough, setSt)
@@ -1284,8 +1585,6 @@ func UseEffectEvent[F any](c *Ctx, fn F) F {
 	if v.Kind() != reflect.Func {
 		panic("matrix: UseEffectEvent needs a function")
 	}
-	// The wrapper is called from timer goroutines (UseInterval, UseTimeout on the wall clock)
-	// while a commit on the loop goroutine swaps in the next render's closure.
 	cell := UseRef(c, (*atomic.Pointer[reflect.Value])(nil))
 	if cell.Current == nil {
 		cell.Current = new(atomic.Pointer[reflect.Value])
@@ -1300,11 +1599,11 @@ func UseEffectEvent[F any](c *Ctx, fn F) F {
 	if stable.Current == nil {
 		t := v.Type()
 		stable.Current = reflect.MakeFunc(t, func(args []reflect.Value) []reflect.Value {
-			fn := latest.Load()
+			cur := latest.Load()
 			if t.IsVariadic() {
-				return fn.CallSlice(args)
+				return cur.CallSlice(args)
 			}
-			return fn.Call(args)
+			return cur.Call(args)
 		}).Interface()
 	}
 	return stable.Current.(F)

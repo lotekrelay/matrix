@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -14,26 +15,8 @@ type nodeKind uint8
 const (
 	kindBox nodeKind = iota
 	kindText
-	kindCanvas
+	kindPixels
 )
-
-// CursorShape selects the hardware terminal cursor glyph shape.
-type CursorShape uint8
-
-// CursorShape constants select the hardware terminal cursor glyph shape.
-const (
-	CursorBlock CursorShape = iota
-	CursorBar
-	CursorUnderline
-)
-
-// CursorRequest lets a focused input component position and shape the hardware terminal cursor
-// relative to its element's content box.
-type CursorRequest struct {
-	Active bool
-	X, Y   int // Relative to ContentRect
-	Shape  CursorShape
-}
 
 type eventHandlers struct {
 	OnClick            func(*MouseEvent)
@@ -58,25 +41,43 @@ type eventHandlers struct {
 	OnBlurCapture      func(*FocusEvent)
 	OnPaste            func(*PasteEvent)
 	OnPasteCapture     func(*PasteEvent)
+	OnScroll           func(scrollX, scrollY int)
+}
+
+type layoutObserver struct {
+	id uint64
+	fn func(Rect)
 }
 
 // HostNode is a read-only handle to a mounted host element's computed layout geometry,
 // scroll metrics, and truncation state (obtained via [Props.Ref] or synthetic event Target fields).
+// All UI mutations must flow through React VDOM state updates — HostNode exposes no imperative mutation methods.
 type HostNode struct {
-	id            uint64
-	kind          nodeKind
-	tag           string
-	style         Style
-	text          string
-	canvasDraw    func(buf *Buffer, rect Rect)
-	canvasOcclude func(buf *Buffer, rect Rect) Rect
-	scrollX       int
-	scrollY       int
-	handlers      eventHandlers
-	cursor        CursorRequest
+	id               uint64
+	kind             nodeKind
+	tag              string
+	style            Style
+	theme            Theme
+	text             string
+	spans            []Span
+	tooltip          string
+	scrollX          int
+	scrollY          int
+	controlledScroll bool
+	handlers         eventHandlers
+	cursor           Cursor
+
+	// Declarative Pixels[D] state
+	pixelsMode  GraphicsMode
+	pixelsData  any
+	pixelsDraw  func(fb *Framebuffer, data any)
+	pixelsFB    *Framebuffer
+	pixelsHash  uint64
+	pixelsDirty bool
 
 	focusID       string
 	focusable     bool
+	autoFocus     bool
 	focusTabIndex int
 	focusTrap     bool
 
@@ -91,7 +92,12 @@ type HostNode struct {
 	contentH    int
 	truncated   bool
 
-	onLayout func(Rect)
+	onLayout   func(Rect)
+	obsMu      sync.Mutex
+	obsSeq     uint64
+	layoutObs  []layoutObserver
+	lastSent   Rect
+	hasSentRec bool
 
 	dirty           bool
 	paintDirty      bool
@@ -142,9 +148,7 @@ func (n *HostNode) ID() string {
 	return n.focusID
 }
 
-// Tag returns the host element tag: "Box" (Row, Col, and Grid are boxes with a layout style),
-// "Text", or "Canvas"; the root of the main tree is "Viewport" and the root of an overlay layer
-// is "Portal".
+// Tag returns the host element tag ("Box", "Row", "Col", "Grid", "Text", "RichText", "Pixels", "Viewport", "Portal").
 func (n *HostNode) Tag() string {
 	if n == nil {
 		return ""
@@ -152,31 +156,18 @@ func (n *HostNode) Tag() string {
 	return n.tag
 }
 
-// Style returns a value copy of the node's committed [Style].
-func (n *HostNode) Style() Style {
-	if n == nil {
-		return Style{}
-	}
-	return n.style
-}
-
-// Text returns the committed text content of a text host node.
-func (n *HostNode) Text() string {
-	if n == nil {
-		return ""
-	}
-	return n.text
-}
-
-// Rect returns the node's computed border-box rectangle in terminal cell coordinates.
-func (n *HostNode) Rect() Rect {
+// Bounds returns the node's computed border-box [Rect] in terminal cell coordinates.
+func (n *HostNode) Bounds() Rect {
 	if n == nil {
 		return Rect{}
 	}
 	return n.rect
 }
 
-// ContentRect returns the node's inner content rectangle (inside borders and padding).
+// Rect is an alias for [HostNode.Bounds].
+func (n *HostNode) Rect() Rect { return n.Bounds() }
+
+// ContentRect returns the node's inner content [Rect] (inside borders, morphonic ring, and padding).
 func (n *HostNode) ContentRect() Rect {
 	if n == nil {
 		return Rect{}
@@ -184,7 +175,7 @@ func (n *HostNode) ContentRect() Rect {
 	return n.contentRect
 }
 
-// ClipRect returns the visible intersection of [HostNode.Rect] with enclosing overflow clip containers.
+// ClipRect returns the visible intersection of [HostNode.Bounds] with enclosing overflow clip containers.
 func (n *HostNode) ClipRect() Rect {
 	if n == nil {
 		return Rect{}
@@ -192,52 +183,20 @@ func (n *HostNode) ClipRect() Rect {
 	return n.clipRect
 }
 
-// ScrollX returns the horizontal scroll offset applied to the node's children.
-func (n *HostNode) ScrollX() int {
+// ScrollOffset returns the horizontal and vertical scroll offsets applied to the node's children.
+func (n *HostNode) ScrollOffset() (scrollX, scrollY int) {
 	if n == nil {
-		return 0
+		return 0, 0
 	}
-	return n.scrollX
+	return n.scrollX, n.scrollY
 }
 
-// ScrollY returns the vertical scroll offset applied to the node's children.
-func (n *HostNode) ScrollY() int {
+// ScrollBounds returns the maximum scrollable horizontal and vertical offsets (`ContentSize - ContentRect`).
+func (n *HostNode) ScrollBounds() (maxX, maxY int) {
 	if n == nil {
-		return 0
+		return 0, 0
 	}
-	return n.scrollY
-}
-
-// ContentWidth returns the total intrinsic content width inside the node's scrollport.
-func (n *HostNode) ContentWidth() int {
-	if n == nil {
-		return 0
-	}
-	return n.contentW
-}
-
-// ContentHeight returns the total intrinsic content height inside the node's scrollport.
-func (n *HostNode) ContentHeight() int {
-	if n == nil {
-		return 0
-	}
-	return n.contentH
-}
-
-// MaxScrollX returns max(0, ContentWidth() - ContentRect().W).
-func (n *HostNode) MaxScrollX() int {
-	if n == nil {
-		return 0
-	}
-	return max(0, n.contentW-n.contentRect.W)
-}
-
-// MaxScrollY returns max(0, ContentHeight() - ContentRect().H).
-func (n *HostNode) MaxScrollY() int {
-	if n == nil {
-		return 0
-	}
-	return max(0, n.contentH-n.contentRect.H)
+	return max(0, n.contentW-n.contentRect.W), max(0, n.contentH-n.contentRect.H)
 }
 
 // Truncated reports whether a text node's content was clipped horizontally or vertically during paint.
@@ -256,14 +215,61 @@ func (n *HostNode) Parent() *HostNode {
 	return n.parent
 }
 
-// Invalidate marks the host node (such as a Canvas) as needing repaint on the next frame
-// without triggering React reconciliation or layout. It is safe to call from any goroutine.
-func (n *HostNode) Invalidate() {
-	if n == nil || n.tree == nil {
+func (n *HostNode) observeLayout(fn func(Rect)) Cleanup {
+	if n == nil || fn == nil {
+		return func() {}
+	}
+	n.obsMu.Lock()
+	n.obsSeq++
+	id := n.obsSeq
+	n.layoutObs = append(n.layoutObs, layoutObserver{id: id, fn: fn})
+	cur := n.rect
+	ready := !n.dirty && (!cur.Empty() || n.hasSentRec)
+	n.obsMu.Unlock()
+	if ready {
+		fn(cur)
+	}
+	return func() {
+		n.obsMu.Lock()
+		for i := range n.layoutObs {
+			if n.layoutObs[i].id == id {
+				n.layoutObs = slices.Delete(n.layoutObs, i, i+1)
+				break
+			}
+		}
+		n.obsMu.Unlock()
+	}
+}
+
+func (n *HostNode) hasLayoutListeners() bool {
+	if n.onLayout != nil {
+		return true
+	}
+	n.obsMu.Lock()
+	has := len(n.layoutObs) > 0
+	n.obsMu.Unlock()
+	return has
+}
+
+func (n *HostNode) fireLayoutObservers() {
+	r := n.rect
+	if n.onLayout != nil {
+		n.onLayout(r)
+	}
+	n.obsMu.Lock()
+	n.hasSentRec = true
+	n.lastSent = r
+	if len(n.layoutObs) == 0 {
+		n.obsMu.Unlock()
 		return
 	}
-	if fn := n.tree.onInvalidate; fn != nil {
-		fn(n)
+	fns := make([]func(Rect), len(n.layoutObs))
+	for i, o := range n.layoutObs {
+		fns[i] = o.fn
+	}
+	n.obsMu.Unlock()
+	for _, fn := range fns {
+		fn(r)
 	}
 }
 
@@ -295,6 +301,7 @@ func newHostNode(kind nodeKind, tag string) *HostNode {
 		id:           nextNodeID.Add(1),
 		kind:         kind,
 		tag:          tag,
+		theme:        DefaultDarkTheme(),
 		dirty:        true,
 		paintDirty:   true,
 		paintPending: true,
@@ -309,14 +316,6 @@ func (n *HostNode) markDirty() {
 		cur.paintDirty = true
 		cur.paintPending = true
 		cur.intrinsicValid = false
-	}
-}
-
-func (n *HostNode) markPaintDirty() {
-	n.markPaintChanged()
-	for cur := n; cur != nil; cur = cur.parent {
-		cur.paintDirty = true
-		cur.paintPending = true
 	}
 }
 
@@ -428,7 +427,6 @@ func (n *HostNode) setChildren(children []*HostNode) bool {
 	return true
 }
 
-// orderPortals appends non-nil portal overlay roots to dst sorted stably by ascending ZIndex.
 func orderPortals(dst, portals []*HostNode) []*HostNode {
 	for _, p := range portals {
 		if p != nil {
@@ -444,12 +442,11 @@ func orderPortals(dst, portals []*HostNode) []*HostNode {
 type hostTree struct {
 	Root    *HostNode
 	Portals []*HostNode
+	Windows []WindowProps
 
-	onInvalidate func(*HostNode)
-	layoutNotify []*HostNode
-	// focusTargetsChanged records a commit that may have removed the node an ID names: the
-	// children of a node or the set of overlay layers changed, or a node was given another ID.
+	layoutNotify        []*HostNode
 	focusTargetsChanged bool
+	autoFocusPending    []string
 }
 
 func newHostTree() *hostTree {
@@ -461,20 +458,26 @@ func newHostTree() *hostTree {
 	return h
 }
 
-func applyHostProps(n *HostNode, p *Props) {
+func applyCommonProps(n *HostNode, prev *Props, p *Props, th Theme) {
 	n.style = p.Style
-	n.text = p.Text
-	n.canvasDraw = p.CanvasDraw
-	n.canvasOcclude = p.CanvasOcclude
-	n.scrollX = p.ScrollX
-	n.scrollY = p.ScrollY
+	n.theme = th
+	if prev == nil || p.ControlledScroll || prev.ScrollX != p.ScrollX || prev.ScrollY != p.ScrollY {
+		n.scrollX = p.ScrollX
+		n.scrollY = p.ScrollY
+	}
+	n.controlledScroll = p.ControlledScroll
 	n.handlers = p.eventHandlers()
 	n.cursor = p.Cursor
+	n.tooltip = p.Tooltip
 	n.focusID = p.ID
 	n.focusable = p.Focusable
+	n.autoFocus = p.AutoFocus
 	n.focusTabIndex = p.TabIndex
 	n.focusTrap = p.FocusTrap
 	n.onLayout = p.OnLayout
+	if p.AutoFocus && p.ID != "" && (prev == nil || !prev.AutoFocus) && n.tree != nil {
+		n.tree.autoFocusPending = append(n.tree.autoFocusPending, p.ID)
+	}
 }
 
 func applyPortalProps(n *HostNode, p PortalProps) {
@@ -483,21 +486,39 @@ func applyPortalProps(n *HostNode, p PortalProps) {
 	n.focusTrap = p.FocusTrap
 }
 
-func (h *hostTree) createInstance(typ string, props Props) *HostNode {
-	kind := kindBox
-	switch strings.ToLower(typ) {
-	case "text", "span":
-		kind = kindText
-	case "canvas":
-		kind = kindCanvas
-	case "row":
-		props.Style.FlexDirection = FlexRow
-	case "grid":
-		props.Style.Display = DisplayGrid
-	}
-	n := newHostNode(kind, typ)
+func (h *hostTree) createBox(tag string, props Props, th Theme) *HostNode {
+	n := newHostNode(kindBox, tag)
 	n.tree = h
-	applyHostProps(n, &props)
+	applyCommonProps(n, nil, &props, th)
+	if n.focusable || n.focusID != "" {
+		h.focusTargetsChanged = true
+	}
+	return n
+}
+
+func (h *hostTree) createText(tag string, payload hostTextPayload, th Theme) *HostNode {
+	n := newHostNode(kindText, tag)
+	n.tree = h
+	n.text = payload.text
+	n.spans = payload.spans
+	applyCommonProps(n, nil, &payload.props, th)
+	if n.focusable || n.focusID != "" {
+		h.focusTargetsChanged = true
+	}
+	return n
+}
+
+func (h *hostTree) createPixels(tag string, payload hostPixelsPayload, th Theme) *HostNode {
+	n := newHostNode(kindPixels, tag)
+	n.tree = h
+	n.pixelsMode = payload.mode
+	n.pixelsData = payload.data
+	n.pixelsDraw = payload.draw
+	n.pixelsDirty = true
+	applyCommonProps(n, nil, &payload.props, th)
+	if n.focusable || n.focusID != "" {
+		h.focusTargetsChanged = true
+	}
 	return n
 }
 
@@ -507,34 +528,36 @@ func (h *hostTree) syncChildren(parent *HostNode, children []*HostNode) bool {
 	return changed
 }
 
-// takeFocusTargetsChanged reports whether a commit since the last call may have removed the
-// node an ID names.
 func (h *hostTree) takeFocusTargetsChanged() bool {
 	changed := h.focusTargetsChanged
 	h.focusTargetsChanged = false
 	return changed
 }
 
-func (h *hostTree) commitUpdate(node *HostNode, prev, next *Props, flags fiberFlags, notify bool) {
-	if flags&(flagUpdate|flagCallbacks|flagRepaint) == 0 {
+func (h *hostTree) takeAutoFocusIDs() []string {
+	if len(h.autoFocusPending) == 0 {
+		return nil
+	}
+	out := slices.Clone(h.autoFocusPending)
+	h.autoFocusPending = h.autoFocusPending[:0]
+	return out
+}
+
+func (h *hostTree) commitBoxUpdate(node *HostNode, prev, next *Props, th Theme, flags fiberFlags, notify bool) {
+	if flags&(flagUpdate|flagCallbacks) == 0 {
 		return
 	}
 	if flags&flagUpdate == 0 {
 		node.handlers = next.eventHandlers()
 		node.onLayout = next.OnLayout
-		node.canvasDraw = next.CanvasDraw
-		node.canvasOcclude = next.CanvasOcclude
-		if flags&flagRepaint != 0 {
-			node.markPaintDirty()
-		}
 		if next.OnLayout != nil && notify {
 			h.layoutNotify = append(h.layoutNotify, node)
 		}
 		return
 	}
-	posOnly := prev != nil && node.style.Layer && next.Style.Layer && hostPropsOnlyPositionChanged(prev, next)
-	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.ID
-	applyHostProps(node, next)
+	posOnly := prev != nil && node.theme == th && node.style.Layer && next.Style.Layer && hostPropsOnlyPositionChanged(prev, next)
+	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.ID || node.focusable != next.Focusable
+	applyCommonProps(node, prev, next, th)
 	if posOnly {
 		node.markLayoutOnlyDirty()
 	} else {
@@ -542,10 +565,62 @@ func (h *hostTree) commitUpdate(node *HostNode, prev, next *Props, flags fiberFl
 	}
 }
 
+func (h *hostTree) commitTextUpdate(node *HostNode, prev, next *hostTextPayload, th Theme, flags fiberFlags, notify bool) {
+	if flags&(flagUpdate|flagCallbacks) == 0 {
+		return
+	}
+	if flags&flagUpdate == 0 {
+		node.handlers = next.props.eventHandlers()
+		node.onLayout = next.props.OnLayout
+		if next.props.OnLayout != nil && notify {
+			h.layoutNotify = append(h.layoutNotify, node)
+		}
+		return
+	}
+	var prevP *Props
+	if prev != nil {
+		prevP = &prev.props
+	}
+	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.props.ID || node.focusable != next.props.Focusable
+	node.text = next.text
+	node.spans = next.spans
+	applyCommonProps(node, prevP, &next.props, th)
+	node.markDirty()
+}
+
+func (h *hostTree) commitPixelsUpdate(node *HostNode, prev, next *hostPixelsPayload, th Theme, flags fiberFlags, notify bool) {
+	if flags&(flagUpdate|flagCallbacks) == 0 {
+		return
+	}
+	node.pixelsDraw = next.draw
+	if flags&flagUpdate == 0 {
+		node.handlers = next.props.eventHandlers()
+		node.onLayout = next.props.OnLayout
+		if next.props.OnLayout != nil && notify {
+			h.layoutNotify = append(h.layoutNotify, node)
+		}
+		return
+	}
+	var prevP *Props
+	dataChanged := true
+	if prev != nil {
+		prevP = &prev.props
+		dataChanged = prev.mode != next.mode || (prev.draw == nil) != (next.draw == nil) || !valuesEqual(prev.data, next.data)
+	}
+	h.focusTargetsChanged = h.focusTargetsChanged || node.focusID != next.props.ID || node.focusable != next.props.Focusable
+	node.pixelsMode = next.mode
+	node.pixelsData = next.data
+	if dataChanged {
+		node.pixelsDirty = true
+	}
+	applyCommonProps(node, prevP, &next.props, th)
+	node.markDirty()
+}
+
 func (h *hostTree) resetAfterCommit() {
 	for _, n := range h.layoutNotify {
-		if n.onLayout != nil && !n.dirty {
-			n.onLayout(n.rect)
+		if !n.dirty {
+			n.fireLayoutObservers()
 		}
 	}
 	clear(h.layoutNotify)
@@ -569,4 +644,8 @@ func (h *hostTree) setPortals(portals []*HostNode) {
 		h.Portals = slices.Clone(portals)
 		h.focusTargetsChanged = true
 	}
+}
+
+func (h *hostTree) setWindows(windows []WindowProps) {
+	h.Windows = append(h.Windows[:0], windows...)
 }

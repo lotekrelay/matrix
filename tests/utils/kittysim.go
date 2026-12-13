@@ -56,8 +56,8 @@ type KittySimPlacement struct {
 }
 
 // Pixels returns a copy of the pixels the placement shows (its Src crop of the stored image).
-func (p KittySimPlacement) Pixels() *matrix.PixelBuffer {
-	out := matrix.NewPixelBuffer(p.Src.W, p.Src.H)
+func (p KittySimPlacement) Pixels() *matrix.Framebuffer {
+	out := matrix.NewFramebuffer(p.Src.W, p.Src.H)
 	for row := 0; row < p.Src.H; row++ {
 		so := ((p.Src.Y+row)*p.ImageWidth + p.Src.X) * 4
 		copy(out.Pix[row*p.Src.W*4:(row+1)*p.Src.W*4], p.pix[so:so+p.Src.W*4])

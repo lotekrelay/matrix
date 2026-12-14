@@ -1,5 +1,5 @@
 // Rain renders a 60 FPS three-layer parallax digital rain field beneath a
-// draggable translucent Glass Morphonic control HUD with live WithFrameStats
+// draggable translucent Glass Morphonic control HUD with live UseFrameStats
 // telemetry — all in a single self-contained file using Matrix's public API.
 // Click or drag anywhere on the canvas to launch phosphor shockwave streams.
 package main
@@ -12,7 +12,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	m "github.com/nickheyer/matrix"
@@ -48,8 +47,6 @@ type phosphorPalette struct {
 	Role        m.ColorRole
 	Canvas      m.Color
 	Head        m.Color
-	Glow        m.Color
-	Bright      m.Color
 	HeadStyle   m.Style
 	BrightStyle m.Style
 	MidHead     m.Style
@@ -66,8 +63,6 @@ func makePalette(name string, mode m.ThemeMode, role m.ColorRole, canvas, head, 
 		Role:        role,
 		Canvas:      canvas,
 		Head:        head,
-		Glow:        glow,
-		Bright:      bright,
 		HeadStyle:   m.NewStyle().FGColor(head).BGColor(glow).Bold(),
 		BrightStyle: m.NewStyle().FGColor(bright).Bold(),
 		MidHead:     m.NewStyle().FGColor(bright),
@@ -271,57 +266,6 @@ func abs(v int) int {
 	return v
 }
 
-// --- Live FrameStats Collector ---
-
-type rainStats struct {
-	Stats  m.FrameStats
-	FPS    float64
-	Frames uint64
-}
-
-type rainPerf struct {
-	mu          sync.Mutex
-	store       *m.Store[rainStats]
-	frames      uint64
-	winStart    time.Time
-	winFrames   int
-	fps         float64
-	lastPublish time.Time
-}
-
-var perf = &rainPerf{store: m.NewStore(rainStats{})}
-
-func (rp *rainPerf) Record(st m.FrameStats) {
-	now := time.Now()
-	rp.mu.Lock()
-	rp.frames++
-	if rp.winStart.IsZero() {
-		rp.winStart = now
-	} else {
-		rp.winFrames++
-		if el := now.Sub(rp.winStart); el >= 250*time.Millisecond {
-			inst := float64(rp.winFrames) / el.Seconds()
-			if rp.fps == 0 {
-				rp.fps = inst
-			} else {
-				rp.fps = rp.fps*0.6 + inst*0.4
-			}
-			rp.winStart = now
-			rp.winFrames = 0
-		}
-	}
-	pub := rp.lastPublish.IsZero() || now.Sub(rp.lastPublish) >= 250*time.Millisecond
-	var snap rainStats
-	if pub {
-		rp.lastPublish = now
-		snap = rainStats{Stats: st, FPS: rp.fps, Frames: rp.frames}
-	}
-	rp.mu.Unlock()
-	if pub {
-		rp.store.Set(snap)
-	}
-}
-
 // --- Components ---
 
 type rainCanvasProps struct {
@@ -385,12 +329,11 @@ var rainCanvas = m.Component(func(c *m.Ctx, p rainCanvasProps) m.Node {
 
 var perfStrip = m.View(func(c *m.Ctx) m.Node {
 	th := m.UseTheme(c)
-	snap := m.UseStore(c, perf.store)
-	st := snap.Stats
+	st := m.UseFrameStats(c)
 	paintUs := float64(st.PaintDuration) / float64(time.Microsecond)
 	diffUs := float64(st.DiffDuration) / float64(time.Microsecond)
 	return m.RichText(m.Props{Style: m.NewStyle().WPct(100).H(1).Fixed().NoWrapText().Truncate()},
-		m.S(fmt.Sprintf("%.0f FPS", snap.FPS), m.NewStyle().Bold().FGColor(th.FG)),
+		m.S(fmt.Sprintf("%.0f FPS", st.FPS), m.NewStyle().Bold().FGColor(th.FG)),
 		m.S(fmt.Sprintf(" · Paint %.0fµs · Diff %.0fµs", paintUs, diffUs),
 			m.NewStyle().FGColor(th.FGSecondary)),
 	)
@@ -402,15 +345,11 @@ const (
 	stepSize = 0.25
 )
 
-type pageProps struct {
-	paletteIdx int
-	setPalette func(int)
-}
-
-var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
+var rainApp = m.View(func(c *m.Ctx) m.Node {
 	win, tc := m.UseWindowSize(c), m.UseThemeControls(c)
 	sim := m.UseMemo(c, func() *rainField { return newRainField(win.W, win.H) }, win.W, win.H)
 
+	palIdx, setPalIdx := m.UseState(c, 0)
 	running, setRunning := m.UseState(c, true)
 	visible, setVisible := m.UseState(c, true)
 	showKeys, setShowKeys := m.UseState(c, false)
@@ -421,7 +360,15 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 	panelPos, setPanelPos := m.UseState(c, [2]int{-1, -1})
 	dragOff := m.UseRef(c, [2]int{0, 0})
 
-	pal := &palettes[props.paletteIdx]
+	selectPalette := func(i int) {
+		i = (i + len(palettes)) % len(palettes)
+		setPalIdx(i)
+		p := palettes[i]
+		tc.SetMode(p.Mode)
+		tc.SetBackground(p.Canvas)
+	}
+
+	pal := &palettes[palIdx]
 	stateText, stateRole, toggleText := "LIVE", pal.Role, "Pause"
 	if !running {
 		stateText, stateRole, toggleText = "PAUSED", m.RoleWarning, "Resume"
@@ -437,9 +384,7 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 		setRunning(true)
 	}, "x")
 	panelCmd := m.Command("panel", "Controls", func() { setVisible(!visible) }, "o")
-	paletteCmd := m.Command("palette", "Palette", func() {
-		props.setPalette((props.paletteIdx + 1) % len(palettes))
-	}, "t")
+	paletteCmd := m.Command("palette", "Palette", func() { selectPalette(palIdx + 1) }, "t")
 
 	m.UseCommands(c,
 		panelCmd, pauseCmd, pulseCmd, traceCmd, paletteCmd,
@@ -525,7 +470,7 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 		}
 
 		muted := m.NewStyle().FGColor(th.FGSecondary)
-		btnBase := m.ButtonProps{Variant: m.ButtonFlat, Compact: true, Style: m.NewStyle().Grow(1).Basis(m.Cells(0))}
+		btnStyle := m.NewStyle().Grow(1).Basis(m.Cells(0))
 
 		panel = m.Card(m.CardProps{
 			ID:        "rain-controls",
@@ -544,7 +489,7 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 				m.Spacer(),
 				m.Select(m.SelectProps[int]{
 					ID: "sel-palette", Compact: true, Style: m.NewStyle().W(20), Role: pal.Role,
-					Value: &props.paletteIdx, OnChange: props.setPalette, Options: palChoices,
+					Value: &palIdx, OnChange: selectPalette, Options: palChoices,
 				}),
 			).Style(m.NewStyle().Align(m.AlignCenter)),
 			m.HStack(
@@ -576,34 +521,23 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 			}),
 			m.Box(m.Props{Style: m.NewStyle().H(1)}),
 			m.HStack(
-				m.Button(m.ButtonProps{
-					Label: toggleText, Variant: m.ButtonSolid, Compact: true, Role: pal.Role, Style: btnBase.Style,
-					OnClick: pauseCmd.Action,
-				}),
-				m.Button(m.ButtonProps{
-					Label: "Pulse", Variant: m.ButtonFlat, Compact: true, Style: btnBase.Style,
-					OnClick: pulseCmd.Action,
-				}),
-				m.Button(m.ButtonProps{
-					Label: "Trace", Variant: m.ButtonFlat, Compact: true, Style: btnBase.Style,
-					OnClick: traceCmd.Action,
-				}),
+				pauseCmd.Button(m.ButtonProps{Variant: m.ButtonSolid, Compact: true, Role: pal.Role, Style: btnStyle}),
+				pulseCmd.Button(m.ButtonProps{Variant: m.ButtonFlat, Compact: true, Style: btnStyle}),
+				traceCmd.Button(m.ButtonProps{Variant: m.ButtonFlat, Compact: true, Style: btnStyle}),
 			).Gap(1),
 		)
 	} else if !visible && win.W >= 24 && win.H >= 6 {
-		pill = m.Button(m.ButtonProps{
-			Label:   "Controls",
+		pill = panelCmd.Button(m.ButtonProps{
 			Variant: m.ButtonFlat,
 			Glass:   true,
 			Compact: true,
 			Role:    pal.Role,
 			Style:   m.NewStyle().Absolute().RightOffset(2).BottomOffset(1),
-			OnClick: panelCmd.Action,
 		})
 	}
 
 	return m.Box(m.Props{Style: m.NewStyle().WPct(100).HPct(100)},
-		m.Window(m.WindowProps{Title: "Digital Rain · " + pal.Name, HasTitle: true}),
+		m.Window(m.WindowProps{Title: "Digital Rain · " + pal.Name}),
 		rainCanvas(rainCanvasProps{
 			field:    sim,
 			palette:  pal,
@@ -619,18 +553,12 @@ var page = m.Component(func(c *m.Ctx, props pageProps) m.Node {
 	)
 })
 
-var app = m.View(func(c *m.Ctx) m.Node {
-	palIdx, setPalIdx := m.UseState(c, 0)
-	pal := palettes[palIdx]
-	mode := pal.Mode
-	return m.ThemeProvider(m.ThemeProviderProps{
-		Mode:       &mode,
-		Background: pal.Canvas,
-	}, page(pageProps{paletteIdx: palIdx, setPalette: setPalIdx}))
-})
+func initialTheme() m.Theme {
+	return m.BuildTheme(m.ThemeOpts{Mode: palettes[0].Mode, Background: palettes[0].Canvas})
+}
 
 func main() {
-	if err := m.Run(app(), m.WithFPS(60), m.WithFrameStats(perf.Record)); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(rainApp(), m.WithFPS(60), m.WithTheme(initialTheme())); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

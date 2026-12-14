@@ -43,7 +43,7 @@ var appView = m.View(func(c *m.Ctx) m.Node {
 	).Style(m.NewStyle().WPct(100))
 
 	return m.VStack(
-		m.Window(m.WindowProps{Title: fmt.Sprintf("Counter · %d%%", count), HasTitle: true}),
+		m.Window(m.WindowProps{Title: fmt.Sprintf("Counter · %d%%", count)}),
 		m.Card(m.CardProps{
 			Header:    header,
 			Elevation: 3,
@@ -58,31 +58,23 @@ var appView = m.View(func(c *m.Ctx) m.Node {
 				Role:       role,
 			}),
 			m.HStack(
-				down.Button(m.ButtonProps{Label: "−5", Compact: true, Variant: m.ButtonFlat}),
-				up.Button(m.ButtonProps{Label: "+5", Compact: true, Variant: m.ButtonSolid, Role: role, AutoFocus: true}),
+				down.Button(m.ButtonProps{Compact: true, Variant: m.ButtonFlat}),
+				up.Button(m.ButtonProps{Compact: true, Variant: m.ButtonSolid, Role: role, AutoFocus: true}),
 				m.Spacer(),
-				reset.Button(m.ButtonProps{Label: "Reset", Compact: true, Variant: m.ButtonFlat}),
+				reset.Button(m.ButtonProps{Compact: true, Variant: m.ButtonFlat}),
 				mode.Button(m.ButtonProps{Label: themeLabel, Compact: true, Variant: m.ButtonFlat}),
 			).Gap(1),
 		),
 	).Style(m.NewStyle().WPct(100).HPct(100).Justify(m.JustifyCenter).Align(m.AlignCenter))
 })
 
-var counterApp = m.View(func(c *m.Ctx) m.Node {
-	mode, setMode := m.UseState(c, m.ModeDark)
-	bg := m.Hex("#181C24")
-	if mode == m.ModeLight {
-		bg = m.Hex("#EEF2F8")
-	}
-	return m.ThemeProvider(m.ThemeProviderProps{
-		Mode:         &mode,
-		OnModeChange: setMode,
-		Background:   bg,
-	}, appView())
-})
+var (
+	darkTheme  = m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, Background: m.Hex("#181C24")})
+	lightTheme = m.BuildTheme(m.ThemeOpts{Mode: m.ModeLight, Background: m.Hex("#EEF2F8")})
+)
 
 func main() {
-	if err := m.Run(counterApp()); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(appView(), m.WithAutoTheme(darkTheme, lightTheme)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

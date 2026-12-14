@@ -4,11 +4,15 @@ import (
 	"testing"
 	"time"
 
+	m "github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestCounter(t *testing.T) {
-	h := utils.Render(t, counterApp(), utils.WithSize(80, 24))
+	h := utils.Render(t, appView(),
+		utils.WithSize(80, 24),
+		utils.WithRootOptions(m.WithAutoTheme(darkTheme, lightTheme)),
+	)
 	h.ExpectText("Counter")
 	h.ExpectText("50%")
 

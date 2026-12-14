@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,14 +36,17 @@ type unixTerminal struct {
 	inputPaused    atomic.Bool
 	pauseAckCh     chan struct{}
 	resumeCh       chan struct{}
-	closed         bool
+	closed         atomic.Bool
 
-	outMu sync.Mutex
-	gated bool
-	held  bool
+	outMu     sync.Mutex
+	transMu   sync.Mutex
+	fdMu      sync.RWMutex
+	rawActive atomic.Bool
+	gated     atomic.Bool
+	held      atomic.Bool
 
 	inline       atomic.Bool
-	inlineParked bool
+	inlineParked atomic.Bool
 }
 
 var endSignals = [...]os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT}
@@ -101,15 +105,14 @@ func newUnixTerminal(in, out *os.File) (*unixTerminal, error) {
 		wakeR, wakeW = nil, nil
 	}
 	t := &unixTerminal{
-		in:         in,
-		out:        out,
-		sigCh:      make(chan os.Signal, 8),
-		endCh:      make(chan os.Signal, 4),
-		stopCh:     make(chan struct{}),
-		wakeR:      wakeR,
-		wakeW:      wakeW,
-		pauseAckCh: make(chan struct{}, 1),
-		resumeCh:   make(chan struct{}),
+		in:       in,
+		out:      out,
+		sigCh:    make(chan os.Signal, 8),
+		endCh:    make(chan os.Signal, 4),
+		stopCh:   make(chan struct{}),
+		wakeR:    wakeR,
+		wakeW:    wakeW,
+		resumeCh: make(chan struct{}),
 	}
 	t.initBase(DetectCapabilities(), 8, func(seq string) error {
 		_, err := t.writeControl(seq)
@@ -130,64 +133,130 @@ func (t *unixTerminal) SetWithoutSignals(without bool) {
 }
 
 func (t *unixTerminal) writeControl(seq string) (int, error) {
+	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.held.Load() {
+		return 0, nil
+	}
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
+	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.held.Load() || t.out == nil {
+		return 0, nil
+	}
 	return t.out.WriteString(seq)
 }
 
 func (t *unixTerminal) writeIfLive(seq string) error {
+	if t.held.Load() || t.ended.Load() || t.closed.Load() {
+		return nil
+	}
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
-	if t.held || t.ended.Load() {
+	if t.held.Load() || t.ended.Load() || t.closed.Load() || t.out == nil {
 		return nil
 	}
 	_, err := t.out.WriteString(seq)
 	return err
 }
 
-func (t *unixTerminal) EnterRaw() error {
-	t.mu.Lock()
-	if err := t.enterRawLocked(); err != nil {
-		t.mu.Unlock()
-		return err
+func (t *unixTerminal) writeEnterSeqUnderTransMu(seq string) {
+	if seq == "" || t.out == nil {
+		return
 	}
-	if !t.withoutSignals && !t.sigActive {
-		signal.Notify(t.sigCh, unix.SIGWINCH, unix.SIGTSTP, unix.SIGCONT)
-		for _, sig := range endSignals {
-			if !signal.Ignored(sig) {
-				signal.Notify(t.endCh, sig)
-			}
+	var abandoned atomic.Bool
+	if !waitBounded(restoreWriteGrace, func() {
+		t.outMu.Lock()
+		defer t.outMu.Unlock()
+		if abandoned.Load() || !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.out == nil {
+			return
 		}
-		t.sigActive = true
-		if !t.sigLoopStarted {
-			t.sigLoopStarted = true
-			go t.signalLoop()
-		}
+		_, _ = t.out.WriteString(seq)
+	}) {
+		abandoned.Store(true)
 	}
-	t.mu.Unlock()
-	return nil
 }
 
-func (t *unixTerminal) enterRawLocked() error {
-	if t.modes.Raw {
-		return nil
+func (t *unixTerminal) activateSignalsLocked() {
+	if t.withoutSignals || t.sigActive {
+		return
 	}
-	if t.ended.Load() {
-		return errTerminalEnded
+	signal.Notify(t.sigCh, unix.SIGWINCH, unix.SIGTSTP, unix.SIGCONT)
+	for _, sig := range endSignals {
+		if !signal.Ignored(sig) {
+			signal.Notify(t.endCh, sig)
+		}
 	}
-	fd := int(t.in.Fd())
-	orig, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	t.sigActive = true
+	if !t.sigLoopStarted {
+		t.sigLoopStarted = true
+		go t.signalLoop()
+	}
+}
+
+func (t *unixTerminal) EnterRaw() error {
+	t.transMu.Lock()
+	defer t.transMu.Unlock()
+	seq, _, err := t.enterRaw(false)
 	if err != nil {
 		return err
 	}
-	if t.orig == nil {
-		saved := *orig
-		t.orig = &saved
+	if seq != "" {
+		t.writeEnterSeqUnderTransMu(seq)
+	}
+	return nil
+}
+
+// enterRaw performs the termios and modeTracker transition to raw mode.
+// Caller must hold t.transMu.
+func (t *unixTerminal) enterRaw(requireSigActive bool) (seq string, ok bool, err error) {
+	t.mu.Lock()
+	if t.closed.Load() {
+		t.mu.Unlock()
+		return "", false, os.ErrClosed
+	}
+	if t.ended.Load() {
+		t.mu.Unlock()
+		return "", false, errTerminalEnded
+	}
+	if requireSigActive && !t.sigActive {
+		t.mu.Unlock()
+		return "", false, nil
+	}
+	if t.modes.Raw {
+		if !requireSigActive {
+			t.activateSignalsLocked()
+		}
+		t.rawActive.Store(true)
+		t.mu.Unlock()
+		return "", true, nil
+	}
+	if t.in == nil {
+		t.mu.Unlock()
+		return "", false, os.ErrInvalid
+	}
+	in := t.in
+	plain := t.caps.ColorProfile == ProfilePlain
+	hasOrig := t.orig != nil
+	var savedOrig unix.Termios
+	if hasOrig {
+		savedOrig = *t.orig
+	}
+	t.mu.Unlock()
+
+	fd := int(in.Fd())
+	orig := savedOrig
+	if !hasOrig {
+		cur, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+		if err != nil {
+			runtime.KeepAlive(in)
+			return "", false, err
+		}
+		orig = *cur
 	}
 
-	raw := *orig
+	raw := orig
 	raw.Iflag &^= unix.IGNBRK | unix.BRKINT | unix.PARMRK | unix.ISTRIP | unix.INLCR | unix.IGNCR | unix.ICRNL | unix.IXON
-	raw.Oflag &^= unix.OPOST
+	if !plain {
+		raw.Oflag &^= unix.OPOST
+	}
 	raw.Lflag &^= unix.ECHO | unix.ECHONL | unix.ICANON | unix.ISIG | unix.IEXTEN
 	raw.Cflag &^= unix.CSIZE | unix.PARENB
 	raw.Cflag |= unix.CS8
@@ -195,29 +264,120 @@ func (t *unixTerminal) enterRawLocked() error {
 	raw.Cc[unix.VTIME] = 0
 
 	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &raw); err != nil {
-		return err
+		runtime.KeepAlive(in)
+		return "", false, err
 	}
-	seq := t.modes.beginEnter(t.caps)
-	_, _ = t.writeControl(seq)
-	return nil
+	runtime.KeepAlive(in)
+
+	t.mu.Lock()
+	if t.closed.Load() || t.ended.Load() || (requireSigActive && !t.sigActive) {
+		closed := t.closed.Load()
+		ended := t.ended.Load()
+		t.mu.Unlock()
+		_ = unix.IoctlSetTermios(int(in.Fd()), ioctlWriteTermios, &orig)
+		runtime.KeepAlive(in)
+		if closed {
+			return "", false, os.ErrClosed
+		}
+		if ended {
+			return "", false, errTerminalEnded
+		}
+		return "", false, nil
+	}
+	if t.orig == nil {
+		saved := orig
+		t.orig = &saved
+	}
+	seq = t.modes.beginEnter(t.caps)
+	if !requireSigActive {
+		t.activateSignalsLocked()
+	}
+	t.rawActive.Store(true)
+	t.mu.Unlock()
+	return seq, true, nil
 }
 
-// restoreWriteGrace bounds how long restoring the terminal waits to send its
-// closing control sequences before it puts the tty back in cooked mode anyway.
-const restoreWriteGrace = 250 * time.Millisecond
+type unixRestorePlan struct {
+	active        bool
+	seq           string
+	inlineNewline bool
+	inlineUnpark  bool
+	in            *os.File
+	out           *os.File
+	orig          unix.Termios
+	hadOrig       bool
+}
 
-func (t *unixTerminal) restoreLocked() error {
-	seq := t.modes.endRestore(t.caps.SyncHold)
-	if seq == "" {
+func (t *unixTerminal) planRestoreLocked(inlineNewline, inlineUnpark bool) unixRestorePlan {
+	t.rawActive.Store(false)
+	if !t.modes.Raw {
+		if inlineNewline || inlineUnpark {
+			t.inlineParked.Store(false)
+		}
+		return unixRestorePlan{}
+	}
+	plain := t.caps.ColorProfile == ProfilePlain
+	plan := unixRestorePlan{
+		active: true,
+		seq:    t.modes.endRestore(t.caps.SyncHold),
+		in:     t.in,
+		out:    t.out,
+	}
+	if !t.modes.AltScreen {
+		plan.inlineNewline = inlineNewline
+		plan.inlineUnpark = inlineUnpark && !plain
+	} else if inlineNewline || inlineUnpark {
+		t.inlineParked.Store(false)
+	}
+	if t.orig != nil {
+		plan.orig = *t.orig
+		plan.hadOrig = true
+	}
+	return plan
+}
+
+func (t *unixTerminal) executeRestore(plan unixRestorePlan) error {
+	if !plan.active {
 		return nil
 	}
-	// An output that has stopped draining (a stalled PTY, SSH session or pipe)
-	// blocks this write, possibly behind a frame write that will never return.
-	// The shell must still get its line editing back.
-	waitBounded(restoreWriteGrace, func() { _, _ = t.writeControl(seq) })
+	if (plan.seq != "" || plan.inlineNewline || plan.inlineUnpark) && plan.out != nil {
+		// An output that has stopped draining (a stalled PTY, SSH session or pipe)
+		// blocks this write, possibly behind a frame write that will never return.
+		// The shell must still get its line editing back.
+		var abandoned atomic.Bool
+		if !waitBounded(restoreWriteGrace, func() {
+			t.outMu.Lock()
+			defer t.outMu.Unlock()
+			if abandoned.Load() {
+				return
+			}
+			prefix := ""
+			if plan.inlineUnpark || plan.inlineNewline {
+				parked := t.inlineParked.Swap(false)
+				if parked && plan.inlineUnpark {
+					prefix = seqRestoreCursor
+				}
+				if plan.inlineNewline {
+					prefix += "\r\n"
+				}
+			}
+			if full := prefix + plan.seq; full != "" {
+				_, _ = plan.out.WriteString(full)
+			}
+		}) {
+			abandoned.Store(true)
+			if plan.inlineUnpark || plan.inlineNewline {
+				t.inlineParked.Store(false)
+			}
+		}
+	} else if plan.inlineUnpark || plan.inlineNewline {
+		t.inlineParked.Store(false)
+	}
 
-	if t.orig != nil {
-		return unix.IoctlSetTermios(int(t.in.Fd()), ioctlWriteTermios, t.orig)
+	if plan.hadOrig && plan.in != nil {
+		err := unix.IoctlSetTermios(int(plan.in.Fd()), ioctlWriteTermios, &plan.orig)
+		runtime.KeepAlive(plan.in)
+		return err
 	}
 	return nil
 }
@@ -258,36 +418,31 @@ func (t *unixTerminal) signalLoop() {
 
 func (t *unixTerminal) endInput() bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed || t.wakeW == nil {
+	if t.closed.Load() || t.wakeW == nil {
+		t.mu.Unlock()
 		return false
 	}
-	_, err := t.wakeW.Write([]byte{wakeSignaled})
+	wakeW := t.wakeW
+	t.mu.Unlock()
+	_, err := wakeW.Write([]byte{wakeSignaled})
 	return err == nil
 }
 
 func (t *unixTerminal) handBack(sig os.Signal) {
-	t.outMu.Lock()
 	t.ended.Store(true)
-	parked := t.inlineParked
-	t.inlineParked = false
-	t.outMu.Unlock()
 
+	t.transMu.Lock()
 	t.mu.Lock()
-	if !t.modes.AltScreen && t.modes.Raw {
-		seq := "\r\n"
-		if parked {
-			seq = seqRestoreCursor + seq
-		}
-		_, _ = t.writeControl(seq)
-	}
-	_ = t.restoreLocked()
+	plan := t.planRestoreLocked(true, true)
 	if t.sigActive {
 		signal.Stop(t.sigCh)
 		signal.Stop(t.endCh)
 		t.sigActive = false
 	}
 	t.mu.Unlock()
+
+	_ = t.executeRestore(plan)
+	t.transMu.Unlock()
 
 	if s, ok := sig.(unix.Signal); ok {
 		_ = unix.Kill(os.Getpid(), s)
@@ -306,61 +461,66 @@ func (t *unixTerminal) SuspendProcess() error {
 }
 
 func (t *unixTerminal) suspend() {
-	t.outMu.Lock()
-	if t.gated {
-		t.held = true
-	}
-	parked := t.inlineParked
-	t.inlineParked = false
-	t.outMu.Unlock()
-
+	t.transMu.Lock()
+	defer t.transMu.Unlock()
 	t.mu.Lock()
-	if parked && !t.modes.AltScreen && t.modes.Raw {
-		_, _ = t.writeControl(seqRestoreCursor)
+	if t.closed.Load() || t.ended.Load() || !t.sigActive {
+		t.mu.Unlock()
+		return
 	}
-	_ = t.restoreLocked()
+	if t.gated.Load() {
+		t.held.Store(true)
+	}
+	plan := t.planRestoreLocked(false, true)
 	t.mu.Unlock()
+
+	_ = t.executeRestore(plan)
 	_ = unix.Kill(os.Getpid(), unix.SIGSTOP)
 }
 
 func (t *unixTerminal) resume() {
-	if t.ended.Load() {
+	t.transMu.Lock()
+	seq, ok, err := t.enterRaw(true)
+	if err == nil && ok && seq != "" {
+		t.writeEnterSeqUnderTransMu(seq)
+	}
+	t.transMu.Unlock()
+	if err != nil || !ok || !t.rawActive.Load() || t.closed.Load() || t.ended.Load() {
 		return
 	}
-	t.mu.Lock()
-	_ = t.enterRawLocked()
-	t.mu.Unlock()
 	t.emitCurrentSize(true)
 }
 
 func (t *unixTerminal) GateOutputOnSuspend() {
-	t.outMu.Lock()
-	t.gated = true
-	t.outMu.Unlock()
+	t.gated.Store(true)
 }
 
 func (t *unixTerminal) ResumeOutput() {
-	t.outMu.Lock()
-	t.held = false
-	t.outMu.Unlock()
+	t.held.Store(false)
 }
 
 func (t *unixTerminal) PauseInput() {
 	t.mu.Lock()
-	if t.closed || t.inputPaused.Load() {
+	if t.closed.Load() || t.inputPaused.Load() {
 		t.mu.Unlock()
 		return
 	}
+	ackCh := make(chan struct{})
+	t.pauseAckCh = ackCh
 	t.resumeCh = make(chan struct{})
 	t.inputPaused.Store(true)
 	wakeW := t.wakeW
+	stopCh := t.stopCh
 	t.mu.Unlock()
 
 	if wakeW != nil {
 		_, _ = wakeW.Write([]byte{2})
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
 		select {
-		case <-t.pauseAckCh:
-		case <-time.After(50 * time.Millisecond):
+		case <-ackCh:
+		case <-stopCh:
+		case <-timer.C:
 		}
 	}
 }
@@ -371,8 +531,14 @@ func (t *unixTerminal) ResumeInput() {
 		t.mu.Unlock()
 		return
 	}
+	ackCh := t.pauseAckCh
+	t.pauseAckCh = nil
 	ch := t.resumeCh
+	t.resumeCh = nil
 	t.mu.Unlock()
+	if ackCh != nil {
+		close(ackCh)
+	}
 	if ch != nil {
 		close(ch)
 	}
@@ -381,27 +547,48 @@ func (t *unixTerminal) ResumeInput() {
 func (t *unixTerminal) emitCurrentSize(resumed bool) {
 	if w, h, err := t.Size(); err == nil {
 		sendLatestResize(t.resizeCh, ResizeEvent{Width: w, Height: h, Resumed: resumed})
+	} else if resumed {
+		sendLatestResize(t.resizeCh, ResizeEvent{Resumed: true})
 	}
 }
 
-func (t *unixTerminal) Restore() error {
+func (t *unixTerminal) restoreUnderTransMu() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.sigActive {
 		signal.Stop(t.sigCh)
 		signal.Stop(t.endCh)
 		t.sigActive = false
 	}
-	return t.restoreLocked()
+	plan := t.planRestoreLocked(false, false)
+	t.mu.Unlock()
+	return t.executeRestore(plan)
+}
+
+func (t *unixTerminal) Restore() error {
+	t.transMu.Lock()
+	defer t.transMu.Unlock()
+	return t.restoreUnderTransMu()
 }
 
 func (t *unixTerminal) Size() (int, int, error) {
-	ws, err := unix.IoctlGetWinsize(int(t.out.Fd()), unix.TIOCGWINSZ)
-	if err != nil {
+	t.fdMu.RLock()
+	if t.closed.Load() {
+		t.fdMu.RUnlock()
+		return 80, 24, os.ErrClosed
+	}
+	var ws *unix.Winsize
+	err := os.ErrInvalid
+	if t.out != nil {
+		ws, err = unix.IoctlGetWinsize(int(t.out.Fd()), unix.TIOCGWINSZ)
+		runtime.KeepAlive(t.out)
+	}
+	if err != nil && t.in != nil {
 		ws, err = unix.IoctlGetWinsize(int(t.in.Fd()), unix.TIOCGWINSZ)
-		if err != nil {
-			return 80, 24, err
-		}
+		runtime.KeepAlive(t.in)
+	}
+	t.fdMu.RUnlock()
+	if err != nil {
+		return 80, 24, err
 	}
 	w, h := int(ws.Col), int(ws.Row)
 	if w <= 0 {
@@ -421,18 +608,21 @@ func (t *unixTerminal) Size() (int, int, error) {
 
 func (t *unixTerminal) Read(p []byte) (int, error) {
 	t.mu.Lock()
-	if t.closed {
+	if t.closed.Load() {
 		t.mu.Unlock()
 		return 0, io.EOF
 	}
 	t.readWG.Add(1)
+	wakeR := t.wakeR
 	wakeFd := int32(-1)
-	if t.wakeR != nil {
-		wakeFd = int32(t.wakeR.Fd())
+	if wakeR != nil {
+		wakeFd = int32(wakeR.Fd())
 	}
 	inFile := t.in
 	t.mu.Unlock()
 	defer t.readWG.Done()
+	defer runtime.KeepAlive(wakeR)
+	defer runtime.KeepAlive(inFile)
 
 	if wakeFd < 0 {
 		return inFile.Read(p)
@@ -452,7 +642,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 		}
 		if fds[1].Revents != 0 {
 			var cmd [8]byte
-			n, _ := t.wakeR.Read(cmd[:])
+			n, _ := wakeR.Read(cmd[:])
 			for i := range n {
 				switch cmd[i] {
 				case 1:
@@ -462,11 +652,15 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 				}
 			}
 			if t.inputPaused.Load() {
-				select {
-				case t.pauseAckCh <- struct{}{}:
-				default:
-				}
 				t.mu.Lock()
+				if !t.inputPaused.Load() {
+					t.mu.Unlock()
+					continue
+				}
+				if t.pauseAckCh != nil {
+					close(t.pauseAckCh)
+					t.pauseAckCh = nil
+				}
 				resCh := t.resumeCh
 				stopCh := t.stopCh
 				t.mu.Unlock()
@@ -477,10 +671,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 					return 0, io.EOF
 				}
 			}
-			t.mu.Lock()
-			closed := t.closed
-			t.mu.Unlock()
-			if closed {
+			if t.closed.Load() {
 				return 0, io.EOF
 			}
 			continue
@@ -496,54 +687,77 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 }
 
 func (t *unixTerminal) Write(p []byte) (int, error) {
-	t.outMu.Lock()
-	defer t.outMu.Unlock()
-	if t.held || t.ended.Load() {
+	if t.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	if t.held.Load() || t.ended.Load() {
 		return len(p), nil
 	}
-	if t.inline.Load() && !t.inlineParked && bytes.Contains(p, saveCursorBytes) {
-		t.inlineParked = true
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
+	if t.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	if t.held.Load() || t.ended.Load() {
+		return len(p), nil
+	}
+	if t.out == nil {
+		return 0, os.ErrInvalid
+	}
+	if t.inline.Load() && !t.inlineParked.Load() && bytes.Contains(p, saveCursorBytes) {
+		t.inlineParked.Store(true)
 	}
 	return t.out.Write(p)
 }
 
 func (t *unixTerminal) Close() error {
 	t.mu.Lock()
-	var wakeR, wakeW, ownedIn, ownedOut *os.File
-	justClosed := false
-	if !t.closed {
-		t.closed = true
-		justClosed = true
-		close(t.stopCh)
-		wakeR, wakeW = t.wakeR, t.wakeW
-		t.wakeR, t.wakeW = nil, nil
-		if t.ownsIn {
-			ownedIn = t.in
-			t.ownsIn = false
-		}
-		if t.ownsOut {
-			ownedOut = t.out
-			t.ownsOut = false
-		}
+	if t.closed.Load() {
+		t.mu.Unlock()
+		return nil
+	}
+	t.closed.Store(true)
+	close(t.stopCh)
+	ackCh := t.pauseAckCh
+	t.pauseAckCh = nil
+	wakeR, wakeW := t.wakeR, t.wakeW
+	t.wakeR, t.wakeW = nil, nil
+	var ownedIn, ownedOut *os.File
+	if t.ownsIn {
+		ownedIn = t.in
+		t.ownsIn = false
+	}
+	if t.ownsOut {
+		ownedOut = t.out
+		t.ownsOut = false
 	}
 	t.mu.Unlock()
 
-	if justClosed {
-		if wakeW != nil {
-			_, _ = wakeW.Write([]byte{1})
-			_ = wakeW.Close()
-		}
-		t.readWG.Wait()
-		if wakeR != nil {
-			_ = wakeR.Close()
-		}
+	if ackCh != nil {
+		close(ackCh)
 	}
-	err := t.Restore()
-	if ownedIn != nil {
-		_ = ownedIn.Close()
+	if wakeW != nil {
+		_, _ = wakeW.Write([]byte{1})
+		_ = wakeW.Close()
 	}
-	if ownedOut != nil {
-		_ = ownedOut.Close()
+	t.readWG.Wait()
+	if wakeR != nil {
+		_ = wakeR.Close()
+	}
+
+	t.transMu.Lock()
+	err := t.restoreUnderTransMu()
+	t.transMu.Unlock()
+
+	if ownedIn != nil || ownedOut != nil {
+		t.fdMu.Lock()
+		if ownedIn != nil {
+			_ = ownedIn.Close()
+		}
+		if ownedOut != nil {
+			_ = ownedOut.Close()
+		}
+		t.fdMu.Unlock()
 	}
 	return err
 }

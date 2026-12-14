@@ -17,6 +17,9 @@ func OpenPTY(tb TB) (*PTY, bool) {
 	return nil, false
 }
 
+// Close is a no-op on platforms without a built-in pseudo-terminal backend.
+func (p *PTY) Close() error { return nil }
+
 // SetSize sets the window size the terminal reports, in cells and in pixels.
 func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {}
 

@@ -1,9 +1,9 @@
 // Workbench ("ORBIT") is a desktop-class cloud operations console built in a
 // single file using Matrix's public API: resizable Dock/SplitPane workspace,
-// Tree cluster navigation, KeepMounted Tabs, high-res interactive Plot,
-// sortable Table with custom node cells, 1,200-event sticky-group
-// VirtualViewport, 50,000-row Stream, live FrameStats engine telemetry,
-// Inspector Drawer, CommandPalette, Popover settings, Dialog, and Toasts.
+// rounded-connector Tree cluster navigation, KeepMounted Tabs, interactive Plot,
+// sortable & filterable Table with custom cells, 1,200-event sticky-group
+// VirtualViewport, 50,000-row searchable Stream with LeftGutter & Highlights,
+// live UseFrameStats telemetry, Inspector Drawer, CommandPalette, Popover, Dialog, and Toasts.
 package main
 
 import (
@@ -13,7 +13,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	m "github.com/nickheyer/matrix"
@@ -38,8 +37,8 @@ var initialFleet = [...]service{
 }
 
 type timelineEvent struct {
-	ID, Day, Service, Kind, Summary, Detail string
-	Role                                    m.ColorRole
+	ID, Day, Kind, Summary, Detail string
+	Role                           m.ColorRole
 }
 
 var timelineData = func() []timelineEvent {
@@ -63,7 +62,6 @@ var timelineData = func() []timelineEvent {
 		out[i] = timelineEvent{
 			ID:      fmt.Sprintf("ev-%04d", i),
 			Day:     day,
-			Service: svc.Name,
 			Kind:    k.kind,
 			Summary: fmt.Sprintf("%s · %s in %s (v%d)", k.kind, svc.Name, svc.Region, svc.Version),
 			Detail:  k.detail,
@@ -80,10 +78,18 @@ type rollout struct {
 	strategy string
 }
 
+type rolloutNotice struct {
+	seq     int
+	warning bool
+	title   string
+	body    string
+}
+
 type workspace struct {
 	services [len(initialFleet)]service
 	rollout  rollout
 	lines    []string
+	notice   rolloutNotice
 }
 
 func initialWorkspace() workspace {
@@ -93,17 +99,17 @@ func initialWorkspace() workspace {
 		lines:    make([]string, 50_000),
 	}
 	verbs := []string{"probe ok", "cache warm", "sync done", "replica ready", "tls rotated", "commit flush"}
-	levels := []string{"INFO", "INFO", "OK  ", "INFO", "WARN"}
+	levels := []string{"INFO", "INFO", "OK", "INFO", "WARN", "ERROR"}
 	for i := range w.lines {
 		svc := initialFleet[i%len(initialFleet)]
-		w.lines[i] = fmt.Sprintf("%05d  %s  %-14s %-12s %s",
-			i, levels[i%len(levels)], svc.Name, svc.Region, verbs[i%len(verbs)])
+		w.lines[i] = fmt.Sprintf("%-5s %-14s %-12s %s",
+			levels[i%len(levels)], svc.Name, svc.Region, verbs[i%len(verbs)])
 	}
 	return w
 }
 
 func (w workspace) record(svcName, region, level, event string) workspace {
-	line := fmt.Sprintf("%05d  %-4s  %-14s %-12s %s", len(w.lines), level, svcName, region, event)
+	line := fmt.Sprintf("%-5s %-14s %-12s %s", level, svcName, region, event)
 	w.lines = append(w.lines, line)
 	return w
 }
@@ -117,117 +123,34 @@ func (w workspace) start(index, replicas int, strategy string) workspace {
 	return w.record(s.Name, s.Region, "INFO", fmt.Sprintf("%s start v%d (%d replicas)", strategy, s.Version+1, w.rollout.total))
 }
 
-func (w workspace) advance() (workspace, bool, string) {
+func (w workspace) advance() workspace {
 	if w.rollout.target < 0 {
-		return w, false, ""
+		return w
 	}
 	s := &w.services[w.rollout.target]
 	w.rollout.ready++
 	if w.rollout.ready < w.rollout.total {
-		w = w.record(s.Name, s.Region, "INFO", fmt.Sprintf("replica %d/%d healthy", w.rollout.ready, w.rollout.total))
-		return w, false, ""
+		return w.record(s.Name, s.Region, "INFO", fmt.Sprintf("replica %d/%d healthy", w.rollout.ready, w.rollout.total))
 	}
 	s.Version++
 	s.Replicas = w.rollout.total
-	name := s.Name
-	ver := s.Version
-	w = w.record(s.Name, s.Region, "OK", fmt.Sprintf("v%d promoted live", ver))
+	name, ver := s.Name, s.Version
+	w = w.record(name, s.Region, "OK", fmt.Sprintf("v%d promoted live", ver))
 	w.rollout.target, w.rollout.ready = -1, 0
-	return w, true, fmt.Sprintf("%s v%d is live", name, ver)
+	w.notice = rolloutNotice{seq: w.notice.seq + 1, title: "Rollout Complete", body: fmt.Sprintf("%s v%d is live", name, ver)}
+	return w
 }
 
-func (w workspace) cancel() (workspace, string) {
+func (w workspace) cancel() workspace {
 	if w.rollout.target < 0 {
-		return w, ""
+		return w
 	}
 	s := w.services[w.rollout.target]
 	w = w.record(s.Name, s.Region, "WARN", fmt.Sprintf("aborted rollout, kept v%d", s.Version))
 	w.rollout.target, w.rollout.ready = -1, 0
-	return w, fmt.Sprintf("Kept %s on v%d", s.Name, s.Version)
+	w.notice = rolloutNotice{seq: w.notice.seq + 1, warning: true, title: "Rollout Cancelled", body: fmt.Sprintf("Kept %s on v%d", s.Name, s.Version)}
+	return w
 }
-
-// perfSnapshot holds live WithFrameStats metrics published through a Store.
-type perfSnapshot struct {
-	Last      m.FrameStats
-	Frames    uint64
-	FPS       float64
-	HistoryUs []float64
-	PeakUs    float64
-	AvgUs     float64
-}
-
-type perfTracker struct {
-	mu          sync.Mutex
-	store       *m.Store[perfSnapshot]
-	frames      uint64
-	winStart    time.Time
-	winFrames   int
-	fps         float64
-	lastPublish time.Time
-	history     []float64
-	peakUs      float64
-	sumUs       float64
-}
-
-func newPerfTracker() *perfTracker {
-	return &perfTracker{
-		store:   m.NewStore(perfSnapshot{HistoryUs: []float64{12, 14, 11, 13, 12}}),
-		history: make([]float64, 0, 60),
-	}
-}
-
-func (pt *perfTracker) Record(st m.FrameStats) {
-	now := time.Now()
-	totalUs := float64(st.ReconcileDuration+st.LayoutDuration+st.PaintDuration+st.DiffDuration+st.FlushDuration) / float64(time.Microsecond)
-
-	pt.mu.Lock()
-	pt.frames++
-	pt.sumUs += totalUs
-	if totalUs > pt.peakUs {
-		pt.peakUs = totalUs
-	}
-	if len(pt.history) == 60 {
-		copy(pt.history, pt.history[1:])
-		pt.history[59] = totalUs
-	} else {
-		pt.history = append(pt.history, totalUs)
-	}
-	if pt.winStart.IsZero() {
-		pt.winStart = now
-	} else {
-		pt.winFrames++
-		if el := now.Sub(pt.winStart); el >= 300*time.Millisecond {
-			inst := float64(pt.winFrames) / el.Seconds()
-			if pt.fps == 0 {
-				pt.fps = inst
-			} else {
-				pt.fps = pt.fps*0.6 + inst*0.4
-			}
-			pt.winStart = now
-			pt.winFrames = 0
-		}
-	}
-	shouldPublish := pt.lastPublish.IsZero() || now.Sub(pt.lastPublish) >= 250*time.Millisecond
-	var snap perfSnapshot
-	if shouldPublish {
-		pt.lastPublish = now
-		snap = perfSnapshot{
-			Last:      st,
-			Frames:    pt.frames,
-			FPS:       pt.fps,
-			HistoryUs: slices.Clone(pt.history),
-			PeakUs:    pt.peakUs,
-			AvgUs:     pt.sumUs / float64(pt.frames),
-		}
-	}
-	pt.mu.Unlock()
-
-	if shouldPublish {
-		pt.store.Set(snap)
-	}
-}
-
-var perf = newPerfTracker()
 
 type metricKind uint8
 
@@ -322,12 +245,53 @@ var kpiStrip = m.Component(func(c *m.Ctx, p kpiStripProps) m.Node {
 	)
 })
 
+type perfRing struct {
+	lastFrame uint64
+	samples   []float64
+	peakUs    float64
+	sumUs     float64
+	count     int
+}
+
+func (r perfRing) record(frame uint64, totalUs float64) perfRing {
+	if frame == 0 || frame == r.lastFrame {
+		return r
+	}
+	r.lastFrame = frame
+	r.count++
+	r.sumUs += totalUs
+	if totalUs > r.peakUs {
+		r.peakUs = totalUs
+	}
+	base := r.samples
+	if len(base) >= 60 {
+		base = base[len(base)-59:]
+	}
+	next := make([]float64, len(base)+1)
+	copy(next, base)
+	next[len(base)] = totalUs
+	r.samples = next
+	return r
+}
+
 var perfTabView = m.View(func(c *m.Ctx) m.Node {
 	th := m.UseTheme(c)
 	win := m.UseWindowSize(c)
-	snap := m.UseStore(c, perf.store)
-	st := snap.Last
+	st := m.UseFrameStats(c)
+	ring, updateRing := m.UseUpdater(c, perfRing{})
+
 	totalUs := float64(st.ReconcileDuration+st.LayoutDuration+st.PaintDuration+st.DiffDuration+st.FlushDuration) / float64(time.Microsecond)
+	m.UseEffect(c, func() m.Cleanup {
+		if st.Frames > 0 {
+			updateRing(func(prev perfRing) perfRing { return prev.record(st.Frames, totalUs) })
+		}
+		return nil
+	}, st.Frames)
+
+	avgUs := 0.0
+	if ring.count > 0 {
+		avgUs = ring.sumUs / float64(ring.count)
+	}
 	paintUs := float64(st.PaintDuration) / float64(time.Microsecond)
 	diffUs := float64(st.DiffDuration) / float64(time.Microsecond)
 
@@ -337,7 +301,7 @@ var perfTabView = m.View(func(c *m.Ctx) m.Node {
 			Style: m.NewStyle().WPct(100).H(4).Fixed().
 				Grid(m.Fr(1), m.Fr(1), m.Fr(1), m.Fr(1)).GridRows(m.Fr(1)).GapXY(1, 0),
 		},
-			kpiTile(th, "Frame", fmt.Sprintf("%.0f µs", totalUs), fmt.Sprintf("avg %.0f", snap.AvgUs), m.RolePrimary),
+			kpiTile(th, "Frame", fmt.Sprintf("%.0f µs", totalUs), fmt.Sprintf("avg %.0f", avgUs), m.RolePrimary),
 			kpiTile(th, "Paint", fmt.Sprintf("%.0f µs", paintUs), fmt.Sprintf("diff %.0f", diffUs), m.RoleSuccess),
 			kpiTile(th, "Cells", fmt.Sprintf("%d", st.CellsPainted), fmt.Sprintf("%d diff", st.CellsChanged), m.RoleSecondary),
 			kpiTile(th, "Output", fmt.Sprintf("%d B", st.BytesWritten), fmt.Sprintf("%d nodes", st.LayoutVisited), m.RoleWarning),
@@ -346,13 +310,13 @@ var perfTabView = m.View(func(c *m.Ctx) m.Node {
 
 	plotCard := m.Card(m.CardProps{
 		Title:     "Render Latency (µs)",
-		Subtitle:  fmt.Sprintf("%d frames · peak %.0f µs", snap.Frames, snap.PeakUs),
+		Subtitle:  fmt.Sprintf("%d frames · %.0f FPS · peak %.0f µs", st.Frames, st.FPS, ring.peakUs),
 		Elevation: 2,
 		Rounded:   m.RadiusLG,
-		Style:     m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)).PadXY(2, 0),
+		Style:     m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)),
 	},
 		m.Plot(m.PlotProps{
-			Values: snap.HistoryUs,
+			Values: ring.samples,
 			Color:  th.Success,
 			Fill:   th.Success.Alpha(0.18),
 			Style:  m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)),
@@ -414,19 +378,12 @@ var clusterTree = []m.TreeNode{
 	},
 }
 
-type wbProps struct {
-	density    m.Density
-	setDensity func(m.Density)
-}
-
-var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
+var workbenchBody = m.View(func(c *m.Ctx) m.Node {
 	app, tc, toast := m.UseApp(c), m.UseThemeControls(c), m.UseToast(c)
 	th, win := tc.Theme, m.UseWindowSize(c)
 
 	w, update := m.UseUpdaterInit(c, initialWorkspace)
 	scopeID, setScopeID := m.UseState(c, "all")
-	filterText, setFilterText := m.UseState(c, "")
-	deferredFilter := m.UseDeferredValue(c, filterText)
 	selectedName, setSelectedName := m.UseState(c, initialFleet[0].Name)
 	activeTab, setActiveTab := m.UseState(c, "overview")
 	metric, setMetric := m.UseState(c, metricLatency)
@@ -439,9 +396,8 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 
 	closeOverlay := func() { setOverlay("") }
 
-	// Filter fleet by Tree scope + deferred search input.
+	// Scope fleet by Tree selection (Table handles inline '/' fuzzy filtering natively).
 	visible := make([]service, 0, len(w.services))
-	q := strings.ToLower(strings.TrimSpace(deferredFilter))
 	for _, s := range w.services {
 		switch {
 		case strings.HasPrefix(scopeID, "cluster:") && s.Cluster != strings.TrimPrefix(scopeID, "cluster:"):
@@ -449,9 +405,6 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		case strings.HasPrefix(scopeID, "region:") && s.Region != strings.TrimPrefix(scopeID, "region:"):
 			continue
 		case strings.HasPrefix(scopeID, "svc:") && s.Name != strings.TrimPrefix(scopeID, "svc:"):
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(s.Name+" "+s.Region+" "+s.Owner), q) {
 			continue
 		}
 		visible = append(visible, s)
@@ -473,18 +426,22 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		interval = time.Second
 	}
 	m.UseInterval(c, interval, func() {
-		var doneMsg string
-		update(func(prev workspace) workspace {
-			next, done, msg := prev.advance()
-			if done {
-				doneMsg = msg
-			}
-			return next
-		})
-		if doneMsg != "" {
-			toast.Success("Rollout Complete", doneMsg)
-		}
+		update(workspace.advance)
 	})
+
+	// Emit rollout completion / cancellation toasts from committed state transitions.
+	notice := w.notice
+	m.UseEffect(c, func() m.Cleanup {
+		if notice.seq == 0 {
+			return nil
+		}
+		if notice.warning {
+			toast.Warning(notice.title, notice.body)
+		} else {
+			toast.Success(notice.title, notice.body)
+		}
+		return nil
+	}, notice.seq)
 
 	inspectCmd := m.Command("inspect", "Inspect Service", func() { setOverlay("inspect") }, "i")
 	logsCmd := m.Command("logs", "Activity Log (50k)", func() {
@@ -497,15 +454,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 	deployCmd := m.Command("deploy", "Deploy", func() { setOverlay("deploy") }, "d")
 	if w.rollout.target >= 0 {
 		deployCmd = m.Command("cancel", "Cancel Rollout", func() {
-			var msg string
-			update(func(prev workspace) workspace {
-				next, m := prev.cancel()
-				msg = m
-				return next
-			})
-			if msg != "" {
-				toast.Warning("Rollout Cancelled", msg)
-			}
+			update(workspace.cancel)
 		}, "d")
 	}
 	themeCmd := m.Command("theme", "Theme", tc.ToggleMode, "m")
@@ -519,7 +468,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		{ID: "tab-perf", Title: "Live Engine FrameStats", Category: "Navigate", Shortcut: "4", Action: func() { setActiveTab("perf") }},
 		{ID: "inspect", Title: "Inspect " + current.Name, Category: "Operations", Shortcut: "i", Action: func() { setOverlay("inspect") }},
 		{ID: "deploy", Title: deployCmd.Title, Category: "Operations", Shortcut: "d", Action: deployCmd.Action},
-		{ID: "reset-scope", Title: "Show All Clusters", Category: "Workspace", Action: func() { setScopeID("all"); setFilterText("") }},
+		{ID: "reset-scope", Title: "Show All Clusters", Category: "Workspace", Action: func() { setScopeID("all") }},
 		{ID: "reset-dock", Title: "Reset Split Ratios", Category: "Workspace", Action: func() {
 			setSplitRatios(map[string]float64{"wb-main": 0.23})
 			toast.Info("Workspace", "Restored default split layout")
@@ -577,6 +526,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		scopePill = m.Pill(m.PillProps{Label: scopeLabel, Tinted: true})
 	}
 
+	density := tc.Density
 	settingsPopover := m.Popover(m.PopoverProps{
 		Open:    showSettings,
 		Width:   40,
@@ -592,8 +542,8 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 			m.Text("Density", m.NewStyle().FGColor(th.FGSecondary)),
 			m.RadioGroup(m.RadioGroupProps[m.Density]{
 				Horizontal: true,
-				Value:      &props.density,
-				OnChange:   props.setDensity,
+				Value:      &density,
+				OnChange:   tc.SetDensity,
 				Options: []m.Choice[m.Density]{
 					{Label: "Compact", Value: m.DensityCompact},
 					{Label: "Comfy", Value: m.DensityComfortable},
@@ -660,7 +610,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		statusBadge,
 		m.Spacer(),
 		headerTools,
-		m.Button(m.ButtonProps{Label: deployLabel, Variant: m.ButtonSolid, Compact: true, Role: deployRole, OnClick: deployCmd.Action}),
+		deployCmd.Button(m.ButtonProps{Label: deployLabel, Variant: m.ButtonSolid, Compact: true, Role: deployRole}),
 	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter))
 
 	// Overview Tab: Spring KPI Strip + Interactive Metric Plot + Sortable Fleet Table.
@@ -715,7 +665,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 			Header:    plotHeader,
 			Elevation: 2,
 			Rounded:   m.RadiusLG,
-			Style:     m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)).PadXY(2, 0),
+			Style:     m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)),
 		},
 			m.Plot(m.PlotProps{
 				Values: values,
@@ -774,41 +724,22 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		},
 	}
 
-	tableHeight := min(max(1, len(visible))+4, max(6, (win.H-14)/2))
-	var fleetTable m.Node
-	if len(visible) == 0 {
-		fleetTable = m.Card(m.CardProps{
-			Elevation: 1,
-			Rounded:   m.RadiusLG,
-			Style:     m.NewStyle().WPct(100).H(tableHeight).Fixed().Justify(m.JustifyCenter).Align(m.AlignCenter),
-		}, m.Text("No matching services", m.NewStyle().FGColor(th.FGSecondary)))
-	} else {
-		fleetTable = m.Table(m.TableProps[service]{
-			ID:         "fleet",
-			AutoFocus:  activeTab == "overview",
-			Rows:       visible,
-			Columns:    cols,
-			Selected:   &selectedIdx,
-			RowKey:     func(s service) string { return s.Name },
-			OnSelect:   func(_ int, s service) { setSelectedName(s.Name) },
-			OnActivate: func(_ int, s service) { setSelectedName(s.Name); setOverlay("inspect") },
-			Style:      m.NewStyle().WPct(100).H(tableHeight).Fixed(),
-		})
-	}
+	tableHeight := min(max(1, len(visible))+5, max(7, (win.H-12)/2))
+	fleetTable := m.Table(m.TableProps[service]{
+		ID:         "fleet",
+		AutoFocus:  activeTab == "overview",
+		Rows:       visible,
+		Columns:    cols,
+		Selected:   &selectedIdx,
+		RowKey:     func(s service) string { return s.Name },
+		Filterable: true,
+		FilterKey:  func(s service) string { return s.Name + " " + s.Region + " " + s.Owner },
+		OnSelect:   func(_ int, s service) { setSelectedName(s.Name) },
+		OnActivate: func(_ int, s service) { setSelectedName(s.Name); setOverlay("inspect") },
+		Style:      m.NewStyle().WPct(100).H(tableHeight).Fixed(),
+	})
 
-	filterBar := m.HStack(
-		m.Input(m.InputProps{
-			ID:          "fleet-filter",
-			Prefix:      "/",
-			Value:       &filterText,
-			Placeholder: "Filter services, regions, owners…",
-			Style:       m.NewStyle().Grow(1),
-			OnChange:    setFilterText,
-		}),
-		m.Text(fmt.Sprintf("%d services", len(visible)), m.NewStyle().FGColor(th.FGSecondary).Fixed()),
-	).Gap(2).Style(m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter))
-
-	overviewTab := m.VStack(kpiRow, chartCard, filterBar, fleetTable).Gap(1).Style(m.NewStyle().WPct(100).HPct(100))
+	overviewTab := m.VStack(kpiRow, chartCard, fleetTable).Gap(1).Style(m.NewStyle().WPct(100).HPct(100))
 
 	// Timeline Tab: 1,200 variable-height events with sticky day headers.
 	timelineTab := m.Card(m.CardProps{
@@ -816,7 +747,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		Subtitle:  "1,200 events grouped by day",
 		Elevation: 2,
 		Rounded:   m.RadiusLG,
-		Style:     m.NewStyle().WPct(100).HPct(100).PadXY(2, 0),
+		Style:     m.NewStyle().WPct(100).HPct(100),
 	},
 		m.VirtualViewport(m.VirtualViewportProps[timelineEvent]{
 			ID:        "ops-timeline",
@@ -847,18 +778,35 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 		}),
 	)
 
-	// Logs Tab: 50,000+ live-appending lines with follow/select/copy.
+	// Logs Tab: 50,000+ live-appending lines with search, gutter line numbers, level highlights, and copy.
 	logsTab := m.Card(m.CardProps{
 		Title:     fmt.Sprintf("Activity Log (%d lines)", len(w.lines)),
-		Subtitle:  "Scroll to pause · Shift+↑/↓ select · Y copy · End resume",
+		Subtitle:  "/ search · n/N next · Shift+↑/↓ select · y copy · End resume",
 		Elevation: 2,
 		Rounded:   m.RadiusLG,
-		Style:     m.NewStyle().WPct(100).HPct(100).PadXY(2, 0),
+		Style:     m.NewStyle().WPct(100).HPct(100),
 	},
 		m.Stream(m.StreamProps{
-			ID:        "stream",
-			Lines:     w.lines,
-			AutoFocus: activeTab == "logs",
+			ID:         "stream",
+			Lines:      w.lines,
+			AutoFocus:  activeTab == "logs",
+			Searchable: true,
+			LeftGutter: func(line int) m.Node {
+				return m.Text(fmt.Sprintf("%05d ", line), m.NewStyle().FGColor(th.FGSecondary).Dim().NoWrapText())
+			},
+			Highlights: func(_ int, text string) []m.StyleRange {
+				switch {
+				case strings.HasPrefix(text, "ERROR"):
+					return []m.StyleRange{{Start: 0, End: 5, Style: m.NewStyle().FGColor(th.Error).Bold()}}
+				case strings.HasPrefix(text, "WARN"):
+					return []m.StyleRange{{Start: 0, End: 4, Style: m.NewStyle().FGColor(th.Warning).Bold()}}
+				case strings.HasPrefix(text, "OK"):
+					return []m.StyleRange{{Start: 0, End: 2, Style: m.NewStyle().FGColor(th.Success).Bold()}}
+				case strings.HasPrefix(text, "INFO"):
+					return []m.StyleRange{{Start: 0, End: 4, Style: m.NewStyle().FGColor(th.Primary)}}
+				}
+				return nil
+			},
 			OnCopy: func(text string) {
 				n := strings.Count(text, "\n") + 1
 				toast.Success("Copied", fmt.Sprintf("%d log line(s) captured", n))
@@ -902,6 +850,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 				ID:         "cluster-tree",
 				Roots:      clusterTree,
 				SelectedID: &scopeID,
+				Connectors: m.BorderRounded,
 				OnSelect:   func(n m.TreeNode) { setScopeID(n.ID) },
 			}),
 		),
@@ -947,7 +896,6 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 	return m.VStack(
 		m.Window(m.WindowProps{
 			Title:    winTitle,
-			HasTitle: true,
 			Status:   winStatus,
 			Progress: winProg,
 		}),
@@ -980,7 +928,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 			Subtitle: fmt.Sprintf("Cluster %s · Region %s", current.Cluster, current.Region),
 			OnClose:  closeOverlay,
 			Footer: m.HStack(
-				m.Button(m.ButtonProps{Label: "Cancel", Variant: m.ButtonText, OnClick: closeOverlay, AutoFocus: true}),
+				m.Button(m.ButtonProps{Label: "Cancel", Compact: true, Variant: m.ButtonText, OnClick: closeOverlay, AutoFocus: true}),
 				m.Button(m.ButtonProps{Label: "Start rollout", Compact: true, Variant: m.ButtonSolid, Role: m.RolePrimary, OnClick: confirmRollout}),
 			).Gap(1),
 		},
@@ -1017,26 +965,17 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 	).Gap(1).Style(m.NewStyle().WPct(100).HPct(100).PadXY(2, 0))
 })
 
-var workbench = m.View(func(c *m.Ctx) m.Node {
-	mode, setMode := m.UseState(c, m.ModeDark)
-	density, setDensity := m.UseState(c, m.DensityComfortable)
-	bg, text := m.Hex("#151820"), m.Hex("#ECEFF4")
-	if mode == m.ModeLight {
-		bg, text = m.Hex("#ECF0F6"), m.Hex("#1D222C")
-	}
-	return m.ThemeProvider(m.ThemeProviderProps{
-		Mode:         &mode,
-		OnModeChange: setMode,
-		Density:      density,
-		Background:   bg,
-		Text:         text,
-	}, m.ToastProvider(m.ToastProviderProps{Top: true},
-		workbenchBody(wbProps{density: density, setDensity: setDensity}),
-	))
+var (
+	wbDarkTheme  = m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, Background: m.Hex("#151820"), Text: m.Hex("#ECEFF4")})
+	wbLightTheme = m.BuildTheme(m.ThemeOpts{Mode: m.ModeLight, Background: m.Hex("#ECF0F6"), Text: m.Hex("#1D222C")})
+)
+
+var workbench = m.View(func(*m.Ctx) m.Node {
+	return m.ToastProvider(m.ToastProviderProps{Top: true}, workbenchBody())
 })
 
 func main() {
-	if err := m.Run(workbench(), m.WithFPS(60), m.WithFrameStats(perf.Record)); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(workbench(), m.WithFPS(60), m.WithAutoTheme(wbDarkTheme, wbLightTheme)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -1,12 +1,9 @@
 package matrix
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -21,12 +18,13 @@ const (
 	progressIndetPhases  = 60
 )
 
-// ThemeControls exposes live Neo theme state and mutators supplied by [ThemeProvider].
+// ThemeControls exposes live Neo theme state and mutators supplied by [Root] or a scoped [ThemeProvider].
 type ThemeControls struct {
 	Theme           Theme
 	Mode            ThemeMode
 	Light           LightSource
 	RenderMode      SurfaceRenderMode
+	Density         Density
 	ShadowIntensity float64
 
 	SetMode         func(ThemeMode)
@@ -35,6 +33,7 @@ type ThemeControls struct {
 	CycleLight      func()
 	SetRenderMode   func(SurfaceRenderMode)
 	CycleRenderMode func()
+	SetDensity      func(Density)
 	SetBackground   func(Color)
 	SetText         func(Color)
 	ResetOverrides  func()
@@ -49,6 +48,7 @@ func defaultThemeControls() ThemeControls {
 		Mode:            th.Mode,
 		Light:           th.Light,
 		RenderMode:      th.RenderMode,
+		Density:         th.Density,
 		ShadowIntensity: th.ShadowIntensity,
 		SetMode:         func(ThemeMode) {},
 		ToggleMode:      func() {},
@@ -56,25 +56,29 @@ func defaultThemeControls() ThemeControls {
 		CycleLight:      func() {},
 		SetRenderMode:   func(SurfaceRenderMode) {},
 		CycleRenderMode: func() {},
+		SetDensity:      func(Density) {},
 		SetBackground:   func(Color) {},
 		SetText:         func(Color) {},
 		ResetOverrides:  func() {},
 	}
 }
 
-// ThemeControlsContext carries interactive [ThemeControls] down a [ThemeProvider] subtree.
-var ThemeControlsContext = NewContext(defaultThemeControls())
+// themeControlsContext carries interactive [ThemeControls] down the VDOM tree.
+var themeControlsContext = NewContext(defaultThemeControls())
 
-// UseThemeControls returns the nearest ancestor [ThemeProvider] controls.
+// UseThemeControls returns the nearest ancestor [ThemeControls] (from [Root] or a scoped [ThemeProvider]).
 func UseThemeControls(c *Ctx) ThemeControls {
-	tc := UseContext(c, ThemeControlsContext)
+	tc := UseContext(c, themeControlsContext)
+	th := UseTheme(c)
 	if !tc.active {
-		th := UseTheme(c)
 		tc = defaultThemeControls()
+	}
+	if !tc.active || (th.initialized && tc.Theme != th) {
 		tc.Theme = th
 		tc.Mode = th.Mode
 		tc.Light = th.Light
 		tc.RenderMode = th.RenderMode
+		tc.Density = th.Density
 		tc.ShadowIntensity = th.ShadowIntensity
 	}
 	return tc
@@ -106,38 +110,89 @@ type themeModeOverrides struct {
 }
 
 func themeSlot(mode ThemeMode) int {
-	if mode == ModeDark {
-		return 1
+	if mode == ModeLight {
+		return 0
 	}
-	return 0
+	return 1
 }
 
-// A root provider can sit inside wrapper components, but must wrap the
-// entire app. Every ThemeProvider renders a box around its children.
-func isRootThemeProvider(f *fiber) bool {
-	for ; f != nil; f = f.Return {
-		if f.Index != 0 || f.Sibling != nil {
-			return false
-		}
-		switch f.Tag {
-		case tagHostRoot:
-			return true
-		case tagHostBox, tagPortal, tagWindow:
-			return false
-		}
-	}
-	return false
+type densityOverride struct {
+	set bool
+	val Density
 }
 
 var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 	parentTh := UseTheme(c)
-	initRender := p.DefaultRenderMode
-	if p.RenderMode == nil && initRender == RenderAuto && parentTh.initialized && parentTh.RenderMode != RenderAuto {
-		initRender = parentTh.RenderMode
+	parentMode := ModeDark
+	if parentTh.initialized && parentTh.Mode != ModeAuto {
+		parentMode = parentTh.Mode
 	}
-	curMode, changeMode := useControlValue(c, p.Mode, p.DefaultMode, p.OnModeChange)
-	curLight, changeLight := useControlValue(c, p.Light, p.DefaultLight, p.OnLightChange)
-	curRender, changeRender := useControlValue(c, p.RenderMode, initRender, p.OnRenderModeChange)
+
+	localMode, setLocalMode := UseState(c, p.DefaultMode)
+	curMode := localMode
+	if p.Mode != nil {
+		curMode = *p.Mode
+	}
+	if curMode == ModeAuto {
+		curMode = parentMode
+	}
+	changeMode := func(next ThemeMode) {
+		if p.Mode == nil {
+			setLocalMode(next)
+		}
+		if p.OnModeChange != nil {
+			resolved := next
+			if resolved == ModeAuto {
+				resolved = parentMode
+			}
+			p.OnModeChange(resolved)
+		}
+	}
+
+	localLight, setLocalLight := UseState(c, p.DefaultLight)
+	lightTouched, setLightTouched := UseState(c, false)
+	curLight := localLight
+	if p.Light != nil {
+		curLight = *p.Light
+	} else if !lightTouched && p.DefaultLight == LightTopLeft && parentTh.initialized {
+		curLight = parentTh.Light
+	}
+	changeLight := func(next LightSource) {
+		if p.Light == nil {
+			setLightTouched(true)
+			setLocalLight(next)
+		}
+		if p.OnLightChange != nil {
+			p.OnLightChange(next)
+		}
+	}
+
+	localRender, setLocalRender := UseState(c, p.DefaultRenderMode)
+	renderTouched, setRenderTouched := UseState(c, false)
+	curRender := localRender
+	if p.RenderMode != nil {
+		curRender = *p.RenderMode
+	} else if !renderTouched && p.DefaultRenderMode == RenderAuto && parentTh.initialized {
+		curRender = parentTh.RenderMode
+	}
+	changeRender := func(next SurfaceRenderMode) {
+		if p.RenderMode == nil {
+			setRenderTouched(true)
+			setLocalRender(next)
+		}
+		if p.OnRenderModeChange != nil {
+			p.OnRenderModeChange(next)
+		}
+	}
+
+	densityOv, setDensityOv := UseState(c, densityOverride{})
+	curDensity := p.Density
+	if densityOv.set {
+		curDensity = densityOv.val
+	} else if curDensity == DensityComfortable && parentTh.initialized && parentTh.Density != DensityComfortable {
+		curDensity = parentTh.Density
+	}
+
 	overrides, setOverrides := UseUpdater(c, themeModeOverrides{})
 	slot := themeSlot(curMode)
 	liveSlot := UseRef(c, slot)
@@ -162,25 +217,24 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 			RenderMode:      curRender,
 			ShadowIntensity: p.ShadowIntensity,
 			DisableMotion:   p.DisableMotion,
-			Density:         p.Density,
+			Density:         curDensity,
 		})
-	}, curMode, bgSeed, fgSeed, p.Primary, curLight, curRender, p.ShadowIntensity, p.DisableMotion, p.Density)
+	}, curMode, bgSeed, fgSeed, p.Primary, curLight, curRender, p.ShadowIntensity, p.DisableMotion, curDensity)
 
-	app := UseApp(c)
-	atRoot := isRootThemeProvider(c.workInProgress)
-	UseEffect(c, func() Cleanup {
-		if atRoot {
-			app.SetTheme(th)
+	setMode := func(m ThemeMode) {
+		resolved := m
+		if resolved == ModeAuto {
+			resolved = parentMode
 		}
-		return nil
-	}, atRoot, th)
-
-	setMode := func(m ThemeMode) { liveSlot.Current = themeSlot(m); changeMode(m) }
+		liveSlot.Current = themeSlot(resolved)
+		changeMode(m)
+	}
 	controls := ThemeControls{
 		Theme:           th,
 		Mode:            curMode,
 		Light:           curLight,
 		RenderMode:      curRender,
+		Density:         curDensity,
 		ShadowIntensity: th.ShadowIntensity,
 		SetMode:         setMode,
 		ToggleMode:      func() { setMode(curMode.Toggle()) },
@@ -188,6 +242,7 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 		CycleLight:      func() { changeLight(curLight.Next()) },
 		SetRenderMode:   changeRender,
 		CycleRenderMode: func() { changeRender(curRender.Next()) },
+		SetDensity:      func(d Density) { setDensityOv(densityOverride{set: true, val: d}) },
 		SetBackground: func(col Color) {
 			idx := liveSlot.Current
 			setOverrides(func(o themeModeOverrides) themeModeOverrides {
@@ -222,11 +277,11 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 	}
 
 	rootBox := Box(Props{ID: p.ID, Style: st}, c.Children()...)
-	return ThemeControlsContext.Provider(controls, ThemeContext.Provider(th, rootBox))
+	return themeControlsContext.Provider(controls, ThemeContext.Provider(th, rootBox))
 })
 
-// ThemeProvider sets the application theme when it wraps the entire app.
-// Providers inside a layout or another provider theme only their subtree.
+// ThemeProvider creates a scoped theme island for its subtree without mutating the [Root] theme.
+// For root-level theme switching, use [UseThemeControls] directly with [WithTheme] or [WithAutoTheme].
 func ThemeProvider(props ThemeProviderProps, children ...Node) *Element {
 	return themeProviderComp(props, children...)
 }
@@ -974,26 +1029,50 @@ func Progress(props ProgressProps) *Element {
 	return progressComp(props)
 }
 
-// Built-in frame presets for [SpinnerProps.Frames].
-var (
-	SpinnerDot      = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	SpinnerLine     = []string{"|", "/", "-", "\\"}
-	SpinnerMiniDot  = []string{"⠋", "⠙", "⠚", "⠞", "⠖", "⠦", "⠴", "⠲", "⠳", "⠓"}
-	SpinnerPulse    = []string{"█", "▓", "▒", "░", "▒", "▓"}
-	SpinnerPoints   = []string{"∙∙∙", "●∙∙", "∙●∙", "∙∙●"}
-	SpinnerMeter    = []string{"▱▱▱", "▰▱▱", "▰▰▱", "▰▰▰", "▰▰▱", "▰▱▱"}
-	SpinnerEllipsis = []string{"   ", ".  ", ".. ", "..."}
-	SpinnerGlobe    = []string{"🌍", "🌎", "🌏"}
-	SpinnerMoon     = []string{"🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"}
-	SpinnerJump     = []string{"⢄", "⢂", "⢁", "⡁", "⡈", "⡐", "⡠"}
+// SpinnerKind selects a built-in frame animation preset for [Spinner].
+type SpinnerKind uint8
 
-	spinnerFrames = SpinnerDot
+// SpinnerKind constants enumerate built-in [Spinner] frame presets.
+const (
+	SpinnerDot SpinnerKind = iota
+	SpinnerLine
+	SpinnerMiniDot
+	SpinnerPulse
+	SpinnerPoints
+	SpinnerMeter
+	SpinnerEllipsis
+	SpinnerGlobe
+	SpinnerMoon
+	SpinnerJump
 )
+
+var spinnerPresets = [...][]string{
+	SpinnerDot:      {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"},
+	SpinnerLine:     {"|", "/", "-", "\\"},
+	SpinnerMiniDot:  {"⠋", "⠙", "⠚", "⠞", "⠖", "⠦", "⠴", "⠲", "⠳", "⠓"},
+	SpinnerPulse:    {"█", "▓", "▒", "░", "▒", "▓"},
+	SpinnerPoints:   {"∙∙∙", "●∙∙", "∙●∙", "∙∙●"},
+	SpinnerMeter:    {"▱▱▱", "▰▱▱", "▰▰▱", "▰▰▰", "▰▰▱", "▰▱▱"},
+	SpinnerEllipsis: {"   ", ".  ", ".. ", "..."},
+	SpinnerGlobe:    {"🌍", "🌎", "🌏"},
+	SpinnerMoon:     {"🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"},
+	SpinnerJump:     {"⢄", "⢂", "⢁", "⡁", "⡈", "⡐", "⡠"},
+}
+
+func spinnerPresetFrames(k SpinnerKind) []string {
+	if int(k) < len(spinnerPresets) {
+		return spinnerPresets[k]
+	}
+	return spinnerPresets[SpinnerDot]
+}
+
+var spinnerFrames = spinnerPresetFrames(SpinnerDot)
 
 // SpinnerProps configures an animated [Spinner].
 type SpinnerProps struct {
 	Label    string
-	Frames   []string // Custom frame sequence (defaults to [SpinnerDot] when empty).
+	Kind     SpinnerKind // Built-in preset (defaults to [SpinnerDot]).
+	Frames   []string    // Optional custom frame sequence overriding Kind when non-empty.
 	Role     ColorRole
 	Interval time.Duration
 	Style    Style
@@ -1007,7 +1086,7 @@ var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 	}
 	frames := p.Frames
 	if len(frames) == 0 {
-		frames = SpinnerDot
+		frames = spinnerPresetFrames(p.Kind)
 	}
 	tick := usePhase(c, th.Animations, iv, len(frames))
 
@@ -1034,55 +1113,6 @@ func Spinner(props ...SpinnerProps) *Element {
 		p = props[0]
 	}
 	return spinnerComp(p)
-}
-
-// Spin runs fn in a background goroutine while showing an inline [Spinner] with label,
-// quitting cleanly as soon as fn returns or ctx is canceled, and returning fn's error.
-func Spin(ctx context.Context, label string, fn func(context.Context) error, opts ...Option) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if fn == nil {
-		return ctx.Err()
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var (
-		fnErr    error
-		fnExited atomic.Bool
-		fnDone   = make(chan struct{})
-	)
-	go func() {
-		defer func() {
-			fnExited.Store(true)
-			close(fnDone)
-			cancel()
-		}()
-		fnErr = fn(runCtx)
-	}()
-
-	allOpts := make([]Option, 0, len(opts)+1)
-	allOpts = append(allOpts, WithInline())
-	allOpts = append(allOpts, opts...)
-	runErr := RunContext(runCtx, Spinner(SpinnerProps{Label: label}), allOpts...)
-	cancel()
-	<-fnDone
-
-	if fnErr != nil {
-		if errors.Is(runErr, ErrInterrupted) && ctx.Err() == nil && errors.Is(fnErr, context.Canceled) {
-			return runErr
-		}
-		return fnErr
-	}
-	if fnExited.Load() && errors.Is(runErr, context.Canceled) && ctx.Err() == nil {
-		return nil
-	}
-	if runErr != nil {
-		return runErr
-	}
-	return ctx.Err()
 }
 
 type clockAnchor struct {
@@ -1132,35 +1162,24 @@ func clockNow(clk Clock) time.Time {
 	return time.Now()
 }
 
-func formatClockDuration(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	totalSec := int(d / time.Second)
-	h := totalSec / 3600
-	m := (totalSec % 3600) / 60
-	s := totalSec % 60
-	if h > 0 {
-		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
-	}
-	return fmt.Sprintf("%02d:%02d", m, s)
-}
-
-// UseCountdown counts down from duration while running, ticking on the active [Clock] at
-// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
-// countdown has reached zero, and a reset callback restoring remaining to duration.
-func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
-	dur := max(0, duration)
+func useClockTicker(
+	c *Ctx,
+	initial time.Duration,
+	running bool,
+	interval []time.Duration,
+	canTick func(cur time.Duration) bool,
+	step func(prev, dt time.Duration) time.Duration,
+) (time.Duration, func()) {
 	iv := 100 * time.Millisecond
 	if len(interval) > 0 && interval[0] > 0 {
 		iv = interval[0]
 	}
 	clk := c.clock()
-	rem, setRem := UseUpdater(c, dur)
-	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{dur: dur} })
-	anchor.setDur(dur)
+	val, setVal := UseUpdater(c, initial)
+	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{dur: initial} })
+	anchor.setDur(initial)
 
-	active := running && rem > 0
+	active := running && (canTick == nil || canTick(val))
 	UseEffect(c, func() Cleanup {
 		if active {
 			anchor.mark(clockNow(clk))
@@ -1174,154 +1193,41 @@ func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time
 	}
 	UseInterval(c, tickIv, func() {
 		dt := anchor.delta(clockNow(clk), iv)
-		setRem(func(prev time.Duration) time.Duration {
-			if prev <= dt {
-				return 0
-			}
-			return prev - dt
-		})
+		setVal(func(prev time.Duration) time.Duration { return step(prev, dt) })
 	})
 
 	resetFn := useOnce(c, func() func() {
 		return func() {
 			anchor.mark(clockNow(clk))
-			setRem(func(time.Duration) time.Duration { return anchor.getDur() })
+			setVal(func(time.Duration) time.Duration { return anchor.getDur() })
 		}
 	})
-	return rem, rem <= 0, resetFn
+	return val, resetFn
 }
 
-// TimerProps configures a countdown [Timer] component.
-type TimerProps struct {
-	Duration  time.Duration
-	Running   bool
-	Interval  time.Duration
-	Label     string
-	Format    func(time.Duration) string // Optional duration formatter (defaults to mm:ss or h:mm:ss).
-	Role      ColorRole
-	OnTimeout func()
-	Style     Style
-	ID        string
-}
-
-var timerComp = Component(func(c *Ctx, p TimerProps) Node {
-	th := UseTheme(c)
-	rem, timedOut, _ := UseCountdown(c, p.Duration, p.Running, p.Interval)
-	firedRef := UseRef(c, false)
-	onTimeout := UseEffectEvent(c, func() {
-		if p.OnTimeout != nil {
-			p.OnTimeout()
-		}
-	})
-	UseEffect(c, func() Cleanup {
-		if timedOut && !firedRef.Current {
-			firedRef.Current = true
-			onTimeout()
-		} else if !timedOut {
-			firedRef.Current = false
-		}
-		return nil
-	}, timedOut)
-
-	text := formatClockDuration(rem)
-	if p.Format != nil {
-		text = p.Format(rem)
-	}
-	fg := th.accentOr(p.Role, th.Primary)
-	if timedOut && p.Role == RoleDefault {
-		fg = th.RoleColor(RoleDanger)
-	}
-	st := p.Style
-	st.FlexDirection = FlexRow
-	st.AlignItems = AlignCenter
-	st.Gap = 1
-	st.NoShrink = true
-	if p.Label == "" {
-		return Text(text, st.FGColor(fg).Bold().NoWrapText())
-	}
-	return Row(Props{ID: p.ID, Style: st},
-		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
-		Text(text, NewStyle().FGColor(fg).Bold().NoWrapText().Fixed()),
+// UseCountdown counts down from duration while running, ticking on the active [Clock] at
+// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
+// countdown has reached zero, and a reset callback restoring remaining to duration.
+func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
+	dur := max(0, duration)
+	rem, resetFn := useClockTicker(c, dur, running, interval,
+		func(cur time.Duration) bool { return cur > 0 },
+		func(prev, dt time.Duration) time.Duration {
+			if prev <= dt {
+				return 0
+			}
+			return prev - dt
+		},
 	)
-})
-
-// Timer renders a formatted countdown display backed by [UseCountdown].
-func Timer(props TimerProps) *Element {
-	return timerComp(props)
+	return rem, rem <= 0, resetFn
 }
 
 // UseStopwatch tracks elapsed time while running, ticking on the active [Clock] at interval
 // (default 100ms). It returns the elapsed duration and a reset callback zeroing the stopwatch.
 func UseStopwatch(c *Ctx, running bool, interval ...time.Duration) (elapsed time.Duration, reset func()) {
-	iv := 100 * time.Millisecond
-	if len(interval) > 0 && interval[0] > 0 {
-		iv = interval[0]
-	}
-	clk := c.clock()
-	el, setEl := UseUpdater(c, time.Duration(0))
-	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{} })
-
-	UseEffect(c, func() Cleanup {
-		if running {
-			anchor.mark(clockNow(clk))
-		}
-		return nil
-	}, running)
-
-	tickIv := time.Duration(0)
-	if running {
-		tickIv = iv
-	}
-	UseInterval(c, tickIv, func() {
-		dt := anchor.delta(clockNow(clk), iv)
-		setEl(func(prev time.Duration) time.Duration { return prev + dt })
-	})
-
-	resetFn := useOnce(c, func() func() {
-		return func() {
-			anchor.mark(clockNow(clk))
-			setEl(func(time.Duration) time.Duration { return 0 })
-		}
-	})
-	return el, resetFn
-}
-
-// StopwatchProps configures an elapsed-time [Stopwatch] component.
-type StopwatchProps struct {
-	Running  bool
-	Interval time.Duration
-	Label    string
-	Format   func(time.Duration) string // Optional duration formatter (defaults to mm:ss or h:mm:ss).
-	Role     ColorRole
-	Style    Style
-	ID       string
-}
-
-var stopwatchComp = Component(func(c *Ctx, p StopwatchProps) Node {
-	th := UseTheme(c)
-	elapsed, _ := UseStopwatch(c, p.Running, p.Interval)
-	text := formatClockDuration(elapsed)
-	if p.Format != nil {
-		text = p.Format(elapsed)
-	}
-	fg := th.accentOr(p.Role, th.Primary)
-	st := p.Style
-	st.FlexDirection = FlexRow
-	st.AlignItems = AlignCenter
-	st.Gap = 1
-	st.NoShrink = true
-	if p.Label == "" {
-		return Text(text, st.FGColor(fg).Bold().NoWrapText())
-	}
-	return Row(Props{ID: p.ID, Style: st},
-		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
-		Text(text, NewStyle().FGColor(fg).Bold().NoWrapText().Fixed()),
+	return useClockTicker(c, 0, running, interval, nil,
+		func(prev, dt time.Duration) time.Duration { return prev + dt },
 	)
-})
-
-// Stopwatch renders a formatted elapsed-time display backed by [UseStopwatch].
-func Stopwatch(props StopwatchProps) *Element {
-	return stopwatchComp(props)
 }
 
 // LoadingMatrixProps configures Neo's signature 3x3 block-wave [LoadingMatrix].

@@ -61,6 +61,28 @@ func TestInputCharLimit(t *testing.T) {
 	if sugVal != "kuber" {
 		t.Fatalf("suggestion acceptance with CharLimit = %q, want %q", sugVal, "kuber")
 	}
+
+	// Regression: pressing Tab when already at CharLimit (so accepting suggestion changes nothing)
+	// must NOT trap focus — focus moves to the next focusable widget.
+	var trapVal string
+	hTrap := utils.Render(t, m.VStack(
+		m.Input(m.InputProps{
+			ID:          "limited-cmd",
+			AutoFocus:   true,
+			CharLimit:   5,
+			Suggestions: []string{"kubernetes"},
+			OnChange:    func(s string) { trapVal = s },
+		}),
+		m.Button(m.ButtonProps{ID: "after-limited", Label: "Next", Compact: true}),
+	), utils.WithSize(32, 5))
+	hTrap.Type("kuber")
+	if trapVal != "kuber" {
+		t.Fatalf("typed value = %q, want %q", trapVal, "kuber")
+	}
+	hTrap.Press("tab")
+	if got := hTrap.Root().ActiveFocusID(); got != "after-limited" {
+		t.Fatalf("Tab at CharLimit trapped focus in %q, want after-limited", got)
+	}
 }
 
 func TestInputEchoNone(t *testing.T) {
@@ -169,28 +191,37 @@ func TestInputSuggestions(t *testing.T) {
 func TestInputValidation(t *testing.T) {
 	var lastErr error
 	var setExtErr func(string)
+	var typedVal string
 	th := m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, RenderMode: m.RenderText, DisableMotion: true})
 
 	view := m.View(func(c *m.Ctx) m.Node {
 		extErr, setErr := m.UseState(c, "")
 		setExtErr = setErr
-		return m.Input(m.InputProps{
-			AutoFocus:    true,
-			Framed:       true,
-			DefaultValue: "ab",
-			Error:        extErr,
-			Validate: func(s string) error {
-				if len(s) < 3 {
-					return errors.New("min 3 chars")
-				}
-				return nil
-			},
-			OnValidate: func(err error) { lastErr = err },
-		})
+		return m.VStack(
+			m.Input(m.InputProps{
+				ID:           "validated-input",
+				AutoFocus:    true,
+				Framed:       true,
+				DefaultValue: "ab",
+				Error:        extErr,
+				Validate: func(s string) error {
+					if len(s) < 3 {
+						return errors.New("min 3 chars")
+					}
+					return nil
+				},
+				OnChange:   func(s string) { typedVal = s },
+				OnValidate: func(err error) { lastErr = err },
+			}),
+			m.Button(m.ButtonProps{ID: "other-btn", Label: "Other", Compact: true}),
+		)
 	})
 
-	h := utils.Render(t, view(), utils.WithSize(32, 6), utils.WithRootOptions(m.WithTheme(th)))
+	h := utils.Render(t, view(), utils.WithSize(32, 7), utils.WithRootOptions(m.WithTheme(th)))
 	h.ExpectText("min 3 chars")
+	if got := h.Root().ActiveFocusID(); got != "validated-input" {
+		t.Fatalf("initial focus = %q, want validated-input", got)
+	}
 	if lastErr == nil || lastErr.Error() != "min 3 chars" {
 		t.Fatalf("OnValidate initial = %v, want 'min 3 chars'", lastErr)
 	}
@@ -200,8 +231,11 @@ func TestInputValidation(t *testing.T) {
 	}
 	invalidBorderFG := h.Screen().At(0, 0).FG.HexString()
 
-	// Typing 'c' satisfies validation -> clears error message, restores border tint, and notifies OnValidate(nil).
+	// Typing 'c' satisfies validation -> clears error message, restores border tint, keeps focus intact, and notifies OnValidate(nil).
 	h.Type("c")
+	if got := h.Root().ActiveFocusID(); got != "validated-input" {
+		t.Fatalf("focus lost when validation error cleared: got %q, want validated-input", got)
+	}
 	if h.Contains("min 3 chars") {
 		t.Fatalf("stale validation message still shown:\n%s", h.PlainText())
 	}
@@ -212,19 +246,31 @@ func TestInputValidation(t *testing.T) {
 		t.Fatalf("expected Danger border tint to differ from valid border (both %s)", validBorderFG)
 	}
 
-	// External Error prop overrides valid input.
+	// Regression: toggling external Error on/off must NOT unmount/remount Surface (focus stays intact)
+	// and error message must be visible without clipping.
 	h.Root().FlushSync(func() { setExtErr("server rejected") })
+	if got := h.Root().ActiveFocusID(); got != "validated-input" {
+		t.Fatalf("focus lost when external Error set: got %q, want validated-input", got)
+	}
 	h.ExpectText("server rejected")
 	if lastErr == nil || lastErr.Error() != "server rejected" {
 		t.Fatalf("OnValidate external override = %v", lastErr)
 	}
+	// Typing still works seamlessly while error is active (Surface was not remounted).
+	h.Type("d")
+	if typedVal != "abcd" {
+		t.Fatalf("typing after Error toggle = %q, want abcd", typedVal)
+	}
 
 	h.Root().FlushSync(func() { setExtErr("") })
+	if got := h.Root().ActiveFocusID(); got != "validated-input" {
+		t.Fatalf("focus lost when external Error cleared: got %q, want validated-input", got)
+	}
 	if h.Contains("server rejected") || lastErr != nil {
 		t.Fatalf("clearing external Error left message or err=%v:\n%s", lastErr, h.PlainText())
 	}
 
-	// Unframed Input also tints BG toward th.Error when invalid.
+	// Unframed Input also tints BG toward th.Error when invalid and shows error without clipping.
 	hUnframedValid := utils.Render(t, m.Input(m.InputProps{DefaultValue: "ok"}),
 		utils.WithSize(20, 3), utils.WithRootOptions(m.WithTheme(th)))
 	hUnframedErr := utils.Render(t, m.Input(m.InputProps{DefaultValue: "bad", Error: "invalid"}),
@@ -243,20 +289,20 @@ func TestInputWordNavAndEditing(t *testing.T) {
 		OnChange:     func(s string) { val = s },
 	}), utils.WithSize(40, 3))
 
-	// Alt+Left and Alt+B step by PrevWordBoundary.
-	h.Press("alt+left") // before "gamma"
-	h.Press("alt+b")    // before "beta"
+	// Ctrl+Left and Alt+B step backward by word boundary.
+	h.Press("ctrl+left") // before "gamma"
+	h.Press("alt+b")     // before "beta"
 	h.Type("X")
 	if val != "alpha/Xbeta gamma" {
-		t.Fatalf("after Alt+Left/Alt+B insert = %q", val)
+		t.Fatalf("after Ctrl+Left/Alt+B insert = %q", val)
 	}
 
-	// Alt+Right and Alt+F step by NextWordBoundary.
-	h.Press("alt+right") // after "Xbeta"
-	h.Press("alt+f")     // after "gamma"
+	// Ctrl+Right and Alt+F step forward by word boundary.
+	h.Press("ctrl+right") // after "Xbeta"
+	h.Press("alt+f")      // after "gamma"
 	h.Type("!")
 	if val != "alpha/Xbeta gamma!" {
-		t.Fatalf("after Alt+Right/Alt+F insert = %q", val)
+		t.Fatalf("after Ctrl+Right/Alt+F insert = %q", val)
 	}
 
 	// Ctrl+W deletes punctuation boundary "!", then Alt+Backspace deletes "gamma".
@@ -365,6 +411,30 @@ func TestTextAreaSoftWrap(t *testing.T) {
 	// Toggling SoftWrap off dynamically must not violate hook order.
 	h.Root().FlushSync(func() { setWrap(false) })
 	h.ExpectText("second")
+
+	// Regression 1: buildVisualLines must NOT prematurely rewind before a space when the word
+	// ending at availW is immediately followed by a space ("a bc def" at availW=4 -> "a bc" fits!).
+	// Width 8: 2 frame + 2 pad -> availW = 4.
+	hNoRewind := utils.Render(t, m.TextArea(m.TextAreaProps{
+		AutoFocus:    true,
+		Rows:         4,
+		SoftWrap:     true,
+		DefaultValue: "a bc def",
+	}), utils.WithSize(8, 6))
+	hNoRewind.ExpectText("a bc")
+	hNoRewind.ExpectText("def")
+
+	// Regression 2: buildVisualLines must NOT drop leading indentation onto a blank visual line
+	// when a long indented token exceeds availW ("    abcdefgh" at availW=8 -> "    abcd" / "efgh").
+	// Width 12: 2 frame + 2 pad -> availW = 8.
+	hIndent := utils.Render(t, m.TextArea(m.TextAreaProps{
+		AutoFocus:    true,
+		Rows:         4,
+		SoftWrap:     true,
+		DefaultValue: "    abcdefgh",
+	}), utils.WithSize(12, 6))
+	hIndent.ExpectText("    abcd")
+	hIndent.ExpectText("efgh")
 }
 
 func TestTextAreaSelectionAndClipboard(t *testing.T) {
@@ -444,15 +514,15 @@ func TestTextAreaSelectionAndClipboard(t *testing.T) {
 		t.Fatalf("Ctrl+C without selection was swallowed by TextArea")
 	}
 
-	// Ctrl+A selects all, Backspace clears entire editor.
-	h.Press("ctrl+a")
+	// Alt+A selects all (coherently separated from Ctrl+A = line start), Backspace clears entire editor.
+	h.Press("alt+a")
 	h.Press("ctrl+c")
 	if got := h.Terminal().Clipboard(); got != "alpha beta\n" {
-		t.Fatalf("Ctrl+A + Ctrl+C clipboard = %q, want %q", got, "alpha beta\n")
+		t.Fatalf("Alt+A + Ctrl+C clipboard = %q, want %q", got, "alpha beta\n")
 	}
 	h.Press("backspace")
 	if val != "" {
-		t.Fatalf("Ctrl+A + Backspace = %q, want empty", val)
+		t.Fatalf("Alt+A + Backspace = %q, want empty", val)
 	}
 
 	// Mouse click-drag selection across two lines.
@@ -484,13 +554,13 @@ func TestTextAreaWordNavAndKill(t *testing.T) {
 		OnChange:     func(s string) { val = s },
 	}), utils.WithSize(40, 6))
 
-	// Alt+Left across words and across line break.
-	h.Press("alt+left") // before "five"
-	h.Press("alt+b")    // before "four"
-	h.Press("alt+left") // before "three" on line 0
-	h.Press("alt+d")    // delete "three"
+	// Ctrl+Left and Alt+B step across words and across line break.
+	h.Press("ctrl+left") // before "five"
+	h.Press("alt+b")     // before "four"
+	h.Press("ctrl+left") // before "three" on line 0
+	h.Press("alt+d")     // delete "three"
 	if val != "one two \nfour five" {
-		t.Fatalf("after Alt+Left/Alt+B/Alt+D = %q", val)
+		t.Fatalf("after Ctrl+Left/Alt+B/Alt+D = %q", val)
 	}
 
 	// Ctrl+W deletes word left ("two ").
@@ -499,14 +569,32 @@ func TestTextAreaWordNavAndKill(t *testing.T) {
 		t.Fatalf("after Ctrl+W = %q", val)
 	}
 
-	// Alt+Right crosses newline to end of "four".
-	h.Press("alt+right")
+	// Ctrl+Right crosses newline to end of "four"; Alt+F advances past "five".
+	h.Press("ctrl+right")
 	h.Press("alt+backspace") // deletes "four"
 	if val != "one \n five" {
-		t.Fatalf("after Alt+Right + Alt+Backspace = %q", val)
+		t.Fatalf("after Ctrl+Right + Alt+Backspace = %q", val)
+	}
+	h.Press("alt+f") // end of "five"
+	h.Type("!")
+	if val != "one \n five!" {
+		t.Fatalf("after Alt+F insert = %q", val)
 	}
 
-	// Ctrl+K kills to EOL.
+	// Ctrl+A moves to line start (NOT select-all); Ctrl+E moves to line end.
+	h.Press("ctrl+a")
+	h.Type(">")
+	if val != "one \n> five!" {
+		t.Fatalf("after Ctrl+A line-start insert = %q", val)
+	}
+	h.Press("ctrl+e")
+	h.Type("<")
+	if val != "one \n> five!<" {
+		t.Fatalf("after Ctrl+E line-end insert = %q", val)
+	}
+
+	// Ctrl+A then Ctrl+K kills entire line 1.
+	h.Press("ctrl+a")
 	h.Press("ctrl+k")
 	if val != "one \n" {
 		t.Fatalf("after Ctrl+K = %q", val)
@@ -563,7 +651,7 @@ func TestTextAreaUndoRedo(t *testing.T) {
 	}
 
 	// Bounded history (128 snapshots): 140 edits -> at most 128 undos.
-	h.Press("ctrl+a")
+	h.Press("alt+a")
 	h.Press("backspace")
 	for i := range 140 {
 		h.Type(string(rune('a' + i%26)))
@@ -576,6 +664,58 @@ func TestTextAreaUndoRedo(t *testing.T) {
 	}
 	if len(val) != 140-128 {
 		t.Fatalf("bounded undo stopped at len %d, want %d", len(val), 140-128)
+	}
+
+	// Regression: controlled Undo/Redo must NOT corrupt history when parent rejects edits/undo/redo.
+	reject := false
+	var ctrlVal string
+	ctrlView := m.View(func(c *m.Ctx) m.Node {
+		v, setV := m.UseState(c, "a")
+		ctrlVal = v
+		return m.TextArea(m.TextAreaProps{
+			AutoFocus: true,
+			Rows:      3,
+			Value:     &v,
+			OnChange: func(next string) {
+				if !reject {
+					setV(next)
+				}
+			},
+		})
+	})
+	hCtrl := utils.Render(t, ctrlView(), utils.WithSize(30, 5))
+	hCtrl.Type("b")
+	if ctrlVal != "ab" {
+		t.Fatalf("controlled accepted edit = %q, want ab", ctrlVal)
+	}
+	// Reject an edit -> history must remain intact (no phantom "ab" snapshot pushed).
+	reject = true
+	hCtrl.Type("X")
+	if ctrlVal != "ab" {
+		t.Fatalf("controlled rejected edit mutated value to %q", ctrlVal)
+	}
+	// Reject Undo -> undo snapshot ("a") must remain available on the undo stack!
+	hCtrl.Press("ctrl+z")
+	if ctrlVal != "ab" {
+		t.Fatalf("controlled rejected undo mutated value to %q", ctrlVal)
+	}
+	// Now accept Undo -> must restore "a" on the very first Ctrl+Z!
+	reject = false
+	hCtrl.Press("ctrl+z")
+	if ctrlVal != "a" {
+		t.Fatalf("controlled accepted undo = %q, want a", ctrlVal)
+	}
+	// Reject Redo -> redo snapshot ("ab") must remain available!
+	reject = true
+	hCtrl.Press("ctrl+y")
+	if ctrlVal != "a" {
+		t.Fatalf("controlled rejected redo mutated value to %q", ctrlVal)
+	}
+	// Now accept Redo -> must restore "ab"!
+	reject = false
+	hCtrl.Press("ctrl+y")
+	if ctrlVal != "ab" {
+		t.Fatalf("controlled accepted redo = %q, want ab", ctrlVal)
 	}
 }
 
@@ -605,7 +745,7 @@ func TestTextAreaCharLimitAndMaxLines(t *testing.T) {
 	}
 
 	// Replacing selection frees budget and clamps multi-line paste to MaxLines & CharLimit.
-	h.Press("ctrl+a")
+	h.Press("alt+a")
 	h.Paste("12\n34\n56\n78")
 	if val != "12\n34" {
 		t.Fatalf("Paste with MaxLines=2 = %q, want %q", val, "12\n34")
@@ -617,8 +757,9 @@ func TestTextAreaExternalEditor(t *testing.T) {
 		t.Skip("POSIX shell script helper")
 	}
 	dir := t.TempDir()
+	pathRecord := filepath.Join(dir, "tmp-path.txt")
 	script := filepath.Join(dir, "fake-editor.sh")
-	body := "#!/bin/sh\nprintf 'edited-by-ext\\nline2' > \"$1\"\n"
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$1\" > %q\nprintf 'edited\tby-ext\\r\\nline2' > \"$1\"\n", pathRecord)
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -633,12 +774,24 @@ func TestTextAreaExternalEditor(t *testing.T) {
 		OnChange:       func(s string) { val = s },
 	}), utils.WithSize(32, 6))
 
-	// Ctrl+G opens external editor and applies edited file contents.
+	// Ctrl+G opens external editor synchronously via Exec, sanitizes tabs & CRLF, and cleans up temp file.
 	h.Press("ctrl+g")
-	if val != "edited-by-ext\nline2" {
-		t.Fatalf("after Ctrl+G ExternalEditor = %q, want %q", val, "edited-by-ext\nline2")
+	if val != "edited by-ext\nline2" {
+		t.Fatalf("after Ctrl+G ExternalEditor = %q, want %q", val, "edited by-ext\nline2")
 	}
-	h.ExpectText("edited-by-ext")
+	h.ExpectText("edited by-ext")
+
+	recordedBytes, err := os.ReadFile(pathRecord)
+	if err != nil {
+		t.Fatalf("failed reading recorded temp path: %v", err)
+	}
+	tmpPath := string(recordedBytes)
+	if tmpPath == "" {
+		t.Fatal("external editor did not receive temp file path")
+	}
+	if _, err := os.Stat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("external editor temp file %q was not cleaned up (stat err=%v)", tmpPath, err)
+	}
 
 	// Undo reverses external editor update cleanly.
 	h.Press("ctrl+z")
@@ -656,8 +809,8 @@ func TestTextAreaExternalEditor(t *testing.T) {
 
 	// Ctrl+X with NO selection launches external editor when ExternalEditor is enabled.
 	h.Press("ctrl+x")
-	if val != "edited-by-ext\nline2" {
-		t.Fatalf("Ctrl+X without selection = %q, want %q", val, "edited-by-ext\nline2")
+	if val != "edited by-ext\nline2" {
+		t.Fatalf("Ctrl+X without selection = %q, want %q", val, "edited by-ext\nline2")
 	}
 }
 
@@ -776,15 +929,15 @@ func TestMultiSelect(t *testing.T) {
 		t.Fatalf("after skipping disabled and toggling = %v", changed)
 	}
 
-	// Limit=2 blocks selecting a 3rd item ("Python") and disables Ctrl+A.
+	// Limit=2 blocks selecting a 3rd item ("Python") and disables Alt+A.
 	h.Press("down") // Python
 	h.Press("space")
 	if !slices.Equal(changed, []string{"go", "ts"}) {
 		t.Fatalf("Limit=2 failed to cap selection: %v", changed)
 	}
-	h.Press("ctrl+a")
+	h.Press("alt+a")
 	if !slices.Equal(changed, []string{"go", "ts"}) {
-		t.Fatalf("Ctrl+A should be ignored when Limit > 0: %v", changed)
+		t.Fatalf("Alt+A should be ignored when Limit > 0: %v", changed)
 	}
 
 	// Enter now submits since len == MinSelect == 2.
@@ -793,9 +946,10 @@ func TestMultiSelect(t *testing.T) {
 		t.Fatalf("OnSubmit = %v, want [go ts]", submitted)
 	}
 
-	// Filter via '/' then type "ru", Space toggles Rust? First deselect Go via direct filter "go" + Space.
+	// Filter via '/' then type "go", press Enter to return to filtered list, then Space deselects "go".
 	h.Press("/")
 	h.Type("go")
+	h.Press("enter")
 	h.Press("space") // deselect "go"
 	if !slices.Equal(changed, []string{"ts"}) {
 		t.Fatalf("deselect via filter = %v, want [ts]", changed)
@@ -812,7 +966,31 @@ func TestMultiSelect(t *testing.T) {
 		t.Fatalf("mouse click on filtered row = %v, want [ts py]", changed)
 	}
 
-	// 2. Unlimited MultiSelect supports Ctrl+A toggle-all and mouse wheel scrolling.
+	// Regression: Filterable MultiSelect accepts Space inside '/' filter query ("foo bar")
+	// without toggling any item!
+	var spaceSel []string
+	hSpace := utils.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
+		AutoFocus:  true,
+		Filterable: true,
+		Height:     4,
+		Options: []m.Choice[string]{
+			{Label: "alpha one", Value: "a"},
+			{Label: "foo bar baz", Value: "fb"},
+			{Label: "other item", Value: "o"},
+		},
+		OnChange: func(v []string) { spaceSel = v },
+	}), utils.WithSize(36, 8))
+	hSpace.Press("/")
+	hSpace.Type("foo bar")
+	hSpace.ExpectText("foo bar baz")
+	if hSpace.Contains("alpha one") || hSpace.Contains("other item") {
+		t.Fatalf("filter 'foo bar' failed to narrow options:\n%s", hSpace.PlainText())
+	}
+	if len(spaceSel) != 0 {
+		t.Fatalf("typing Space inside filter toggled item unexpectedly: %v", spaceSel)
+	}
+
+	// 2. Unlimited MultiSelect supports Alt+A toggle-all (NOT Ctrl+A) and mouse wheel scrolling.
 	many := make([]m.Choice[int], 20)
 	for i := range many {
 		many[i] = m.Choice[int]{Label: fmt.Sprintf("Item %02d", i), Value: i, Disabled: i == 5}
@@ -825,13 +1003,13 @@ func TestMultiSelect(t *testing.T) {
 		OnChange:  func(v []int) { allSel = v },
 	}), utils.WithSize(30, 8))
 
-	h2.Press("ctrl+a")
+	h2.Press("alt+a")
 	if len(allSel) != 19 || slices.Contains(allSel, 5) {
-		t.Fatalf("Ctrl+A select-all = %d items (contains disabled 5=%v)", len(allSel), slices.Contains(allSel, 5))
+		t.Fatalf("Alt+A select-all = %d items (contains disabled 5=%v)", len(allSel), slices.Contains(allSel, 5))
 	}
-	h2.Press("ctrl+a")
+	h2.Press("alt+a")
 	if len(allSel) != 0 {
-		t.Fatalf("second Ctrl+A should deselect all, got %v", allSel)
+		t.Fatalf("second Alt+A should deselect all, got %v", allSel)
 	}
 	h2.Wheel(4, 2, m.MouseWheelDown)
 	h2.ExpectText("Item 03")
@@ -979,4 +1157,593 @@ func TestConfirm(t *testing.T) {
 	if disHit {
 		t.Fatalf("disabled Confirm triggered OnSubmit")
 	}
+}
+
+func TestInputWidgetsDoNotSwallowAltArrowSpatialNav(t *testing.T) {
+	opts := []m.Choice[string]{
+		{Label: "Alpha", Value: "a"},
+		{Label: "Beta", Value: "b"},
+	}
+
+	cases := []struct {
+		name   string
+		id     string
+		widget m.Node
+	}{
+		{
+			name: "Input",
+			id:   "w-input",
+			widget: m.Input(m.InputProps{
+				ID:           "w-input",
+				AutoFocus:    true,
+				DefaultValue: "hello world",
+				Style:        m.NewStyle().W(24),
+			}),
+		},
+		{
+			name: "TextArea",
+			id:   "w-ta",
+			widget: m.TextArea(m.TextAreaProps{
+				ID:           "w-ta",
+				AutoFocus:    true,
+				Rows:         3,
+				DefaultValue: "line one\nline two",
+				Style:        m.NewStyle().W(24),
+			}),
+		},
+		{
+			name: "Select",
+			id:   "w-sel",
+			widget: m.Select(m.SelectProps[string]{
+				ID:        "w-sel",
+				AutoFocus: true,
+				Compact:   true,
+				Options:   opts,
+				Style:     m.NewStyle().W(20),
+			}),
+		},
+		{
+			name: "MultiSelect",
+			id:   "w-ms",
+			widget: m.MultiSelect(m.MultiSelectProps[string]{
+				ID:        "w-ms",
+				AutoFocus: true,
+				Options:   opts,
+				Height:    3,
+				Style:     m.NewStyle().W(24),
+			}),
+		},
+		{
+			name: "Confirm",
+			id:   "w-confirm",
+			widget: m.Confirm(m.ConfirmProps{
+				ID:        "w-confirm",
+				AutoFocus: true,
+				Inline:    true,
+				Title:     "Proceed?",
+			}),
+		},
+		{
+			name: "Slider",
+			id:   "w-slider",
+			widget: m.Slider(m.SliderProps{
+				ID:           "w-slider",
+				AutoFocus:    true,
+				Min:          0,
+				Max:          100,
+				DefaultValue: 50,
+				Style:        m.NewStyle().W(24),
+			}),
+		},
+		{
+			name: "RadioGroup",
+			id:   "w-radio",
+			widget: m.RadioGroup(m.RadioGroupProps[string]{
+				ID:           "w-radio",
+				AutoFocus:    true,
+				DefaultValue: "a",
+				Options:      opts,
+				Style:        m.NewStyle().W(20),
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := utils.Render(t, m.HStack(
+				tc.widget,
+				m.Button(m.ButtonProps{ID: "neighbor", Label: "Next", Compact: true}),
+			).Gap(2), utils.WithSize(64, 10), utils.WithRootOptions(m.WithSpatialNavigation()))
+
+			if got := h.Root().ActiveFocusID(); got != tc.id {
+				t.Fatalf("%s initial focus = %q, want %q", tc.name, got, tc.id)
+			}
+			h.Press("alt+right")
+			if got := h.Root().ActiveFocusID(); got != "neighbor" {
+				t.Fatalf("%s swallowed Alt+Right spatial navigation: focus stayed %q, want neighbor", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestDisabledWidgetsDoNotStealOrKeepFocus(t *testing.T) {
+	opts := []m.Choice[string]{
+		{Label: "One", Value: "1"},
+		{Label: "Two", Value: "2"},
+	}
+
+	// 1. Disabled widgets mounted first must NOT steal initial focus — focus lands on first enabled widget.
+	hInit := utils.Render(t, m.VStack(
+		m.Button(m.ButtonProps{ID: "dis-btn", Label: "DisBtn", Disabled: true, Compact: true}),
+		m.Input(m.InputProps{ID: "dis-input", DefaultValue: "locked", Disabled: true}),
+		m.TextArea(m.TextAreaProps{ID: "dis-ta", Rows: 2, DefaultValue: "locked", Disabled: true}),
+		m.Select(m.SelectProps[string]{ID: "dis-sel", Options: opts, Disabled: true, Compact: true}),
+		m.Checkbox(m.CheckboxProps{ID: "dis-chk", Label: "DisChk", Disabled: true}),
+		m.Switch(m.SwitchProps{ID: "dis-sw", Label: "DisSw", Disabled: true}),
+		m.Button(m.ButtonProps{ID: "first-enabled", Label: "Enabled", Compact: true}),
+	), utils.WithSize(40, 16))
+	if got := hInit.Root().ActiveFocusID(); got != "first-enabled" {
+		t.Fatalf("disabled widgets stole initial focus: got %q, want first-enabled", got)
+	}
+
+	// 2. Disabled: true with AutoFocus: true must NOT steal focus from an enabled widget.
+	hAuto := utils.Render(t, m.VStack(
+		m.Button(m.ButtonProps{ID: "enabled-btn", Label: "Stay", Compact: true}),
+		m.Button(m.ButtonProps{ID: "dis-auto-btn", Label: "NoSteal", Disabled: true, AutoFocus: true, Compact: true}),
+		m.Input(m.InputProps{ID: "dis-auto-in", DefaultValue: "nope", Disabled: true, AutoFocus: true}),
+		m.TextArea(m.TextAreaProps{ID: "dis-auto-ta", Rows: 2, Disabled: true, AutoFocus: true}),
+	), utils.WithSize(40, 12))
+	if got := hAuto.Root().ActiveFocusID(); got != "enabled-btn" {
+		t.Fatalf("Disabled+AutoFocus widget stole focus: got %q, want enabled-btn", got)
+	}
+
+	// 3. Flipping Disabled: false -> true on a focused control moves focus off it (Button and Input).
+	for _, kind := range []string{"button", "input"} {
+		t.Run("flip_disabled_"+kind, func(t *testing.T) {
+			var setDisabled func(bool)
+			view := m.View(func(c *m.Ctx) m.Node {
+				dis, setDis := m.UseState(c, false)
+				setDisabled = setDis
+				var target m.Node
+				if kind == "button" {
+					target = m.Button(m.ButtonProps{ID: "target", Label: "Target", AutoFocus: true, Disabled: dis, Compact: true})
+				} else {
+					target = m.Input(m.InputProps{ID: "target", DefaultValue: "edit", AutoFocus: true, Disabled: dis})
+				}
+				return m.VStack(
+					target,
+					m.Button(m.ButtonProps{ID: "fallback", Label: "Fallback", Compact: true}),
+				)
+			})
+			h := utils.Render(t, view(), utils.WithSize(40, 8))
+			if got := h.Root().ActiveFocusID(); got != "target" {
+				t.Fatalf("initial focus = %q, want target", got)
+			}
+
+			h.Root().FlushSync(func() { setDisabled(true) })
+			if got := h.Root().ActiveFocusID(); got != "fallback" {
+				t.Fatalf("after flipping %s Disabled=true, focus = %q, want fallback", kind, got)
+			}
+
+			// Tab must not re-focus the disabled target.
+			h.Press("tab")
+			if got := h.Root().ActiveFocusID(); got != "fallback" {
+				t.Fatalf("Tab moved focus onto disabled %s: got %q, want fallback", kind, got)
+			}
+		})
+	}
+}
+
+func TestSelectFilterableInsideModalDialogTabClosesCleanly(t *testing.T) {
+	opts := []m.Choice[string]{
+		{Label: "Alpha", Value: "a"},
+		{Label: "Beta", Value: "b"},
+		{Label: "Gamma", Value: "g"},
+	}
+	h := utils.Render(t, m.Box(m.Props{Style: m.NewStyle().WPct(100).HPct(100)},
+		m.Button(m.ButtonProps{ID: "bg-btn", Label: "BehindModal", Compact: true}),
+		m.Dialog(m.DialogProps{
+			Open:      true,
+			Title:     "Settings",
+			Width:     44,
+			HideClose: true,
+		},
+			m.VStack(
+				m.Button(m.ButtonProps{ID: "dlg-before", Label: "Before", Compact: true}),
+				m.Select(m.SelectProps[string]{
+					ID:                "dlg-select",
+					Compact:           true,
+					Filterable:        true,
+					FilterPlaceholder: "Pick item…",
+					Options:           opts,
+				}),
+				m.Button(m.ButtonProps{ID: "dlg-after", Label: "After", Compact: true}),
+			).Gap(1),
+		),
+	), utils.WithSize(64, 20))
+
+	// Move focus inside modal onto dlg-select and open its filterable popup.
+	h.Root().SetFocus("dlg-select")
+	h.Flush()
+	if got := h.Root().ActiveFocusID(); got != "dlg-select" {
+		t.Fatalf("pre-open focus = %q, want dlg-select", got)
+	}
+
+	h.Press("enter")
+	h.ExpectText("Pick item…")
+	h.ExpectText("Gamma")
+
+	// Pressing Tab inside the filterable popup closes it cleanly and returns focus
+	// to dlg-select (NOT behind the modal to bg-btn and NOT to dlg-before/dlg-after).
+	h.Press("tab")
+	if h.Contains("Pick item…") {
+		t.Fatalf("Select filter popup did not close on Tab:\n%s", h.PlainText())
+	}
+	if got := h.Root().ActiveFocusID(); got != "dlg-select" {
+		t.Fatalf("after Tab closed Select popup inside Dialog, focus = %q, want dlg-select", got)
+	}
+
+	// Subsequent Tab cycles normally within the modal (to dlg-after) and never escapes to bg-btn.
+	h.Press("tab")
+	if got := h.Root().ActiveFocusID(); got != "dlg-after" {
+		t.Fatalf("next Tab inside Dialog focused %q, want dlg-after", got)
+	}
+	h.Press("tab")
+	if got := h.Root().ActiveFocusID(); got == "bg-btn" {
+		t.Fatalf("Tab escaped modal Dialog onto bg-btn")
+	}
+}
+
+func TestInputSuggestionsCharLimitCaseAndReadOnly(t *testing.T) {
+	// 1. Input with Suggestions: ["APPLEPIE"], CharLimit: 5, Value: "apple" must NOT
+	// trap Tab or overwrite "apple" -> "APPLE".
+	val := "apple"
+	onChangeCalls := 0
+	hCase := utils.Render(t, m.VStack(
+		m.Input(m.InputProps{
+			ID:          "case-limit",
+			AutoFocus:   true,
+			CharLimit:   5,
+			Value:       &val,
+			Suggestions: []string{"APPLEPIE"},
+			OnChange: func(s string) {
+				onChangeCalls++
+				val = s
+			},
+		}),
+		m.Button(m.ButtonProps{ID: "after-case", Label: "Next", Compact: true}),
+	), utils.WithSize(36, 5))
+
+	// Right arrow at EOL must not overwrite "apple" -> "APPLE".
+	hCase.Press("right")
+	if val != "apple" || onChangeCalls != 0 {
+		t.Fatalf("Right at CharLimit overwrote value: val=%q calls=%d", val, onChangeCalls)
+	}
+
+	// Tab must advance focus to after-case and leave val untouched as "apple".
+	hCase.Press("tab")
+	if got := hCase.Root().ActiveFocusID(); got != "after-case" {
+		t.Fatalf("Tab at CharLimit with case-differing suggestion trapped focus in %q, want after-case", got)
+	}
+	if val != "apple" || onChangeCalls != 0 {
+		t.Fatalf("Tab at CharLimit overwrote value: val=%q calls=%d", val, onChangeCalls)
+	}
+
+	// 2. ReadOnly: true disables suggestions and ignores Ctrl+N / Ctrl+P (propagates instead of swallowing).
+	var roChanged bool
+	var seenKeys []string
+	roApp := m.View(func(c *m.Ctx) m.Node {
+		m.UseKey(c, func(ev *m.KeyEvent) {
+			seenKeys = append(seenKeys, ev.String())
+		})
+		return m.VStack(
+			m.Input(m.InputProps{
+				ID:           "ro-input",
+				AutoFocus:    true,
+				ReadOnly:     true,
+				DefaultValue: "de",
+				Suggestions:  []string{"Deploy", "Debug"},
+				OnChange:     func(string) { roChanged = true },
+			}),
+			m.Button(m.ButtonProps{ID: "after-ro", Label: "After", Compact: true}),
+		)
+	})
+	hRO := utils.Render(t, roApp(), utils.WithSize(36, 5))
+	if hRO.Contains("ploy") || hRO.Contains("bug") {
+		t.Fatalf("ReadOnly Input rendered ghost suggestion:\n%s", hRO.PlainText())
+	}
+	hRO.Press("ctrl+n")
+	hRO.Press("ctrl+p")
+	if roChanged {
+		t.Fatal("ReadOnly Input fired OnChange on Ctrl+N/Ctrl+P")
+	}
+	if !slices.Contains(seenKeys, "ctrl+n") || !slices.Contains(seenKeys, "ctrl+p") {
+		t.Fatalf("ReadOnly Input swallowed Ctrl+N/Ctrl+P: seen=%v", seenKeys)
+	}
+	hRO.Press("tab")
+	if got := hRO.Root().ActiveFocusID(); got != "after-ro" {
+		t.Fatalf("Tab on ReadOnly Input with suggestions focused %q, want after-ro", got)
+	}
+}
+
+func TestInputInsideCSSGridColSpan(t *testing.T) {
+	wideText := "0123456789abcdefghij0123456789"
+	h := utils.Render(t, m.Grid(m.Props{
+		Style: m.NewStyle().W(40).Grid(m.Fr(1), m.Fr(1)),
+	},
+		m.Input(m.InputProps{
+			DefaultValue: wideText,
+			Style:        m.NewStyle().Span(2, 1),
+		}),
+		m.Text("left-col"),
+		m.Text("right-col"),
+	), utils.WithSize(40, 5))
+
+	// Spanning both 20-col tracks allows the full 30-char string to display without clipping.
+	h.ExpectText(wideText)
+
+	// Sibling grid cells sit on row 1 in columns 0 and 20 (Input occupied both columns of row 0).
+	lx, ly := locate(t, h, "left-col")
+	rx, ry := locate(t, h, "right-col")
+	if ly != 1 || lx != 0 || ry != 1 || rx != 20 {
+		t.Fatalf("Grid Span(2,1) sibling placement mismatch: left=(%d,%d) right=(%d,%d), want (0,1) and (20,1)\n%s",
+			lx, ly, rx, ry, h.PlainText())
+	}
+}
+
+func TestTextAreaTabsCursorXAndSoftWrap(t *testing.T) {
+	// 1. Hardware cursor X aligns cleanly with 4-cell tab stops ("\tabc" and "a\tb").
+	vt := utils.NewVT(24, 6)
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
+		AutoFocus:    true,
+		Rows:         3,
+		DefaultValue: "\tabc\na\tb",
+	}), utils.WithSize(24, 6))
+	vt.Feed(h.Terminal().TakeOutput())
+
+	// Line 0: "\tabc" -> '\t' occupies 4 cells before 'a'.
+	// Line 1: "a\tb" -> 'a' at offset 0, '\t' pads 3 cells to stop 4, 'b' at offset 4.
+	ax0, _ := locate(t, h, "abc")
+	// Border (1) + PadX (1) = content starts at X=2, so 'a' after leading '\t' is at X=6.
+	if ax0 != 6 {
+		t.Fatalf("leading tab in TextArea placed 'abc' at X=%d, want 6 (contentStart 2 + tab 4):\n%s", ax0, h.PlainText())
+	}
+	lines := strings.Split(h.PlainText(), "\n")
+	var row1 string
+	for _, ln := range lines {
+		if strings.Contains(ln, "a   b") {
+			row1 = ln
+			break
+		}
+	}
+	if row1 == "" {
+		t.Fatalf("expected mid-line tab in 'a\\tb' to expand to 3 spaces ('a   b'):\n%s", h.PlainText())
+	}
+	bx1 := m.StringWidth(row1[:strings.Index(row1, "b")])
+	// Caret starts at end of "a\tb" -> hardware cursor X must be right after 'b' (bx1 + 1).
+	if !vt.CursorVisible || vt.X != bx1+1 {
+		t.Fatalf("hardware cursor after 'a\\tb' at X=%d (visible=%v), want X=%d", vt.X, vt.CursorVisible, bx1+1)
+	}
+
+	// Move to row 0, Home -> cursor at start of '\t' (X=2), Right -> jumps 4 cells to 'a' (X=6).
+	h.Press("up")
+	h.Press("home")
+	vt.Feed(h.Terminal().TakeOutput())
+	if vt.X != 2 {
+		t.Fatalf("cursor at Home before '\\t' X=%d, want 2", vt.X)
+	}
+	h.Press("right")
+	vt.Feed(h.Terminal().TakeOutput())
+	if vt.X != ax0 {
+		t.Fatalf("cursor after stepping right across '\\t' X=%d, want %d", vt.X, ax0)
+	}
+
+	// 2. SoftWrap with '\t' wraps at 4-cell tab stops ("\tabcdefgh" at availW=10 -> "    abcdef" / "gh").
+	// Width 14: 2 frame + 2 pad -> availW = 10.
+	var val string
+	hWrap := utils.Render(t, m.TextArea(m.TextAreaProps{
+		AutoFocus:    true,
+		Rows:         4,
+		SoftWrap:     true,
+		DefaultValue: "\tabcdefgh",
+		OnChange:     func(s string) { val = s },
+	}), utils.WithSize(14, 6))
+	hWrap.ExpectText("    abcdef")
+	hWrap.ExpectText("gh")
+	// Verify 'gh' wrapped onto a separate row below '    abcdef'.
+	_, yTop := locate(t, hWrap, "    abcdef")
+	_, yBot := locate(t, hWrap, "gh")
+	if yBot != yTop+1 {
+		t.Fatalf("expected 'gh' on wrapped row %d, got row %d:\n%s", yTop+1, yBot, hWrap.PlainText())
+	}
+
+	// Moving up from end of "gh" (vx=2) onto "    abcdef" lands inside the tab/prefix cleanly and typing works.
+	hWrap.Press("up")
+	hWrap.Press("end")
+	hWrap.Type("!")
+	if !strings.Contains(val, "!") || !strings.HasPrefix(val, "\t") {
+		t.Fatalf("editing after SoftWrap tab navigation produced unexpected value %q", val)
+	}
+}
+
+func TestInputControlledTransformPreservesCaretAndExternalReplaceMovesToEnd(t *testing.T) {
+	// 1. Controlled Input with strings.ToUpper transform keeps caret mid-string (never teleports to EOL),
+	//    verified under StrictMode (pure render, zero render-phase state mutation).
+	var upperVal string
+	upperView := m.View(func(c *m.Ctx) m.Node {
+		v, setV := m.UseState(c, "ABCD")
+		upperVal = v
+		return m.Input(m.InputProps{
+			AutoFocus: true,
+			Value:     &v,
+			OnChange: func(next string) {
+				setV(strings.ToUpper(next))
+			},
+		})
+	})
+	hUpper := utils.Render(t, upperView(), utils.WithSize(30, 3), utils.WithRootOptions(m.WithStrictMode()))
+	hUpper.ExpectText("ABCD")
+
+	// Move caret to index 2 ("AB|CD"), type 'x' -> "ABX|CD", then 'y' -> "ABXY|CD".
+	hUpper.Press("left")
+	hUpper.Press("left")
+	hUpper.Type("x")
+	if upperVal != "ABXCD" {
+		t.Fatalf("after transformed 'x' = %q, want %q", upperVal, "ABXCD")
+	}
+	hUpper.Type("y")
+	if upperVal != "ABXYCD" {
+		t.Fatalf("after transformed 'y' = %q, want %q (caret teleported?)", upperVal, "ABXYCD")
+	}
+
+	// 2. Controlled Input external replacement (no user edit) moves caret to EOL,
+	//    both from initial empty value and after a prior user edit.
+	var extVal string
+	var setExtVal func(string)
+	extView := m.View(func(c *m.Ctx) m.Node {
+		v, setV := m.UseState(c, "")
+		extVal = v
+		setExtVal = setV
+		return m.Input(m.InputProps{
+			AutoFocus: true,
+			Value:     &v,
+			OnChange:  setV,
+		})
+	})
+	hExt := utils.Render(t, extView(), utils.WithSize(30, 3), utils.WithRootOptions(m.WithStrictMode()))
+
+	hExt.Root().FlushSync(func() { setExtVal("/fix") })
+	hExt.ExpectText("/fix")
+	hExt.Press("backspace")
+	if extVal != "/fi" {
+		t.Fatalf("after external replace '/fix' + Backspace = %q, want %q", extVal, "/fi")
+	}
+
+	// After a user edit, another external replacement also moves caret to EOL.
+	hExt.Type("z")
+	if extVal != "/fiz" {
+		t.Fatalf("after typing 'z' = %q, want %q", extVal, "/fiz")
+	}
+	hExt.Root().FlushSync(func() { setExtVal("/review") })
+	hExt.ExpectText("/review")
+	hExt.Press("backspace")
+	if extVal != "/revie" {
+		t.Fatalf("after second external replace '/review' + Backspace = %q, want %q", extVal, "/revie")
+	}
+
+	// 3. Pure controlled rejection preserves caret.prev (does not advance caret on rejected edits).
+	reject := true
+	var rejVal string
+	var lastProposed string
+	rejView := m.View(func(c *m.Ctx) m.Node {
+		v, setV := m.UseState(c, "ABCD")
+		rejVal = v
+		return m.Input(m.InputProps{
+			AutoFocus: true,
+			Value:     &v,
+			OnChange: func(next string) {
+				lastProposed = next
+				if !reject {
+					setV(next)
+				}
+			},
+		})
+	})
+	hRej := utils.Render(t, rejView(), utils.WithSize(30, 3), utils.WithRootOptions(m.WithStrictMode()))
+
+	hRej.Press("home")
+	hRej.Type("x")
+	if rejVal != "ABCD" || lastProposed != "xABCD" {
+		t.Fatalf("first rejected edit: val=%q proposed=%q, want 'ABCD' / 'xABCD'", rejVal, lastProposed)
+	}
+	hRej.Type("y")
+	if rejVal != "ABCD" || lastProposed != "yABCD" {
+		t.Fatalf("second rejected edit advanced caret: val=%q proposed=%q, want 'ABCD' / 'yABCD'", rejVal, lastProposed)
+	}
+	reject = false
+	hRej.Type("z")
+	if rejVal != "zABCD" {
+		t.Fatalf("accepted edit after rejections = %q, want %q", rejVal, "zABCD")
+	}
+
+	// 4. Controlled rejection settles caret so a subsequent external Value replacement
+	//    moves caret to EOL (Backspace deletes the last char, not index 0 or mid-string).
+	t.Run("home_reject_then_external_replace_moves_to_eol", func(t *testing.T) {
+		rejectEdit := true
+		var curVal string
+		var setVal func(string)
+		view := m.View(func(c *m.Ctx) m.Node {
+			v, setV := m.UseState(c, "ABCD")
+			curVal = v
+			setVal = setV
+			return m.Input(m.InputProps{
+				AutoFocus: true,
+				Value:     &v,
+				OnChange: func(next string) {
+					if !rejectEdit {
+						setV(next)
+					}
+				},
+			})
+		})
+		h := utils.Render(t, view(), utils.WithSize(30, 3), utils.WithRootOptions(m.WithStrictMode()))
+
+		h.Press("home")
+		h.Type("x") // rejected at index 0
+		if curVal != "ABCD" {
+			t.Fatalf("rejected edit mutated value to %q", curVal)
+		}
+
+		// External replacement while edits are now accepted -> caret must move to EOL.
+		rejectEdit = false
+		h.Root().FlushSync(func() { setVal("/review") })
+		h.ExpectText("/review")
+		h.Press("backspace")
+		if curVal != "/revie" {
+			t.Fatalf("after Home + reject + external replace '/review' + Backspace = %q, want %q", curVal, "/revie")
+		}
+	})
+
+	t.Run("max_length_reject_then_external_replace_moves_to_eol", func(t *testing.T) {
+		var curVal string
+		var setVal func(string)
+		var lastProp string
+		view := m.View(func(c *m.Ctx) m.Node {
+			v, setV := m.UseState(c, "ABCD")
+			curVal = v
+			setVal = setV
+			return m.Input(m.InputProps{
+				AutoFocus: true,
+				Value:     &v,
+				OnChange: func(next string) {
+					lastProp = next
+					if len(next) <= 4 {
+						setV(next)
+					}
+				},
+			})
+		})
+		h := utils.Render(t, view(), utils.WithSize(30, 3), utils.WithRootOptions(m.WithStrictMode()))
+
+		// Move caret mid-string ("AB|CD"), type 'x' -> rejected by parent max-length 4.
+		h.Press("left")
+		h.Press("left")
+		h.Type("x")
+		if curVal != "ABCD" || lastProp != "ABxCD" {
+			t.Fatalf("max-length rejection: val=%q proposed=%q, want 'ABCD' / 'ABxCD'", curVal, lastProp)
+		}
+		// Another rejected keystroke stays at index 2 (did not drift to 3).
+		h.Type("y")
+		if curVal != "ABCD" || lastProp != "AByCD" {
+			t.Fatalf("second max-length rejection: val=%q proposed=%q, want 'ABCD' / 'AByCD'", curVal, lastProp)
+		}
+
+		// External replacement to "WXYZ" -> caret must move to EOL (4), so Backspace deletes 'Z' -> "WXY".
+		h.Root().FlushSync(func() { setVal("WXYZ") })
+		h.ExpectText("WXYZ")
+		h.Press("backspace")
+		if curVal != "WXY" {
+			t.Fatalf("after max-length reject + external replace 'WXYZ' + Backspace = %q, want %q", curVal, "WXY")
+		}
+	})
 }

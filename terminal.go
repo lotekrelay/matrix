@@ -211,15 +211,16 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	fc := strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR")))
 	forceOff := fc == "0" || fc == "false"
 	forceOn := fc != "" && !forceOff
+	forced := !noColor && (cliForce || forceOn)
 
 	profile := ProfileANSI256
 	ct := strings.ToLower(getenv("COLORTERM"))
 	switch {
-	case t == "dumb" && !cliForce && !forceOn:
+	case t == "dumb" && !forced:
 		profile = ProfilePlain
 	case noColor:
 		profile = ProfileNone
-	case (cliColor == "0" || forceOff) && !cliForce && !forceOn:
+	case (cliColor == "0" || forceOff) && !forced:
 		profile = ProfileNone
 	case strings.Contains(ct, "truecolor") || strings.Contains(ct, "24bit"),
 		strings.Contains(t, "direct") || containsAny(t, trueColorTermNames...):
@@ -255,7 +256,7 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		MouseShapes:    !inTmux && !inScreen && (isKitty || isGhostty || isFoot),
 		OSC52:          !isLegacy,
 		OSC8:           !isLegacy,
-		KittyKeyboard:  !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
+		KittyKeyboard:  !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm),
 		KittyGraphics:  !inTmux && !inScreen && !inVSCode && (isKitty || isGhostty || isWezTerm),
 		ITerm2Graphics: !inTmux && !inScreen && (isITerm || inVSCode || isWezTerm || tp == "tabby" || tp == "warpterminal" || tp == "rio" || tp == "mintty"),
 		Sixel:          !inTmux && !inScreen && isFoot,
@@ -271,7 +272,26 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		caps.BackgroundIsDark = dark
 	}
 	pinGraphics(&caps, getenv("MATRIX_GRAPHICS"))
+	sanitizePlainCapabilities(&caps)
 	return caps
+}
+
+func sanitizePlainCapabilities(caps *Capabilities) {
+	if caps.ColorProfile != ProfilePlain {
+		return
+	}
+	caps.SyncOutput = false
+	caps.SyncHold = false
+	caps.UnicodeCore = false
+	caps.KittyKeyboard = false
+	caps.KittyGraphics = false
+	caps.ITerm2Graphics = false
+	caps.Sixel = false
+	caps.MouseSGR = false
+	caps.MouseShapes = false
+	caps.OSC52 = false
+	caps.OSC8 = false
+	caps.ColorSchemeNotify = false
 }
 
 func envColorForced(getenv func(string) string) bool {
@@ -417,6 +437,19 @@ func (c Capabilities) mouseShapeX11Names() bool {
 	return xtermVersion(strings.ToLower(c.TerminalName)) > 0
 }
 
+// restoreWriteGrace bounds how long restoring the terminal waits to send its
+// closing control sequences before it puts the tty/console back in cooked mode anyway.
+const restoreWriteGrace = 250 * time.Millisecond
+
+func mergeResizeEvent(prev, next ResizeEvent) ResizeEvent {
+	next.Resumed = next.Resumed || prev.Resumed
+	if (next.Width <= 0 || next.Height <= 0) && prev.Width > 0 && prev.Height > 0 {
+		next.Width = prev.Width
+		next.Height = prev.Height
+	}
+	return next
+}
+
 func sendLatestResize(ch chan ResizeEvent, ev ResizeEvent) {
 	for {
 		select {
@@ -426,7 +459,7 @@ func sendLatestResize(ch chan ResizeEvent, ev ResizeEvent) {
 		}
 		select {
 		case dropped := <-ch:
-			ev.Resumed = ev.Resumed || dropped.Resumed
+			ev = mergeResizeEvent(dropped, ev)
 		default:
 		}
 	}
@@ -676,6 +709,7 @@ type modeTracker struct {
 	Raw              bool
 	AltScreen        bool
 	AltScreenEntered bool
+	CursorHidden     bool
 	Mouse            MouseMode
 	ActiveMouse      MouseMode
 	BracketedPaste   bool
@@ -694,6 +728,7 @@ func newModeTracker(altScreen bool) modeTracker {
 	return modeTracker{
 		AltScreen:      altScreen,
 		Mouse:          MouseModeInherit,
+		ActiveMouse:    MouseModeNone,
 		BracketedPaste: true,
 		FocusReporting: true,
 		KittyFlags:     defaultKittyKeyboardFlags,
@@ -714,6 +749,12 @@ func (m *modeTracker) resolvedMouse(caps Capabilities) MouseMode {
 }
 
 func mouseSequence(prev, next MouseMode) string {
+	if prev == MouseModeInherit {
+		prev = MouseModeNone
+	}
+	if next == MouseModeInherit {
+		next = MouseModeNone
+	}
 	if prev == next {
 		return ""
 	}
@@ -741,6 +782,9 @@ func syncBoolMode(sb *strings.Builder, on *bool, want bool, enableSeq, disableSe
 }
 
 func (m *modeTracker) syncModes(sb *strings.Builder, caps Capabilities) {
+	if caps.ColorProfile == ProfilePlain {
+		return
+	}
 	syncBoolMode(sb, &m.UnicodeCoreOn, caps.UnicodeCore && caps.ColorProfile != ProfileNone && caps.ColorProfile != ProfilePlain, seqEnableUnicodeCore, seqDisableUnicodeCore)
 	syncBoolMode(sb, &m.BracketedPasteOn, m.BracketedPaste && !caps.NoInput, seqEnableBracketPaste, seqDisableBracketPaste)
 	syncBoolMode(sb, &m.FocusReportingOn, m.FocusReporting && !caps.NoInput, seqEnableFocus, seqDisableFocus)
@@ -781,7 +825,13 @@ func (m *modeTracker) syncModes(sb *strings.Builder, caps Capabilities) {
 
 func (m *modeTracker) beginEnter(caps Capabilities) string {
 	m.Raw = true
+	if caps.ColorProfile == ProfilePlain {
+		m.AltScreenEntered = false
+		m.CursorHidden = false
+		return ""
+	}
 	m.AltScreenEntered = m.AltScreen
+	m.CursorHidden = true
 	var sb strings.Builder
 	sb.Grow(96)
 	if m.AltScreenEntered {
@@ -797,6 +847,13 @@ func (m *modeTracker) endRestore(syncHold bool) string {
 		return ""
 	}
 	m.Raw = false
+	mouseActive := m.ActiveMouse == MouseModeCell || m.ActiveMouse == MouseModeAll
+	if !m.CursorHidden && !m.AltScreenEntered && !m.SchemeNotifyOn && !m.KittyPushed &&
+		!m.ModifyOtherOn && !m.FocusReportingOn && !m.BracketedPasteOn &&
+		!mouseActive && !m.UnicodeCoreOn {
+		m.ActiveMouse = MouseModeNone
+		return ""
+	}
 	var sb strings.Builder
 	sb.Grow(96)
 	if syncHold {
@@ -823,16 +880,19 @@ func (m *modeTracker) endRestore(syncHold bool) string {
 		sb.WriteString(seqDisableBracketPaste)
 		m.BracketedPasteOn = false
 	}
-	if m.ActiveMouse != MouseModeNone {
+	if mouseActive {
 		sb.WriteString(seqDisableMouse)
-		m.ActiveMouse = MouseModeNone
 	}
+	m.ActiveMouse = MouseModeNone
 	if m.UnicodeCoreOn {
 		sb.WriteString(seqDisableUnicodeCore)
 		m.UnicodeCoreOn = false
 	}
-	sb.WriteString(seqResetSGR)
-	sb.WriteString(seqShowCursor)
+	if m.CursorHidden {
+		sb.WriteString(seqResetSGR)
+		sb.WriteString(seqShowCursor)
+		m.CursorHidden = false
+	}
 	if m.AltScreenEntered {
 		// Scroll margins outlive the alternate screen, so a frame cut off between setting
 		// and resetting them would leave the shell scrolling inside a band.
@@ -844,7 +904,7 @@ func (m *modeTracker) endRestore(syncHold bool) string {
 }
 
 func (m *modeTracker) syncCapabilities(caps Capabilities) string {
-	if !m.Raw {
+	if !m.Raw || caps.ColorProfile == ProfilePlain {
 		return ""
 	}
 	var sb strings.Builder
@@ -889,24 +949,24 @@ func (b *terminalBase) initBase(caps Capabilities, resizeBuf int, writeSeq, writ
 	b.writeOut = writeOut
 }
 
-func (b *terminalBase) syncModesLocked() {
+func (b *terminalBase) syncModesSeqLocked() (string, func(string) error) {
 	if !b.modes.Raw {
-		return
+		return "", nil
 	}
-	if seq := b.modes.syncCapabilities(b.caps); seq != "" && b.writeSeq != nil {
-		_ = b.writeSeq(seq)
+	return b.modes.syncCapabilities(b.caps), b.writeSeq
+}
+
+func emitSyncSeq(seq string, writeSeq func(string) error) {
+	if seq != "" && writeSeq != nil {
+		_ = writeSeq(seq)
 	}
 }
 
-func (b *terminalBase) writeLive(seq string) error {
-	fn := b.writeOut
-	if fn == nil {
-		fn = b.writeSeq
+func (b *terminalBase) liveWriterLocked() func(string) error {
+	if b.writeOut != nil {
+		return b.writeOut
 	}
-	if fn == nil {
-		return nil
-	}
-	return fn(seq)
+	return b.writeSeq
 }
 
 func (b *terminalBase) Capabilities() Capabilities {
@@ -929,9 +989,11 @@ func (b *terminalBase) ApplyCapabilities(caps Capabilities) {
 	if b.onCaps != nil {
 		b.onCaps(&caps)
 	}
+	sanitizePlainCapabilities(&caps)
 	b.caps = caps
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) SetAltScreen(enabled bool) {
@@ -940,36 +1002,41 @@ func (b *terminalBase) SetAltScreen(enabled bool) {
 	if b.onAlt != nil {
 		b.onAlt(enabled)
 	}
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) SetMouseMode(mode MouseMode) {
 	b.mu.Lock()
 	b.modes.Mouse = mode
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) SetBracketedPaste(enabled bool) {
 	b.mu.Lock()
 	b.modes.BracketedPaste = enabled
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) SetFocusReporting(enabled bool) {
 	b.mu.Lock()
 	b.modes.FocusReporting = enabled
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) SetKittyKeyboardFlags(flags int) {
 	b.mu.Lock()
 	b.modes.KittyFlags = flags
-	b.syncModesLocked()
+	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
+	emitSyncSeq(seq, writeSeq)
 }
 
 func (b *terminalBase) ResizeCh() <-chan ResizeEvent { return b.resizeCh }
@@ -981,17 +1048,25 @@ func (b *terminalBase) ColorProfile() ColorProfile {
 }
 
 func (b *terminalBase) SetTitle(title string) error {
-	return b.writeLive(formatWindowTitle(title))
+	b.mu.Lock()
+	plain := b.caps.ColorProfile == ProfilePlain
+	fn := b.liveWriterLocked()
+	b.mu.Unlock()
+	if plain || fn == nil {
+		return nil
+	}
+	return fn(formatWindowTitle(title))
 }
 
 func (b *terminalBase) copySelection(sel, text string) error {
 	b.mu.Lock()
 	osc52 := b.caps.OSC52
+	fn := b.liveWriterLocked()
 	b.mu.Unlock()
-	if !osc52 {
+	if !osc52 || fn == nil {
 		return nil
 	}
-	return b.writeLive(formatOSC52Selection(sel, text))
+	return fn(formatOSC52Selection(sel, text))
 }
 
 func (b *terminalBase) CopyClipboard(text string) error {

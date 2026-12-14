@@ -1,11 +1,14 @@
 package utils
 
 import (
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,27 +37,24 @@ func (r *recorderTB) runCleanups() {
 	r.cleanups = nil
 }
 
-func withUpdateGolden(t *testing.T, v bool) {
-	t.Helper()
-	prev := *updateGolden
-	*updateGolden = v
-	t.Cleanup(func() { *updateGolden = prev })
-}
-
 func TestAssertGoldenText(t *testing.T) {
+	if flag.Lookup("update") != nil {
+		t.Fatalf("expected utils package not to register global -update flag")
+	}
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "screen.golden")
 
-	// Missing golden fails cleanly with hint.
-	withUpdateGolden(t, false)
+	// Missing golden fails cleanly with UPDATE_GOLDEN hint.
+	t.Setenv("UPDATE_GOLDEN", "")
 	rec := &recorderTB{}
 	AssertGoldenText(rec, path, "hello\nworld\n")
-	if len(rec.failures) != 1 || !strings.Contains(rec.failures[0], "-update") {
-		t.Fatalf("expected missing golden failure with -update hint, got %v", rec.failures)
+	if len(rec.failures) != 1 || !strings.Contains(rec.failures[0], "UPDATE_GOLDEN") {
+		t.Fatalf("expected missing golden failure with UPDATE_GOLDEN hint, got %v", rec.failures)
 	}
 
-	// -update creates file and normalizes CRLF -> LF.
-	*updateGolden = true
+	// UPDATE_GOLDEN creates file and normalizes CRLF -> LF.
+	t.Setenv("UPDATE_GOLDEN", "1")
 	AssertGoldenText(t, path, "line1\r\nline2\r\nline3")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -65,7 +65,7 @@ func TestAssertGoldenText(t *testing.T) {
 	}
 
 	// Exact match passes even when input uses CRLF.
-	*updateGolden = false
+	t.Setenv("UPDATE_GOLDEN", "")
 	AssertGoldenText(t, path, "line1\r\nline2\r\nline3")
 
 	// Golden file containing CRLF on disk also normalizes cleanly.
@@ -87,11 +87,11 @@ func TestAssertGoldenText(t *testing.T) {
 
 	// Harness.AssertGolden round-trip.
 	hPath := filepath.Join(dir, "harness.golden")
-	*updateGolden = true
+	t.Setenv("UPDATE_GOLDEN", "1")
 	h := Render(t, matrix.Text("Golden Harness"), WithSize(24, 3))
 	h.AssertGolden(hPath)
 
-	*updateGolden = false
+	t.Setenv("UPDATE_GOLDEN", "")
 	h.AssertGolden(hPath)
 
 	rec = &recorderTB{}
@@ -122,7 +122,7 @@ func TestAssertGoldenPNG(t *testing.T) {
 	}
 
 	// Invalid framebuffer fails cleanly.
-	withUpdateGolden(t, false)
+	t.Setenv("UPDATE_GOLDEN", "")
 	rec := &recorderTB{}
 	AssertGoldenPNG(rec, path, nil)
 	if len(rec.failures) != 1 || !strings.Contains(rec.failures[0], "invalid framebuffer") {
@@ -140,10 +140,10 @@ func TestAssertGoldenPNG(t *testing.T) {
 		p := filepath.Join(dir, tc.name+".png")
 		fb := makeFB(tc.alpha)
 
-		*updateGolden = true
+		t.Setenv("UPDATE_GOLDEN", "1")
 		AssertGoldenPNG(t, p, fb)
 
-		*updateGolden = false
+		t.Setenv("UPDATE_GOLDEN", "")
 		AssertGoldenPNG(t, p, fb)
 
 		// Mutate 2 pixels and verify exact mismatch count and first differing (x, y).
@@ -173,13 +173,13 @@ func TestAssertGoldenPNG(t *testing.T) {
 
 	// Harness.AssertGoldenPNG round-trip.
 	hPath := filepath.Join(dir, "ui.png")
-	*updateGolden = true
+	t.Setenv("UPDATE_GOLDEN", "1")
 	h := Render(t, matrix.Box(matrix.Props{
 		Style: matrix.NewStyle().W(12).H(3).BGColor(matrix.Hex("#112233")),
 	}, matrix.Text("PNG", matrix.NewStyle().FGColor(matrix.Hex("#ffcc00")))), WithSize(12, 3))
 	h.AssertGoldenPNG(hPath, 8, 16)
 
-	*updateGolden = false
+	t.Setenv("UPDATE_GOLDEN", "")
 	h.AssertGoldenPNG(hPath, 8, 16)
 }
 
@@ -430,5 +430,60 @@ func TestPTYOpenAndRoundTrip(t *testing.T) {
 	}
 	if pty.Raw() {
 		t.Fatalf("expected PTY cooked mode restored after Restore")
+	}
+}
+
+func TestPTYCloseRaceSafety(t *testing.T) {
+	for range 8 {
+		rec := &recorderTB{}
+		pty, ok := OpenPTY(rec)
+		if !ok {
+			t.Skip("PTY unavailable in sandbox")
+		}
+		var wg sync.WaitGroup
+		if pty.Slave != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 32 {
+					if _, err := pty.Slave.WriteString("chunk\n"); err != nil {
+						return
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 32 {
+				_ = pty.Output()
+			}
+		}()
+
+		if c, ok := any(pty).(io.Closer); ok {
+			_ = c.Close()
+			_ = c.Close()
+		}
+		rec.runCleanups()
+		wg.Wait()
+		_ = pty.Output()
+	}
+}
+
+func TestDetectCapabilitiesWTNoKittyKeyboard(t *testing.T) {
+	wtCaps := matrix.DetectCapabilitiesEnv([]string{"WT_SESSION=test-session-id"})
+	if wtCaps.KittyKeyboard {
+		t.Fatalf("Windows Terminal (WT_SESSION) must not assume KittyKeyboard=true")
+	}
+	if wtCaps.ColorProfile != matrix.ProfileTrueColor {
+		t.Fatalf("WT_SESSION ColorProfile = %v, want ProfileTrueColor", wtCaps.ColorProfile)
+	}
+	if !wtCaps.RoundedCaps {
+		t.Fatalf("WT_SESSION RoundedCaps = false, want true")
+	}
+
+	kittyCaps := matrix.DetectCapabilitiesEnv([]string{"KITTY_WINDOW_ID=1"})
+	if !kittyCaps.KittyKeyboard {
+		t.Fatalf("KITTY_WINDOW_ID should set KittyKeyboard=true")
 	}
 }

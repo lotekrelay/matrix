@@ -146,7 +146,7 @@ func paintHighlight(buf *Buffer, r Rect) {
 	buf.fillRect(r, hlBG, 0)
 	occludeBorderEdges(buf, r, BorderAll, buf.clipRect())
 	buf.drawBorder(r, borderSpec{
-		kind:       BorderSingle,
+		border:     BorderSingle,
 		sides:      BorderAll,
 		fg:         hlFG,
 		titleAlign: TextLeft,
@@ -170,7 +170,7 @@ func collectOverlayBounds(n *HostNode, clip, covered Rect, out *[]Rect) {
 		return
 	}
 	layer := isLayer(n)
-	if layer || n.style.Morph || n.style.BG.IsSet() || n.style.Border != BorderNone || n.style.Shadow || n.kind != kindBox {
+	if layer || n.style.Morph || n.style.BG.IsSet() || !n.style.Border.IsZero() || n.style.Shadow || n.kind != kindBox {
 		if vis := paintExtent(n).Intersect(clip); !vis.Empty() && vis.Intersect(covered) != vis {
 			*out = append(*out, vis)
 			covered = vis
@@ -232,7 +232,7 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 			}
 		case opaqueBG || n.kind == kindPixels || (n.kind == kindText && (n.text != "" || len(n.spans) > 0)):
 			buf.occludeImagesInRect(vis)
-		case n.style.Border != BorderNone:
+		case !n.style.Border.IsZero():
 			occludeBorderEdges(buf, n.rect, n.style.BorderSides, vis)
 		}
 	}
@@ -446,22 +446,22 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 				buf.fillRect(n.rect, n.style.BG, ' ')
 			}
 		}
-		if n.style.Border != BorderNone {
-			bfg := n.style.BorderColor
-			if !bfg.IsSet() {
-				bfg = fg
-			}
+		if !n.style.Border.IsZero() {
+			bfg := fg
 			if !bfg.IsSet() {
 				bfg = DefaultColor
 			}
 			titleFG := n.style.FG
 			if !titleFG.IsSet() {
-				titleFG = bfg
+				if n.style.BorderColors[0].IsSet() {
+					titleFG = n.style.BorderColors[0]
+				} else {
+					titleFG = bfg
+				}
 			}
 			buf.drawBorder(n.rect, borderSpec{
-				kind:       n.style.Border,
+				border:     n.style.Border,
 				sides:      n.style.BorderSides,
-				custom:     n.style.CustomBorder,
 				fg:         bfg,
 				sideColors: n.style.BorderColors,
 				gradient:   n.style.BorderGradient,

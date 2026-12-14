@@ -18,7 +18,6 @@ type cachedGlyph struct {
 	w, h  int
 	ox    int // draw offset from cell left
 	oy    int // draw offset from baseline
-	adv   int
 	fm    fontMetrics
 	ok    bool
 }
@@ -299,7 +298,7 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 		}
 	}
 	if !ok || mask == nil || dr.Empty() {
-		cg := cachedGlyph{adv: adv.Round(), fm: fm, ok: false}
+		cg := cachedGlyph{fm: fm, ok: false}
 		a.glyphs[gk] = cg
 		return cg, fm
 	}
@@ -311,7 +310,6 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 		h:     dr.Dy(),
 		ox:    dr.Min.X + (cellW-advPx)/2,
 		oy:    dr.Min.Y,
-		adv:   advPx,
 		fm:    fm,
 		ok:    true,
 	}

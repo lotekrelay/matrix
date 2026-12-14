@@ -1,9 +1,10 @@
 // Pixels 3D is a 60 FPS hybrid graphics and software 3D studio in a single file.
 // It renders four real-time scenes (a 4,096-triangle Z-buffered Phong torus,
 // a faceted 3D geodesic crystal with orbital rings, a 1:1 subpixel OKLCH plasma
-// field, and an animated Julia set fractal) across all eight Matrix graphics
-// blitters, beneath a draggable translucent Glass Portal HUD showing live
-// WithFrameStats telemetry and proving automatic 4-piece Kitty/Sixel occlusion.
+// field, and an animated Julia set fractal) across 6 selectable graphics modes
+// (Auto negotiating Kitty/Sixel/Half-Block plus Sextant, Quadrant, Half-Block,
+// Braille, and ASCII), beneath a draggable opaque Portal HUD showing live
+// UseFrameStats telemetry and proving automatic 4-piece Kitty/Sixel occlusion.
 package main
 
 import (
@@ -226,7 +227,7 @@ func (mesh *mesh3D) ensureZBuf(n int) {
 
 // fillBackdrop paints a clean studio vertical gradient in O(H) color ops so
 // 3D rasterization stays sub-millisecond and zlib compression stays tiny.
-func fillBackdrop(fb *m.Framebuffer, dark bool, _ float64) {
+func fillBackdrop(fb *m.Framebuffer, dark bool) {
 	w, h := fb.Width, fb.Height
 	if w <= 0 || h <= 0 {
 		return
@@ -267,7 +268,7 @@ func (mesh *mesh3D) render(fb *m.Framebuffer, yaw, pitch, zoom float64, dark, wi
 	if w <= 0 || h <= 0 {
 		return
 	}
-	fillBackdrop(fb, dark, t)
+	fillBackdrop(fb, dark)
 	mesh.ensureZBuf(w * h)
 
 	cy, sy := float32(math.Cos(yaw)), float32(math.Sin(yaw))
@@ -523,64 +524,6 @@ func drawJuliaScene(fb *m.Framebuffer, t, zoom float64) {
 	}
 }
 
-// --- Live FrameStats Telemetry Store ---
-
-type frameTelemetry struct {
-	Stats   m.FrameStats
-	FPS     float64
-	Frames  uint64
-	Skipped uint64
-}
-
-type telemetryCollector struct {
-	mu          sync.Mutex
-	store       *m.Store[frameTelemetry]
-	frames      uint64
-	skipped     uint64
-	winStart    time.Time
-	winFrames   int
-	fps         float64
-	lastPublish time.Time
-}
-
-func newTelemetryCollector() *telemetryCollector {
-	return &telemetryCollector{store: m.NewStore(frameTelemetry{})}
-}
-
-func (tc *telemetryCollector) Record(st m.FrameStats) {
-	now := time.Now()
-	tc.mu.Lock()
-	tc.frames++
-	tc.skipped += uint64(max(0, st.SkippedFrames))
-	if tc.winStart.IsZero() {
-		tc.winStart = now
-	} else {
-		tc.winFrames++
-		if el := now.Sub(tc.winStart); el >= 250*time.Millisecond {
-			inst := float64(tc.winFrames) / el.Seconds()
-			if tc.fps == 0 {
-				tc.fps = inst
-			} else {
-				tc.fps = tc.fps*0.6 + inst*0.4
-			}
-			tc.winStart = now
-			tc.winFrames = 0
-		}
-	}
-	shouldPublish := tc.lastPublish.IsZero() || now.Sub(tc.lastPublish) >= 200*time.Millisecond
-	var snap frameTelemetry
-	if shouldPublish {
-		tc.lastPublish = now
-		snap = frameTelemetry{Stats: st, FPS: tc.fps, Frames: tc.frames, Skipped: tc.skipped}
-	}
-	tc.mu.Unlock()
-	if shouldPublish {
-		tc.store.Set(snap)
-	}
-}
-
-var telemetry = newTelemetryCollector()
-
 type sceneMeshes struct {
 	mu      sync.Mutex
 	torus   *mesh3D
@@ -589,7 +532,6 @@ type sceneMeshes struct {
 
 type renderReq struct {
 	Scene  sceneKind
-	Mode   m.GraphicsMode
 	Yaw    float64
 	Pitch  float64
 	Zoom   float64
@@ -634,7 +576,7 @@ var viewport = m.Component(func(c *m.Ctx, p viewportProps) m.Node {
 	dragPrev := m.UseRef(c, [2]int{-1, -1})
 	meshes := m.UseMemo(c, func() *sceneMeshes {
 		return &sceneMeshes{torus: newTorusMesh(), crystal: newCrystalMesh()}
-	})
+	}, m.OnMount)
 
 	m.UseFrame(c, !p.Paused, func(dt time.Duration) {
 		sec := min(0.05, dt.Seconds()) * p.Speed
@@ -644,7 +586,6 @@ var viewport = m.Component(func(c *m.Ctx, p viewportProps) m.Node {
 
 	req := renderReq{
 		Scene:  p.Scene,
-		Mode:   p.Mode,
 		Yaw:    yaw,
 		Pitch:  pitch,
 		Zoom:   p.Zoom,
@@ -705,7 +646,7 @@ type hudProps struct {
 var telemetryHUD = m.Component(func(c *m.Ctx, p hudProps) m.Node {
 	th := m.UseTheme(c)
 	app := m.UseApp(c)
-	snap := m.UseStore(c, telemetry.store)
+	st := m.UseFrameStats(c, 200*time.Millisecond)
 	dragOff := m.UseRef(c, [2]int{0, 0})
 
 	hudW := min(40, max(32, p.Win.W-4))
@@ -713,11 +654,14 @@ var telemetryHUD = m.Component(func(c *m.Ctx, p hudProps) m.Node {
 	x := max(1, min(max(1, p.Win.W-hudW-1), p.Pos[0]))
 	y := max(2, min(max(2, p.Win.H-hudH-1), p.Pos[1]))
 
-	st := snap.Stats
 	caps := app.Capabilities()
 	kb := float64(st.BytesWritten) / 1024.0
 	paintMs := float64(st.PaintDuration) / float64(time.Millisecond)
 	diffMs := float64(st.DiffDuration) / float64(time.Millisecond)
+	timing := fmt.Sprintf("Paint %.2fms · Diff %.2fms · #%d", paintMs, diffMs, st.Frames)
+	if st.TotalSkipped > 0 {
+		timing = fmt.Sprintf("Paint %.2fms · Diff %.2fms · -%d", paintMs, diffMs, st.TotalSkipped)
+	}
 
 	backend := "Text"
 	if caps.SupportsPixels() {
@@ -763,11 +707,11 @@ var telemetryHUD = m.Component(func(c *m.Ctx, p hudProps) m.Node {
 			Style:     m.NewStyle().Absolute().LeftOffset(x).TopOffset(y).W(hudW).H(hudH).PadXY(2, 0).GapAll(0),
 		},
 			m.HStack(
-				m.Textf("%.1f FPS", snap.FPS),
+				m.Textf("%.1f FPS", st.FPS),
 				m.Spacer(),
 				m.Text(fmt.Sprintf("%s · %.1f KB/f", backend, kb), muted),
 			),
-			m.Text(fmt.Sprintf("Paint %.2fms · Diff %.2fms", paintMs, diffMs), muted),
+			m.Text(timing, muted),
 			m.Divider(),
 			m.Select(m.SelectProps[sceneKind]{
 				ID:       "sel-scene",
@@ -836,12 +780,13 @@ var pixelsApp = m.View(func(c *m.Ctx) m.Node {
 
 	zoom := m.UseSpring(c, targetZoom, m.SpringBouncy)
 
+	hudCmd := m.Command("hud", "HUD", func() { setShowHUD(!showHUD) }, "h")
 	m.UseCommands(c,
 		m.Command("scene", "Scene", func() { setScene(sceneKind((int(scene) + 1) % len(sceneChoices))) }, "s"),
 		m.Command("blitter", "Blitter", func() { setBlitterIdx((blitterIdx + 1) % len(blitters)) }, "b"),
 		m.Command("pause", ternary(paused, "Resume", "Pause"), func() { setPaused(!paused) }, "space", "p"),
 		m.Command("wire", "Wireframe", func() { setWire(!wire) }, "w"),
-		m.Command("hud", "HUD", func() { setShowHUD(!showHUD) }, "h"),
+		hudCmd,
 		m.Command("keys", "Shortcuts", func() { setShowKeys(!showKeys) }, "?"),
 		m.Command("theme", "Theme", tc.ToggleMode, "m"),
 		m.Command("zin", "Zoom In", func() { setTargetZoom(min(2.4, targetZoom+0.2)) }, "+", "="),
@@ -885,7 +830,7 @@ var pixelsApp = m.View(func(c *m.Ctx) m.Node {
 		m.Text("3D Studio", m.NewStyle().Bold().Gradient(th.Primary, th.Secondary).Fixed()),
 		headerMeta,
 		m.Spacer(),
-		m.Button(m.ButtonProps{Label: "HUD", Variant: m.ButtonFlat, Compact: true, OnClick: func() { setShowHUD(!showHUD) }}),
+		hudCmd.Button(m.ButtonProps{Variant: m.ButtonFlat, Compact: true}),
 		keysPopover,
 	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed().PadXY(2, 0).Align(m.AlignCenter))
 
@@ -910,8 +855,7 @@ var pixelsApp = m.View(func(c *m.Ctx) m.Node {
 
 	return m.VStack(
 		m.Window(m.WindowProps{
-			Title:    fmt.Sprintf("3D Studio · %s", sceneChoices[scene].Label),
-			HasTitle: true,
+			Title: fmt.Sprintf("3D Studio · %s", sceneChoices[scene].Label),
 		}),
 		header,
 		m.Box(m.Props{Style: m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)).Clip()},
@@ -932,21 +876,13 @@ var pixelsApp = m.View(func(c *m.Ctx) m.Node {
 	).Style(m.NewStyle().WPct(100).HPct(100))
 })
 
-var appRoot = m.View(func(c *m.Ctx) m.Node {
-	mode, setMode := m.UseState(c, m.ModeDark)
-	bg := m.Hex("#0E111A")
-	if mode == m.ModeLight {
-		bg = m.Hex("#EEF2F8")
-	}
-	return m.ThemeProvider(m.ThemeProviderProps{
-		Mode:         &mode,
-		OnModeChange: setMode,
-		Background:   bg,
-	}, pixelsApp())
-})
+var (
+	darkTheme  = m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, Background: m.Hex("#0E111A")})
+	lightTheme = m.BuildTheme(m.ThemeOpts{Mode: m.ModeLight, Background: m.Hex("#EEF2F8")})
+)
 
 func main() {
-	if err := m.Run(appRoot(), m.WithFPS(60), m.WithFrameStats(telemetry.Record)); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(pixelsApp(), m.WithFPS(60), m.WithAutoTheme(darkTheme, lightTheme)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

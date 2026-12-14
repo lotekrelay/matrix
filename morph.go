@@ -1894,7 +1894,7 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 			buf.setCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: cellBG})
 		}
 
-		g := BorderInnerHalfBlock.glyphs()
+		g := BorderInnerHalfBlock
 		if clip.Y <= y0 || clip.Y+clip.H > y1 {
 			for x := max(x0+1, clip.X); x < min(x1, clip.X+clip.W); x++ {
 				putEdge(x, y0, g.Top, topLit, shadowTop, false)
@@ -1948,9 +1948,9 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 		}
 		buf.setCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: outerBGAt(x, y)})
 	}
-	g := BorderRounded.glyphs()
+	g := BorderRounded
 	if cfg.Rounded == RadiusNone {
-		g = BorderSingle.glyphs()
+		g = BorderSingle
 	}
 	spanX := float64(max(1, x1-x0))
 	spanY := float64(max(1, y1-y0))

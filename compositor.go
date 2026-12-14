@@ -60,7 +60,7 @@ func themeBaseColors(th Theme, inline bool) (baseBG, baseFG Color) {
 // only [RenderPixels] asks for it, and only where the terminal has no way to put pixels
 // under its text. Kitty graphics always can, so it never needs it.
 func shouldUseFullPixelFrame(inline bool, mode SurfaceRenderMode, caps Capabilities, root *HostNode, portals []*HostNode) bool {
-	if inline || mode != RenderPixels || caps.KittyGraphics {
+	if inline || mode != RenderPixels || caps.ColorProfile == ProfilePlain || caps.KittyGraphics {
 		return false
 	}
 	if caps.ITerm2Graphics {

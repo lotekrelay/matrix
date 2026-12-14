@@ -1,8 +1,8 @@
 // Inline Agent demonstrates an inline coding CLI built in a single file using
-// Matrix's WithInline() mode: native terminal scrollback via PrintAbove,
-// contextual '/' slash-command picker, colorized unified diff approval card
-// with OSC 7501 BlockPermission + OSC 9;4 tab progress, morphic pill actions,
-// prompt history, and UseBeforeQuit abort protection.
+// Matrix's WithInline() mode: styled theme-reactive terminal scrollback via
+// PrintAbove, Input.Suggestions slash-command autocomplete, markdown.CodeBlock
+// syntax-highlighted diff approval with Confirm + OSC 7501 BlockPermission +
+// OSC 9;4 tab progress, prompt history, and UseBeforeQuit abort protection.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
+	md "github.com/nickheyer/matrix/markdown"
 )
 
 type agentPhase uint8
@@ -38,21 +39,27 @@ var slashCommands = []slashDef{
 	{Cmd: "/help", Desc: "Print inline commands to scrollback", Topic: ""},
 }
 
-type diffLine struct {
-	Kind byte // ' ', '+', '-', '@'
-	Text string
-}
+var slashSuggestions = func() []string {
+	out := make([]string, len(slashCommands))
+	for i, sc := range slashCommands {
+		out[i] = sc.Cmd
+	}
+	return out
+}()
 
-var proposedDiff = []diffLine{
-	{Kind: '@', Text: "@@ diff.go:142,8 +142,10 @@ func (d *Differ) encodeRow(y int)"},
-	{Kind: ' ', Text: "  for x := 0; x < w; x++ {"},
-	{Kind: '-', Text: "-     buf = append(buf, formatSGR(cur.FG, cur.BG)...)"},
-	{Kind: '+', Text: "+     if cur.FG != penFG || cur.BG != penBG {"},
-	{Kind: '+', Text: "+         buf = appendSGRFast(buf, cur.FG, cur.BG)"},
-	{Kind: '+', Text: "+         penFG, penBG = cur.FG, cur.BG"},
-	{Kind: '+', Text: "+     }"},
-	{Kind: ' ', Text: "  }"},
-}
+const proposedDiff = `@@ diff.go:142,8 +142,10 @@ func (d *Differ) encodeRow(y int)
+  for x := 0; x < w; x++ {
+-     buf = append(buf, formatSGR(cur.FG, cur.BG)...)
++     if cur.FG != penFG || cur.BG != penBG {
++         buf = appendSGRFast(buf, cur.FG, cur.BG)
++         penFG, penBG = cur.FG, cur.BG
++     }
+  }`
+
+var (
+	darkTheme  = m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, Background: m.Hex("#161922")})
+	lightTheme = m.BuildTheme(m.ThemeOpts{Mode: m.ModeLight, Background: m.Hex("#EEF2F8")})
+)
 
 var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	app := m.UseApp(c)
@@ -89,9 +96,20 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		return true
 	})
 
+	printStatus := func(glyph string, glyphColor m.Color, msg string, msgColor m.Color, blankAfter bool) {
+		line := m.RichText(m.Props{},
+			m.S(glyph, m.NewStyle().Bold().FGColor(glyphColor)),
+			m.S(msg, m.NewStyle().FGColor(msgColor)),
+		)
+		if blankAfter {
+			app.PrintAbove(line, m.Text(""))
+			return
+		}
+		app.PrintAbove(line)
+	}
+
 	finishTurn := func(summary string) {
-		app.PrintfAbove("  ✓ %s", summary)
-		app.PrintAbove("")
+		printStatus("  ✓ ", th.Success, summary, th.FG, true)
 		setPhase(phaseIdle)
 		setConfirmExit(false)
 		setTurns(turns + 1)
@@ -101,7 +119,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		if phase != phaseApproval {
 			return
 		}
-		app.PrintAbove("  ✓ Approved patch — applying & verifying…")
+		printStatus("  ✓ ", th.Success, "Approved patch — applying & verifying…", th.FGSecondary, false)
 		setStepIdx(0)
 		setPhase(phaseTesting)
 		setConfirmExit(false)
@@ -111,8 +129,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		if phase != phaseApproval {
 			return
 		}
-		app.PrintAbove("  ✕ Rejected patch — workspace untouched.")
-		app.PrintAbove("")
+		printStatus("  ✕ ", th.Error, "Rejected patch — workspace untouched.", th.FGSecondary, true)
 		setPhase(phaseIdle)
 		setConfirmExit(false)
 	}
@@ -126,14 +143,14 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		switch phase {
 		case phasePlanning:
 			if stepIdx < len(planSteps) {
-				app.PrintfAbove("  • %s", planSteps[stepIdx])
+				printStatus("  • ", th.Primary, planSteps[stepIdx], th.FGSecondary, false)
 				setStepIdx(stepIdx + 1)
 				return
 			}
 			setPhase(phaseApproval)
 		case phaseTesting:
 			if stepIdx < len(testSteps) {
-				app.PrintfAbove("  • %s", testSteps[stepIdx])
+				printStatus("  • ", th.Primary, testSteps[stepIdx], th.FGSecondary, false)
 				setStepIdx(stepIdx + 1)
 				return
 			}
@@ -142,9 +159,13 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	})
 
 	startRun := func(q string) {
-		app.PrintfAbove("❯ %s", q)
+		app.PrintAbove(m.RichText(m.Props{},
+			m.S("❯ ", m.NewStyle().Bold().FGColor(th.Primary)),
+			m.S(q, m.NewStyle().Bold().FGColor(th.FGHighlight)),
+		))
 		setPrompt("")
 		setHistPos(-1)
+		setSlashIdx(0)
 		setHistory(append([]string{q}, history...))
 		setTopic(q)
 		setStepIdx(0)
@@ -159,13 +180,18 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		}
 		switch q {
 		case "/theme":
+			next := tc.Mode.Toggle()
 			tc.ToggleMode()
 			setPrompt("")
-			app.PrintfAbove("  Switched theme to %s", tc.Mode.Toggle())
+			setSlashIdx(0)
+			app.PrintAbove(md.View(md.Props{Content: fmt.Sprintf("Switched theme to **%s**.", next)}))
 			return
 		case "/help":
 			setPrompt("")
-			app.PrintAbove("  Slash commands: /fix  /review  /bench  /theme  /help")
+			setSlashIdx(0)
+			app.PrintAbove(md.View(md.Props{
+				Content: "**Slash commands:** `/fix` · `/review` · `/bench` · `/theme` · `/help`",
+			}))
 			return
 		}
 		for _, sc := range slashCommands {
@@ -178,7 +204,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	}
 
 	var slashMatches []slashDef
-	if phase == phaseIdle && strings.HasPrefix(prompt, "/") {
+	if phase == phaseIdle && histPos < 0 && strings.HasPrefix(prompt, "/") {
 		q := strings.ToLower(prompt)
 		for _, sc := range slashCommands {
 			if strings.HasPrefix(sc.Cmd, q) {
@@ -186,50 +212,35 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 			}
 		}
 	}
-	if slashIdx >= len(slashMatches) {
-		slashIdx = max(0, len(slashMatches)-1)
+	curSlashIdx := 0
+	if len(slashMatches) > 0 {
+		curSlashIdx = min(slashIdx, len(slashMatches)-1)
 	}
 
 	m.UseKey(c, func(ev *m.KeyEvent) {
-		if phase == phaseApproval {
-			switch {
-			case ev.Matches("y"), ev.Key == m.KeyEnter:
-				ev.PreventDefault()
-				approvePatch()
-			case ev.Matches("n"):
-				ev.PreventDefault()
-				rejectPatch()
-			}
-			return
-		}
-		if len(slashMatches) > 0 {
-			switch ev.Key {
-			case m.KeyEscape:
+		if ev.Key == m.KeyEscape {
+			if len(slashMatches) > 0 {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setPrompt("")
 				setSlashIdx(0)
 				return
-			case m.KeyUp:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setSlashIdx((slashIdx - 1 + len(slashMatches)) % len(slashMatches))
-				return
+			}
+			ev.PreventDefault()
+			app.Quit()
+			return
+		}
+		if len(slashMatches) > 0 {
+			switch ev.Key {
 			case m.KeyDown:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				setSlashIdx((slashIdx + 1) % len(slashMatches))
-				return
-			case m.KeyTab:
+				setSlashIdx((curSlashIdx + 1) % len(slashMatches))
+			case m.KeyUp:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				setPrompt(slashMatches[slashIdx].Cmd)
-				return
+				setSlashIdx((curSlashIdx - 1 + len(slashMatches)) % len(slashMatches))
 			}
-		}
-		if ev.Key == m.KeyEscape {
-			ev.PreventDefault()
-			app.Quit()
 			return
 		}
 		if phase == phaseIdle && (prompt == "" || histPos >= 0) {
@@ -312,20 +323,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 			m.Progress(m.ProgressProps{Value: frac, ShowPercent: true, Role: m.RolePrimary}),
 		)
 	case phaseApproval:
-		diffNodes := make([]m.Node, len(proposedDiff))
-		for i, dl := range proposedDiff {
-			st := m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate()
-			switch dl.Kind {
-			case '@':
-				st = m.NewStyle().FGColor(th.Primary).Bold().NoWrapText().Truncate()
-			case '+':
-				st = m.NewStyle().FGColor(th.Success).BGColor(th.Success.Alpha(0.12)).NoWrapText().Truncate()
-			case '-':
-				st = m.NewStyle().FGColor(th.Error).BGColor(th.Error.Alpha(0.12)).NoWrapText().Truncate()
-			}
-			diffNodes[i] = m.Text(dl.Text, st)
-		}
-		hint := "Review patch before verification"
+		hint := "Review patch before verification (Y / N / arrows)"
 		if confirmExit {
 			hint = "Pending approval — press Esc or Ctrl+C again to quit."
 		}
@@ -336,50 +334,45 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 			Role:      m.RoleWarning,
 			Rounded:   m.RadiusLG,
 			Style:     m.NewStyle().WPct(100).PadXY(2, 0).GapAll(1),
-			Footer: m.HStack(
-				m.Button(m.ButtonProps{
-					ID:        "btn-approve",
-					Variant:   m.ButtonSolid,
-					Compact:   true,
-					Rounded:   m.RadiusPill,
-					Role:      m.RoleSuccess,
-					AutoFocus: true,
-					OnClick:   approvePatch,
-				}, m.RichText(m.Props{Style: m.NewStyle().NoWrapText()},
-					m.S("Approve & Test"),
-					m.S("  Y", m.NewStyle().FGColor(th.BG.Alpha(0.75))),
-				)),
-				m.Button(m.ButtonProps{
-					ID:      "btn-reject",
-					Variant: m.ButtonFlat,
-					Compact: true,
-					Rounded: m.RadiusPill,
-					Role:    m.RoleDanger,
-					OnClick: rejectPatch,
-				}, m.RichText(m.Props{Style: m.NewStyle().NoWrapText()},
-					m.S("Reject"),
-					m.S("  N", m.NewStyle().FGColor(th.FGSecondary)),
-				)),
-			).Gap(2),
-		}, m.VStack(diffNodes...))
+			Footer: m.Confirm(m.ConfirmProps{
+				ID:           "patch-confirm",
+				Inline:       true,
+				Affirmative:  "Approve & Test",
+				Negative:     "Reject",
+				DefaultValue: true,
+				Role:         m.RoleSuccess,
+				AutoFocus:    true,
+				OnSubmit: func(ok bool) {
+					if ok {
+						approvePatch()
+					} else {
+						rejectPatch()
+					}
+				},
+			}),
+		}, md.CodeBlock(md.CodeBlockProps{Code: proposedDiff, Lang: "diff"}))
 	}
 
 	var slashMenu m.Node
+	activeSuggestions := slashSuggestions
 	if len(slashMatches) > 0 {
+		activeSuggestions = []string{slashMatches[curSlashIdx].Cmd}
 		rows := make([]m.Node, 0, len(slashMatches))
 		for i, sc := range slashMatches {
 			cmd := sc
-			rowSt := m.NewStyle().WPct(100).Justify(m.JustifyStart)
-			if i == slashIdx {
-				rowSt = rowSt.BGColor(th.FGHighlightBG)
+			rowStyle := m.NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).CursorShape(m.MouseShapePointer)
+			prefix := "  "
+			if i == curSlashIdx {
+				rowStyle = rowStyle.BGColor(th.FGHighlightBG)
+				prefix = "▸ "
 			}
-			rows = append(rows, m.Button(m.ButtonProps{
-				Variant: m.ButtonText,
-				Compact: true,
-				Style:   rowSt,
-				OnClick: func() { submit(cmd.Cmd) },
+			rows = append(rows, m.Box(m.Props{
+				Key:     cmd.Cmd,
+				Style:   rowStyle,
+				OnClick: func(*m.MouseEvent) { submit(cmd.Cmd) },
 			},
 				m.RichText(m.Props{Style: m.NewStyle().NoWrapText().Truncate()},
+					m.S(prefix, m.NewStyle().Bold().FGColor(th.Primary)),
 					m.S(fmt.Sprintf("%-9s ", cmd.Cmd), m.NewStyle().Bold().FGColor(th.Primary)),
 					m.S(cmd.Desc, m.NewStyle().FGColor(th.FGSecondary)),
 				),
@@ -397,7 +390,6 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	},
 		m.Window(m.WindowProps{
 			Title:    "agent",
-			HasTitle: true,
 			Status:   winStatus,
 			Progress: winProg,
 		}),
@@ -408,7 +400,8 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 			AutoFocus:   phase == phaseIdle,
 			Prefix:      "❯",
 			Value:       &prompt,
-			Placeholder: "Ask anything or type / for commands…",
+			Placeholder: "Ask anything or type / for commands (Tab completes)…",
+			Suggestions: activeSuggestions,
 			Disabled:    phase != phaseIdle,
 			Role:        m.RolePrimary,
 			OnChange: func(v string) {
@@ -417,8 +410,8 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 				setPrompt(v)
 			},
 			OnSubmit: func(v string) {
-				if len(slashMatches) > 0 && strings.TrimSpace(v) != slashMatches[slashIdx].Cmd {
-					submit(slashMatches[slashIdx].Cmd)
+				if len(slashMatches) > 0 {
+					submit(slashMatches[curSlashIdx].Cmd)
 					return
 				}
 				submit(v)
@@ -428,21 +421,8 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	)
 })
 
-var agentRoot = m.View(func(c *m.Ctx) m.Node {
-	mode, setMode := m.UseState(c, m.ModeDark)
-	bg := m.Hex("#161922")
-	if mode == m.ModeLight {
-		bg = m.Hex("#EEF2F8")
-	}
-	return m.ThemeProvider(m.ThemeProviderProps{
-		Mode:         &mode,
-		OnModeChange: setMode,
-		Background:   bg,
-	}, inlineAgent())
-})
-
 func main() {
-	if err := m.Run(agentRoot(), m.WithInline()); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(inlineAgent(), m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -1,7 +1,6 @@
 package matrix
 
 import (
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -47,6 +46,46 @@ func (s ansiState) toStyle() Style {
 	}
 }
 
+// decodeC1 decodes a UTF-8 encoded C1 control (U+0080..U+009F) or raw 8-bit C1 byte (0x80..0x9F)
+// at s[i].
+func decodeC1(s string, i int) (c1 byte, size int, ok bool) {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		return 0, 0, false
+	}
+	if b == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
+		return s[i+1], 2, true
+	}
+	if b >= 0x80 && b <= 0x9f {
+		return b, 1, true
+	}
+	return 0, 0, false
+}
+
+// sanitizeOSC8URI rejects any URI or OSC 8 parameter fragment containing C0 (0x00..0x1f),
+// DEL (0x7f), C1 (0x80..0x9f) control bytes/runes, or invalid UTF-8 bytes.
+func sanitizeOSC8URI(uri string) (string, bool) {
+	for i := 0; i < len(uri); {
+		b := uri[i]
+		if b < utf8.RuneSelf {
+			if b <= 0x1f || b == 0x7f {
+				return "", false
+			}
+			i++
+			continue
+		}
+		if _, _, ok := decodeC1(uri, i); ok {
+			return "", false
+		}
+		r, size := utf8.DecodeRuneInString(uri[i:])
+		if r == utf8.RuneError && size == 1 {
+			return "", false
+		}
+		i += size
+	}
+	return uri, true
+}
+
 func hasESCOrC1(s string) bool {
 	for i := 0; i < len(s); {
 		b := s[i]
@@ -57,10 +96,10 @@ func hasESCOrC1(s string) bool {
 			i++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r >= 0x80 && r <= 0x9f) || (r == utf8.RuneError && size == 1 && b >= 0x80 && b <= 0x9f) {
+		if _, _, ok := decodeC1(s, i); ok {
 			return true
 		}
+		_, size := utf8.DecodeRuneInString(s[i:])
 		i += size
 	}
 	return false
@@ -97,23 +136,9 @@ func scanANSISeq(s string, i int) ansiSeq {
 		return ansiSeq{kind: ansiSeqOther, end: i + 1, sevenBit: true}
 	}
 
-	if b < utf8.RuneSelf {
+	c1, introLen, ok := decodeC1(s, i)
+	if !ok {
 		return ansiSeq{}
-	}
-
-	var c1 byte
-	var introLen int
-	if b == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
-		c1 = s[i+1]
-		introLen = 2
-	} else {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 && b >= 0x80 && b <= 0x9f {
-			c1 = b
-			introLen = 1
-		} else {
-			return ansiSeq{}
-		}
 	}
 
 	switch c1 {
@@ -174,10 +199,14 @@ func scanOSC(s string, pStart int, sevenBit bool) ansiSeq {
 			j++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(s[j:])
-		if r == 0x9c || (r == utf8.RuneError && size == 1 && b == 0x9c) {
-			return finishOSC(s, pStart, j, j+size, sevenBit)
+		if c1, size, ok := decodeC1(s, j); ok {
+			if c1 == 0x9c {
+				return finishOSC(s, pStart, j, j+size, sevenBit)
+			}
+			j += size
+			continue
 		}
+		_, size := utf8.DecodeRuneInString(s[j:])
 		j += size
 	}
 	return ansiSeq{kind: ansiSeqOther, end: len(s), sevenBit: sevenBit}
@@ -188,14 +217,19 @@ func finishOSC(s string, pStart, pEnd, termEnd int, sevenBit bool) ansiSeq {
 	if strings.HasPrefix(payload, "8;") {
 		rest := payload[2:]
 		if semi := strings.IndexByte(rest, ';'); semi >= 0 {
-			return ansiSeq{
-				kind:     ansiSeqOSC8,
-				end:      termEnd,
-				pStart:   pStart,
-				pEnd:     pEnd,
-				uriStart: pStart + 2 + semi + 1,
-				uriEnd:   pEnd,
-				sevenBit: sevenBit,
+			uriStart := pStart + 2 + semi + 1
+			if _, ok := sanitizeOSC8URI(rest[:semi]); ok {
+				if _, ok := sanitizeOSC8URI(s[uriStart:pEnd]); ok {
+					return ansiSeq{
+						kind:     ansiSeqOSC8,
+						end:      termEnd,
+						pStart:   pStart,
+						pEnd:     pEnd,
+						uriStart: uriStart,
+						uriEnd:   pEnd,
+						sevenBit: sevenBit,
+					}
+				}
 			}
 		}
 	}
@@ -216,10 +250,14 @@ func scanStringSeq(s string, pStart int, sevenBit bool) ansiSeq {
 			j++
 			continue
 		}
-		r, size := utf8.DecodeRuneInString(s[j:])
-		if r == 0x9c || (r == utf8.RuneError && size == 1 && b == 0x9c) {
-			return ansiSeq{kind: ansiSeqOther, end: j + size, sevenBit: sevenBit}
+		if c1, size, ok := decodeC1(s, j); ok {
+			if c1 == 0x9c {
+				return ansiSeq{kind: ansiSeqOther, end: j + size, sevenBit: sevenBit}
+			}
+			j += size
+			continue
 		}
+		_, size := utf8.DecodeRuneInString(s[j:])
 		j += size
 	}
 	return ansiSeq{kind: ansiSeqOther, end: len(s), sevenBit: sevenBit}
@@ -374,7 +412,12 @@ func parseSGRSemiColor(sc *sgrScanner) (Color, bool) {
 	return NoColor, false
 }
 
-func applyColonSGR(st *ansiState, tok string) {
+type sgrResets struct {
+	fg, bg, ul bool
+	attrs      TextAttr
+}
+
+func applyColonSGR(st *ansiState, tok string, cleared *sgrResets) {
 	var parts [8]string
 	n := splitColonSGR(tok, &parts)
 	code, ok := parseSGRUint(parts[0])
@@ -394,6 +437,9 @@ func applyColonSGR(st *ansiState, tok string) {
 		}
 		switch sub {
 		case 0:
+			if cleared != nil {
+				cleared.attrs |= underlineAttrs
+			}
 		case 1, 2:
 			st.attrs |= AttrUnderline
 		case 3:
@@ -411,8 +457,16 @@ func applyColonSGR(st *ansiState, tok string) {
 }
 
 func applySGR(st *ansiState, params string) {
+	applySGRTracked(st, params, nil)
+}
+
+func applySGRTracked(st *ansiState, params string, cleared *sgrResets) {
 	if params == "" {
 		st.fg, st.bg, st.ul, st.attrs = NoColor, NoColor, NoColor, AttrNone
+		if cleared != nil {
+			cleared.fg, cleared.bg, cleared.ul = true, true, true
+			cleared.attrs = ^TextAttr(0)
+		}
 		return
 	}
 	sc := sgrScanner{params: params}
@@ -422,7 +476,7 @@ func applySGR(st *ansiState, params string) {
 			break
 		}
 		if strings.IndexByte(tok, ':') >= 0 {
-			applyColonSGR(st, tok)
+			applyColonSGR(st, tok, cleared)
 			continue
 		}
 		n, ok := parseSGRUint(tok)
@@ -432,6 +486,10 @@ func applySGR(st *ansiState, params string) {
 		switch {
 		case n == 0:
 			st.fg, st.bg, st.ul, st.attrs = NoColor, NoColor, NoColor, AttrNone
+			if cleared != nil {
+				cleared.fg, cleared.bg, cleared.ul = true, true, true
+				cleared.attrs = ^TextAttr(0)
+			}
 		case n == 1:
 			st.attrs |= AttrBold
 		case n == 2:
@@ -448,22 +506,49 @@ func applySGR(st *ansiState, params string) {
 			st.attrs |= AttrStrikethrough
 		case n == 22:
 			st.attrs &^= AttrBold | AttrDim
+			if cleared != nil {
+				cleared.attrs |= AttrBold | AttrDim
+			}
 		case n == 23:
 			st.attrs &^= AttrItalic
+			if cleared != nil {
+				cleared.attrs |= AttrItalic
+			}
 		case n == 24:
 			st.attrs &^= underlineAttrs
+			if cleared != nil {
+				cleared.attrs |= underlineAttrs
+			}
 		case n == 25:
 			st.attrs &^= AttrBlink
+			if cleared != nil {
+				cleared.attrs |= AttrBlink
+			}
 		case n == 27:
 			st.attrs &^= AttrReverse
+			if cleared != nil {
+				cleared.attrs |= AttrReverse
+			}
 		case n == 29:
 			st.attrs &^= AttrStrikethrough
+			if cleared != nil {
+				cleared.attrs |= AttrStrikethrough
+			}
 		case n == 39:
 			st.fg = NoColor
+			if cleared != nil {
+				cleared.fg = true
+			}
 		case n == 49:
 			st.bg = NoColor
+			if cleared != nil {
+				cleared.bg = true
+			}
 		case n == 59:
 			st.ul = NoColor
+			if cleared != nil {
+				cleared.ul = true
+			}
 		case n >= 30 && n <= 37:
 			st.fg = ANSI16(uint8(n - 30))
 		case n >= 90 && n <= 97:
@@ -490,8 +575,11 @@ func isCleanPlainText(s string, keepNewline bool) bool {
 			}
 			return false
 		}
+		if _, _, ok := decodeC1(s, i); ok {
+			return false
+		}
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
+		if r == utf8.RuneError && size == 1 {
 			return false
 		}
 		i += size
@@ -528,7 +616,9 @@ func ParseANSI(s string) []Span {
 			case ansiSeqSGR:
 				applySGR(&cur, s[seq.pStart:seq.pEnd])
 			case ansiSeqOSC8:
-				cur.link = s[seq.uriStart:seq.uriEnd]
+				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
+					cur.link = uri
+				}
 			}
 			i = seq.end
 			continue
@@ -551,11 +641,11 @@ func ParseANSI(s string) []Span {
 			continue
 		}
 
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r >= 0x80 && r <= 0x9f) || (r == utf8.RuneError && size == 1 && b >= 0x80 && b <= 0x9f) {
+		if _, size, ok := decodeC1(s, i); ok {
 			i += size
 			continue
 		}
+		_, size := utf8.DecodeRuneInString(s[i:])
 		if buf.Len() == 0 {
 			spanSt = cur
 		} else if cur != spanSt {
@@ -600,14 +690,6 @@ func StripANSI(s string) string {
 	return sb.String()
 }
 
-// ANSIStringWidth computes the visible terminal display width of s, ignoring ANSI escape sequences.
-func ANSIStringWidth(s string) int {
-	if !hasESCOrC1(s) {
-		return StringWidth(s)
-	}
-	return StringWidth(StripANSI(s))
-}
-
 func scanANSIState(s string, st *ansiState) {
 	for i := 0; i < len(s); {
 		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
@@ -615,7 +697,9 @@ func scanANSIState(s string, st *ansiState) {
 			case ansiSeqSGR:
 				applySGR(st, s[seq.pStart:seq.pEnd])
 			case ansiSeqOSC8:
-				st.link = s[seq.uriStart:seq.uriEnd]
+				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
+					st.link = uri
+				}
 			}
 			i = seq.end
 			continue
@@ -629,21 +713,15 @@ func scanANSIState(s string, st *ansiState) {
 	}
 }
 
-// ANSITruncate truncates an ANSI-styled string to at most maxW visible columns, appending
-// ellipsis if truncated while preserving active SGR and OSC 8 sequences and closing any open
-// styling or hyperlink cleanly.
-func ANSITruncate(s string, maxW int, ellipsis string) string {
+func ansiTruncate(s string, maxW int, ellipsis string) string {
 	if maxW <= 0 {
 		return ""
 	}
-	if !hasESCOrC1(s) {
-		return Truncate(s, maxW, ellipsis)
-	}
-	if ANSIStringWidth(s) <= maxW {
+	if StringWidth(s) <= maxW {
 		return s
 	}
 
-	ellW := ANSIStringWidth(ellipsis)
+	ellW := StringWidth(ellipsis)
 	if ellW >= maxW {
 		ellipsis = ""
 		ellW = 0
@@ -654,6 +732,8 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 	out.Grow(len(s) + len(ellipsis) + 16)
 	var pendingEsc strings.Builder
 	var pendingSt, emittedSt ansiState
+	var pendingCleared sgrResets
+	pendingClearedLink := false
 	col := 0
 	truncated := false
 
@@ -661,11 +741,28 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
 			switch seq.kind {
 			case ansiSeqSGR:
-				applySGR(&pendingSt, s[seq.pStart:seq.pEnd])
-				pendingEsc.WriteString(s[i:seq.end])
+				applySGRTracked(&pendingSt, s[seq.pStart:seq.pEnd], &pendingCleared)
+				if seq.sevenBit {
+					pendingEsc.WriteString(s[i:seq.end])
+				} else {
+					pendingEsc.WriteString("\x1b[")
+					pendingEsc.WriteString(s[seq.pStart:seq.pEnd])
+					pendingEsc.WriteByte('m')
+				}
 			case ansiSeqOSC8:
-				pendingSt.link = s[seq.uriStart:seq.uriEnd]
-				pendingEsc.WriteString(s[i:seq.end])
+				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
+					if uri == "" || uri != emittedSt.link {
+						pendingClearedLink = true
+					}
+					pendingSt.link = uri
+					if seq.sevenBit {
+						pendingEsc.WriteString(s[i:seq.end])
+					} else {
+						pendingEsc.WriteString("\x1b]8;;")
+						pendingEsc.WriteString(uri)
+						pendingEsc.WriteString("\x1b\\")
+					}
+				}
 			}
 			i = seq.end
 			continue
@@ -688,6 +785,17 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 		gr := uniseg.NewGraphemes(s[textStart:i])
 		for gr.Next() {
 			w := gr.Width()
+			if w == 0 {
+				if col >= budget {
+					continue
+				}
+				if pendingEsc.Len() > 0 {
+					pendingEsc.WriteString(gr.Str())
+				} else {
+					out.WriteString(gr.Str())
+				}
+				continue
+			}
 			if col+w > budget {
 				truncated = true
 				break
@@ -696,6 +804,8 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 				out.WriteString(pendingEsc.String())
 				pendingEsc.Reset()
 				emittedSt = pendingSt
+				pendingCleared = sgrResets{}
+				pendingClearedLink = false
 			}
 			out.WriteString(gr.Str())
 			col += w
@@ -703,6 +813,36 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 	}
 
 	if ellipsis != "" {
+		// Reconcile emitted state against any pending resets/link-closes before writing ellipsis
+		// so styles or hyperlinks already closed before the cut point never bleed onto ellipsis,
+		// while still dropping unused new styles introduced only for discarded text.
+		if emittedSt.link != "" && (pendingClearedLink || pendingSt.link != emittedSt.link) {
+			out.WriteString("\x1b]8;;\x1b\\")
+			emittedSt.link = ""
+		}
+		if emittedSt.hasSGR() {
+			kept := ansiState{
+				attrs: emittedSt.attrs & pendingSt.attrs &^ pendingCleared.attrs,
+			}
+			if pendingSt.fg.IsSet() && !pendingCleared.fg {
+				kept.fg = emittedSt.fg
+			}
+			if pendingSt.bg.IsSet() && !pendingCleared.bg {
+				kept.bg = emittedSt.bg
+			}
+			if pendingSt.ul.IsSet() && !pendingCleared.ul {
+				kept.ul = emittedSt.ul
+			}
+			if kept.fg != emittedSt.fg || kept.bg != emittedSt.bg || kept.ul != emittedSt.ul || kept.attrs != emittedSt.attrs {
+				if !kept.hasSGR() {
+					out.WriteString(seqResetSGR)
+				} else {
+					dr := diffRenderer{Profile: ProfileTrueColor}
+					out.Write(dr.appendSGRDiff(nil, true, emittedSt.attrs, emittedSt.fg, emittedSt.bg, emittedSt.ul, kept.attrs, kept.fg, kept.bg, kept.ul))
+				}
+				emittedSt.fg, emittedSt.bg, emittedSt.ul, emittedSt.attrs = kept.fg, kept.bg, kept.ul, kept.attrs
+			}
+		}
 		out.WriteString(ellipsis)
 		scanANSIState(ellipsis, &emittedSt)
 	}
@@ -710,20 +850,14 @@ func ANSITruncate(s string, maxW int, ellipsis string) string {
 		out.WriteString("\x1b]8;;\x1b\\")
 	}
 	if emittedSt.hasSGR() {
-		out.WriteString("\x1b[0m")
+		out.WriteString(seqResetSGR)
 	}
 	return out.String()
 }
 
-// ANSIWrap wraps or truncates an ANSI-styled string into display lines fitting maxW columns
-// using Matrix's wrap rules while preserving active SGR styling and OSC 8 hyperlinks across
-// line breaks and closing open sequences cleanly at the end of every line.
-func ANSIWrap(s string, maxW int, mode TextWrap) []string {
+func ansiWrap(s string, maxW int, mode TextWrap) []string {
 	if maxW <= 0 {
 		return nil
-	}
-	if !hasESCOrC1(s) {
-		return WrapText(s, maxW, mode)
 	}
 	spans := ParseANSI(s)
 	if len(spans) == 0 {
@@ -741,20 +875,42 @@ func renderSpansANSI(spans []Span) string {
 	if len(spans) == 0 {
 		return ""
 	}
+	dr := diffRenderer{Profile: ProfileTrueColor}
 	var buf []byte
 	var cur ansiState
 	for _, sp := range spans {
 		if sp.Text == "" {
 			continue
 		}
+		link := ""
+		if sp.Style.LinkURL != "" {
+			if safe, ok := sanitizeOSC8URI(sp.Style.LinkURL); ok {
+				link = safe
+			}
+		}
 		target := ansiState{
 			fg:    sp.Style.FG,
 			bg:    sp.Style.BG,
 			ul:    sp.Style.UnderlineColor,
 			attrs: sp.Style.Attrs,
-			link:  sp.Style.LinkURL,
+			link:  link,
 		}
-		buf = appendANSITransition(buf, cur, target)
+		if cur.link != target.link {
+			if target.link == "" {
+				buf = append(buf, "\x1b]8;;\x1b\\"...)
+			} else {
+				buf = append(buf, "\x1b]8;;"...)
+				buf = append(buf, target.link...)
+				buf = append(buf, "\x1b\\"...)
+			}
+		}
+		if cur.fg != target.fg || cur.bg != target.bg || cur.ul != target.ul || cur.attrs != target.attrs {
+			if !target.hasSGR() {
+				buf = append(buf, seqResetSGR...)
+			} else {
+				buf = dr.appendSGRDiff(buf, true, cur.attrs, cur.fg, cur.bg, cur.ul, target.attrs, target.fg, target.bg, target.ul)
+			}
+		}
 		cur = target
 		buf = append(buf, sp.Text...)
 	}
@@ -762,180 +918,20 @@ func renderSpansANSI(spans []Span) string {
 		buf = append(buf, "\x1b]8;;\x1b\\"...)
 	}
 	if cur.hasSGR() {
-		buf = append(buf, "\x1b[0m"...)
+		buf = append(buf, seqResetSGR...)
 	}
 	return string(buf)
 }
 
-func appendANSITransition(buf []byte, cur, target ansiState) []byte {
-	if cur.link != target.link {
-		if target.link == "" {
-			buf = append(buf, "\x1b]8;;\x1b\\"...)
-		} else {
-			buf = append(buf, "\x1b]8;;"...)
-			buf = append(buf, target.link...)
-			buf = append(buf, "\x1b\\"...)
-		}
-	}
-	if cur.fg == target.fg && cur.bg == target.bg && cur.ul == target.ul && cur.attrs == target.attrs {
-		return buf
-	}
-	if !target.hasSGR() {
-		return append(buf, "\x1b[0m"...)
-	}
-
-	start := len(buf)
-	buf = append(buf, '\x1b', '[')
-
-	needReset := (cur.attrs&^target.attrs) != 0 ||
-		(cur.fg.IsSet() && !target.fg.IsSet()) ||
-		(cur.bg.IsSet() && !target.bg.IsSet()) ||
-		(cur.ul.IsSet() && !target.ul.IsSet())
-
-	if needReset {
-		buf = append(buf, '0')
-		cur = ansiState{}
-	}
-
-	if added := target.attrs &^ cur.attrs; added != 0 {
-		buf = appendAddedSGRAttrs(buf, start, added)
-	}
-
-	if target.fg != cur.fg && target.fg.IsSet() {
-		buf = appendSGRColorToken(buf, start, target.fg, 0)
-	}
-	if target.bg != cur.bg && target.bg.IsSet() {
-		buf = appendSGRColorToken(buf, start, target.bg, 1)
-	}
-	if target.ul != cur.ul && target.ul.IsSet() {
-		buf = appendSGRColorToken(buf, start, target.ul, 2)
-	}
-
-	if len(buf) == start+2 {
-		return buf[:start]
-	}
-	return append(buf, 'm')
-}
-
-// targetKind: 0 = FG, 1 = BG, 2 = UnderlineColor.
-func appendSGRColorToken(buf []byte, start int, c Color, targetKind int) []byte {
-	buf = appendSGRParam(buf, start, "")
-	switch c.kind {
-	case colorANSI16:
-		idx := uint64(c.Index & 0x0F)
-		switch targetKind {
-		case 0:
-			if idx < 8 {
-				return strconv.AppendUint(buf, 30+idx, 10)
-			}
-			return strconv.AppendUint(buf, 90+idx-8, 10)
-		case 1:
-			if idx < 8 {
-				return strconv.AppendUint(buf, 40+idx, 10)
-			}
-			return strconv.AppendUint(buf, 100+idx-8, 10)
-		default:
-			buf = append(buf, "58;5;"...)
-			return strconv.AppendUint(buf, idx, 10)
-		}
-	case colorANSI256:
-		switch targetKind {
-		case 0:
-			buf = append(buf, "38;5;"...)
-		case 1:
-			buf = append(buf, "48;5;"...)
-		default:
-			buf = append(buf, "58;5;"...)
-		}
-		return strconv.AppendUint(buf, uint64(c.Index), 10)
-	default:
-		r, g, b := c.ResolveRGB()
-		switch targetKind {
-		case 0:
-			buf = append(buf, "38;2;"...)
-			buf = strconv.AppendUint(buf, uint64(r), 10)
-			buf = append(buf, ';')
-			buf = strconv.AppendUint(buf, uint64(g), 10)
-			buf = append(buf, ';')
-			return strconv.AppendUint(buf, uint64(b), 10)
-		case 1:
-			buf = append(buf, "48;2;"...)
-			buf = strconv.AppendUint(buf, uint64(r), 10)
-			buf = append(buf, ';')
-			buf = strconv.AppendUint(buf, uint64(g), 10)
-			buf = append(buf, ';')
-			return strconv.AppendUint(buf, uint64(b), 10)
-		default:
-			buf = append(buf, "58:2::"...)
-			buf = strconv.AppendUint(buf, uint64(r), 10)
-			buf = append(buf, ':')
-			buf = strconv.AppendUint(buf, uint64(g), 10)
-			buf = append(buf, ':')
-			return strconv.AppendUint(buf, uint64(b), 10)
-		}
-	}
-}
-
-func isSafeSGRParams(params []byte) bool {
-	for _, c := range params {
-		if !((c >= '0' && c <= '9') || c == ';' || c == ':') {
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeOSC8Payload(s string) bool {
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b < 0x20 || b == 0x7f {
-				return false
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
-			return false
-		}
-		i += size
-	}
-	return true
-}
-
-// SanitizeANSI keeps only safe 7-bit SGR (\x1b[...m) and OSC 8 (\x1b]8;...) sequences along
-// with valid UTF-8 printable text and '\t', stripping cursor moves, screen erases, mode toggles,
-// non-styling escape sequences, and raw C0/C1 controls. Any unclosed OSC 8 hyperlink is closed
-// and no dangling ESC remains.
-func SanitizeANSI(s string) string {
-	return sanitizeANSI(s, true)
-}
-
-func sanitizeANSI(s string, keepSafe bool) string {
+func sanitizePlain(s string) string {
 	if isCleanPlainText(s, false) {
 		return s
 	}
 
 	var sb strings.Builder
 	sb.Grow(len(s))
-	osc8Open := false
-
 	for i := 0; i < len(s); {
 		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			if keepSafe {
-				switch seq.kind {
-				case ansiSeqSGR:
-					if seq.sevenBit {
-						sb.WriteString(s[i:seq.end])
-					}
-				case ansiSeqOSC8:
-					if seq.sevenBit && isSafeOSC8Payload(s[seq.pStart:seq.pEnd]) {
-						sb.WriteString(s[i:seq.end])
-						osc8Open = seq.uriEnd > seq.uriStart
-					}
-				}
-			}
 			i = seq.end
 			continue
 		}
@@ -949,17 +945,17 @@ func sanitizeANSI(s string, keepSafe bool) string {
 			continue
 		}
 
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
+		if _, size, ok := decodeC1(s, i); ok {
 			i += size
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
 			continue
 		}
 		sb.WriteString(s[i : i+size])
 		i += size
-	}
-
-	if osc8Open {
-		sb.WriteString("\x1b]8;;\x1b\\")
 	}
 	return sb.String()
 }

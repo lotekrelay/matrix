@@ -10,9 +10,9 @@ import (
 )
 
 func TestPixels3D(t *testing.T) {
-	h := utils.Render(t, appRoot(),
+	h := utils.Render(t, pixelsApp(),
 		utils.WithSize(120, 34),
-		utils.WithRootOptions(m.WithFrameStats(telemetry.Record)),
+		utils.WithRootOptions(m.WithAutoTheme(darkTheme, lightTheme)),
 	)
 	h.ExpectText("3D Studio")
 	h.ExpectText("Phong Torus")
@@ -68,8 +68,11 @@ func TestPixels3DKittyOcclusion(t *testing.T) {
 	term := utils.NewTerminal(100, 30)
 	term.SetCapabilities(caps)
 
-	h := utils.Render(t, appRoot(), utils.WithTerminal(term))
-	sim.Consume(t, "initial 3D + glass HUD", term.TakeOutput())
+	h := utils.Render(t, pixelsApp(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(m.WithAutoTheme(darkTheme, lightTheme)),
+	)
+	sim.Consume(t, "initial 3D + opaque HUD", term.TakeOutput())
 	if len(sim.Placements()) < 2 {
 		t.Fatalf("expected occluded Kitty placements around floating HUD, got %d", len(sim.Placements()))
 	}

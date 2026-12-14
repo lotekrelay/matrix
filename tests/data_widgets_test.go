@@ -1,11 +1,8 @@
 package matrix_test
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,7 +49,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 		t.Fatalf("non-matching items still shown:\n%s", h.PlainText())
 	}
 
-	// Verify matched runes are styled with underline via StyleIndices.
+	// Verify matched runes are styled with underline.
 	lines := strings.Split(h.PlainText(), "\n")
 	foundUnderline := false
 	for y, ln := range lines {
@@ -67,7 +64,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 		}
 	}
 	if !foundUnderline {
-		t.Fatalf("expected StyleIndices underline highlight on matched runes 'ap' of 'apple'\n%s", h.PlainText())
+		t.Fatalf("expected underline highlight on matched runes 'ap' of 'apple'\n%s", h.PlainText())
 	}
 
 	// Backspace edits query ("ap" -> "a"), bringing back "banana".
@@ -139,6 +136,112 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 	}
 	if len(renderedIndices) == 0 || renderedIndices[len(renderedIndices)-1] != 1 {
 		t.Fatalf("expected RenderItem to receive original index 1, got %v", renderedIndices)
+	}
+}
+
+func TestVirtualListInPlaceSliceMutationInvalidatesFilter(t *testing.T) {
+	items := []string{"banana", "apple", "cherry"}
+	query := "ap"
+	makeList := func() m.Node {
+		return m.VirtualList(m.VirtualListProps[string]{
+			Items:      items,
+			Filterable: true,
+			FilterText: &query,
+			AutoFocus:  true,
+		})
+	}
+
+	h := utils.Render(t, makeList(), utils.WithSize(32, 6))
+	h.ExpectText("apple")
+	h.ExpectText("1/3")
+	if h.Contains("apricot") {
+		t.Fatalf("unexpected apricot before mutation:\n%s", h.PlainText())
+	}
+
+	// Mutate backing slice IN PLACE (same backing pointer and length) -> must invalidate filter cache!
+	items[0] = "apricot"
+	h.ReRender(makeList())
+	h.ExpectText("apricot")
+	h.ExpectText("apple")
+	h.ExpectText("2/3")
+
+	// Mutate previously matching item out of the filter IN PLACE -> must disappear!
+	items[1] = "zebra"
+	h.ReRender(makeList())
+	h.ExpectText("apricot")
+	h.ExpectText("1/3")
+	if h.Contains("apple") {
+		t.Fatalf("stale cached item 'apple' still shown after in-place slice mutation:\n%s", h.PlainText())
+	}
+}
+
+func TestControlledSelectedFilteredOutDoesNotActivateRowZero(t *testing.T) {
+	// 1. VirtualList: controlled Selected=0 ("apple") filtered out by query "ban" ->
+	// "banana" must NOT be highlighted and pressing Enter must NOT activate row 0!
+	items := []string{"apple", "banana", "cherry"}
+	sel := 0
+	query := "ban"
+	vlActivated := -1
+	vlHighlighted := false
+	hVL := utils.Render(t, m.VirtualList(m.VirtualListProps[string]{
+		Items:      items,
+		Selected:   &sel,
+		Filterable: true,
+		FilterText: &query,
+		AutoFocus:  true,
+		RenderItem: func(it string, idx int, selected, _ bool) m.Node {
+			if selected {
+				vlHighlighted = true
+			}
+			return m.Text(fmt.Sprintf("%d:%s", idx, it))
+		},
+		OnActivate: func(idx int, _ string) { vlActivated = idx },
+	}), utils.WithSize(32, 6))
+
+	hVL.ExpectText("1:banana")
+	if vlHighlighted {
+		t.Fatal("VirtualList highlighted row 0 when controlled Selected was filtered out")
+	}
+	hVL.Press("enter")
+	if vlActivated != -1 {
+		t.Fatalf("VirtualList activated index %d on Enter when controlled Selected was filtered out", vlActivated)
+	}
+
+	// 2. Table: controlled Selected=0 ("apple") filtered out by query "ban" ->
+	// "banana" must NOT be highlighted and pressing Enter must NOT activate row 0!
+	type row struct{ Name string }
+	rows := []row{{Name: "apple"}, {Name: "banana"}, {Name: "cherry"}}
+	tblSel := 0
+	tblActivated := -1
+	tblHighlighted := false
+	hTbl := utils.Render(t, m.Table(m.TableProps[row]{
+		Rows:       rows,
+		Selected:   &tblSel,
+		Filterable: true,
+		FilterText: &query,
+		FilterKey:  func(r row) string { return r.Name },
+		AutoFocus:  true,
+		Columns: []m.TableColumn[row]{
+			{
+				Title: "Name",
+				Cell: func(r row, selected bool) m.Node {
+					if selected {
+						tblHighlighted = true
+					}
+					return m.Text(r.Name)
+				},
+			},
+		},
+		OnActivate: func(idx int, _ row) { tblActivated = idx },
+	}), utils.WithSize(32, 8))
+
+	hTbl.ExpectText("banana")
+	if tblHighlighted {
+		t.Fatal("Table highlighted row 0 when controlled Selected was filtered out")
+	}
+	hTbl.Press("enter")
+	if tblActivated != -1 {
+		t.Fatalf("Table activated index %d on Enter when controlled Selected was filtered out", tblActivated)
 	}
 }
 
@@ -237,7 +340,7 @@ func TestTableBorderedInteractiveAndStatic(t *testing.T) {
 	}
 
 	// 1. Static one-shot RenderString (Plain + TrueColor).
-	plain := m.RenderString(makeTable(nil), m.WithRenderWidth(34), m.WithRenderProfile(m.ProfilePlain))
+	plain := m.RenderString(makeTable(nil), m.WithWindowSize(34, 0), m.WithColorProfile(m.ProfilePlain))
 	if strings.Contains(plain, "\x1b[") {
 		t.Fatalf("ProfilePlain should emit no ANSI escapes:\n%q", plain)
 	}
@@ -258,7 +361,7 @@ func TestTableBorderedInteractiveAndStatic(t *testing.T) {
 		t.Fatalf("misaligned bordered table dividers top=%d mid=%d bot=%d:\n%s", topJoinCol, midJoinCol, botJoinCol, plain)
 	}
 
-	colored := m.RenderString(makeTable(nil), m.WithRenderWidth(34), m.WithRenderProfile(m.ProfileTrueColor))
+	colored := m.RenderString(makeTable(nil), m.WithWindowSize(34, 0), m.WithColorProfile(m.ProfileTrueColor))
 	if !strings.Contains(colored, "\x1b[") || !strings.Contains(colored, "┌") {
 		t.Fatalf("expected ANSI-styled bordered table:\n%q", colored)
 	}
@@ -283,6 +386,53 @@ func TestTableBorderedInteractiveAndStatic(t *testing.T) {
 	}
 }
 
+func TestTableBorderedNarrowContainerAndResize(t *testing.T) {
+	type rec struct{ A, B, C, D string }
+	rows := []rec{
+		{A: "A1", B: "B2", C: "C3", D: "D4"},
+		{A: "X9", B: "Y8", C: "Z7", D: "W6"},
+	}
+	makeNarrow := func(containerW int) m.Node {
+		return m.Box(m.Props{Style: m.NewStyle().W(containerW).H(8)},
+			m.Table(m.TableProps[rec]{
+				Rows:     rows,
+				Bordered: true,
+				Columns: []m.TableColumn[rec]{
+					{Title: "C1", Cell: func(r rec, _ bool) m.Node { return m.Text(r.A) }},
+					{Title: "C2", Cell: func(r rec, _ bool) m.Node { return m.Text(r.B) }},
+					{Title: "C3", Cell: func(r rec, _ bool) m.Node { return m.Text(r.C) }},
+					{Title: "C4", Cell: func(r rec, _ bool) m.Node { return m.Text(r.D) }},
+				},
+			}),
+		)
+	}
+
+	// 20 cols with 4 columns inside a wider 60-col viewport: column content must NOT collapse/vanish.
+	h := utils.Render(t, makeNarrow(20), utils.WithSize(60, 10))
+	for _, want := range []string{"A1", "B2", "C3", "D4", "X9", "Y8", "Z7", "W6"} {
+		h.ExpectText(want)
+	}
+	lines := strings.Split(h.PlainText(), "\n")
+	if len(lines) < 6 {
+		t.Fatalf("expected bordered table rows:\n%s", h.PlainText())
+	}
+	if w := m.StringWidth(strings.TrimRight(lines[0], " ")); w > 20 {
+		t.Fatalf("narrow bordered table overflowed 20-col container (width=%d):\n%s", w, h.PlainText())
+	}
+
+	// Resizing container wider after Frame 1 recalculates column widths cleanly.
+	h.ReRender(makeNarrow(44))
+	h.Flush()
+	wideLines := strings.Split(h.PlainText(), "\n")
+	wideTop := strings.TrimRight(wideLines[0], " ")
+	if w := m.StringWidth(wideTop); w < 40 || w > 44 {
+		t.Fatalf("expected resized bordered table top rule ~44 cols, got %d:\n%s", w, h.PlainText())
+	}
+	if strings.Count(wideTop, "┬") != 3 || !strings.HasSuffix(wideTop, "┐") {
+		t.Fatalf("malformed resized top border rule %q:\n%s", wideTop, h.PlainText())
+	}
+}
+
 func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 	roots := []m.TreeNode{
 		{
@@ -300,13 +450,13 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 		},
 	}
 
-	// Default connectors (├── / └── / │) + custom OpenIcon / ClosedIcon.
+	// Single connectors (├── / └── / │) + custom OpenIcon / ClosedIcon.
 	hDef := utils.Render(t, m.Tree(m.TreeProps{
-		Roots:          roots,
-		TreeConnectors: m.TreeConnectorsDefault,
-		OpenIcon:       "[-]",
-		ClosedIcon:     "[+]",
-		AutoFocus:      true,
+		Roots:      roots,
+		Connectors: m.BorderSingle,
+		OpenIcon:   "[-]",
+		ClosedIcon: "[+]",
+		AutoFocus:  true,
 	}), utils.WithSize(32, 8))
 	hDef.ExpectText("[-] src")
 	hDef.ExpectText("├── [-] pkg")
@@ -319,9 +469,9 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 
 	// Rounded connectors (├── / ╰── / │) + custom RenderNode.
 	hRnd := utils.Render(t, m.Tree(m.TreeProps{
-		Roots:          roots,
-		TreeConnectors: m.TreeConnectorsRounded,
-		AutoFocus:      true,
+		Roots:      roots,
+		Connectors: m.BorderRounded,
+		AutoFocus:  true,
 		RenderNode: func(n m.TreeNode, selected, focused bool) m.Node {
 			tag := ""
 			if selected && focused {
@@ -653,225 +803,283 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 	hCombo.ExpectText("1 matches")
 }
 
-func TestSpinnerPresetsAndSpin(t *testing.T) {
+func TestStreamRegressionsSoftWrapANSICopyBlurAndPlainLines(t *testing.T) {
+	// 1. SoftWrap + ANSI + Highlights renders exact wrapped rows without divergence and preserves RGB colors.
+	var copied string
+	h := utils.Render(t, m.Stream(m.StreamProps{
+		Lines: []string{
+			"\x1b[38;2;220;60;60malpha bravo\x1b[0m \x1b[38;2;40;200;120mcharlie delta\x1b[0m",
+			"\x1b[1;38;2;100;160;255msecond\x1b[0m line",
+		},
+		ANSI:      true,
+		SoftWrap:  true,
+		AutoFocus: true,
+		Highlights: func(_ int, text string) []m.StyleRange {
+			if idx := strings.Index(text, "charlie"); idx >= 0 {
+				return []m.StyleRange{{Start: idx, End: idx + len("charlie"), Style: m.NewStyle().Underline()}}
+			}
+			return nil
+		},
+		OnCopy: func(s string) { copied = s },
+	}), utils.WithSize(16, 6))
+
+	h.ExpectText("alpha bravo")
+	h.ExpectText("charlie delta")
+	h.ExpectText("second line")
+	if strings.Contains(h.PlainText(), "\x1b") {
+		t.Fatalf("ANSI escapes leaked in SoftWrap+ANSI stream:\n%s", h.PlainText())
+	}
+	// Verify wrapped row keeps ANSI green color AND Highlights underline on "charlie".
+	for y, ln := range strings.Split(h.PlainText(), "\n") {
+		if x := strings.Index(ln, "charlie"); x >= 0 {
+			c := h.Screen().At(m.StringWidth(ln[:x]), y)
+			if c.FG != m.RGB(40, 200, 120) || !c.Attrs.Has(m.AttrUnderline) {
+				t.Fatalf("expected green+underline on wrapped 'charlie', got FG=%v Attrs=%v", c.FG, c.Attrs)
+			}
+			break
+		}
+	}
+
+	// 2. 'y' copy strips ANSI escapes when ANSI: true.
+	h.Press("home")
+	h.Press("y")
+	if copied != "alpha bravo charlie delta" {
+		t.Fatalf("'y' copy on ANSI stream = %q, want plain %q", copied, "alpha bravo charlie delta")
+	}
+	if strings.Contains(copied, "\x1b") {
+		t.Fatalf("'y' copy leaked ANSI escape codes: %q", copied)
+	}
+
+	// 3. Search bar closes cleanly on blur via Tab and explicit Blur().
+	hBlur := utils.Render(t, m.VStack(
+		m.Stream(m.StreamProps{
+			ID:         "log-stream",
+			Lines:      []string{"line one", "line two"},
+			Searchable: true,
+			AutoFocus:  true,
+			Style:      m.NewStyle().H(4),
+		}),
+		m.Button(m.ButtonProps{ID: "after-stream", Label: "Next", Compact: true}),
+	), utils.WithSize(36, 8))
+
+	hBlur.Press("/")
+	hBlur.ExpectText("Search…")
+	hBlur.Press("tab")
+	if got := hBlur.Root().ActiveFocusID(); got != "after-stream" {
+		t.Fatalf("Tab from Stream search bar focused %q, want after-stream", got)
+	}
+	if hBlur.Contains("Search…") {
+		t.Fatalf("empty Stream search bar remained open after Tab blur:\n%s", hBlur.PlainText())
+	}
+
+	// Re-focus stream, open search bar, then Blur() -> must exit editing & close empty bar.
+	hBlur.Root().SetFocus("log-stream")
+	hBlur.Flush()
+	hBlur.Press("/")
+	hBlur.ExpectText("Search…")
+	hBlur.Root().Blur()
+	hBlur.Flush()
+	if hBlur.Contains("Search…") {
+		t.Fatalf("empty Stream search bar remained open after Root.Blur():\n%s", hBlur.PlainText())
+	}
+
+	// 4. Plain Stream without legacy "  " splitter renders two-space lines verbatim with uniform FG.
+	th := m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, RenderMode: m.RenderText, DisableMotion: true})
+	hPlain := utils.Render(t, m.Stream(m.StreamProps{
+		Lines: []string{"prefix  middle  suffix", "tail"},
+	}), utils.WithSize(36, 4), utils.WithRootOptions(m.WithTheme(th)))
+	hPlain.ExpectText("prefix  middle  suffix")
+	row0 := strings.Split(hPlain.PlainText(), "\n")[0]
+	pX := strings.Index(row0, "prefix")
+	mX := strings.Index(row0, "middle")
+	if pX < 0 || mX < 0 {
+		t.Fatalf("expected plain line intact:\n%s", hPlain.PlainText())
+	}
+	if hPlain.Screen().At(pX, 0).FG != hPlain.Screen().At(mX, 0).FG {
+		t.Fatalf("plain Stream split/recolored around '  ': prefix FG=%v middle FG=%v",
+			hPlain.Screen().At(pX, 0).FG, hPlain.Screen().At(mX, 0).FG)
+	}
+}
+
+func TestDataWidgetsDoNotSwallowAltArrowSpatialNav(t *testing.T) {
+	type row struct{ Name string }
+
+	cases := []struct {
+		name      string
+		focusID   string
+		direction string
+		layout    func(neighbor m.Node) m.Node
+	}{
+		{
+			name:      "VirtualList",
+			focusID:   "vl",
+			direction: "alt+right",
+			layout: func(neighbor m.Node) m.Node {
+				return m.HStack(
+					m.VirtualList(m.VirtualListProps[string]{
+						ID:        "vl",
+						Items:     []string{"one", "two", "three"},
+						AutoFocus: true,
+						Style:     m.NewStyle().W(24).H(6),
+					}),
+					neighbor,
+				).Gap(2)
+			},
+		},
+		{
+			name:      "Table",
+			focusID:   "tbl",
+			direction: "alt+right",
+			layout: func(neighbor m.Node) m.Node {
+				return m.HStack(
+					m.Table(m.TableProps[row]{
+						ID:        "tbl",
+						Rows:      []row{{Name: "alpha"}, {Name: "beta"}},
+						AutoFocus: true,
+						Style:     m.NewStyle().W(24).H(8),
+						Columns: []m.TableColumn[row]{
+							{Title: "Name", Cell: func(r row, _ bool) m.Node { return m.Text(r.Name) }},
+						},
+					}),
+					neighbor,
+				).Gap(2)
+			},
+		},
+		{
+			name:      "Tree",
+			focusID:   "tr",
+			direction: "alt+right",
+			layout: func(neighbor m.Node) m.Node {
+				return m.HStack(
+					m.Tree(m.TreeProps{
+						ID:        "tr",
+						AutoFocus: true,
+						Style:     m.NewStyle().W(24).H(6),
+						Roots: []m.TreeNode{
+							{ID: "r", Label: "root", Expanded: true, Children: []m.TreeNode{{ID: "c", Label: "child"}}},
+						},
+					}),
+					neighbor,
+				).Gap(2)
+			},
+		},
+		{
+			name:      "Stream",
+			focusID:   "st",
+			direction: "alt+right",
+			layout: func(neighbor m.Node) m.Node {
+				return m.HStack(
+					m.Stream(m.StreamProps{
+						ID:        "st",
+						Lines:     []string{"log a", "log b"},
+						AutoFocus: true,
+						Style:     m.NewStyle().W(24).H(6),
+					}),
+					neighbor,
+				).Gap(2)
+			},
+		},
+		{
+			name:      "Tabs",
+			focusID:   "tabs-tab-a",
+			direction: "alt+down",
+			layout: func(neighbor m.Node) m.Node {
+				return m.VStack(
+					m.Tabs(m.TabsProps{
+						ID: "tabs",
+						Items: []m.TabItem{
+							{ID: "a", Label: "TabA", Content: m.Text("BodyA")},
+							{ID: "b", Label: "TabB", Content: m.Text("BodyB")},
+						},
+					}),
+					neighbor,
+				).Gap(1)
+			},
+		},
+		{
+			name:      "ScrollView",
+			focusID:   "sv",
+			direction: "alt+right",
+			layout: func(neighbor m.Node) m.Node {
+				return m.HStack(
+					m.ScrollView(m.ScrollViewProps{
+						ID:        "sv",
+						Focusable: true,
+						AutoFocus: true,
+						Style:     m.NewStyle().W(20).H(5),
+					}, m.Text(strings.Repeat("0123456789", 6), m.NewStyle().W(60).NoWrapText().Fixed())),
+					neighbor,
+				).Gap(2)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			neighbor := m.Button(m.ButtonProps{ID: "neighbor", Label: "Target", Compact: true})
+			h := utils.Render(t, tc.layout(neighbor), utils.WithSize(60, 14), utils.WithRootOptions(m.WithSpatialNavigation()))
+			if tc.name == "Tabs" {
+				h.Root().SetFocus(tc.focusID)
+				h.Flush()
+			}
+			if got := h.Root().ActiveFocusID(); got != tc.focusID {
+				t.Fatalf("%s initial focus = %q, want %q", tc.name, got, tc.focusID)
+			}
+			h.Press(tc.direction)
+			if got := h.Root().ActiveFocusID(); got != "neighbor" {
+				t.Fatalf("%s swallowed %s spatial navigation: focus stayed %q, want neighbor", tc.name, tc.direction, got)
+			}
+		})
+	}
+}
+
+func TestSpinnerPresetsAndCustomFrames(t *testing.T) {
 	presets := []struct {
 		name   string
-		frames []string
+		kind   m.SpinnerKind
+		frame0 string
+		frame1 string
 	}{
-		{"Dot", m.SpinnerDot},
-		{"Line", m.SpinnerLine},
-		{"MiniDot", m.SpinnerMiniDot},
-		{"Pulse", m.SpinnerPulse},
-		{"Points", m.SpinnerPoints},
-		{"Meter", m.SpinnerMeter},
-		{"Ellipsis", m.SpinnerEllipsis},
-		{"Globe", m.SpinnerGlobe},
-		{"Moon", m.SpinnerMoon},
-		{"Jump", m.SpinnerJump},
+		{"Dot", m.SpinnerDot, "⠋", "⠙"},
+		{"Line", m.SpinnerLine, "|", "/"},
+		{"MiniDot", m.SpinnerMiniDot, "⠋", "⠙"},
+		{"Pulse", m.SpinnerPulse, "█", "▓"},
+		{"Points", m.SpinnerPoints, "∙∙∙", "●∙∙"},
+		{"Meter", m.SpinnerMeter, "▱▱▱", "▰▱▱"},
+		{"Ellipsis", m.SpinnerEllipsis, "", "."},
+		{"Globe", m.SpinnerGlobe, "🌍", "🌎"},
+		{"Moon", m.SpinnerMoon, "🌑", "🌒"},
+		{"Jump", m.SpinnerJump, "⢄", "⢂"},
 	}
 	for _, p := range presets {
 		t.Run(p.name, func(t *testing.T) {
-			if len(p.frames) < 2 {
-				t.Fatalf("preset %s has too few frames: %v", p.name, p.frames)
-			}
 			h := utils.Render(t, m.Spinner(m.SpinnerProps{
 				Label:    p.name,
-				Frames:   p.frames,
+				Kind:     p.kind,
 				Interval: 50 * time.Millisecond,
 			}), utils.WithSize(24, 2))
 			h.ExpectText(p.name)
-			h.ExpectText(strings.TrimSpace(p.frames[0]))
+			if p.frame0 != "" {
+				h.ExpectText(p.frame0)
+			}
 			h.Advance(50 * time.Millisecond)
-			h.ExpectText(strings.TrimSpace(p.frames[1]))
+			h.ExpectText(p.frame1)
 		})
 	}
 
-	// Spin success case.
-	term := utils.NewTerminal(40, 4)
-	var ran atomic.Bool
-	err := m.Spin(context.Background(), "Building", func(ctx context.Context) error {
-		ran.Store(true)
-		time.Sleep(15 * time.Millisecond)
-		return nil
-	}, m.WithTerminal(term), m.WithoutProbe(), m.WithoutSignals())
-	if err != nil {
-		t.Fatalf("Spin success returned error: %v", err)
-	}
-	if !ran.Load() {
-		t.Fatal("Spin did not run fn")
-	}
-
-	// Spin error propagation.
-	wantErr := errors.New("compile failed")
-	termErr := utils.NewTerminal(40, 4)
-	err = m.Spin(context.Background(), "Checking", func(ctx context.Context) error {
-		return wantErr
-	}, m.WithTerminal(termErr), m.WithoutProbe(), m.WithoutSignals())
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("expected Spin error %v, got %v", wantErr, err)
-	}
-
-	// Spin context cancellation.
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-	termCancel := utils.NewTerminal(40, 4)
-	err = m.Spin(ctx, "Waiting", func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}, m.WithTerminal(termCancel), m.WithoutProbe(), m.WithoutSignals())
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from Spin, got %v", err)
-	}
+	// Custom Frames override Kind.
+	hCustom := utils.Render(t, m.Spinner(m.SpinnerProps{
+		Label:    "Custom",
+		Kind:     m.SpinnerLine,
+		Frames:   []string{"[1]", "[2]"},
+		Interval: 50 * time.Millisecond,
+	}), utils.WithSize(24, 2))
+	hCustom.ExpectText("[1] Custom")
+	hCustom.Advance(50 * time.Millisecond)
+	hCustom.ExpectText("[2] Custom")
 }
 
-func TestPaginatorAndPageBounds(t *testing.T) {
-	cases := []struct {
-		page, perPage, total int
-		wantStart, wantEnd   int
-	}{
-		{0, 10, 25, 0, 10},
-		{1, 10, 25, 10, 20},
-		{2, 10, 25, 20, 25},
-		{3, 10, 25, 25, 25},
-		{-1, 10, 25, 0, 10},
-		{0, 10, 0, 0, 0},
-		{0, 0, 10, 0, 0},
-		{1000, 10, 5, 5, 5},
-	}
-	for _, tc := range cases {
-		s, e := m.PageBounds(tc.page, tc.perPage, tc.total)
-		if s != tc.wantStart || e != tc.wantEnd {
-			t.Fatalf("PageBounds(%d,%d,%d) = (%d,%d), want (%d,%d)", tc.page, tc.perPage, tc.total, s, e, tc.wantStart, tc.wantEnd)
-		}
-	}
-
-	// Arabic mode: keyboard + click navigation.
-	cur := -1
-	h := utils.Render(t, m.Paginator(m.PaginatorProps{
-		TotalPages: 5,
-		AutoFocus:  true,
-		OnChange:   func(p int) { cur = p },
-	}), utils.WithSize(20, 2))
-	h.ExpectText("1/5")
-	h.Press("right")
-	h.ExpectText("2/5")
-	if cur != 1 {
-		t.Fatalf("expected page 1, got %d", cur)
-	}
-	h.Press("end")
-	h.ExpectText("5/5")
-	if cur != 4 {
-		t.Fatalf("expected page 4, got %d", cur)
-	}
-	h.Press("home")
-	h.ExpectText("1/5")
-	if cur != 0 {
-		t.Fatalf("expected page 0, got %d", cur)
-	}
-	// Click '›' arrow.
-	ln := strings.Split(h.PlainText(), "\n")[0]
-	nx := strings.Index(ln, "›")
-	h.Click(m.StringWidth(ln[:nx]), 0)
-	h.ExpectText("2/5")
-
-	// Dots mode: renders ● / ○ and supports clicking a specific dot.
-	dotPage := -1
-	hDots := utils.Render(t, m.Paginator(m.PaginatorProps{
-		TotalPages:  4,
-		DefaultPage: 1,
-		Dots:        true,
-		AutoFocus:   true,
-		OnChange:    func(p int) { dotPage = p },
-	}), utils.WithSize(20, 2))
-	hDots.ExpectText("○ ● ○ ○")
-	dotLine := strings.Split(hDots.PlainText(), "\n")[0]
-	// Dots sit at x = 0, 2, 4, 6 -> click dot 3 at x = 6.
-	if len(dotLine) < 7 {
-		t.Fatalf("unexpected dots rendering: %q", dotLine)
-	}
-	hDots.Click(6, 0)
-	if dotPage != 3 {
-		t.Fatalf("expected clicking dot 3 to change page to 3, got %d\n%s", dotPage, hDots.PlainText())
-	}
-	hDots.ExpectText("○ ○ ○ ●")
-}
-
-func TestBulletListInteractiveAndStatic(t *testing.T) {
-	// Enumerator presets.
-	if got := m.EnumBullet(0); got != "•" {
-		t.Fatalf("EnumBullet = %q", got)
-	}
-	if got := m.EnumDash(0); got != "-" {
-		t.Fatalf("EnumDash = %q", got)
-	}
-	if got := m.EnumAsterisk(0); got != "*" {
-		t.Fatalf("EnumAsterisk = %q", got)
-	}
-	if got := m.EnumArabic(2); got != "3." {
-		t.Fatalf("EnumArabic(2) = %q", got)
-	}
-	if got := m.EnumAlpha(0); got != "A." {
-		t.Fatalf("EnumAlpha(0) = %q", got)
-	}
-	if got := m.EnumAlpha(25); got != "Z." {
-		t.Fatalf("EnumAlpha(25) = %q", got)
-	}
-	if got := m.EnumAlpha(26); got != "AA." {
-		t.Fatalf("EnumAlpha(26) = %q", got)
-	}
-	for i, want := range []string{"I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.", "IX.", "X."} {
-		if got := m.EnumRoman(i); got != want {
-			t.Fatalf("EnumRoman(%d) = %q, want %q", i, got, want)
-		}
-	}
-
-	nested := m.BulletList(m.BulletListProps{
-		Enumerator: m.EnumRoman,
-		Items: []m.BulletItem{
-			{
-				Text: "Setup",
-				Children: []m.BulletItem{
-					{Text: "Install"},
-					{Text: "Configure"},
-				},
-			},
-			{Text: "Deploy"},
-			{Text: "Verify"},
-			{Text: "Monitor"},
-		},
-	})
-
-	// Static RenderString (Plain + TrueColor).
-	plain := m.RenderString(nested, m.WithRenderWidth(40), m.WithRenderProfile(m.ProfilePlain))
-	if strings.Contains(plain, "\x1b[") {
-		t.Fatalf("expected plain output without ANSI escapes:\n%q", plain)
-	}
-	for _, want := range []string{"I.", "Setup", "  I.", "Install", "  II.", "Configure", "II.", "Deploy", "III.", "Verify", "IV.", "Monitor"} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("BulletList plain output missing %q:\n%s", want, plain)
-		}
-	}
-	colored := m.RenderString(nested, m.WithRenderWidth(40), m.WithRenderProfile(m.ProfileTrueColor))
-	if !strings.Contains(colored, "\x1b[") {
-		t.Fatalf("expected styled ANSI output from RenderString:\n%q", colored)
-	}
-
-	// Live TUI rendering with default bullet enumerator.
-	h := utils.Render(t, m.BulletList(m.BulletListProps{
-		Items: []m.BulletItem{
-			{Text: "Alpha", Children: []m.BulletItem{{Text: "Nested"}}},
-			{Text: "Beta"},
-		},
-	}), utils.WithSize(30, 5))
-	h.ExpectText("• Alpha")
-	h.ExpectText("  • Nested")
-	h.ExpectText("• Beta")
-}
-
-func TestCountdownTimerAndStopwatch(t *testing.T) {
+func TestCountdownAndStopwatchHooks(t *testing.T) {
 	// 1. UseCountdown hook: ticking, pause/resume, timeout, and reset.
 	var (
 		gotRem     time.Duration
@@ -915,29 +1123,7 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 		t.Fatalf("expected reset countdown (500ms, false), got (%v, %v)", gotRem, gotTimeout)
 	}
 
-	// 2. Timer component + OnTimeout firing once.
-	timeouts := 0
-	hTimer := utils.Render(t, m.Timer(m.TimerProps{
-		Label:     "ETA",
-		Duration:  3 * time.Second,
-		Running:   true,
-		Interval:  500 * time.Millisecond,
-		OnTimeout: func() { timeouts++ },
-	}), utils.WithSize(24, 2))
-	hTimer.ExpectText("ETA 00:03")
-	hTimer.Advance(time.Second)
-	hTimer.ExpectText("ETA 00:02")
-	hTimer.Advance(2 * time.Second)
-	hTimer.ExpectText("ETA 00:00")
-	if timeouts != 1 {
-		t.Fatalf("expected OnTimeout once, got %d", timeouts)
-	}
-	hTimer.Advance(time.Second)
-	if timeouts != 1 {
-		t.Fatalf("expected OnTimeout not to repeat, got %d", timeouts)
-	}
-
-	// 3. UseStopwatch hook: ticking, pause/resume, and reset.
+	// 2. UseStopwatch hook: ticking, pause/resume, and reset.
 	var (
 		gotElapsed time.Duration
 		resetSW    func()
@@ -972,19 +1158,476 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 	if gotElapsed != 0 {
 		t.Fatalf("reset stopwatch should be 0, got %v", gotElapsed)
 	}
+}
 
-	// 4. Stopwatch component (live + static RenderString).
-	hStop := utils.Render(t, m.Stopwatch(m.StopwatchProps{
-		Label:    "Run",
-		Running:  true,
-		Interval: 500 * time.Millisecond,
-	}), utils.WithSize(24, 2))
-	hStop.ExpectText("Run 00:00")
-	hStop.Advance(2 * time.Second)
-	hStop.ExpectText("Run 00:02")
+func TestTableBorderedOversizedFixedColsAndHeaderPaddingClick(t *testing.T) {
+	type rec struct {
+		Name  string
+		Score int
+		Note  string
+	}
+	rows := []rec{
+		{Name: "mid", Score: 20, Note: "OK-B"},
+		{Name: "low", Score: 10, Note: "OK-A"},
+		{Name: "top", Score: 30, Note: "OK-C"},
+	}
 
-	staticSW := m.RenderString(m.Stopwatch(m.StopwatchProps{Label: "Build"}), m.WithRenderProfile(m.ProfilePlain))
-	if !strings.Contains(staticSW, "Build 00:00") {
-		t.Fatalf("unexpected static Stopwatch render: %q", staticSW)
+	// 1. Fixed column widths >= inner width must still preserve non-zero flex column width.
+	hFlex := utils.Render(t, m.Box(m.Props{Style: m.NewStyle().W(30).H(9)},
+		m.Table(m.TableProps[rec]{
+			Rows:     rows,
+			Bordered: true,
+			Columns: []m.TableColumn[rec]{
+				{Title: "Name", Width: 20, Cell: func(r rec, _ bool) m.Node { return m.Text(r.Name) }},
+				{Title: "Score", Width: 20, Cell: func(r rec, _ bool) m.Node { return m.Text(fmt.Sprintf("%d", r.Score)) }},
+				{Title: "Note", Cell: func(r rec, _ bool) m.Node { return m.Text(r.Note) }},
+			},
+		}),
+	), utils.WithSize(40, 10))
+	hFlex.ExpectText("Note")
+	hFlex.ExpectText("OK-A")
+	hFlex.ExpectText("OK-B")
+	hFlex.ExpectText("OK-C")
+	flexTop := strings.TrimRight(strings.Split(hFlex.PlainText(), "\n")[0], " ")
+	if w := m.StringWidth(flexTop); w > 30 {
+		t.Fatalf("bordered table with oversized fixed cols overflowed 30 cols (got %d):\n%s", w, hFlex.PlainText())
+	}
+	if strings.Count(flexTop, "┬") != 2 {
+		t.Fatalf("expected 3 bordered columns (2 top junctions), got %q", flexTop)
+	}
+
+	// 2. Clicking the 1-cell left or right padding inside a sortable bordered header sorts the column.
+	hSort := utils.Render(t, m.Table(m.TableProps[rec]{
+		Rows:      rows,
+		Bordered:  true,
+		AutoFocus: true,
+		Columns: []m.TableColumn[rec]{
+			{Title: "Name", Width: 10, Cell: func(r rec, _ bool) m.Node { return m.Text(r.Name) }},
+			{
+				Title:   "Score",
+				Width:   10,
+				Compare: m.CompareOrdered(func(r rec) int { return r.Score }),
+				Cell:    func(r rec, _ bool) m.Node { return m.Text(fmt.Sprintf("%d", r.Score)) },
+			},
+		},
+	}), utils.WithSize(36, 10))
+
+	findHeaderBounds := func() (y, leftPadX, rightPadX int) {
+		t.Helper()
+		for rowY, ln := range strings.Split(hSort.PlainText(), "\n") {
+			idx := strings.Index(ln, "Score")
+			if idx < 0 {
+				continue
+			}
+			colX := m.StringWidth(ln[:idx])
+			leftPad := colX - 1
+			// Find the closing vertical border '│' of the Score column cell.
+			after := ln[idx:]
+			barOff := strings.Index(after, "│")
+			if barOff < 0 {
+				t.Fatalf("missing closing border in header row %q", ln)
+			}
+			rightPad := colX + m.StringWidth(after[:barOff]) - 1
+			return rowY, leftPad, rightPad
+		}
+		t.Fatalf("Score header not found:\n%s", hSort.PlainText())
+		return 0, 0, 0
+	}
+
+	headerY, leftPadX, rightPadX := findHeaderBounds()
+	if r := hSort.Screen().At(leftPadX, headerY).Rune; r != ' ' {
+		t.Fatalf("expected space at left header padding (%d,%d), got %q", leftPadX, headerY, r)
+	}
+	if r := hSort.Screen().At(rightPadX, headerY).Rune; r != ' ' {
+		t.Fatalf("expected space at right header padding (%d,%d), got %q", rightPadX, headerY, r)
+	}
+
+	// Click 1-cell left padding -> sorts ascending (low=10 before top=30).
+	hSort.Click(leftPadX, headerY)
+	hSort.ExpectText("Score ↑")
+	ascScreen := hSort.PlainText()
+	if strings.Index(ascScreen, "low") > strings.Index(ascScreen, "top") {
+		t.Fatalf("clicking left header padding did not sort ascending:\n%s", ascScreen)
+	}
+
+	// Click 1-cell right padding -> toggles to descending (top=30 before low=10).
+	hSort.Click(rightPadX, headerY)
+	hSort.ExpectText("Score ↓")
+	descScreen := hSort.PlainText()
+	if strings.Index(descScreen, "top") > strings.Index(descScreen, "low") {
+		t.Fatalf("clicking right header padding did not toggle descending:\n%s", descScreen)
+	}
+}
+
+type mutableListItem struct {
+	Name string
+}
+
+func (it *mutableListItem) String() string { return it.Name }
+
+func TestVirtualListPointerMutationFilterCacheAndControlledDefaultSelected(t *testing.T) {
+	// 1. VirtualList with FilterKey: nil on pointer items ([]*item) invalidates filter cache on in-place field mutation.
+	ptrs := []*mutableListItem{
+		{Name: "banana"},
+		{Name: "apple"},
+		{Name: "cherry"},
+	}
+	q := "ap"
+	makePtrList := func() m.Node {
+		return m.VirtualList(m.VirtualListProps[*mutableListItem]{
+			Items:      ptrs,
+			Filterable: true,
+			FilterText: &q,
+			AutoFocus:  true,
+		})
+	}
+	hPtr := utils.Render(t, makePtrList(), utils.WithSize(32, 6))
+	hPtr.ExpectText("apple")
+	hPtr.ExpectText("1/3")
+	if hPtr.Contains("apricot") {
+		t.Fatalf("unexpected apricot before mutation:\n%s", hPtr.PlainText())
+	}
+
+	// Mutate struct field behind existing pointer IN PLACE (slice pointers unchanged!).
+	ptrs[0].Name = "apricot"
+	hPtr.ReRender(makePtrList())
+	hPtr.ExpectText("apricot")
+	hPtr.ExpectText("apple")
+	hPtr.ExpectText("2/3")
+
+	// Mutate matching pointer item out of filter IN PLACE -> must disappear.
+	ptrs[1].Name = "zebra"
+	hPtr.ReRender(makePtrList())
+	hPtr.ExpectText("apricot")
+	hPtr.ExpectText("1/3")
+	if hPtr.Contains("apple") {
+		t.Fatalf("stale cached pointer item still shown after in-place field mutation:\n%s", hPtr.PlainText())
+	}
+
+	// 2. VirtualList mounted with controlled FilterText (&q where *q != "") and DefaultSelected: 1
+	// preserves DefaultSelected on mount instead of resetting selection to 0.
+	ctrlQuery := "ap"
+	activatedIdx := -1
+	var activatedItem string
+	selectedOnRender := -1
+	hDef := utils.Render(t, m.VirtualList(m.VirtualListProps[string]{
+		Items:           []string{"apple", "apricot", "cherry"},
+		Filterable:      true,
+		FilterText:      &ctrlQuery,
+		DefaultSelected: 1,
+		AutoFocus:       true,
+		RenderItem: func(it string, origIdx int, selected, _ bool) m.Node {
+			if selected {
+				selectedOnRender = origIdx
+			}
+			return m.Text(fmt.Sprintf("%d:%s", origIdx, it))
+		},
+		OnActivate: func(origIdx int, it string) {
+			activatedIdx, activatedItem = origIdx, it
+		},
+	}), utils.WithSize(32, 6))
+	hDef.ExpectText("0:apple")
+	hDef.ExpectText("1:apricot")
+	if selectedOnRender != 1 {
+		t.Fatalf("VirtualList mounted with controlled FilterText reset DefaultSelected: rendered selected=%d, want 1", selectedOnRender)
+	}
+	hDef.Press("enter")
+	if activatedIdx != 1 || activatedItem != "apricot" {
+		t.Fatalf("Enter on mounted filtered VirtualList activated (%d, %q), want (1, %q)", activatedIdx, activatedItem, "apricot")
+	}
+}
+
+func TestStreamRegressionsCRHighlightWrappedSearchTabsAndCopy(t *testing.T) {
+	th := m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, RenderMode: m.RenderText, DisableMotion: true})
+
+	// 1. ANSI: true + leading '\r' byte highlights exact "hello" with zero 1-byte shift.
+	hCR := utils.Render(t, m.Stream(m.StreamProps{
+		Lines: []string{"\r\x1b[32mhello world\x1b[0m"},
+		ANSI:  true,
+		Highlights: func(_ int, text string) []m.StyleRange {
+			if idx := strings.Index(text, "hello"); idx >= 0 {
+				return []m.StyleRange{{Start: idx, End: idx + len("hello"), Style: m.NewStyle().Underline()}}
+			}
+			return nil
+		},
+	}), utils.WithSize(30, 3), utils.WithRootOptions(m.WithTheme(th)))
+	hCR.ExpectText("hello world")
+	row0 := strings.Split(hCR.PlainText(), "\n")[0]
+	helloX := strings.Index(row0, "hello")
+	if helloX < 0 {
+		t.Fatalf("missing 'hello' in rendered CR+ANSI stream:\n%s", hCR.PlainText())
+	}
+	for i := range len("hello") {
+		c := hCR.Screen().At(helloX+i, 0)
+		if !c.Attrs.Has(m.AttrUnderline) {
+			t.Fatalf("cell %d (%q) of 'hello' missing underline (1-byte CR shift?): %+v", i, c.Rune, c)
+		}
+	}
+	if after := hCR.Screen().At(helloX+len("hello"), 0); after.Attrs.Has(m.AttrUnderline) {
+		t.Fatalf("cell immediately after 'hello' (%q) unexpectedly underlined (1-byte CR shift): %+v", after.Rune, after)
+	}
+
+	// 2. SoftWrap: true + Searchable: true distinguishes selected vs unselected wrapped sub-row match color.
+	q := "hit"
+	hWrapSearch := utils.Render(t, m.Stream(m.StreamProps{
+		Lines:       []string{"hit alpha beta hit"},
+		SoftWrap:    true,
+		Searchable:  true,
+		SearchQuery: &q,
+		AutoFocus:   true,
+	}), utils.WithSize(14, 5), utils.WithRootOptions(m.WithTheme(th)))
+
+	// Focus row 0 (sub-row 0) via Home; sub-row 0 is selected (th.Primary), sub-row 1 is unselected (th.Warning).
+	hWrapSearch.Press("home")
+	findHitCells := func() []m.Cell {
+		t.Helper()
+		var cells []m.Cell
+		for y, ln := range strings.Split(hWrapSearch.PlainText(), "\n") {
+			if y == 0 {
+				continue // search bar
+			}
+			if x := strings.Index(ln, "hit"); x >= 0 {
+				cells = append(cells, hWrapSearch.Screen().At(m.StringWidth(ln[:x]), y))
+			}
+		}
+		if len(cells) != 2 {
+			t.Fatalf("expected 2 wrapped sub-rows each containing 'hit', got %d:\n%s", len(cells), hWrapSearch.PlainText())
+		}
+		return cells
+	}
+	c0 := findHitCells()
+	if c0[0].BG.HexString() != th.Primary.HexString() || c0[1].BG.HexString() != th.Warning.HexString() {
+		t.Fatalf("sub-row 0 selected highlight mismatch: sub0=%s (want %s) sub1=%s (want %s)",
+			c0[0].BG.HexString(), th.Primary.HexString(), c0[1].BG.HexString(), th.Warning.HexString())
+	}
+
+	// Move down to sub-row 1 -> sub-row 0 flips to th.Warning, sub-row 1 flips to th.Primary!
+	hWrapSearch.Press("down")
+	c1 := findHitCells()
+	if c1[0].BG.HexString() != th.Warning.HexString() || c1[1].BG.HexString() != th.Primary.HexString() {
+		t.Fatalf("sub-row 1 selected highlight mismatch: sub0=%s (want %s) sub1=%s (want %s)",
+			c1[0].BG.HexString(), th.Warning.HexString(), c1[1].BG.HexString(), th.Primary.HexString())
+	}
+
+	// 3. SoftWrap: true with '\t' expands and wraps at 4-cell tab width (plain and ANSI).
+	for _, useANSI := range []bool{false, true} {
+		line := "\tabcdefgh"
+		if useANSI {
+			line = "\x1b[36m\tabcdefgh\x1b[0m"
+		}
+		hTab := utils.Render(t, m.Stream(m.StreamProps{
+			Lines:    []string{line},
+			SoftWrap: true,
+			ANSI:     useANSI,
+		}), utils.WithSize(10, 4))
+		tabLines := strings.Split(hTab.PlainText(), "\n")
+		if len(tabLines) < 2 {
+			t.Fatalf("ANSI=%v expected tab line to wrap into 2 rows:\n%s", useANSI, hTab.PlainText())
+		}
+		if tabLines[0] != "    abcdef" || strings.TrimRight(tabLines[1], " ") != "gh" {
+			t.Fatalf("ANSI=%v SoftWrap tab width mismatch: row0=%q row1=%q (want '    abcdef' / 'gh')",
+				useANSI, tabLines[0], tabLines[1])
+		}
+	}
+
+	// 4. 'y' copy invokes BOTH clipboard copy AND OnCopy.
+	var onCopyGot string
+	hCopy := utils.Render(t, m.Stream(m.StreamProps{
+		Lines:     []string{"first log line", "second log line"},
+		AutoFocus: true,
+		OnCopy:    func(s string) { onCopyGot = s },
+	}), utils.WithSize(30, 4))
+	hCopy.Press("home")
+	hCopy.Press("y")
+	if onCopyGot != "first log line" {
+		t.Fatalf("Stream 'y' OnCopy = %q, want %q", onCopyGot, "first log line")
+	}
+	if clip := hCopy.Terminal().Clipboard(); clip != "first log line" {
+		t.Fatalf("Stream 'y' clipboard = %q, want %q", clip, "first log line")
+	}
+}
+
+func TestStreamSoftWrapHighlightSplitBeforeTabPreservesAllText(t *testing.T) {
+	h := utils.Render(t, m.Stream(m.StreamProps{
+		Lines:    []string{"abc\tXY"},
+		SoftWrap: true,
+		Highlights: func(_ int, text string) []m.StyleRange {
+			if idx := strings.Index(text, "abc"); idx >= 0 {
+				return []m.StyleRange{{Start: idx, End: idx + 3, Style: m.NewStyle().Underline()}}
+			}
+			return nil
+		},
+	}), utils.WithSize(6, 3))
+	rows := strings.Split(h.PlainText(), "\n")
+	if len(rows) < 1 || rows[0] != "abc XY" {
+		t.Fatalf("Stream SoftWrap highlight split before tab lost text or shifted tab stop: rows=%q", rows)
+	}
+	if len(rows) > 1 && strings.TrimSpace(rows[1]) != "" {
+		t.Fatalf("expected 'abc\\tXY' to fit on 1 visual row at width 6, got extra row %q", rows[1])
+	}
+	if !h.Screen().At(0, 0).Attrs.Has(m.AttrUnderline) || !h.Screen().At(2, 0).Attrs.Has(m.AttrUnderline) {
+		t.Fatalf("expected 'abc' cells to have Underline highlight")
+	}
+	if h.Screen().At(4, 0).Attrs.Has(m.AttrUnderline) {
+		t.Fatalf("expected 'XY' cell not to have Underline highlight")
+	}
+}
+
+func TestStreamLeftGutterShrinkSameWidthThenScrollHomeDoesNotRewrap(t *testing.T) {
+	makeLines := func(n int) []string {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("item-%d", i)
+		}
+		if n > 0 {
+			// 16 chars: wraps at wrapW=15 (availW=19, gutterW=4), fits on 1 row if gutterW spuriously shrinks to 2 (wrapW=17).
+			lines[0] = "alpha bravo xxxx"
+		}
+		return lines
+	}
+	renderStream := func(lines []string) m.Node {
+		return m.Stream(m.StreamProps{
+			Lines:     lines,
+			SoftWrap:  true,
+			AutoFocus: true,
+			LeftGutter: func(line int) m.Node {
+				return m.Text(fmt.Sprintf("%d ", line), m.NewStyle().Fixed())
+			},
+		})
+	}
+
+	// Start at 1000 lines ("999 " -> gutterW=4) under StrictMode to verify pure render.
+	h := utils.Render(t, renderStream(makeLines(1000)), utils.WithSize(20, 6), utils.WithRootOptions(m.WithStrictMode()))
+	h.ExpectText("999 item-999")
+
+	// Shrink >50% to 400 lines ("399 " -> still 3 digits, gutterW=4).
+	h.ReRender(renderStream(makeLines(400)))
+	h.ExpectText("399 item-399")
+
+	// Press Home to scroll to line 0 ("0 " -> 2 cells). gutterW must remain 4 so line 0 stays wrapped at wrapW=15.
+	h.Press("home")
+	h.ExpectText("alpha bravo")
+	rows := strings.Split(h.PlainText(), "\n")
+	if len(rows) < 2 {
+		t.Fatalf("expected wrapped line 0 rows, got:\n%s", h.PlainText())
+	}
+	alphaX := strings.Index(rows[0], "alpha")
+	if alphaX != 4 {
+		t.Fatalf("scrolling Home after 1000->400 shrink changed gutterW: 'alpha' at X=%d (want 4)\n%s", alphaX, h.PlainText())
+	}
+	if strings.Contains(rows[0], "xxxx") {
+		t.Fatalf("scrolling Home after 1000->400 shrink spuriously unwrapped line 0:\n%s", h.PlainText())
+	}
+	if xxxxX := strings.Index(rows[1], "xxxx"); xxxxX != 4 {
+		t.Fatalf("expected wrapped continuation 'xxxx' at row 1 X=4, got X=%d\n%s", xxxxX, h.PlainText())
+	}
+
+	// Verify genuine shrink to narrower gutter (400 -> 50 lines, "49 " -> gutterW=3) still adopts width 3.
+	h.Press("end")
+	h.ExpectText("399 item-399")
+	h.ReRender(renderStream(makeLines(50)))
+	h.ExpectText("49 item-49")
+	var lastRow string
+	for _, r := range strings.Split(h.PlainText(), "\n") {
+		if strings.Contains(r, "item-49") {
+			lastRow = r
+			break
+		}
+	}
+	if itemX := strings.Index(lastRow, "item-49"); itemX != 3 {
+		t.Fatalf("400->50 shrink did not narrow gutterW to 3: 'item-49' at X=%d (want 3)\n%s", itemX, h.PlainText())
+	}
+}
+
+func TestStreamLeftGutterWrappedTailShrinkAndNilGutterNoPhantom(t *testing.T) {
+	// 1. 1000 -> 400 shrink where the tail line wraps across the entire viewport (lastGutterRow == -1)
+	//    must NOT leave adoptNextWidth armed across a later Home scroll.
+	makeWrappedLines := func(n int, longTail bool) []string {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("item-%d", i)
+		}
+		if n > 0 {
+			lines[0] = "alpha bravo xxxx"
+		}
+		if longTail && n > 0 {
+			lines[n-1] = strings.Repeat("tailword ", 20)
+		}
+		return lines
+	}
+	renderNumGutter := func(lines []string) m.Node {
+		return m.Stream(m.StreamProps{
+			Lines:     lines,
+			SoftWrap:  true,
+			AutoFocus: true,
+			LeftGutter: func(line int) m.Node {
+				return m.Text(fmt.Sprintf("%d ", line), m.NewStyle().Fixed())
+			},
+		})
+	}
+
+	hTail := utils.Render(t, renderNumGutter(makeWrappedLines(1000, false)), utils.WithSize(20, 6), utils.WithRootOptions(m.WithStrictMode()))
+	hTail.ExpectText("999 item-999")
+
+	// Shrink 1000 -> 400 onto a long wrapped tail line filling all 6 rows (no subRow==0 visible).
+	hTail.ReRender(renderNumGutter(makeWrappedLines(400, true)))
+	hTail.ExpectText("tailword")
+	if hTail.Contains("399 ") {
+		t.Fatalf("expected wrapped tail line continuations to fill viewport (lastGutterRow == -1):\n%s", hTail.PlainText())
+	}
+
+	// Pressing Home must keep gutterW=4 (NOT spuriously shrink to 2 for "0 ").
+	hTail.Press("home")
+	hTail.ExpectText("alpha bravo")
+	tailRows := strings.Split(hTail.PlainText(), "\n")
+	if len(tailRows) < 2 {
+		t.Fatalf("expected wrapped line 0 rows, got:\n%s", hTail.PlainText())
+	}
+	if alphaX := strings.Index(tailRows[0], "alpha"); alphaX != 4 {
+		t.Fatalf("Home after wrapped-tail 1000->400 shrink changed gutterW: 'alpha' at X=%d (want 4)\n%s", alphaX, hTail.PlainText())
+	}
+	if strings.Contains(tailRows[0], "xxxx") {
+		t.Fatalf("Home after wrapped-tail 1000->400 shrink spuriously unwrapped line 0:\n%s", hTail.PlainText())
+	}
+	if xxxxX := strings.Index(tailRows[1], "xxxx"); xxxxX != 4 {
+		t.Fatalf("expected continuation 'xxxx' at row 1 X=4, got X=%d\n%s", xxxxX, hTail.PlainText())
+	}
+
+	// 2. Lines transitioning 1000 -> 0 -> 1 where LeftGutter(0) == nil must NOT resurrect
+	//    a phantom 4-cell blank gutter (neither via 0 nor on a direct 1000 -> 1 shrink).
+	renderMaybeNilGutter := func(lines []string, nilGutter bool) m.Node {
+		return m.Stream(m.StreamProps{
+			Lines:     lines,
+			SoftWrap:  true,
+			AutoFocus: true,
+			LeftGutter: func(line int) m.Node {
+				if nilGutter {
+					return nil
+				}
+				return m.Text(fmt.Sprintf("%d ", line), m.NewStyle().Fixed())
+			},
+		})
+	}
+
+	hNil := utils.Render(t, renderMaybeNilGutter(makeWrappedLines(1000, false), false), utils.WithSize(24, 5), utils.WithRootOptions(m.WithStrictMode()))
+	hNil.ExpectText("999 item-999")
+
+	// 1000 -> 0 -> 1 with LeftGutter(0) == nil.
+	hNil.ReRender(renderMaybeNilGutter(nil, true))
+	hNil.ReRender(renderMaybeNilGutter([]string{"only-line"}, true))
+	hNil.ExpectText("only-line")
+	row0 := strings.Split(hNil.PlainText(), "\n")[0]
+	if gotX := strings.Index(row0, "only-line"); gotX != 0 {
+		t.Fatalf("1000->0->1 with nil LeftGutter resurrected phantom blank gutter: 'only-line' at X=%d (want 0)\n%s", gotX, hNil.PlainText())
+	}
+
+	// Also verify direct 1000 -> 1 with LeftGutter(0) == nil clears gutter width cleanly.
+	hNil.ReRender(renderMaybeNilGutter(makeWrappedLines(1000, false), false))
+	hNil.ExpectText("999 item-999")
+	hNil.ReRender(renderMaybeNilGutter([]string{"direct-line"}, true))
+	hNil.ExpectText("direct-line")
+	rowDirect := strings.Split(hNil.PlainText(), "\n")[0]
+	if gotX := strings.Index(rowDirect, "direct-line"); gotX != 0 {
+		t.Fatalf("direct 1000->1 with nil LeftGutter left phantom blank gutter: 'direct-line' at X=%d (want 0)\n%s", gotX, hNil.PlainText())
 	}
 }

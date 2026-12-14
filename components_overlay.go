@@ -816,6 +816,9 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 				p.OnClose()
 			}
 		case KeyUp, KeyDown, KeyPageUp, KeyPageDown:
+			if ev.Mod != ModNone {
+				return
+			}
 			ev.StopPropagation()
 			ev.PreventDefault()
 			delta := 1
@@ -876,7 +879,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 				baseSt = baseSt.Bold()
 			}
 			matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
-			spans = append(spans, StyleIndices(m.cmd.Title, m.positions, matchSt, baseSt)...)
+			spans = append(spans, styleRuneIndices(m.cmd.Title, m.positions, matchSt, baseSt)...)
 
 			var right Node
 			if m.cmd.Shortcut != "" {

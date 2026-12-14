@@ -232,18 +232,29 @@ func narrowWidth(s string) (width int, ok bool) {
 	return width, true
 }
 
-// StringWidth computes the exact terminal display column width of s.
+// StringWidth computes the exact visible terminal display column width of s,
+// transparently ignoring ANSI escape sequences when present.
 func StringWidth(s string) int {
 	if w, ok := narrowWidth(s); ok {
 		return w
+	}
+	if hasESCOrC1(s) {
+		s = StripANSI(s)
+		if w, ok := narrowWidth(s); ok {
+			return w
+		}
 	}
 	return uniseg.StringWidth(s)
 }
 
 // Truncate clips s to at most maxW display columns, appending ellipsis if truncated.
+// ANSI SGR styles and OSC 8 hyperlinks are preserved and cleanly closed when present.
 func Truncate(s string, maxW int, ellipsis string) string {
 	if maxW <= 0 {
 		return ""
+	}
+	if hasESCOrC1(s) || hasESCOrC1(ellipsis) {
+		return ansiTruncate(s, maxW, ellipsis)
 	}
 	if StringWidth(s) <= maxW {
 		return s
@@ -270,9 +281,14 @@ func Truncate(s string, maxW int, ellipsis string) string {
 }
 
 // WrapText wraps or truncates s into display lines fitting maxW columns.
+// When ANSI escape sequences are present, active SGR styles and OSC 8 hyperlinks
+// are preserved across line breaks and cleanly closed at the end of every line.
 func WrapText(s string, maxW int, mode TextWrap) []string {
 	if maxW <= 0 {
 		return nil
+	}
+	if hasESCOrC1(s) {
+		return ansiWrap(s, maxW, mode)
 	}
 	rawLines := strings.Split(s, "\n")
 	if mode == WrapNone {
@@ -351,14 +367,42 @@ func canBreakBetween(prev, next rune, hasNonBreakContent bool) bool {
 }
 
 func wrapWordASCII(raw string, maxW int) []string {
+	i := 0
+	n := len(raw)
+	for i < n && raw[i] == ' ' {
+		i++
+	}
+	if i >= n {
+		return []string{""}
+	}
+
 	var out []string
 	var cur strings.Builder
 	curW := 0
+	onlyIndent := false
 	flush := func() {
 		if curW > 0 {
 			out = append(out, cur.String())
 			cur.Reset()
 			curW = 0
+			onlyIndent = false
+		}
+	}
+	writeHard := func(seg string) {
+		for len(seg) > 0 {
+			rem := maxW - curW
+			if rem <= 0 {
+				flush()
+				rem = maxW
+			}
+			take := min(len(seg), rem)
+			cur.WriteString(seg[:take])
+			curW += take
+			onlyIndent = false
+			seg = seg[take:]
+			if curW == maxW && len(seg) > 0 {
+				flush()
+			}
 		}
 	}
 	pushSeg := func(seg string, hadSpace bool) {
@@ -369,12 +413,7 @@ func wrapWordASCII(raw string, maxW int) []string {
 				curW = sw
 				return
 			}
-			for len(seg) > maxW {
-				out = append(out, seg[:maxW])
-				seg = seg[maxW:]
-			}
-			cur.WriteString(seg)
-			curW = len(seg)
+			writeHard(seg)
 			return
 		}
 		sep := 0
@@ -387,6 +426,11 @@ func wrapWordASCII(raw string, maxW int) []string {
 			}
 			cur.WriteString(seg)
 			curW += sep + sw
+			onlyIndent = false
+			return
+		}
+		if onlyIndent {
+			writeHard(seg)
 			return
 		}
 		flush()
@@ -395,17 +439,23 @@ func wrapWordASCII(raw string, maxW int) []string {
 			curW = sw
 			return
 		}
-		for len(seg) > maxW {
-			out = append(out, seg[:maxW])
-			seg = seg[maxW:]
-		}
-		cur.WriteString(seg)
-		curW = len(seg)
+		writeHard(seg)
 	}
 
-	i := 0
-	n := len(raw)
-	anySeg := false
+	if i > 0 {
+		lead := raw[:i]
+		for len(lead) > maxW {
+			out = append(out, lead[:maxW])
+			lead = lead[maxW:]
+		}
+		if len(lead) > 0 {
+			cur.WriteString(lead)
+			curW = len(lead)
+			onlyIndent = true
+		}
+	}
+
+	firstWord := true
 	for i < n {
 		hadSpace := false
 		for i < n && raw[i] == ' ' {
@@ -415,6 +465,10 @@ func wrapWordASCII(raw string, maxW int) []string {
 		if i >= n {
 			break
 		}
+		if firstWord {
+			hadSpace = false
+			firstWord = false
+		}
 		// Scan one non-space run, splitting at UAX #14 break opportunities (after '-' / '/').
 		hasContent := false
 		segStart := i
@@ -423,7 +477,6 @@ func wrapWordASCII(raw string, maxW int) []string {
 			c := rune(raw[i])
 			if i > segStart && canBreakBetween(rune(raw[i-1]), c, hasContent) {
 				pushSeg(raw[segStart:i], firstInRun && hadSpace)
-				anySeg = true
 				firstInRun = false
 				segStart = i
 				hasContent = false
@@ -435,11 +488,7 @@ func wrapWordASCII(raw string, maxW int) []string {
 		}
 		if i > segStart {
 			pushSeg(raw[segStart:i], firstInRun && hadSpace)
-			anySeg = true
 		}
-	}
-	if !anySeg {
-		return []string{""}
 	}
 	flush()
 	return out
@@ -465,14 +514,25 @@ func wrapWordUnicode(raw string, maxW int) []string {
 		})
 	}
 
+	i := 0
+	n := len(cls)
+	for i < n && cls[i].space {
+		i++
+	}
+	if i >= n {
+		return []string{""}
+	}
+
 	var out []string
 	var cur strings.Builder
 	curW := 0
+	onlyIndent := false
 	flush := func() {
 		if cur.Len() > 0 {
 			out = append(out, cur.String())
 			cur.Reset()
 			curW = 0
+			onlyIndent = false
 		}
 	}
 	writeHardWrapped := func(seg []cluster) {
@@ -482,6 +542,7 @@ func wrapWordUnicode(raw string, maxW int) []string {
 			}
 			cur.WriteString(c.str)
 			curW += c.w
+			onlyIndent = false
 		}
 	}
 	pushSeg := func(seg []cluster, sw int, hadSpace bool) {
@@ -508,6 +569,11 @@ func wrapWordUnicode(raw string, maxW int) []string {
 				cur.WriteString(c.str)
 			}
 			curW += sep + sw
+			onlyIndent = false
+			return
+		}
+		if onlyIndent {
+			writeHardWrapped(seg)
 			return
 		}
 		flush()
@@ -521,9 +587,20 @@ func wrapWordUnicode(raw string, maxW int) []string {
 		writeHardWrapped(seg)
 	}
 
-	i := 0
-	n := len(cls)
-	anySeg := false
+	if i > 0 {
+		for _, c := range cls[:i] {
+			if curW+c.w > maxW && curW > 0 {
+				flush()
+			}
+			cur.WriteString(c.str)
+			curW += c.w
+		}
+		if cur.Len() > 0 {
+			onlyIndent = true
+		}
+	}
+
+	firstWord := true
 	for i < n {
 		hadSpace := false
 		for i < n && cls[i].space {
@@ -533,6 +610,10 @@ func wrapWordUnicode(raw string, maxW int) []string {
 		if i >= n {
 			break
 		}
+		if firstWord {
+			hadSpace = false
+			firstWord = false
+		}
 		hasContent := false
 		segStart := i
 		segW := 0
@@ -541,7 +622,6 @@ func wrapWordUnicode(raw string, maxW int) []string {
 			c := cls[i]
 			if i > segStart && canBreakBetween(cls[i-1].r, c.r, hasContent) {
 				pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
-				anySeg = true
 				firstInRun = false
 				segStart = i
 				segW = 0
@@ -555,11 +635,7 @@ func wrapWordUnicode(raw string, maxW int) []string {
 		}
 		if i > segStart {
 			pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
-			anySeg = true
 		}
-	}
-	if !anySeg {
-		return []string{""}
 	}
 	flush()
 	return out
@@ -570,16 +646,31 @@ func ExpandTabs(s string, tabWidth int) string {
 	if strings.IndexByte(s, '\t') < 0 {
 		return s
 	}
+	out, _ := expandTabsFromCol(s, tabWidth, 0)
+	return out
+}
+
+func expandTabsFromCol(s string, tabWidth, startCol int) (string, int) {
 	if tabWidth < 1 {
 		tabWidth = 1
 	}
+	if startCol < 0 {
+		startCol = 0
+	}
+	if strings.IndexByte(s, '\t') < 0 {
+		if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
+			return s, StringWidth(s[nl+1:])
+		}
+		return s, startCol + StringWidth(s)
+	}
 	var sb strings.Builder
 	sb.Grow(len(s) + 8)
-	col := 0
+	col := startCol
 	for len(s) > 0 {
 		i := strings.IndexAny(s, "\t\n")
 		if i < 0 {
 			sb.WriteString(s)
+			col += StringWidth(s)
 			break
 		}
 		sb.WriteString(s[:i])
@@ -596,7 +687,7 @@ func ExpandTabs(s string, tabWidth int) string {
 		}
 		s = s[i+1:]
 	}
-	return sb.String()
+	return sb.String(), col
 }
 
 func isBreakingSpace(r rune) bool {
@@ -658,11 +749,12 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 		st    *Style
 	}
 	var toks []graphemeTok
+	tabCol := 0
 	for _, sp := range spans {
 		merged := base.Merge(sp.Style)
 		text := sp.Text
 		if expandTabs {
-			text = ExpandTabs(text, textTabWidth)
+			text, tabCol = expandTabsFromCol(text, textTabWidth, tabCol)
 		}
 		for idx, part := range strings.Split(text, "\n") {
 			if idx > 0 {
@@ -793,7 +885,27 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 				continue
 			}
 
+			i := 0
+			n := len(para)
+			for i < n && para[i].space {
+				i++
+			}
+			if i >= n {
+				lines = append(lines, styledLine{})
+				continue
+			}
+
 			var ln styledLine
+			onlyIndent := false
+			writeHardSpans := func(seg []graphemeTok) {
+				for _, tk := range seg {
+					if ln.width+tk.w > maxW && ln.width > 0 {
+						pushLine(&ln)
+					}
+					appendTok(&ln, tk.str, tk.w, tk.st)
+					onlyIndent = false
+				}
+			}
 			appendSeg := func(seg []graphemeTok, segW int, spaceSt *Style) {
 				if ln.width == 0 && len(ln.spans) == 0 {
 					if segW <= maxW {
@@ -802,12 +914,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 						}
 						return
 					}
-					for _, tk := range seg {
-						if ln.width+tk.w > maxW && ln.width > 0 {
-							pushLine(&ln)
-						}
-						appendTok(&ln, tk.str, tk.w, tk.st)
-					}
+					writeHardSpans(seg)
 					return
 				}
 				sep := 0
@@ -821,25 +928,37 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 					for _, tk := range seg {
 						appendTok(&ln, tk.str, tk.w, tk.st)
 					}
+					onlyIndent = false
+					return
+				}
+				if onlyIndent {
+					writeHardSpans(seg)
 					return
 				}
 				pushLine(&ln)
+				onlyIndent = false
 				if segW <= maxW {
 					for _, tk := range seg {
 						appendTok(&ln, tk.str, tk.w, tk.st)
 					}
 					return
 				}
-				for _, tk := range seg {
+				writeHardSpans(seg)
+			}
+
+			if i > 0 {
+				for _, tk := range para[:i] {
 					if ln.width+tk.w > maxW && ln.width > 0 {
 						pushLine(&ln)
 					}
 					appendTok(&ln, tk.str, tk.w, tk.st)
 				}
+				if ln.width > 0 || len(ln.spans) > 0 {
+					onlyIndent = true
+				}
 			}
 
-			i := 0
-			n := len(para)
+			firstWord := true
 			for i < n {
 				var spaceSt *Style
 				for i < n && para[i].space {
@@ -850,6 +969,10 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 				}
 				if i >= n {
 					break
+				}
+				if firstWord {
+					spaceSt = nil
+					firstWord = false
 				}
 				hasContent := false
 				segStart := i
@@ -1678,6 +1801,8 @@ func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 		linkID = b.internLink(linkURL)
 	}
 	totalW = min(totalW, maxW)
+	fromStop := toOKLabStop(from)
+	toStop := toOKLabStop(to)
 	col := 0
 	gr := uniseg.NewGraphemes(s)
 	for gr.Next() {
@@ -1693,7 +1818,7 @@ func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 		if totalW > 1 {
 			t = float64(col) / float64(totalW-1)
 		}
-		fg := LerpOKLCH(from, to, t)
+		fg := lerpOKLabPrecomputed(from, to, fromStop, toStop, t)
 		r, rLen := utf8.DecodeRuneInString(cluster)
 		cell := Cell{
 			Rune:           r,
@@ -1771,9 +1896,8 @@ func (b *Buffer) drawSpansLine(x, y, maxW int, spans []Span, base *Style, fallba
 }
 
 type borderSpec struct {
-	kind       BorderKind
+	border     Border
 	sides      BorderSides
-	custom     BorderGlyphs
 	fg, bg     Color
 	sideColors [4]Color
 	gradient   []Color
@@ -1781,6 +1905,22 @@ type borderSpec struct {
 	title      string
 	titleAlign TextAlign
 	titleFG    Color
+}
+
+func sanitizeBorderRune(r rune) rune {
+	if r == 0 || r == ' ' {
+		return ' '
+	}
+	if isNarrowRune(r) {
+		return r
+	}
+	if r < 0x20 || (r >= 0x7f && r < 0xa0) || !utf8.ValidRune(r) {
+		return ' '
+	}
+	if uniseg.StringWidth(string(r)) != 1 {
+		return ' '
+	}
+	return r
 }
 
 func borderPerimeterLen(w, h int) int {
@@ -1794,12 +1934,18 @@ func borderPerimeterLen(w, h int) int {
 }
 
 func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
-	if spec.kind == BorderNone || r.W <= 0 || r.H <= 0 {
+	if spec.border.IsZero() || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	g := spec.kind.glyphs()
-	if spec.kind == BorderCustom {
-		g = spec.custom
+	g := Border{
+		TopLeft:     sanitizeBorderRune(spec.border.TopLeft),
+		Top:         sanitizeBorderRune(spec.border.Top),
+		TopRight:    sanitizeBorderRune(spec.border.TopRight),
+		Left:        sanitizeBorderRune(spec.border.Left),
+		Right:       sanitizeBorderRune(spec.border.Right),
+		BottomLeft:  sanitizeBorderRune(spec.border.BottomLeft),
+		Bottom:      sanitizeBorderRune(spec.border.Bottom),
+		BottomRight: sanitizeBorderRune(spec.border.BottomRight),
 	}
 	const maxExtent = 1 << 30
 	r.W, r.H = min(r.W, maxExtent), min(r.H, maxExtent)
@@ -1814,23 +1960,22 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 	hasLeft := spec.sides.HasLeft()
 	hasRight := spec.sides.HasRight()
 
-	var grad []Color
+	var gradStops okLabGradient
 	perim := 0
+	invPerim := 0.0
 	if len(spec.gradient) > 0 {
 		perim = borderPerimeterLen(r.W, r.H)
-		if perim <= 4096 {
-			grad = Blend1D(perim, spec.gradient...)
+		gradStops.init(spec.gradient)
+		if perim > 1 {
+			invPerim = 1.0 / float64(perim-1)
 		}
 	}
 	gradAt := func(idx int) Color {
 		ci := ((idx+spec.gradOffset)%perim + perim) % perim
-		if grad != nil {
-			return grad[ci]
-		}
 		if perim <= 1 {
 			return spec.gradient[0]
 		}
-		return blendStopsOKLCH(spec.gradient, float64(ci)/float64(perim-1))
+		return gradStops.at(float64(ci) * invPerim)
 	}
 	edgeFG := func(side, perimIdx int) Color {
 		if spec.sideColors[side].IsSet() {
@@ -1861,7 +2006,7 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 			b.setRune(x0, y0, g.TopLeft, cornerFG(0, 3, 0), spec.bg)
 			startX++
 		}
-		if hasRight && x1 > x0 {
+		if hasRight && (!hasLeft || x1 > x0) {
 			b.setRune(x1, y0, g.TopRight, cornerFG(0, 1, r.W-1), spec.bg)
 			endX--
 		}
@@ -1892,20 +2037,28 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 		}
 	}
 
-	if hasBot && y1 > y0 {
+	if hasBot && (!hasTop || y1 > y0) {
 		startX := x0
 		endX := x1
 		if hasLeft {
-			b.setRune(x0, y1, g.BottomLeft, cornerFG(2, 3, 2*(r.W-1)+(r.H-1)), spec.bg)
+			blIdx := 2*(r.W-1) + (r.H - 1)
+			if r.H == 1 {
+				blIdx = 0
+			}
+			b.setRune(x0, y1, g.BottomLeft, cornerFG(2, 3, blIdx), spec.bg)
 			startX++
 		}
-		if hasRight && x1 > x0 {
+		if hasRight && (!hasLeft || x1 > x0) {
 			b.setRune(x1, y1, g.BottomRight, cornerFG(2, 1, (r.W-1)+(r.H-1)), spec.bg)
 			endX--
 		}
 		botBase := (r.W - 1) + (r.H - 1)
 		for x := max(startX, clipX0); x <= min(endX, clipX1); x++ {
-			b.setRune(x, y1, g.Bottom, edgeFG(2, botBase+(x1-x)), spec.bg)
+			idx := botBase + (x1 - x)
+			if r.H == 1 {
+				idx = x - x0
+			}
+			b.setRune(x, y1, g.Bottom, edgeFG(2, idx), spec.bg)
 		}
 	}
 
@@ -1926,7 +2079,7 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 			}
 			b.setRune(x0, y, g.Left, edgeFG(3, idx), spec.bg)
 		}
-		if hasRight && x1 > x0 {
+		if hasRight && (!hasLeft || x1 > x0) {
 			b.setRune(x1, y, g.Right, edgeFG(1, (r.W-1)+(y-y0)), spec.bg)
 		}
 	}

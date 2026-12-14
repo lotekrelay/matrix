@@ -27,7 +27,10 @@ type inputParser struct {
 
 	// expectCursorPos reports whether an on-demand DSR cursor position query (CSI 6 n) is in flight,
 	// disambiguating top-row CPR replies (CSI 1 ; 2..16 R) from modified xterm F3 keystrokes.
-	expectCursorPos func() bool
+	// When cursorPosInFlight is also provided, it bounds the number of top-row CPR replies consumed
+	// within a single read chunk so a subsequent modified F3 keystroke in the same chunk still decodes.
+	expectCursorPos   func() bool
+	cursorPosInFlight func() int
 }
 
 type stringDiscard uint8
@@ -156,17 +159,27 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 		flushed = append(flushed, p.buf...)
 	}
 
+	emittedCursorPos := 0
+	wantCursorPos := func() bool {
+		if p.cursorPosInFlight != nil {
+			return p.cursorPosInFlight() > emittedCursorPos
+		}
+		return p.expectCursorPos != nil && p.expectCursorPos()
+	}
+
 	for len(p.buf) > 0 {
 		if p.resumeLen > 0 {
 			// The prefix already went out as a key; take the bytes back only for a reply.
-			expectPos := p.expectCursorPos != nil && p.expectCursorPos()
-			ev, consumed, needMore := parseEscape(p.buf, flushEsc, expectPos)
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc, wantCursorPos())
 			if needMore && !flushEsc {
 				break
 			}
 			if !needMore && consumed > p.resumeLen && isTerminalReply(ev) {
 				p.resumeLen = 0
 				p.buf = p.buf[consumed:]
+				if _, ok := ev.(cursorPositionEvent); ok {
+					emittedCursorPos++
+				}
 				events = p.applyEscapeEvent(events, ev)
 				continue
 			}
@@ -220,13 +233,15 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 				}
 				break
 			}
-			expectPos := p.expectCursorPos != nil && p.expectCursorPos()
-			ev, consumed, needMore := parseEscape(p.buf, flushEsc, expectPos)
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc, wantCursorPos())
 			if needMore {
 				break
 			}
 			if consumed > 0 {
 				p.buf = p.buf[consumed:]
+				if _, ok := ev.(cursorPositionEvent); ok {
+					emittedCursorPos++
+				}
 				events = p.applyEscapeEvent(events, ev)
 				continue
 			}
@@ -1087,11 +1102,10 @@ func parseDA1(body string) Event {
 		return nil
 	}
 	parts := strings.Split(body, ";")
-	devClass, err := strconv.Atoi(parts[0])
-	if err != nil {
+	if _, err := strconv.Atoi(parts[0]); err != nil {
 		return nil
 	}
-	ev := da1Event{DeviceClass: devClass}
+	var ev da1Event
 	if len(parts) > 1 {
 		ev.Params = make([]int, 0, len(parts)-1)
 		for _, part := range parts[1:] {

@@ -10,6 +10,6 @@
 // [VT.DamageRect], and records scrollback via [VT.Scrollback]. [KittySim]
 // validates Kitty graphics protocol streams. [AssertGoldenText],
 // [AssertGoldenPNG], and the corresponding [Harness] methods support golden
-// snapshot testing updated via the -update test flag. [OpenPTY] provides a
+// snapshot testing updated via the UPDATE_GOLDEN=1 environment variable. [OpenPTY] provides a
 // platform pseudo-terminal on Linux, macOS, and Windows for real TTY tests.
 package utils

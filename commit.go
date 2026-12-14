@@ -74,12 +74,11 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	clear(r.portalScratch)
 	clear(r.windowScratch)
 
-	r.root.host.resetAfterCommit()
-
-	if len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 || len(r.profiled) > 0 {
-		// Updates scheduled from layout effects, refs and profiler callbacks are
-		// urgent, so they render before this commit is painted.
+	if len(r.root.host.layoutNotify) > 0 || len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 || len(r.profiled) > 0 {
+		// Updates scheduled from layout observers, layout effects, refs and profiler
+		// callbacks are urgent, so they render before this commit is painted.
 		r.RunWithUrgentLane(func() {
+			r.root.host.resetAfterCommit()
 			for _, d := range r.pendingLayoutDestroys {
 				r.callGuarded(d.owner, d.fn)
 			}

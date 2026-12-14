@@ -167,18 +167,16 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 		matrix.UseKey(c, func(ev *matrix.KeyEvent) {
 			switch {
 			case ev.Matches("p"):
-				app.PrintfAbove("LogEntry-%d", count+1)
+				app.PrintAbove(matrix.Textf("LogEntry-%d", count+1))
 				setCount(count + 1)
 			case ev.Matches("e"):
 				var stdout bytes.Buffer
 				cmd := exec.Command("go", "version")
 				cmd.Stdout = &stdout
 				cmd.Stderr = &stdout
-				_ = app.Exec(cmd, func(err error) {
-					if err == nil && strings.Contains(stdout.String(), "go version") {
-						execRan.Store(true)
-					}
-				})
+				if err := app.Exec(cmd); err == nil && strings.Contains(stdout.String(), "go version") {
+					execRan.Store(true)
+				}
 			}
 		})
 		return matrix.Box(matrix.Props{Style: matrix.NewStyle().H(2)},

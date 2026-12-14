@@ -25,8 +25,7 @@ const (
 )
 
 type da1Event struct {
-	DeviceClass int
-	Params      []int
+	Params []int
 }
 
 func (da1Event) isInputEvent() {}
@@ -116,7 +115,7 @@ func canProbeKittyGraphics(base Capabilities) bool {
 }
 
 func probeSequence(base Capabilities) string {
-	if !base.MouseSGR || base.NoInput {
+	if base.ColorProfile == ProfilePlain || !base.MouseSGR || base.NoInput {
 		return ""
 	}
 	var sb strings.Builder

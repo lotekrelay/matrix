@@ -260,11 +260,11 @@ type runtimeServices interface {
 	subscribeClipboard(fn func(text string, primary bool)) Cleanup
 	SetTheme(th Theme)
 	Theme() Theme
-	PrintAbove(lines ...string)
-	PrintAboveNode(node Node)
+	PrintAbove(nodes ...Node)
 	Suspend() error
-	Exec(cmd *exec.Cmd, fn func(error)) error
-	ExecCommand(cmd ExecCommand, fn func(error)) error
+	Exec(cmd *exec.Cmd) error
+	LastFrameStats() FrameStats
+	subscribeFrameStats(interval time.Duration, fn func(FrameStats)) Cleanup
 	quit()
 	appHandle() AppHandle
 }
@@ -957,6 +957,7 @@ func incrementCounter(n uint64) uint64 { return n + 1 }
 type FocusOpts struct {
 	ID        string
 	AutoFocus bool
+	Disabled  bool
 }
 
 // FocusHandle reports live focus state and allows programmatic and spatial focus movement.
@@ -992,7 +993,7 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 	focusFn := func() {}
 	blurFn := func() {}
 	moveFn := func(FocusDirection) bool { return false }
-	if services != nil {
+	if services != nil && !o.Disabled {
 		focused = services.ActiveFocusID() == id
 		visible = focused && services.FocusVisible()
 		focusFn = func() { services.SetFocus(id) }
@@ -1004,13 +1005,15 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 		moveFn = services.MoveFocus
 	}
 	reportFocused := useLiveBool(c, focused, func() bool {
-		return services != nil && services.ActiveFocusID() == id
+		return services != nil && !o.Disabled && services.ActiveFocusID() == id
 	})
 	reportVisible := useLiveBool(c, visible, func() bool {
-		return services != nil && services.ActiveFocusID() == id && services.FocusVisible()
+		return services != nil && !o.Disabled && services.ActiveFocusID() == id && services.FocusVisible()
 	})
 	UseLayoutEffect(c, func() Cleanup {
-		if services == nil {
+		if services == nil || o.Disabled {
+			reportFocused(false)
+			reportVisible(false)
 			return nil
 		}
 		unreg := services.registerFocus(id, o.AutoFocus)
@@ -1028,7 +1031,7 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 			}
 			unreg()
 		}
-	}, id, o.AutoFocus)
+	}, id, o.AutoFocus, o.Disabled)
 	return FocusHandle{ID: id, Focused: focused, Visible: visible, Focus: focusFn, Blur: blurFn, Move: moveFn}
 }
 
@@ -1146,51 +1149,40 @@ func UseResume(c *Ctx, fn func()) {
 
 // AppHandle provides access to application-level runtime controls from any component via [UseApp].
 type AppHandle struct {
-	Quit           func()
-	Suspend        func() error
-	Exec           func(cmd *exec.Cmd, fn func(error)) error
-	ExecCommand    func(cmd ExecCommand, fn func(error)) error
-	PrintAbove     func(lines ...string)
-	PrintfAbove    func(format string, args ...any)
-	PrintAboveNode func(node Node)
-	SetTheme       func(Theme)
-	Theme          func() Theme
-	Capabilities   func() Capabilities
-	MoveFocus      func(dir FocusDirection) bool
-	SetFocus       func(id string)
-	Blur           func()
-	Clock          func() Clock
+	Quit         func()
+	Suspend      func() error
+	Exec         func(cmd *exec.Cmd) error
+	PrintAbove   func(nodes ...Node)
+	SetTheme     func(Theme)
+	Theme        func() Theme
+	Capabilities func() Capabilities
+	MoveFocus    func(dir FocusDirection) bool
+	SetFocus     func(id string)
+	Blur         func()
+	Clock        func() Clock
 }
 
 var noopAppHandle = AppHandle{
-	Quit:           func() {},
-	Suspend:        func() error { return nil },
-	Exec:           func(*exec.Cmd, func(error)) error { return nil },
-	ExecCommand:    func(ExecCommand, func(error)) error { return nil },
-	PrintAbove:     func(...string) {},
-	PrintfAbove:    func(string, ...any) {},
-	PrintAboveNode: func(Node) {},
-	SetTheme:       func(Theme) {},
-	Theme:          DefaultDarkTheme,
-	Capabilities:   func() Capabilities { return Capabilities{} },
-	MoveFocus:      func(FocusDirection) bool { return false },
-	SetFocus:       func(string) {},
-	Blur:           func() {},
-	Clock:          func() Clock { return nil },
+	Quit:         func() {},
+	Suspend:      func() error { return nil },
+	Exec:         func(*exec.Cmd) error { return nil },
+	PrintAbove:   func(...Node) {},
+	SetTheme:     func(Theme) {},
+	Theme:        DefaultDarkTheme,
+	Capabilities: func() Capabilities { return Capabilities{} },
+	MoveFocus:    func(FocusDirection) bool { return false },
+	SetFocus:     func(string) {},
+	Blur:         func() {},
+	Clock:        func() Clock { return nil },
 }
 
 func newAppHandle(s runtimeServices) AppHandle {
 	return AppHandle{
-		Quit:        s.quit,
-		Suspend:     s.Suspend,
-		Exec:        s.Exec,
-		ExecCommand: s.ExecCommand,
-		PrintAbove:  s.PrintAbove,
-		PrintfAbove: func(format string, args ...any) {
-			s.PrintAbove(fmt.Sprintf(format, args...))
-		},
-		PrintAboveNode: s.PrintAboveNode,
-		SetTheme:       s.SetTheme,
+		Quit:       s.quit,
+		Suspend:    s.Suspend,
+		Exec:       s.Exec,
+		PrintAbove: s.PrintAbove,
+		SetTheme:   s.SetTheme,
 		Theme: func() Theme {
 			if th := s.Theme(); th.initialized {
 				return th
@@ -1211,6 +1203,28 @@ func UseApp(c *Ctx) AppHandle {
 		return services.appHandle()
 	}
 	return noopAppHandle
+}
+
+// UseFrameStats subscribes to throttled runtime [FrameStats] snapshots (default 250ms).
+func UseFrameStats(c *Ctx, interval ...time.Duration) FrameStats {
+	iv := 250 * time.Millisecond
+	if len(interval) > 0 && interval[0] > 0 {
+		iv = interval[0]
+	}
+	services := c.services()
+	stats, setStats := UseStateInit(c, func() FrameStats {
+		if services != nil {
+			return services.LastFrameStats()
+		}
+		return FrameStats{}
+	})
+	UseEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		return services.subscribeFrameStats(iv, setStats)
+	}, iv)
+	return stats
 }
 
 // UseFrame registers fn to run before VDOM reconciliation on every active frame tick, receiving

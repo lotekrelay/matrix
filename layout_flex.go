@@ -1016,7 +1016,7 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 		var cw, ch int
 		var contentDependsH bool
 		if s.Display == DisplayGrid {
-			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH, hasW)
+			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH, hasW, hasH)
 		} else {
 			stash := percentsAsAuto(n, !hasW, !hasH)
 			cw, ch, contentDependsH, cr = measureFlexContent(n, innerMaxW, innerMaxH, extraW, hasW)

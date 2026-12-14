@@ -226,6 +226,16 @@ func (d *diffRenderer) keepSixelOffLastRow() {
 
 func (d *diffRenderer) clearGraphics(w io.Writer) error {
 	clear(d.prevSixel)
+	if d.Profile == ProfilePlain {
+		d.kitty.reset()
+		d.syncHeld = false
+		d.cursorColored = false
+		d.cursorColor = NoColor
+		d.cursorStyled = false
+		d.inlineRows, d.inlineRow = 0, 0
+		d.hasRender = false
+		return nil
+	}
 	buf := d.out[:0]
 	if d.syncHeld {
 		buf = append(buf, seqEndSyncOutput...)
@@ -282,6 +292,140 @@ func appendDECSCUSR(buf []byte, shape CursorShape, blink bool) []byte {
 	}
 }
 
+func (d *diffRenderer) diffEncodePlain(forceFull bool, start time.Time) ([]byte, diffStats) {
+	width := d.Back.Width
+	height := d.Back.Height
+	changed := 0
+	for y := 0; y < height; y++ {
+		if !forceFull && !d.Back.dirtyRows[y] {
+			continue
+		}
+		rowBase := y * width
+		back := d.Back.Cells[rowBase : rowBase+width]
+		front := d.Front.Cells[rowBase : rowBase+width]
+		for x := 0; x < width; x++ {
+			nc := &back[x]
+			if !forceFull && sameCell(nc, &front[x]) {
+				continue
+			}
+			front[x] = *nc
+			if nc.Width != 0 {
+				changed++
+			}
+		}
+		d.Back.dirtyRows[y] = false
+	}
+
+	buf := d.out[:0]
+	aboveEmitted := false
+	if len(d.aboveLines) > 0 {
+		lines := d.aboveLines
+		d.aboveLines = nil
+		if d.Inline {
+			for _, raw := range lines {
+				for _, seg := range strings.Split(raw, "\n") {
+					seg = strings.TrimSuffix(seg, "\r")
+					buf = append(buf, sanitizePlain(seg)...)
+					buf = append(buf, '\n')
+				}
+			}
+			aboveEmitted = true
+		}
+	}
+
+	if forceFull || changed > 0 || aboveEmitted {
+		rows := d.encodeStaticRows(d.Back, ProfilePlain)
+		buf = append(buf, rows...)
+		if len(rows) > 0 {
+			buf = append(buf, '\n')
+		}
+	}
+
+	d.out = buf
+	d.hasRender = true
+	d.syncHeld = false
+
+	var out []byte
+	if len(buf) > 0 {
+		out = buf
+	}
+	return out, diffStats{
+		CellsChanged: changed,
+		DiffDuration: time.Since(start),
+	}
+}
+
+func (d *diffRenderer) appendAboveRaw(buf []byte, raw string) []byte {
+	osc8 := d.Profile != ProfilePlain && (d.Back == nil || d.Back.Caps.OSC8)
+	var st ansiState
+	lines := strings.Split(raw, "\n")
+	for li, seg := range lines {
+		seg = strings.TrimSuffix(seg, "\r")
+		if li > 0 {
+			if st.link != "" {
+				buf = append(buf, "\x1b]8;;"...)
+				buf = append(buf, st.link...)
+				buf = append(buf, "\x1b\\"...)
+			}
+			if st.hasSGR() {
+				buf = d.appendSGRDiff(buf, true, 0, DefaultColor, DefaultColor, NoColor, st.attrs, st.fg, st.bg, st.ul)
+			}
+		}
+		for i := 0; i < len(seg); {
+			if seq := scanANSISeq(seg, i); seq.kind != ansiSeqNone {
+				switch seq.kind {
+				case ansiSeqSGR:
+					if seq.sevenBit {
+						prev := st
+						applySGR(&st, seg[seq.pStart:seq.pEnd])
+						if d.Profile == ProfileTrueColor {
+							buf = append(buf, seg[i:seq.end]...)
+						} else if st.fg != prev.fg || st.bg != prev.bg || st.ul != prev.ul || st.attrs != prev.attrs {
+							if !st.hasSGR() {
+								buf = append(buf, seqResetSGR...)
+							} else {
+								buf = d.appendSGRDiff(buf, true, prev.attrs, prev.fg, prev.bg, prev.ul, st.attrs, st.fg, st.bg, st.ul)
+							}
+						}
+					}
+				case ansiSeqOSC8:
+					if seq.sevenBit && osc8 {
+						st.link = seg[seq.uriStart:seq.uriEnd]
+						buf = append(buf, seg[i:seq.end]...)
+					}
+				}
+				i = seq.end
+				continue
+			}
+			b := seg[i]
+			if b < utf8.RuneSelf {
+				if b == '\t' || (b >= 0x20 && b < 0x7f) {
+					buf = append(buf, b)
+				}
+				i++
+				continue
+			}
+			if _, size, ok := decodeC1(seg, i); ok {
+				i += size
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(seg[i:])
+			if r == utf8.RuneError && size == 1 {
+				i++
+				continue
+			}
+			buf = append(buf, seg[i:i+size]...)
+			i += size
+		}
+		if st.link != "" {
+			buf = append(buf, "\x1b]8;;\x1b\\"...)
+		}
+		buf = append(buf, seqResetSGR...)
+		buf = append(buf, "\r\n"...)
+	}
+	return buf
+}
+
 func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	skipScroll := d.skipScroll
 	d.skipScroll = false
@@ -291,6 +435,10 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	}
 
 	d.syncFrontLinks()
+
+	if d.Profile == ProfilePlain {
+		return d.diffEncodePlain(forceFull, start)
+	}
 
 	buf := d.out[:0]
 	width := d.Back.Width
@@ -304,7 +452,6 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		buf = append(buf, seqHideCursor...)
 	}
 
-	plainProfile := d.Profile == ProfilePlain
 	aboveEmitted := false
 	if len(d.aboveLines) > 0 {
 		lines := d.aboveLines
@@ -312,9 +459,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		if d.Inline {
 			if d.inlineRows > 0 {
 				buf = d.appendMove(buf, 1, 1)
-				if !plainProfile {
-					buf = append(buf, seqResetSGR...)
-				}
+				buf = append(buf, seqResetSGR...)
 				buf = append(buf, "\x1b[J"...)
 			} else {
 				buf = append(buf, '\r')
@@ -323,16 +468,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 				buf = d.kitty.free(buf)
 			}
 			for _, raw := range lines {
-				for _, seg := range strings.Split(raw, "\n") {
-					seg = strings.TrimSuffix(seg, "\r")
-					if plainProfile {
-						buf = append(buf, sanitizeANSI(seg, false)...)
-					} else {
-						buf = append(buf, SanitizeANSI(seg)...)
-						buf = append(buf, seqResetSGR...)
-					}
-					buf = append(buf, "\r\n"...)
-				}
+				buf = d.appendAboveRaw(buf, raw)
 			}
 			d.inlineRows, d.inlineRow, d.inlineErase = 0, 0, false
 			forceFull = true
@@ -345,9 +481,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	if d.Inline {
 		buf = d.appendInlineLayout(buf, height)
 		if forceFull {
-			if !plainProfile {
-				buf = append(buf, seqResetSGR...)
-			}
+			buf = append(buf, seqResetSGR...)
 			blank := blankCell(DefaultColor)
 			for y := 0; y < height; y++ {
 				buf = d.appendMove(buf, y+1, 1)
@@ -361,9 +495,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 			forceFull = false
 		}
 	} else if forceFull {
-		if !plainProfile {
-			buf = append(buf, seqResetSGR...)
-		}
+		buf = append(buf, seqResetSGR...)
 		buf = append(buf, "\x1b[H"...)
 	}
 
@@ -402,18 +534,16 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	}
 
 	rowsScrolled := 0
-	if !forceFull && !d.Inline && !plainProfile && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
+	if !forceFull && !d.Inline && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
 		buf, rowsScrolled = d.appendScrolls(buf)
 	}
 
 	dc := diffCursor{termX: -1, termY: -1}
 	if !d.Inline && forceFull {
 		dc.termX, dc.termY = 0, 0
-		if !plainProfile {
-			dc.curFG, dc.curBG = DefaultColor, DefaultColor
-			dc.sgrFG, dc.sgrBG = DefaultColor, DefaultColor
-			dc.sgrKnown = true
-		}
+		dc.curFG, dc.curBG = DefaultColor, DefaultColor
+		dc.sgrFG, dc.sgrBG = DefaultColor, DefaultColor
+		dc.sgrKnown = true
 	}
 	for y := 0; y < height; y++ {
 		if hasGraphics {
@@ -434,7 +564,8 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 				front[x] = *nc
 				continue
 			}
-			if !d.Inline && !hasGraphics && width-x >= 4 && isELBlank(nc) {
+			if !d.Inline && !hasGraphics && width-x >= 4 && isELBlank(nc) &&
+				(!d.Back.Caps.InScreen || !isPaletteOrRGB(nc.BG)) {
 				if diffN := trailingELRun(back[x:], front[x:], forceFull, nc.BG); diffN >= 4 {
 					buf = dc.emitEraseToEOL(d, buf, y, x, width, back, nc.BG, diffN)
 					copy(front[x:width], back[x:width])
@@ -447,7 +578,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	}
 	changed := dc.changed
 
-	if !plainProfile && dc.curLink != 0 {
+	if dc.curLink != 0 {
 		buf = append(buf, "\x1b]8;;\x1b\\"...)
 	}
 
@@ -705,6 +836,85 @@ func (d *diffRenderer) ansi16Pair(fg, bg Color, text, bold bool) (mfg, mbg Color
 	return mfg, mbg, plain
 }
 
+func appendOSC8Transition(buf []byte, src *Buffer, curLink *uint32, newLink uint32) []byte {
+	if newLink == *curLink {
+		return buf
+	}
+	if newLink == 0 {
+		buf = append(buf, "\x1b]8;;\x1b\\"...)
+	} else {
+		buf = append(buf, "\x1b]8;;"...)
+		buf = appendOSC8URI(buf, src.linkURL(newLink))
+		buf = append(buf, "\x1b\\"...)
+	}
+	*curLink = newLink
+	return buf
+}
+
+func appendCellRune(buf []byte, emitRune rune) ([]byte, bool) {
+	switch {
+	case emitRune == 0:
+		return append(buf, ' '), false
+	case emitRune >= 0x20 && emitRune < 0x7f:
+		return append(buf, byte(emitRune)), false
+	case emitRune < 0xa0 || !utf8.ValidRune(emitRune):
+		return append(buf, "\uFFFD"...), true
+	default:
+		return utf8.AppendRune(buf, emitRune), false
+	}
+}
+
+func (dc *diffCursor) appendCellStyle(d *diffRenderer, buf []byte, src *Buffer, nc *Cell, allowHalfBlockSwap bool) ([]byte, rune) {
+	emitRune := nc.Rune
+	if d.Profile == ProfilePlain {
+		return buf, emitRune
+	}
+	if src.Caps.OSC8 {
+		buf = appendOSC8Transition(buf, src, &dc.curLink, nc.linkID)
+	}
+
+	emitFG := nc.FG
+	emitBG := nc.BG
+	// A blank cell shows no foreground, so it keeps whichever one is current.
+	blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) && nc.Attrs&fgVisibleOnBlank == 0
+	if dc.sgrKnown && nc.Grapheme == "" {
+		if blank {
+			emitFG = dc.curFG
+		} else if allowHalfBlockSwap && emitRune == '▀' && nc.Attrs&^AttrReverse == 0 && nc.Attrs == dc.curAttrs &&
+			nc.UnderlineColor == dc.curUL && d.Profile != ProfileNone &&
+			isPaletteOrRGB(emitFG) && isPaletteOrRGB(emitBG) &&
+			emitFG != dc.curFG && emitBG != dc.curBG && (emitFG == dc.curBG || emitBG == dc.curFG) {
+			emitRune = '▄'
+			emitFG, emitBG = emitBG, emitFG
+		}
+	}
+	sgrFG, sgrBG, sgrAttrs := emitFG, emitBG, nc.Attrs
+	if d.Profile == ProfileANSI16 {
+		text := !blank && (nc.Grapheme != "" || !isAreaGlyph(emitRune))
+		var plain bool
+		sgrFG, sgrBG, plain = d.ansi16Pair(emitFG, emitBG, text, nc.Attrs.Has(AttrBold))
+		if plain {
+			sgrAttrs &^= AttrBold
+		}
+		if blank && dc.sgrKnown {
+			sgrFG = dc.sgrFG
+		}
+	}
+	if !dc.sgrKnown || nc.Attrs != dc.curAttrs || emitFG != dc.curFG || emitBG != dc.curBG || nc.UnderlineColor != dc.curUL ||
+		sgrFG != dc.sgrFG || sgrBG != dc.sgrBG || sgrAttrs != dc.sgrAttrs {
+		buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.sgrAttrs, dc.sgrFG, dc.sgrBG, dc.curUL, sgrAttrs, sgrFG, sgrBG, nc.UnderlineColor)
+		dc.curAttrs = nc.Attrs
+		dc.curFG = emitFG
+		dc.curBG = emitBG
+		dc.sgrAttrs = sgrAttrs
+		dc.sgrFG = sgrFG
+		dc.sgrBG = sgrBG
+		dc.curUL = nc.UnderlineColor
+		dc.sgrKnown = true
+	}
+	return buf, emitRune
+}
+
 func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back []Cell, nc *Cell, hasGraphics bool) []byte {
 	dc.changed++
 	bound := (nc.Grapheme != "" || !neverBinds(nc.Rune)) && d.bindsToNeighbor(nc)
@@ -713,79 +923,18 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 		dc.termX, dc.termY = x, y
 	}
 
-	plainProfile := d.Profile == ProfilePlain
-	if !plainProfile && nc.linkID != dc.curLink {
-		if nc.linkID == 0 {
-			buf = append(buf, "\x1b]8;;\x1b\\"...)
-		} else {
-			buf = append(buf, "\x1b]8;;"...)
-			buf = appendOSC8URI(buf, d.Back.linkURL(nc.linkID))
-			buf = append(buf, "\x1b\\"...)
-		}
-		dc.curLink = nc.linkID
-	}
-
-	emitRune := nc.Rune
-	if !plainProfile {
-		emitFG := nc.FG
-		emitBG := nc.BG
-		// A blank cell shows no foreground, so it keeps whichever one is current.
-		blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) && nc.Attrs&fgVisibleOnBlank == 0
-		if dc.sgrKnown && nc.Grapheme == "" {
-			if blank {
-				emitFG = dc.curFG
-			} else if emitRune == '▀' && nc.Attrs&^AttrReverse == 0 && nc.Attrs == dc.curAttrs &&
-				nc.UnderlineColor == dc.curUL && d.Profile != ProfileNone &&
-				isPaletteOrRGB(emitFG) && isPaletteOrRGB(emitBG) &&
-				emitFG != dc.curFG && emitBG != dc.curBG && (emitFG == dc.curBG || emitBG == dc.curFG) {
-				emitRune = '▄'
-				emitFG, emitBG = emitBG, emitFG
-			}
-		}
-		sgrFG, sgrBG, sgrAttrs := emitFG, emitBG, nc.Attrs
-		if d.Profile == ProfileANSI16 {
-			text := !blank && (nc.Grapheme != "" || !isAreaGlyph(emitRune))
-			var plain bool
-			sgrFG, sgrBG, plain = d.ansi16Pair(emitFG, emitBG, text, nc.Attrs.Has(AttrBold))
-			if plain {
-				sgrAttrs &^= AttrBold
-			}
-			if blank && dc.sgrKnown {
-				sgrFG = dc.sgrFG
-			}
-		}
-		if !dc.sgrKnown || nc.Attrs != dc.curAttrs || emitFG != dc.curFG || emitBG != dc.curBG || nc.UnderlineColor != dc.curUL ||
-			sgrFG != dc.sgrFG || sgrAttrs != dc.sgrAttrs {
-			buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.sgrAttrs, dc.sgrFG, dc.sgrBG, dc.curUL, sgrAttrs, sgrFG, sgrBG, nc.UnderlineColor)
-			dc.curAttrs = nc.Attrs
-			dc.curFG = emitFG
-			dc.curBG = emitBG
-			dc.sgrAttrs = sgrAttrs
-			dc.sgrFG = sgrFG
-			dc.sgrBG = sgrBG
-			dc.curUL = nc.UnderlineColor
-			dc.sgrKnown = true
-		}
-	}
+	buf, emitRune := dc.appendCellStyle(d, buf, d.Back, nc, true)
 
 	substituted := false
-	switch {
-	case nc.Grapheme != "":
+	if nc.Grapheme != "" {
 		if graphemePrintable(nc.Grapheme) {
 			buf = d.appendCluster(buf, nc.Grapheme, int(nc.Width), x, idx-x, len(back))
 		} else {
 			buf = append(buf, "\uFFFD"...)
 			substituted = true
 		}
-	case emitRune == 0:
-		buf = append(buf, ' ')
-	case emitRune >= 0x20 && emitRune < 0x7f:
-		buf = append(buf, byte(emitRune))
-	case emitRune < 0xa0 || !utf8.ValidRune(emitRune):
-		buf = append(buf, "\uFFFD"...)
-		substituted = true
-	default:
-		buf = utf8.AppendRune(buf, emitRune)
+	} else {
+		buf, substituted = appendCellRune(buf, emitRune)
 	}
 
 	adv := int(nc.Width)
@@ -991,14 +1140,9 @@ func (dc *diffCursor) appendOptimalMove(d *diffRenderer, buf []byte, y, x, width
 	}
 	if dc.termY == y && dc.termX < x {
 		gap := back[dc.termX:x]
-		if !hasGraphics && len(gap) <= maxBridgedGap {
-			if d.Profile == ProfilePlain {
-				if bridgeablePlain(gap) {
-					return appendBridge(buf, gap)
-				}
-			} else if dc.sgrKnown && bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) && d.bridgeKeepsPalette(gap, dc) {
-				return appendBridge(buf, gap)
-			}
+		if !hasGraphics && len(gap) <= maxBridgedGap &&
+			dc.sgrKnown && bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) && d.bridgeKeepsPalette(gap, dc) {
+			return appendBridge(buf, gap)
 		}
 		return appendCursorForward(buf, len(gap))
 	}
@@ -1007,29 +1151,6 @@ func (dc *diffCursor) appendOptimalMove(d *diffRenderer, buf []byte, y, x, width
 	}
 
 	cup := cupLen(y+1, x+1)
-	if dc.termY == y {
-		if x == 0 {
-			return append(buf, '\r')
-		}
-		if dc.termX < width && x < dc.termX {
-			dx := dc.termX - x
-			if dx <= 2 && dx < cup {
-				for range dx {
-					buf = append(buf, '\b')
-				}
-				return buf
-			}
-			cubLen := csiSingleLen(dx)
-			chaLen := csiSingleLen(x + 1)
-			if cubLen <= chaLen && cubLen < cup {
-				return appendCSISingle(buf, dx, 'D')
-			}
-			if chaLen < cup {
-				return appendCSISingle(buf, x+1, 'G')
-			}
-		}
-		return appendCursorPos(buf, y+1, x+1)
-	}
 	if y > dc.termY {
 		dy := y - dc.termY
 		if x == 0 && 1+dy < cup {
@@ -1050,26 +1171,8 @@ func (dc *diffCursor) appendOptimalMove(d *diffRenderer, buf []byte, y, x, width
 				return appendCSISingle(buf, dy, 'B')
 			}
 		}
-		return appendCursorPos(buf, y+1, x+1)
-	}
-	dy := dc.termY - y
-	if x == dc.termX && dc.termX < width && csiSingleLen(dy) < cup {
-		return appendCSISingle(buf, dy, 'A')
 	}
 	return appendCursorPos(buf, y+1, x+1)
-}
-
-func bridgeablePlain(gap []Cell) bool {
-	for i := range gap {
-		c := &gap[i]
-		if c.Width != 1 || c.Grapheme != "" {
-			return false
-		}
-		if c.Rune != 0 && (c.Rune < ' ' || c.Rune >= 0x7f) {
-			return false
-		}
-	}
-	return true
 }
 
 func isELBlank(c *Cell) bool {
@@ -1092,40 +1195,38 @@ func trailingELRun(backTail, frontTail []Cell, forceFull bool, bg Color) int {
 }
 
 func (dc *diffCursor) emitEraseToEOL(d *diffRenderer, buf []byte, y, x, width int, back []Cell, bg Color, diffN int) []byte {
+	if d.Profile == ProfilePlain {
+		return buf
+	}
 	dc.changed += diffN
 	if dc.termX != x || dc.termY != y {
 		buf = dc.appendOptimalMove(d, buf, y, x, width, back, false, false)
 		dc.termX, dc.termY = x, y
 	}
-	if d.Profile != ProfilePlain {
-		if dc.curLink != 0 {
-			buf = append(buf, "\x1b]8;;\x1b\\"...)
-			dc.curLink = 0
+	buf = appendOSC8Transition(buf, d.Back, &dc.curLink, 0)
+	sgrBG := bg
+	if d.Profile == ProfileANSI16 && isPaletteOrRGB(bg) {
+		sgrBG = ansi16Colors[bg.toANSI16()]
+	}
+	emitFG, sgrFG := DefaultColor, DefaultColor
+	sgrAttrs, curAttrs := TextAttr(0), TextAttr(0)
+	ul := NoColor
+	if dc.sgrKnown {
+		emitFG, sgrFG = dc.curFG, dc.sgrFG
+		if dc.sgrAttrs&fgVisibleOnBlank == 0 {
+			sgrAttrs, curAttrs, ul = dc.sgrAttrs, dc.curAttrs, dc.curUL
 		}
-		sgrBG := bg
-		if d.Profile == ProfileANSI16 && isPaletteOrRGB(bg) {
-			sgrBG = ansi16Colors[bg.toANSI16()]
-		}
-		emitFG, sgrFG := DefaultColor, DefaultColor
-		sgrAttrs, curAttrs := TextAttr(0), TextAttr(0)
-		ul := NoColor
-		if dc.sgrKnown {
-			emitFG, sgrFG = dc.curFG, dc.sgrFG
-			if dc.sgrAttrs&fgVisibleOnBlank == 0 {
-				sgrAttrs, curAttrs, ul = dc.sgrAttrs, dc.curAttrs, dc.curUL
-			}
-		}
-		if !dc.sgrKnown || sgrBG != dc.sgrBG || bg != dc.curBG || sgrAttrs != dc.sgrAttrs {
-			buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.sgrAttrs, dc.sgrFG, dc.sgrBG, dc.curUL, sgrAttrs, sgrFG, sgrBG, ul)
-			dc.curAttrs = curAttrs
-			dc.curFG = emitFG
-			dc.curBG = bg
-			dc.sgrAttrs = sgrAttrs
-			dc.sgrFG = sgrFG
-			dc.sgrBG = sgrBG
-			dc.curUL = ul
-			dc.sgrKnown = true
-		}
+	}
+	if !dc.sgrKnown || sgrBG != dc.sgrBG || bg != dc.curBG || sgrAttrs != dc.sgrAttrs {
+		buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.sgrAttrs, dc.sgrFG, dc.sgrBG, dc.curUL, sgrAttrs, sgrFG, sgrBG, ul)
+		dc.curAttrs = curAttrs
+		dc.curFG = emitFG
+		dc.curBG = bg
+		dc.sgrAttrs = sgrAttrs
+		dc.sgrFG = sgrFG
+		dc.sgrBG = sgrBG
+		dc.curUL = ul
+		dc.sgrKnown = true
 	}
 	return append(buf, "\x1b[K"...)
 }
@@ -1297,6 +1398,20 @@ func (d *diffRenderer) appendColor(buf []byte, c Color, isBG bool) []byte {
 		}
 		return append(buf, "39"...)
 	}
+	if c.kind == colorANSI16 {
+		idx := uint64(c.Index & 0x0F)
+		switch {
+		case idx < 8 && isBG:
+			idx += 40
+		case idx < 8:
+			idx += 30
+		case isBG:
+			idx += 100 - 8
+		default:
+			idx += 90 - 8
+		}
+		return strconv.AppendUint(buf, idx, 10)
+	}
 
 	switch d.Profile {
 	case ProfileTrueColor:
@@ -1348,6 +1463,7 @@ func (d *diffRenderer) encodeStaticRows(src *Buffer, profile ColorProfile) []byt
 	defer func() { d.Profile = prevProfile }()
 
 	plainProfile := profile == ProfilePlain
+	osc8 := !plainProfile && src.Caps.OSC8
 	colors := profile != ProfileNone && !plainProfile
 	w, h := src.Width, src.Height
 	out := make([]byte, 0, w*h*2)
@@ -1368,7 +1484,7 @@ func (d *diffRenderer) encodeStaticRows(src *Buffer, profile ColorProfile) []byt
 				break
 			}
 			if !plainProfile {
-				if c.Attrs&fgVisibleOnBlank != 0 || c.linkID != 0 {
+				if c.Attrs&fgVisibleOnBlank != 0 || (osc8 && c.linkID != 0) {
 					break
 				}
 				if colors && isPaletteOrRGB(c.BG) {
@@ -1378,81 +1494,38 @@ func (d *diffRenderer) encodeStaticRows(src *Buffer, profile ColorProfile) []byt
 			rowEnd--
 		}
 
-		curAttrs, curSGRAttrs := TextAttr(0), TextAttr(0)
-		curFG, curBG := DefaultColor, DefaultColor
-		curSGRFG, curSGRBG := DefaultColor, DefaultColor
-		curUL := NoColor
-		curLink := uint32(0)
+		dc := diffCursor{
+			curFG:    DefaultColor,
+			curBG:    DefaultColor,
+			sgrFG:    DefaultColor,
+			sgrBG:    DefaultColor,
+			sgrKnown: true,
+		}
 
 		for x := 0; x < rowEnd; x++ {
 			nc := &row[x]
 			if nc.Width == 0 {
 				continue
 			}
-			if !plainProfile && nc.linkID != curLink {
-				if nc.linkID == 0 {
-					out = append(out, "\x1b]8;;\x1b\\"...)
-				} else {
-					out = append(out, "\x1b]8;;"...)
-					out = appendOSC8URI(out, src.linkURL(nc.linkID))
-					out = append(out, "\x1b\\"...)
-				}
-				curLink = nc.linkID
-			}
-
-			emitRune := nc.Rune
-			if !plainProfile {
-				emitFG, emitBG := nc.FG, nc.BG
-				blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) && nc.Attrs&fgVisibleOnBlank == 0
-				if blank {
-					emitFG = curFG
-				}
-				sgrFG, sgrBG, sgrAttrs := emitFG, emitBG, nc.Attrs
-				if profile == ProfileANSI16 {
-					text := !blank && (nc.Grapheme != "" || !isAreaGlyph(emitRune))
-					var plain bool
-					sgrFG, sgrBG, plain = d.ansi16Pair(emitFG, emitBG, text, nc.Attrs.Has(AttrBold))
-					if plain {
-						sgrAttrs &^= AttrBold
-					}
-					if blank {
-						sgrFG = curSGRFG
-					}
-				}
-				if nc.Attrs != curAttrs || emitFG != curFG || emitBG != curBG || nc.UnderlineColor != curUL ||
-					sgrFG != curSGRFG || sgrBG != curSGRBG || sgrAttrs != curSGRAttrs {
-					out = d.appendSGRDiff(out, true, curSGRAttrs, curSGRFG, curSGRBG, curUL, sgrAttrs, sgrFG, sgrBG, nc.UnderlineColor)
-					curAttrs, curSGRAttrs = nc.Attrs, sgrAttrs
-					curFG, curBG = emitFG, emitBG
-					curSGRFG, curSGRBG = sgrFG, sgrBG
-					curUL = nc.UnderlineColor
-				}
-			}
-
-			switch {
-			case nc.Grapheme != "":
+			var emitRune rune
+			out, emitRune = dc.appendCellStyle(d, out, src, nc, false)
+			if nc.Grapheme != "" {
 				if graphemePrintable(nc.Grapheme) {
 					out = append(out, nc.Grapheme...)
 				} else {
 					out = append(out, "\uFFFD"...)
 				}
-			case emitRune == 0:
-				out = append(out, ' ')
-			case emitRune >= 0x20 && emitRune < 0x7f:
-				out = append(out, byte(emitRune))
-			case emitRune < 0xa0 || !utf8.ValidRune(emitRune):
-				out = append(out, "\uFFFD"...)
-			default:
-				out = utf8.AppendRune(out, emitRune)
+			} else {
+				out, _ = appendCellRune(out, emitRune)
 			}
 		}
 
 		if !plainProfile {
-			if curLink != 0 {
+			if dc.curLink != 0 {
 				out = append(out, "\x1b]8;;\x1b\\"...)
 			}
-			dirtySGR := curSGRAttrs != 0 ||
-				(colors && (isPaletteOrRGB(curSGRFG) || isPaletteOrRGB(curSGRBG) || (profile == ProfileTrueColor && isPaletteOrRGB(curUL))))
+			dirtySGR := dc.sgrAttrs != 0 ||
+				(colors && (isPaletteOrRGB(dc.sgrFG) || isPaletteOrRGB(dc.sgrBG) || (profile == ProfileTrueColor && isPaletteOrRGB(dc.curUL))))
 			if dirtySGR {
 				out = append(out, seqResetSGR...)
 			}

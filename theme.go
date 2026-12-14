@@ -6,17 +6,23 @@ import "math"
 type ThemeMode uint8
 
 // ThemeMode constants enumerate supported Neo perceptual modes.
+// ModeAuto (the zero value) inherits the parent or terminal polarity (resolving to [ModeDark] in [BuildTheme]).
 const (
-	ModeDark ThemeMode = iota
+	ModeAuto ThemeMode = iota
+	ModeDark
 	ModeLight
 )
 
-// String returns `"dark"` or `"light"`.
+// String returns `"auto"`, `"dark"`, or `"light"`.
 func (m ThemeMode) String() string {
-	if m == ModeLight {
+	switch m {
+	case ModeLight:
 		return "light"
+	case ModeDark:
+		return "dark"
+	default:
+		return "auto"
 	}
-	return "dark"
 }
 
 // Toggle flips between [ModeDark] and [ModeLight].
@@ -156,10 +162,10 @@ func (d Density) padding() int {
 
 // ThemeOpts configures perceptual Neo [Theme] generation via [BuildTheme].
 //
-// Mode decides whether the theme is dark or light. Background, Text and Primary are seeds:
-// each is used as given when it suits Mode. A seed from the other side, such as a dark
-// background in [ModeLight], keeps its hue and takes the matching lightness on Mode's side, so
-// one seed gives a readable theme in both modes.
+// Mode decides whether the theme is dark or light ([ModeAuto], the zero value, resolves to
+// [ModeDark]). Background, Text and Primary are seeds: each is used as given when it suits Mode.
+// A seed from the other side, such as a dark background in [ModeLight], keeps its hue and takes
+// the matching lightness on Mode's side, so one seed gives a readable theme in both modes.
 type ThemeOpts struct {
 	Density         Density
 	Name            string
@@ -178,6 +184,10 @@ type ThemeOpts struct {
 type Theme struct {
 	Density     Density
 	initialized bool
+	seedName    string
+	seedBG      Color
+	seedFG      Color
+	seedPrimary Color
 
 	Name            string
 	Mode            ThemeMode
@@ -277,7 +287,11 @@ func BuildTheme(opts ThemeOpts) Theme {
 	if intensity <= 0 {
 		intensity = DefaultShadowIntensity
 	}
-	isDark := opts.Mode == ModeDark
+	mode := opts.Mode
+	if mode == ModeAuto {
+		mode = ModeDark
+	}
+	isDark := mode == ModeDark
 	bg := NeoWhiteSoft
 	fg := NeoGreyDark
 	name := "Neo Light"
@@ -298,9 +312,13 @@ func BuildTheme(opts ThemeOpts) Theme {
 
 	t := Theme{
 		initialized:     true,
+		seedName:        opts.Name,
+		seedBG:          opts.Background,
+		seedFG:          opts.Text,
+		seedPrimary:     opts.Primary,
 		Density:         opts.Density,
 		Name:            name,
-		Mode:            opts.Mode,
+		Mode:            mode,
 		Light:           opts.Light,
 		RenderMode:      opts.RenderMode,
 		ShadowIntensity: normZero(intensity),
@@ -520,6 +538,27 @@ func (t Theme) WithLight(src LightSource) Theme {
 func (t Theme) WithRenderMode(rm SurfaceRenderMode) Theme {
 	t.RenderMode = rm
 	return t
+}
+
+// WithDensity returns a copy of t with its [Density] set to d.
+func (t Theme) WithDensity(d Density) Theme {
+	t.Density = d
+	return t
+}
+
+func (t Theme) rebuildOpts() ThemeOpts {
+	return ThemeOpts{
+		Density:         t.Density,
+		Name:            t.seedName,
+		Mode:            t.Mode,
+		Background:      t.seedBG,
+		Text:            t.seedFG,
+		Primary:         t.seedPrimary,
+		Light:           t.Light,
+		RenderMode:      t.RenderMode,
+		ShadowIntensity: t.ShadowIntensity,
+		DisableMotion:   !t.Animations,
+	}
 }
 
 var (

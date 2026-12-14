@@ -138,12 +138,12 @@ func tokenSwatch(th m.Theme, name string, col m.Color, wide bool) m.Node {
 	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed())
 }
 
-type studioProps struct {
-	density    m.Density
-	setDensity func(m.Density)
-}
+var (
+	studioDark  = m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, Background: seeds[0].Dark})
+	studioLight = m.BuildTheme(m.ThemeOpts{Mode: m.ModeLight, Background: seeds[0].Light})
+)
 
-var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
+var studioBody = m.View(func(c *m.Ctx) m.Node {
 	app := m.UseApp(c)
 	tc := m.UseThemeControls(c)
 	th := tc.Theme
@@ -151,7 +151,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 	toast := m.UseToast(c)
 
 	seedIdx, setSeedIdx := m.UseState(c, 0)
-	density, setDensity := props.density, props.setDensity
+	density := tc.Density
 	activeTab, setActiveTab := m.UseState(c, "controls")
 	glass, setGlass := m.UseState(c, false)
 	convex, setConvex := m.UseState(c, false)
@@ -201,7 +201,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 	paletteCmd := m.Command("palette", "Commands", func() { setShowPalette(true) }, "ctrl+k")
 	quitCmd := m.Command("quit", "Quit", app.Quit, "q")
 
-	allCommands := []m.CommandItem{
+	paletteCommands := []m.CommandItem{
 		modeCmd, lightCmd, shaderCmd, seedCmd, glassCmd, orderCmd,
 		m.Command("convex", "Toggle Convex Bevel", func() { setConvex(!convex) }, "v"),
 		m.Command("shadow", "Toggle Drop Shadow", func() { setShadow(!shadow) }, "s"),
@@ -210,10 +210,10 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 		m.Command("tab-surfaces", "Forms Tab", func() { setActiveTab("surfaces") }, "3"),
 		quitCmd,
 	}
-	m.UseCommands(c, paletteCmd, modeCmd, lightCmd, shaderCmd, seedCmd, glassCmd, orderCmd, quitCmd,
+	m.UseCommands(c, paletteCmd,
 		m.Command("keys", "Shortcuts", func() { setShowKeys(!showKeys) }, "?"),
 	)
-	m.UseCommands(c, allCommands[6:len(allCommands)-1]...)
+	m.UseCommands(c, paletteCommands...)
 
 	seedChoices := make([]m.Choice[int], len(seeds))
 	for i, s := range seeds {
@@ -264,16 +264,35 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 		keysPopover,
 	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter))
 
-	// 5-tile Elevation Deck with FLIP Spring Motion and real OKLCH lightness readouts.
-	elevColor := func(depth int) m.Color {
+	// 5-tile Elevation Deck with FLIP Spring Motion and accurate OKLCH surface readouts.
+	elevColor := func(depth int, tinted bool) m.Color {
+		accent := th.RoleColor(role)
+		if role == m.RoleDefault {
+			accent = th.Primary
+		}
+		if glass {
+			var veil m.Color
+			switch {
+			case depth < 0:
+				veil = th.ShadowDark.Alpha(0.45)
+			case tinted:
+				veil = accent.Alpha(th.GlassBGTinted.FloatAlpha())
+			default:
+				veil = th.GlassBG
+			}
+			return veil.BlendOver(th.BG)
+		}
+		bg := th.BG
 		switch {
 		case depth < 0:
-			return m.Mix(th.BGInset, th.ShadowDark, 0.14*float64(-depth))
+			bg = m.Mix(th.BGInset, th.ShadowDark, 0.14*float64(-depth))
 		case depth > 0:
-			return m.Mix(th.BG, th.ShadowLight, 0.10*float64(depth))
-		default:
-			return th.BG
+			bg = m.Mix(bg, th.ShadowLight, 0.10*float64(depth))
 		}
+		if tinted {
+			bg = m.Mix(bg, accent, 0.12)
+		}
+		return bg
 	}
 	tiles := make([]m.Node, len(deck))
 	tileH := 5
@@ -284,11 +303,17 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 	}
 	for i, spec := range deck {
 		depth := spec.Depth
-		tileL, _, _, _ := elevColor(depth).ToOKLCH()
+		tinted := depth == 4
+		tileL, _, _, _ := elevColor(depth, tinted).ToOKLCH()
 		var detail m.Node
 		if !short {
-			detail = m.Text(fmt.Sprintf("%+d · L=%.2f", depth, tileL),
-				m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate())
+			readout := fmt.Sprintf("%+d · L=%.2f", depth, tileL)
+			if glass {
+				readout = fmt.Sprintf("%+d · Glass %.2f", depth, tileL)
+			} else if tinted {
+				readout = fmt.Sprintf("%+d · Tint %.2f", depth, tileL)
+			}
+			detail = m.Text(readout, m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate())
 		}
 		tileLabel := spec.Name
 		if short {
@@ -302,7 +327,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			Shadow:    hasShadow,
 			Rounded:   m.RadiusLG,
 			Role:      role,
-			Tinted:    depth == 4,
+			Tinted:    tinted,
 			Style: m.NewStyle().WPct(100).HPct(100).Col().
 				Justify(m.JustifyCenter).Align(m.AlignCenter),
 		},
@@ -329,7 +354,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 		ID:      "btn-popover",
 		Label:   "Popover ▾",
 		Variant: m.ButtonRaised,
-		Compact: true,
+		Compact: short,
 		Role:    role,
 		OnClick: func() { setShowPopover(!showPopover) },
 	})
@@ -352,17 +377,18 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 		).Gap(1),
 	}, popoverTrigger)
 
-	cardGap := 1
-	cardPadY := 1
-	if short {
-		cardGap = 0
-		cardPadY = 0
-	}
-
 	stackControls := narrow || win.H < 26
-	ctrlCardStyle := m.NewStyle().WPct(100).PadXY(2, cardPadY).GapAll(cardGap)
+	ctrlCardStyle := m.NewStyle().WPct(100)
 	if !stackControls {
 		ctrlCardStyle = ctrlCardStyle.HPct(100)
+	}
+	switch {
+	case short:
+		ctrlCardStyle = ctrlCardStyle.PadXY(2, 0).GapAll(0)
+	case tc.Density == m.DensityCompact:
+		ctrlCardStyle = ctrlCardStyle.GapAll(0)
+	default:
+		ctrlCardStyle = ctrlCardStyle.GapAll(1)
 	}
 
 	controlsLeft := m.Card(m.CardProps{
@@ -413,16 +439,16 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			Role:        role,
 		}),
 		m.HStack(
-			m.Button(m.ButtonProps{ID: "v-solid", Label: "Solid", Variant: m.ButtonSolid, Compact: true, Role: role, Pulse: pulseBtn,
+			m.Button(m.ButtonProps{ID: "v-solid", Label: "Solid", Variant: m.ButtonSolid, Compact: short, Role: role, Pulse: pulseBtn,
 				OnClick: func() {
 					setPulseBtn(!pulseBtn)
 					toast.Info("Solid", "Toggled wave animation")
 				}}),
-			m.Button(m.ButtonProps{ID: "v-raised", Label: "Raised", Variant: m.ButtonRaised, Compact: true, Convex: convex, Role: role,
+			m.Button(m.ButtonProps{ID: "v-raised", Label: "Raised", Variant: m.ButtonRaised, Compact: short, Convex: convex, Role: role,
 				OnClick: func() { toast.Info("Raised", "Elevated surface button") }}),
-			m.Button(m.ButtonProps{ID: "v-flat", Label: "Flat", Variant: m.ButtonFlat, Compact: true,
+			m.Button(m.ButtonProps{ID: "v-flat", Label: "Flat", Variant: m.ButtonFlat, Compact: short,
 				OnClick: func() { toast.Info("Flat", "Low-profile button") }}),
-			m.Button(m.ButtonProps{ID: "v-filled", Label: "Filled", Variant: m.ButtonFilled, Compact: true,
+			m.Button(m.ButtonProps{ID: "v-filled", Label: "Filled", Variant: m.ButtonFilled, Compact: short,
 				OnClick: func() { toast.Info("Filled", "Opaque surface button") }}),
 			popoverNode,
 		).Style(m.NewStyle().WrapItems().GapXY(1, 0).Align(m.AlignCenter)),
@@ -453,7 +479,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			Horizontal: true,
 			Value:      &density,
 			Role:       role,
-			OnChange:   setDensity,
+			OnChange:   tc.SetDensity,
 			Options: []m.Choice[m.Density]{
 				{Label: "Compact", Value: m.DensityCompact},
 				{Label: "Comfy", Value: m.DensityComfortable},
@@ -551,6 +577,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			Value:           &codeText,
 			Rows:            editorRows,
 			ShowLineNumbers: true,
+			SoftWrap:        true,
 			Role:            role,
 			OnChange:        setCodeText,
 		}),
@@ -622,8 +649,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 	}
 	return m.VStack(
 		m.Window(m.WindowProps{
-			Title:    fmt.Sprintf("Neo Studio · %s (%s)", seeds[seedIdx].Name, tc.Mode),
-			HasTitle: true,
+			Title: fmt.Sprintf("Neo Studio · %s (%s)", seeds[seedIdx].Name, tc.Mode),
 		}),
 		header,
 		elevDeck,
@@ -632,22 +658,18 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			ID:       "studio-palette",
 			Open:     showPalette,
 			Glass:    glass,
-			Commands: allCommands,
+			Commands: paletteCommands,
 			OnClose:  func() { setShowPalette(false) },
 		}),
 	).Gap(1).Style(m.NewStyle().WPct(100).HPct(100).PadXY(2, rootPadY))
 })
 
-var studio = m.View(func(c *m.Ctx) m.Node {
-	density, setDensity := m.UseState(c, m.DensityComfortable)
-	return m.ThemeProvider(
-		m.ThemeProviderProps{Background: seeds[0].Dark, Density: density},
-		m.ToastProvider(m.ToastProviderProps{Top: true}, studioBody(studioProps{density: density, setDensity: setDensity})),
-	)
+var studio = m.View(func(*m.Ctx) m.Node {
+	return m.ToastProvider(m.ToastProviderProps{Top: true}, studioBody())
 })
 
 func main() {
-	if err := m.Run(studio(), m.WithFPS(60)); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(studio(), m.WithFPS(60), m.WithAutoTheme(studioDark, studioLight)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

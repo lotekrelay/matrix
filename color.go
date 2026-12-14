@@ -398,6 +398,76 @@ func (m *srgbMix) at(ratio float64) Color {
 	return mixRawSRGB(m.ar, m.ag, m.ab, m.aa, m.br, m.bg, m.bb, m.ba, t)
 }
 
+type okLabStop struct {
+	l, a, b, alpha float64
+}
+
+func toOKLabStop(c Color) okLabStop {
+	l, a, b := c.ToOKLab()
+	return okLabStop{l: l, a: a, b: b, alpha: c.FloatAlpha()}
+}
+
+func lerpOKLabPrecomputed(a, b Color, sa, sb okLabStop, t float64) Color {
+	t = clamp01(t)
+	if t <= 0 {
+		return a
+	}
+	if t >= 1 {
+		return b
+	}
+	return FromOKLab(
+		sa.l+(sb.l-sa.l)*t,
+		sa.a+(sb.a-sa.a)*t,
+		sa.b+(sb.b-sa.b)*t,
+		sa.alpha+(sb.alpha-sa.alpha)*t,
+	)
+}
+
+type okLabGradient struct {
+	colors []Color
+	stops  []okLabStop
+	inline [8]okLabStop
+}
+
+func (g *okLabGradient) init(colors []Color) {
+	g.colors = colors
+	if len(colors) <= 1 {
+		g.stops = nil
+		return
+	}
+	if len(colors) <= len(g.inline) {
+		g.stops = g.inline[:len(colors)]
+	} else {
+		g.stops = make([]okLabStop, len(colors))
+	}
+	for i, c := range colors {
+		g.stops[i] = toOKLabStop(c)
+	}
+}
+
+func (g *okLabGradient) at(t float64) Color {
+	n := len(g.colors)
+	if n == 0 {
+		return NoColor
+	}
+	if n == 1 {
+		return g.colors[0]
+	}
+	t = clamp01(t)
+	if t <= 1e-12 {
+		return g.colors[0]
+	}
+	if t >= 1-1e-12 {
+		return g.colors[n-1]
+	}
+	scaled := t * float64(n-1)
+	seg := int(scaled)
+	if seg >= n-1 {
+		return g.colors[n-1]
+	}
+	return lerpOKLabPrecomputed(g.colors[seg], g.colors[seg+1], g.stops[seg], g.stops[seg+1], scaled-float64(seg))
+}
+
 // LerpOKLCH interpolates from a to b directly in perceptual OKLab/OKLCH space by t in [0, 1].
 func LerpOKLCH(a, b Color, t float64) Color {
 	t = clamp01(t)
@@ -407,15 +477,7 @@ func LerpOKLCH(a, b Color, t float64) Color {
 	if t >= 1 {
 		return b
 	}
-	al, aa, ab := a.ToOKLab()
-	bl, ba, bb := b.ToOKLab()
-	alphaA, alphaB := a.FloatAlpha(), b.FloatAlpha()
-	return FromOKLab(
-		al+(bl-al)*t,
-		aa+(ba-aa)*t,
-		ab+(bb-ab)*t,
-		alphaA+(alphaB-alphaA)*t,
-	)
+	return lerpOKLabPrecomputed(a, b, toOKLabStop(a), toOKLabStop(b), t)
 }
 
 // BlendOver composites c over dst using Porter-Duff source-over in CSS Color 4 sRGB space.
@@ -858,29 +920,6 @@ func nearestANSI256(r, g, b uint8) uint8 {
 	return bestIdx
 }
 
-func blendStopsOKLCH(stops []Color, t float64) Color {
-	n := len(stops)
-	if n == 0 {
-		return NoColor
-	}
-	if n == 1 {
-		return stops[0]
-	}
-	t = clamp01(t)
-	if t <= 1e-12 {
-		return stops[0]
-	}
-	if t >= 1-1e-12 {
-		return stops[n-1]
-	}
-	scaled := t * float64(n-1)
-	seg := int(scaled)
-	if seg >= n-1 {
-		return stops[n-1]
-	}
-	return LerpOKLCH(stops[seg], stops[seg+1], scaled-float64(seg))
-}
-
 // Blend1D computes a perceptual multi-stop OKLCH 1D gradient of length steps across stops.
 func Blend1D(steps int, stops ...Color) []Color {
 	if steps <= 0 || len(stops) == 0 {
@@ -893,68 +932,11 @@ func Blend1D(steps int, stops ...Color) []Color {
 		}
 		return out
 	}
+	var g okLabGradient
+	g.init(stops)
 	inv := 1.0 / float64(steps-1)
 	for i := range out {
-		out[i] = blendStopsOKLCH(stops, float64(i)*inv)
-	}
-	return out
-}
-
-// Blend2D computes a perceptual multi-stop OKLCH 2D gradient angled by angleDeg degrees
-// (0 = left-to-right, 90 = top-to-bottom), returning a row-major slice of length width*height.
-func Blend2D(width, height int, angleDeg float64, stops ...Color) []Color {
-	if width <= 0 || height <= 0 || len(stops) == 0 {
-		return nil
-	}
-	total := width * height
-	out := make([]Color, total)
-	if len(stops) == 1 || (width == 1 && height == 1) {
-		for i := range out {
-			out[i] = stops[0]
-		}
-		return out
-	}
-	rad := normHue(angleDeg) * (math.Pi / 180.0)
-	dx, dy := math.Cos(rad), math.Sin(rad)
-	if math.Abs(dx) < 1e-12 {
-		dx = 0
-	}
-	if math.Abs(dy) < 1e-12 {
-		dy = 0
-	}
-
-	var uMax, vMax float64
-	if width > 1 {
-		uMax = 1.0
-	}
-	if height > 1 {
-		vMax = 1.0
-	}
-	p00 := 0.0
-	p10 := uMax * dx
-	p01 := vMax * dy
-	p11 := p10 + p01
-	minP := min(min(p00, p10), min(p01, p11))
-	maxP := max(max(p00, p10), max(p01, p11))
-	span := maxP - minP
-
-	var invW, invH float64
-	if width > 1 {
-		invW = 1.0 / float64(width-1)
-	}
-	if height > 1 {
-		invH = 1.0 / float64(height-1)
-	}
-	for y := range height {
-		vdy := float64(y) * invH * dy
-		row := y * width
-		for x := range width {
-			t := 0.0
-			if span > 1e-12 {
-				t = (float64(x)*invW*dx + vdy - minP) / span
-			}
-			out[row+x] = blendStopsOKLCH(stops, t)
-		}
+		out[i] = g.at(float64(i) * inv)
 	}
 	return out
 }

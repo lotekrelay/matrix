@@ -6,10 +6,14 @@
 // stable keys so their state follows the data.
 //
 // [Run] mounts the tree and handles input, scheduling, layout and terminal
-// output. The runtime reconciles changed subtrees and tracks layout, paint
-// and pixel updates separately. [WithFrameStats] reports work per frame.
+// output. For one-shot CLI output without an event loop, use [RenderString] or
+// [Fprint]. The runtime reconciles changed subtrees and tracks layout, paint
+// and pixel updates separately; inspect per-frame work with [UseFrameStats] or
+// [WithFrameStats].
 //
-// Start with [VStack], [HStack], [Text] and [Button]. Use [ThemeProvider] to
-// share colors and motion preferences. [Pixels] and [Plot] negotiate native
-// graphics when available and use Unicode blocks on text terminals.
+// Start with [VStack], [HStack], [Text] and [Button]. Configure the root theme
+// with [WithTheme] or [WithAutoTheme] and read or adjust it anywhere via
+// [UseTheme] and [UseThemeControls]; use [ThemeProvider] for independently
+// themed subtrees. [Pixels] and [Plot] negotiate native graphics when available
+// and use Unicode blocks on text terminals.
 package matrix

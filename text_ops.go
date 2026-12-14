@@ -5,6 +5,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 // FuzzyMatch matches query as a case-insensitive subsequence of candidate, returning a relevance
@@ -65,16 +67,19 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 	sortedDisjoint := true
 	prevEnd := 0
 	for _, r := range ranges {
+		if r.Start >= r.End {
+			continue
+		}
 		st := clampInt(r.Start, 0, len(s))
 		en := clampInt(r.End, 0, len(s))
+		if st >= en {
+			continue
+		}
 		for st > 0 && st < len(s) && !utf8.RuneStart(s[st]) {
 			st--
 		}
 		for en > 0 && en < len(s) && !utf8.RuneStart(s[en]) {
 			en++
-		}
-		if st >= en {
-			continue
 		}
 		if st < prevEnd {
 			sortedDisjoint = false
@@ -143,10 +148,11 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 	return spans
 }
 
-// StyleIndices splits s into minimal [Span] runs applying matched to the 0-based rune positions
-// in runeIndices and unmatched to all other runes. Unsorted, duplicate, or out-of-range indices
-// are handled safely.
-func StyleIndices(s string, runeIndices []int, matched, unmatched Style) []Span {
+// styleRuneIndices splits s into minimal [Span] runs applying matched to grapheme clusters
+// containing any 0-based rune position in runeIndices and unmatched to all other clusters,
+// keeping combining marks attached to their base characters. Unsorted, duplicate, or
+// out-of-range indices are handled safely.
+func styleRuneIndices(s string, runeIndices []int, matched, unmatched Style) []Span {
 	if s == "" {
 		return nil
 	}
@@ -178,14 +184,20 @@ func StyleIndices(s string, runeIndices []int, matched, unmatched Style) []Span 
 	var spans []Span
 	runStart := 0
 	curHit := false
+	hasCluster := false
 	posIdx := 0
 	runeIdx := 0
-	for byteOff := range s {
-		hit := posIdx < len(idx) && idx[posIdx] == runeIdx
-		if hit {
+	byteOff := 0
+	gr := uniseg.NewGraphemes(s)
+	for gr.Next() {
+		cluster := gr.Str()
+		clusterEndRune := runeIdx + utf8.RuneCountInString(cluster)
+		hit := false
+		for posIdx < len(idx) && idx[posIdx] < clusterEndRune {
+			hit = true
 			posIdx++
 		}
-		if runeIdx > 0 && hit != curHit {
+		if hasCluster && hit != curHit {
 			st := unmatched
 			if curHit {
 				st = matched
@@ -194,7 +206,9 @@ func StyleIndices(s string, runeIndices []int, matched, unmatched Style) []Span 
 			runStart = byteOff
 		}
 		curHit = hit
-		runeIdx++
+		hasCluster = true
+		runeIdx = clusterEndRune
+		byteOff += len(cluster)
 	}
 	st := unmatched
 	if curHit {
@@ -244,10 +258,10 @@ func classifyWordCluster(cluster string) wordClass {
 	}
 }
 
-// PrevWordBoundary returns the grapheme cluster index of the previous UAX #29-style word
+// prevWordBoundary returns the grapheme cluster index of the previous UAX #29-style word
 // boundary strictly before pos (or 0 if none), skipping preceding whitespace and stepping across
 // one contiguous run of word characters, punctuation, or symbols/emoji.
-func PrevWordBoundary(clusters []string, pos int) int {
+func prevWordBoundary(clusters []string, pos int) int {
 	pos = clampInt(pos, 0, len(clusters))
 	if pos <= 0 {
 		return 0
@@ -265,10 +279,10 @@ func PrevWordBoundary(clusters []string, pos int) int {
 	return pos
 }
 
-// NextWordBoundary returns the grapheme cluster index of the next UAX #29-style word boundary
+// nextWordBoundary returns the grapheme cluster index of the next UAX #29-style word boundary
 // strictly after pos (or len(clusters) if none), skipping leading whitespace and stepping across
 // one contiguous run of word characters, punctuation, or symbols/emoji.
-func NextWordBoundary(clusters []string, pos int) int {
+func nextWordBoundary(clusters []string, pos int) int {
 	n := len(clusters)
 	pos = clampInt(pos, 0, n)
 	if pos >= n {

@@ -236,6 +236,9 @@ func (e *Root) handleEvent(ev Event) {
 	switch ev := ev.(type) {
 	case ResizeEvent:
 		if ev.Width <= 0 || ev.Height <= 0 {
+			if ev.Resumed {
+				e.handleResume()
+			}
 			return
 		}
 		e.mu.Lock()
@@ -423,6 +426,11 @@ func (e *Root) handleEvent(ev Event) {
 		}
 
 	default:
+		if e.opts.HasCaps {
+			if _, ok := ev.(colorSchemeEvent); !ok || !e.opts.AutoTheme {
+				return
+			}
+		}
 		if e.probeState == nil {
 			e.probeState = newProbeState(e.Capabilities())
 		}
@@ -444,19 +452,38 @@ func (e *Root) showMouseShape(n *HostNode) {
 }
 
 func (e *Root) setMouseShape(shape MouseShape) {
-	if shape == e.mouseShape {
+	if e.terminalReleased.Load() {
+		return
+	}
+	e.mu.Lock()
+	same := shape == e.mouseShape
+	e.mu.Unlock()
+	if same {
 		return
 	}
 	caps := e.Capabilities()
-	if !caps.MouseShapes {
+	if caps.ColorProfile == ProfilePlain || !caps.MouseShapes {
 		return
 	}
 	if !e.lockTermWrite() {
 		return
 	}
+	defer e.termWriteMu.Unlock()
+	if e.terminalReleased.Load() {
+		return
+	}
+	caps = e.Capabilities()
+	if caps.ColorProfile == ProfilePlain || !caps.MouseShapes {
+		return
+	}
+	e.mu.Lock()
+	if shape == e.mouseShape {
+		e.mu.Unlock()
+		return
+	}
 	e.mouseShape = shape
+	e.mu.Unlock()
 	_, _ = io.WriteString(e.term, formatMouseShape(shape, caps.mouseShapeX11Names()))
-	e.termWriteMu.Unlock()
 }
 
 func (e *Root) moveHover(next *HostNode, ev MouseEvent) {

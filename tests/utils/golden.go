@@ -2,9 +2,7 @@ package utils
 
 import (
 	"bytes"
-	"flag"
 	"fmt"
-	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -13,15 +11,17 @@ import (
 	"github.com/nickheyer/matrix"
 )
 
-var updateGolden = flag.Bool("update", false, "update golden test files")
+func shouldUpdateGolden() bool {
+	return os.Getenv("UPDATE_GOLDEN") != ""
+}
 
 // AssertGoldenText compares got against the golden text file at path after normalizing
-// CRLF ("\r\n") line endings to LF ("\n"). When the -update test flag is set, path is
+// CRLF ("\r\n") line endings to LF ("\n"). When UPDATE_GOLDEN is non-empty, path is
 // created or overwritten with the normalized text.
 func AssertGoldenText(tb TB, path string, got string) {
 	tb.Helper()
 	got = strings.ReplaceAll(got, "\r\n", "\n")
-	if *updateGolden {
+	if shouldUpdateGolden() {
 		if err := writeGoldenFile(path, []byte(got)); err != nil {
 			tb.Fatalf("utils.AssertGoldenText: write %s: %v", path, err)
 		}
@@ -29,18 +29,18 @@ func AssertGoldenText(tb TB, path string, got string) {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		tb.Fatalf("utils.AssertGoldenText: read %s: %v (run with -update to create)", path, err)
+		tb.Fatalf("utils.AssertGoldenText: read %s: %v (set UPDATE_GOLDEN=1 to create)", path, err)
 		return
 	}
 	want := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	if got == want {
 		return
 	}
-	tb.Fatalf("utils.AssertGoldenText: %s mismatch (run with -update to refresh):\n%s", path, diffLines(want, got))
+	tb.Fatalf("utils.AssertGoldenText: %s mismatch (set UPDATE_GOLDEN=1 to refresh):\n%s", path, diffLines(want, got))
 }
 
-// AssertGoldenPNG compares fb against the golden PNG file at path. When the -update
-// test flag is set, fb is encoded as PNG and written to path. Otherwise path is decoded
+// AssertGoldenPNG compares fb against the golden PNG file at path. When UPDATE_GOLDEN
+// is non-empty, fb is encoded as PNG and written to path. Otherwise path is decoded
 // and compared pixel-by-pixel with a summary of differing pixel count and first mismatch.
 func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 	tb.Helper()
@@ -48,9 +48,9 @@ func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 		tb.Fatalf("utils.AssertGoldenPNG: invalid framebuffer")
 		return
 	}
-	if *updateGolden {
+	if shouldUpdateGolden() {
 		var buf bytes.Buffer
-		if err := png.Encode(&buf, framebufferToNRGBA(fb)); err != nil {
+		if err := fb.EncodePNG(&buf); err != nil {
 			tb.Fatalf("utils.AssertGoldenPNG: encode %s: %v", path, err)
 			return
 		}
@@ -61,7 +61,7 @@ func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		tb.Fatalf("utils.AssertGoldenPNG: read %s: %v (run with -update to create)", path, err)
+		tb.Fatalf("utils.AssertGoldenPNG: read %s: %v (set UPDATE_GOLDEN=1 to create)", path, err)
 		return
 	}
 	decoded, err := png.Decode(bytes.NewReader(raw))
@@ -71,7 +71,7 @@ func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 	}
 	want := matrix.FramebufferFromImage(decoded)
 	if fb.Width != want.Width || fb.Height != want.Height {
-		tb.Fatalf("utils.AssertGoldenPNG: %s size mismatch: got %dx%d, want %dx%d (run with -update to refresh)",
+		tb.Fatalf("utils.AssertGoldenPNG: %s size mismatch: got %dx%d, want %dx%d (set UPDATE_GOLDEN=1 to refresh)",
 			path, fb.Width, fb.Height, want.Width, want.Height)
 		return
 	}
@@ -100,7 +100,7 @@ func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 			}
 		}
 	}
-	tb.Fatalf("utils.AssertGoldenPNG: %s pixel mismatch: %d/%d pixels differ; first diff at (%d,%d): got rgba(%d,%d,%d,%d), want rgba(%d,%d,%d,%d) (run with -update to refresh)",
+	tb.Fatalf("utils.AssertGoldenPNG: %s pixel mismatch: %d/%d pixels differ; first diff at (%d,%d): got rgba(%d,%d,%d,%d), want rgba(%d,%d,%d,%d) (set UPDATE_GOLDEN=1 to refresh)",
 		path, mismatches, fb.Width*fb.Height, firstX, firstY,
 		gotPx[0], gotPx[1], gotPx[2], gotPx[3],
 		wantPx[0], wantPx[1], wantPx[2], wantPx[3])
@@ -117,12 +117,6 @@ func (h *Harness) AssertGolden(path string) {
 func (h *Harness) AssertGoldenPNG(path string, cellW, cellH int) {
 	h.tb.Helper()
 	AssertGoldenPNG(h.tb, path, h.Root().RenderFramebuffer(cellW, cellH))
-}
-
-func framebufferToNRGBA(fb *matrix.Framebuffer) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, fb.Width, fb.Height))
-	copy(img.Pix, fb.Pix[:fb.Width*fb.Height*4])
-	return img
 }
 
 func writeGoldenFile(path string, data []byte) error {

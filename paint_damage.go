@@ -45,7 +45,7 @@ func clipsChildren(n *HostNode) bool {
 }
 
 func drawsItself(n *HostNode) bool {
-	return n.kind != kindBox || n.style.Morph || n.style.BG.IsSet() || n.style.Border != BorderNone ||
+	return n.kind != kindBox || n.style.Morph || n.style.BG.IsSet() || !n.style.Border.IsZero() ||
 		n.style.Shadow || n.style.Layer || n.cursor.Active
 }
 

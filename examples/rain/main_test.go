@@ -10,9 +10,9 @@ import (
 )
 
 func TestRain(t *testing.T) {
-	h := utils.Render(t, app(),
+	h := utils.Render(t, rainApp(),
 		utils.WithSize(112, 32),
-		utils.WithRootOptions(m.WithFrameStats(perf.Record)),
+		utils.WithRootOptions(m.WithTheme(initialTheme())),
 	)
 	for _, size := range [][2]int{{112, 32}, {80, 24}, {44, 20}, {120, 36}} {
 		h.Resize(size[0], size[1])
@@ -57,4 +57,13 @@ func TestRain(t *testing.T) {
 	}
 	h.Press("o")
 	h.ExpectText("Geometric")
+
+	// Cycle through to Paper (light mode) and confirm canvas switches bright.
+	for range 3 {
+		h.Press("t")
+	}
+	h.ExpectText("Paper")
+	if bg := h.Screen().At(0, 0).BG; bg.Luminance() < 0.5 {
+		t.Fatalf("Paper light palette kept dark background %s", bg.HexString())
+	}
 }

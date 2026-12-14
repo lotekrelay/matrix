@@ -106,7 +106,6 @@ const (
 type fiberMode uint8
 
 const (
-	modeNone    fiberMode = 0
 	modeStrict  fiberMode = 1 << 0
 	modeProfile fiberMode = 1 << 1
 )

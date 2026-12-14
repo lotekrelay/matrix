@@ -4,6 +4,7 @@ package utils
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +30,20 @@ type PTY struct {
 	inWrite *os.File
 	outRead *os.File
 	mu      sync.Mutex
+	writeMu sync.Mutex
 	out     strings.Builder
+	closed  bool
+	done    chan struct{}
+
+	// Incremental DEC private-mode tracker for ConPTY host-side raw-mode reporting
+	// when no direct console Slave handle is attached.
+	vtState      uint8
+	vtPrivate    bool
+	vtParam      int
+	vtHasParam   bool
+	vtParams     [16]int
+	vtParamCount int
+	rawModes     uint32
 }
 
 // OpenPTY opens a Windows pseudo-console (ConPTY) that is closed when the test ends.
@@ -70,23 +84,54 @@ func OpenPTY(tb TB) (*PTY, bool) {
 		hpc:     hpc,
 		inWrite: inFile,
 		outRead: outFile,
+		done:    make(chan struct{}),
 	}
 	go p.record()
 	tb.Cleanup(func() {
-		windows.ClosePseudoConsole(hpc)
-		_ = inFile.Close()
-		_ = outFile.Close()
+		_ = p.Close()
 	})
 	return p, true
 }
 
+// Close closes the pseudo-console, waits for the output recorder to exit, and closes its pipes.
+func (p *PTY) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	hpc := p.hpc
+	p.hpc = 0
+	p.mu.Unlock()
+
+	// ClosePseudoConsole must run while record() is still draining outRead to avoid
+	// blocking if the ConPTY output pipe is full; once ConPTY exits, outRead hits EOF.
+	if hpc != 0 {
+		windows.ClosePseudoConsole(hpc)
+	}
+	p.writeMu.Lock()
+	errIn := p.inWrite.Close()
+	p.writeMu.Unlock()
+	<-p.done
+	errOut := p.outRead.Close()
+	if errOut != nil {
+		return errOut
+	}
+	return errIn
+}
+
 func (p *PTY) record() {
+	defer close(p.done)
 	buf := make([]byte, 4096)
 	for {
 		n, err := p.outRead.Read(buf)
 		if n > 0 {
 			p.mu.Lock()
-			p.out.Write(buf[:n])
+			if !p.closed {
+				p.out.Write(buf[:n])
+				p.scanVTModesLocked(buf[:n])
+			}
 			p.mu.Unlock()
 		}
 		if err != nil {
@@ -95,14 +140,140 @@ func (p *PTY) record() {
 	}
 }
 
+const decModeCursorHiddenBit uint32 = 1 << 8
+
+func decPrivateRawModeBit(mode int) uint32 {
+	switch mode {
+	case 1049:
+		return 1 << 0
+	case 2004:
+		return 1 << 1
+	case 1004:
+		return 1 << 2
+	case 1000:
+		return 1 << 3
+	case 1002:
+		return 1 << 4
+	case 1003:
+		return 1 << 5
+	case 1006:
+		return 1 << 6
+	case 9001:
+		return 1 << 7
+	default:
+		return 0
+	}
+}
+
+func (p *PTY) applyVTModeLocked(mode int, enable bool) {
+	if mode == 25 {
+		if !enable {
+			p.rawModes |= decModeCursorHiddenBit
+		} else {
+			p.rawModes &^= decModeCursorHiddenBit
+		}
+		return
+	}
+	bit := decPrivateRawModeBit(mode)
+	if bit == 0 {
+		return
+	}
+	if enable {
+		p.rawModes |= bit
+	} else {
+		p.rawModes &^= bit
+	}
+}
+
+func (p *PTY) scanVTModesLocked(data []byte) {
+	const (
+		vtGround = iota
+		vtEsc
+		vtCSIStart
+		vtCSIParams
+	)
+	for _, b := range data {
+		switch p.vtState {
+		case vtGround:
+			if b == 0x1b {
+				p.vtState = vtEsc
+			}
+		case vtEsc:
+			switch b {
+			case '[':
+				p.vtState = vtCSIStart
+				p.vtPrivate = false
+				p.vtParam = 0
+				p.vtHasParam = false
+				p.vtParamCount = 0
+			case 0x1b:
+				p.vtState = vtEsc
+			default:
+				p.vtState = vtGround
+			}
+		case vtCSIStart:
+			switch {
+			case b == '?':
+				p.vtPrivate = true
+				p.vtState = vtCSIParams
+			case b >= '0' && b <= '9':
+				p.vtParam = int(b - '0')
+				p.vtHasParam = true
+				p.vtState = vtCSIParams
+			case b == 0x1b:
+				p.vtState = vtEsc
+			default:
+				p.vtState = vtGround
+			}
+		case vtCSIParams:
+			switch {
+			case b >= '0' && b <= '9':
+				if p.vtParam < 100000 {
+					p.vtParam = p.vtParam*10 + int(b-'0')
+				}
+				p.vtHasParam = true
+			case b == ';':
+				if p.vtHasParam && p.vtParamCount < len(p.vtParams) {
+					p.vtParams[p.vtParamCount] = p.vtParam
+					p.vtParamCount++
+				}
+				p.vtParam = 0
+				p.vtHasParam = false
+			case b == 'h' || b == 'l':
+				if p.vtPrivate {
+					enable := b == 'h'
+					for i := range p.vtParamCount {
+						p.applyVTModeLocked(p.vtParams[i], enable)
+					}
+					if p.vtHasParam {
+						p.applyVTModeLocked(p.vtParam, enable)
+					}
+				}
+				p.vtState = vtGround
+			case b == 0x1b:
+				p.vtState = vtEsc
+			default:
+				p.vtState = vtGround
+			}
+		}
+	}
+}
+
 // SetSize sets the pseudo-console window size in cells.
 func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 	p.tb.Helper()
+	p.mu.Lock()
+	if p.closed || p.hpc == 0 {
+		p.mu.Unlock()
+		return
+	}
 	size := windows.Coord{
 		X: int16(max(1, min(cols, 32767))),
 		Y: int16(max(1, min(rows, 32767))),
 	}
-	if err := windows.ResizePseudoConsole(p.hpc, size); err != nil {
+	err := windows.ResizePseudoConsole(p.hpc, size)
+	p.mu.Unlock()
+	if err != nil {
 		p.tb.Fatalf("utils: resizing the PTY: %v", err)
 	}
 }
@@ -110,7 +281,21 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 // Type sends input to the pseudo-console.
 func (p *PTY) Type(input string) {
 	p.tb.Helper()
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return
+	}
 	if _, err := p.inWrite.WriteString(input); err != nil {
+		p.mu.Lock()
+		closed = p.closed
+		p.mu.Unlock()
+		if closed {
+			return
+		}
 		p.tb.Fatalf("utils: typing into the PTY: %v", err)
 	}
 }
@@ -136,15 +321,35 @@ func (p *PTY) WaitOutput(substr string) {
 }
 
 // Raw reports whether the terminal is in raw virtual-terminal input mode.
+// When a direct console Slave handle is present, it inspects the Win32 console mode directly;
+// for host-side ConPTY handles without a Slave, it reports the live DEC private-mode state
+// observed on the ConPTY output stream.
 func (p *PTY) Raw() bool {
 	p.tb.Helper()
-	if p.Slave == nil {
+	if p.Slave != nil {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return false
+		}
+		var mode uint32
+		err := windows.GetConsoleMode(windows.Handle(p.Slave.Fd()), &mode)
+		runtime.KeepAlive(p.Slave)
+		p.mu.Unlock()
+		if err != nil {
+			p.tb.Fatalf("utils: reading the PTY's console mode: %v", err)
+			return false
+		}
+		const cookedMask = windows.ENABLE_ECHO_INPUT |
+			windows.ENABLE_LINE_INPUT |
+			windows.ENABLE_PROCESSED_INPUT |
+			windows.ENABLE_QUICK_EDIT_MODE
+		return mode&cookedMask == 0 && mode&windows.ENABLE_VIRTUAL_TERMINAL_INPUT != 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
 		return false
 	}
-	var mode uint32
-	if err := windows.GetConsoleMode(windows.Handle(p.Slave.Fd()), &mode); err != nil {
-		return false
-	}
-	return mode&(windows.ENABLE_ECHO_INPUT|windows.ENABLE_LINE_INPUT|windows.ENABLE_PROCESSED_INPUT) == 0 &&
-		mode&windows.ENABLE_VIRTUAL_TERMINAL_INPUT != 0
+	return p.rawModes != 0
 }

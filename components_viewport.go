@@ -103,6 +103,9 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			}
 		}
 		keys := func(ev *KeyEvent) {
+			if ev.Mod&(ModAlt|ModCtrl|ModSuper) != 0 {
+				return
+			}
 			switch ev.Key {
 			case KeyUp:
 				move(top - 1)
@@ -179,38 +182,9 @@ func lowerASCIIByte(b byte) byte {
 	return b
 }
 
-func hasSearchMatch(s, query string) bool {
-	if query == "" || len(s) == 0 {
-		return false
-	}
-	if isASCIIString(query) && isASCIIString(s) {
-		ql := len(query)
-		if ql > len(s) {
-			return false
-		}
-		first := lowerASCIIByte(query[0])
-		for i := 0; i <= len(s)-ql; i++ {
-			if lowerASCIIByte(s[i]) != first {
-				continue
-			}
-			match := true
-			for j := 1; j < ql; j++ {
-				if lowerASCIIByte(s[i+j]) != lowerASCIIByte(query[j]) {
-					match = false
-					break
-				}
-			}
-			if match {
-				return true
-			}
-		}
-		return false
-	}
-	return len(findSearchRanges(s, query, Style{})) > 0
-}
-
-// findSearchRanges returns all non-overlapping case-insensitive byte intervals matching query in s.
-func findSearchRanges(s, query string, st Style) []StyleRange {
+// findSearchRanges returns non-overlapping case-insensitive byte intervals matching query in s.
+// If limit > 0, scanning stops once limit matches are collected.
+func findSearchRanges(s, query string, st Style, limit int) []StyleRange {
 	if query == "" || len(s) == 0 {
 		return nil
 	}
@@ -235,6 +209,9 @@ func findSearchRanges(s, query string, st Style) []StyleRange {
 			}
 			if match {
 				out = append(out, StyleRange{Start: i, End: i + ql, Style: st})
+				if limit > 0 && len(out) >= limit {
+					return out
+				}
 				i += ql
 			} else {
 				i++
@@ -271,6 +248,9 @@ func findSearchRanges(s, query string, st Style) []StyleRange {
 				end = sr[i+ql].off
 			}
 			out = append(out, StyleRange{Start: start, End: end, Style: st})
+			if limit > 0 && len(out) >= limit {
+				return out
+			}
 			i += ql
 		} else {
 			i++
@@ -315,10 +295,38 @@ func applyRangesToSpans(spans []Span, base Style, ranges []StyleRange) []Span {
 	return out
 }
 
+func joinSpanText(spans []Span) string {
+	switch len(spans) {
+	case 0:
+		return ""
+	case 1:
+		return spans[0].Text
+	}
+	n := 0
+	for _, sp := range spans {
+		n += len(sp.Text)
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	for _, sp := range spans {
+		sb.WriteString(sp.Text)
+	}
+	return sb.String()
+}
+
+type streamGutterState struct {
+	active         bool
+	maxLines       int
+	adoptNextWidth bool
+	adoptLineCount int
+	adoptViewStart int
+}
+
 type streamVisualRow struct {
 	lineIdx int
 	subRow  int
 	text    string
+	spans   []Span
 }
 
 type streamWrapMap struct {
@@ -335,24 +343,52 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	bodyRef, bodyRect := UseMeasure(c)
-	gutterRef, gutterRect := UseMeasure(c)
 	clipboard := UseClipboard(c)
 
 	start, setStart := UseState(c, -1)
 	end, setEnd := UseState(c, -1)
 	extend := UseRef(c, false)
+	gutterWState, setGutterW := UseState(c, 0)
+	gutterStateRef := UseRef(c, streamGutterState{})
 
-	searchQuery, setSearchQuery := useControlValue(c, p.SearchQuery, p.DefaultSearchQuery, p.OnSearchChange)
-	searching, setSearching := UseState(c, false)
 	hasSearch := p.Searchable || p.SearchQuery != nil || p.DefaultSearchQuery != ""
+	fb := useFilterBar(c, filterBarOpts{
+		Enabled:      hasSearch,
+		Interactive:  p.Searchable,
+		ParentID:     focus.ID,
+		ParentFocus:  focus.Focused,
+		FocusParent:  focus.Focus,
+		Query:        p.SearchQuery,
+		DefaultQuery: p.DefaultSearchQuery,
+		OnChange:     p.OnSearchChange,
+	})
 	activeQuery := ""
 	if hasSearch {
-		activeQuery = searchQuery
+		activeQuery = fb.query
 	}
 
-	gutterW := 0
-	if p.LeftGutter != nil {
-		gutterW = gutterRect.W
+	prevGS := gutterStateRef.Current
+	hasGutter := p.LeftGutter != nil
+	lineCount := len(p.Lines)
+
+	nextGS := prevGS
+	gutterW := gutterWState
+	shrunk := false
+	if !hasGutter {
+		nextGS = streamGutterState{}
+		gutterW = 0
+	} else {
+		if !prevGS.active || lineCount == 0 || (prevGS.maxLines > 0 && lineCount < prevGS.maxLines/2) {
+			nextGS.active = true
+			nextGS.maxLines = lineCount
+			shrunk = true
+			if lineCount == 0 {
+				gutterW = 0
+				nextGS.adoptNextWidth = false
+			}
+		} else if lineCount > prevGS.maxLines {
+			nextGS.maxLines = lineCount
+		}
 	}
 	availW := bodyRect.W
 	if availW <= 0 {
@@ -366,6 +402,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	}
 	wrapW := max(1, availW-gutterW)
 
+	useStyledWrap := p.ANSI || p.Highlights != nil || activeQuery != ""
 	var wrapLines []string
 	if p.SoftWrap {
 		wrapLines = p.Lines
@@ -379,21 +416,34 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			lineStart: make([]int, len(wrapLines)),
 		}
 		for i, raw := range wrapLines {
-			plain := raw
-			if p.ANSI {
-				plain = StripANSI(raw)
+			m.lineStart[i] = len(m.rows)
+			if useStyledWrap {
+				var baseSpans []Span
+				if p.ANSI {
+					baseSpans = ParseANSI(raw)
+				} else {
+					baseSpans = []Span{{Text: raw}}
+				}
+				styledLines := wrapStyledSpansOpts(baseSpans, Style{}, wrapW, WrapWord, true)
+				if len(styledLines) == 0 {
+					m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: 0})
+					continue
+				}
+				for sr, sl := range styledLines {
+					m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: sr, spans: sl.spans})
+				}
+				continue
 			}
-			parts := WrapText(plain, wrapW, WrapWord)
+			parts := WrapText(ExpandTabs(raw, textTabWidth), wrapW, WrapWord)
 			if len(parts) == 0 {
 				parts = []string{""}
 			}
-			m.lineStart[i] = len(m.rows)
 			for sr, part := range parts {
 				m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: sr, text: part})
 			}
 		}
 		return m
-	}, p.SoftWrap, p.ANSI, wrapW, wrapLines)
+	}, p.SoftWrap, useStyledWrap, p.ANSI, wrapW, wrapLines)
 
 	var searchSrc []string
 	if activeQuery != "" {
@@ -407,9 +457,9 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		for i, raw := range searchSrc {
 			plain := raw
 			if p.ANSI {
-				plain = StripANSI(raw)
+				plain = joinSpanText(ParseANSI(raw))
 			}
-			if hasSearchMatch(plain, activeQuery) {
+			if len(findSearchRanges(plain, activeQuery, Style{}, 1)) > 0 {
 				out = append(out, i)
 			}
 		}
@@ -487,37 +537,10 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	}
 
 	keyDown := func(ev *KeyEvent) {
-		if p.Searchable && searching {
-			if handled, nextQ, still := editFilterKey(ev, searchQuery); handled {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if nextQ != searchQuery {
-					setSearchQuery(nextQ)
-				}
-				if still != searching {
-					setSearching(still)
-				}
-				if ev.Key == KeyEnter && nextQ != "" {
-					jumpMatch(0)
-				}
-				return
-			}
-			if isNavKey(ev.Key) {
-				extend.Current = ev.Mod.Has(ModShift)
-				view.keyDown(ev)
-			}
+		if fb.editing {
 			return
 		}
-		if p.Searchable && ev.Matches("/") {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			setSearching(true)
-			return
-		}
-		if p.Searchable && searchQuery != "" && ev.Key == KeyEscape {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			setSearchQuery("")
+		if fb.handleKey(ev) {
 			return
 		}
 		if hasSearch && len(matchLines) > 0 {
@@ -538,23 +561,23 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		if ev.Matches("y") && valid {
 			ev.StopPropagation()
 			ev.PreventDefault()
-			text := strings.Join(p.Lines[lo:hi+1], "\n")
+			var text string
+			if p.ANSI {
+				cleaned := make([]string, hi-lo+1)
+				for i := lo; i <= hi; i++ {
+					cleaned[i-lo] = joinSpanText(ParseANSI(p.Lines[i]))
+				}
+				text = strings.Join(cleaned, "\n")
+			} else {
+				text = strings.Join(p.Lines[lo:hi+1], "\n")
+			}
+			clipboard.Copy(text)
 			if p.OnCopy != nil {
 				p.OnCopy(text)
-			} else {
-				clipboard.Copy(text)
 			}
 			return
 		}
 		view.keyDown(ev)
-	}
-	onPaste := func(ev *PasteEvent) {
-		if !p.Searchable || !searching || ev.Text == "" {
-			return
-		}
-		ev.StopPropagation()
-		ev.PreventDefault()
-		setSearchQuery(searchQuery + sanitizePaste(ev.Text, false))
 	}
 	onClick := func(ev *MouseEvent) {
 		extend.Current = ev.Mod.Has(ModShift)
@@ -563,18 +586,101 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 
 	count := view.end - view.start
 	rows := make([]Node, count)
-	gutterBound := false
+	var gutterNodes []Node
+	lastGutterRow := -1
+	sawSubRow0 := false
+	if hasGutter && count > 0 {
+		gutterNodes = make([]Node, count)
+		for i := range count {
+			visIdx := view.start + i
+			lineIdx := visIdx
+			subRow := 0
+			if p.SoftWrap {
+				vr := wrapped.rows[visIdx]
+				lineIdx, subRow = vr.lineIdx, vr.subRow
+			}
+			if subRow == 0 {
+				sawSubRow0 = true
+				gNode := p.LeftGutter(lineIdx)
+				gutterNodes[i] = gNode
+				if !isNilNode(gNode) {
+					lastGutterRow = i
+				}
+			}
+		}
+	}
+
+	targetGutterW := gutterW
+	if hasGutter && lineCount > 0 {
+		if shrunk {
+			if lastGutterRow >= 0 {
+				nextGS.adoptNextWidth = true
+				nextGS.adoptLineCount = lineCount
+				nextGS.adoptViewStart = view.start
+			} else {
+				nextGS.adoptNextWidth = false
+				if sawSubRow0 {
+					targetGutterW = 0
+				}
+			}
+		} else if nextGS.adoptNextWidth && (lineCount != nextGS.adoptLineCount || view.start != nextGS.adoptViewStart) {
+			nextGS.adoptNextWidth = false
+		}
+	}
+
+	var layoutAdopted bool
+	adoptedW := -1
+	var onGutterLayout func(Rect)
+	if hasGutter && lastGutterRow >= 0 {
+		adopt := nextGS.adoptNextWidth
+		onGutterLayout = func(r Rect) {
+			if r.W < 0 {
+				return
+			}
+			gs := &gutterStateRef.Current
+			if adopt {
+				layoutAdopted = true
+				adoptedW = r.W
+				adopt = false
+				gs.adoptNextWidth = false
+				if r.W != gutterWState {
+					setGutterW(r.W)
+				}
+				return
+			}
+			if r.W > gutterWState {
+				setGutterW(r.W)
+			}
+		}
+	}
+
+	UseLayoutEffect(c, func() Cleanup {
+		committed := nextGS
+		nextTargetW := targetGutterW
+		if layoutAdopted {
+			committed.adoptNextWidth = false
+			if adoptedW >= 0 {
+				nextTargetW = adoptedW
+			}
+		}
+		gutterStateRef.Current = committed
+		if nextTargetW != gutterWState {
+			setGutterW(nextTargetW)
+		}
+		return nil
+	})
 	cachedLine := -1
+	cachedSelected := false
 	var cachedWrapped []styledLine
 
 	for i := range rows {
 		visIdx := view.start + i
 		lineIdx := visIdx
 		subRow := 0
-		wrappedSeg := ""
+		var vr streamVisualRow
 		if p.SoftWrap {
-			vr := wrapped.rows[visIdx]
-			lineIdx, subRow, wrappedSeg = vr.lineIdx, vr.subRow, vr.text
+			vr = wrapped.rows[visIdx]
+			lineIdx, subRow = vr.lineIdx, vr.subRow
 		}
 		raw := p.Lines[lineIdx]
 		selected := visIdx == view.selected
@@ -585,21 +691,21 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		} else {
 			baseSt = baseSt.WPct(100)
 		}
-		meta := th.FGSecondary
 		switch {
 		case valid && lineIdx >= lo && lineIdx <= hi:
-			baseSt, meta = baseSt.BGColor(th.FGHighlightBG).FGColor(th.FGHighlight), th.Primary
+			baseSt = baseSt.BGColor(th.FGHighlightBG).FGColor(th.FGHighlight)
 		case lineIdx == len(p.Lines)-1:
-			baseSt, meta = baseSt.BGColor(th.BGTinted), th.Primary
+			baseSt = baseSt.BGColor(th.BGTinted)
 		}
-		if selected && focus.Focused {
+		if selected && fb.hasFocus {
 			baseSt = baseSt.Bold()
 		}
 
-		useANSI := p.ANSI && hasESCOrC1(raw)
+		var ansiSpans []Span
 		plain := raw
-		if useANSI {
-			plain = StripANSI(raw)
+		if p.ANSI {
+			ansiSpans = ParseANSI(raw)
+			plain = joinSpanText(ansiSpans)
 		}
 
 		var ranges []StyleRange
@@ -612,56 +718,56 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 				matchBG = th.Primary
 			}
 			matchSt := NewStyle().BGColor(matchBG).FGColor(contrastInk(matchBG)).Bold()
-			ranges = append(ranges, findSearchRanges(plain, activeQuery, matchSt)...)
+			ranges = append(ranges, findSearchRanges(plain, activeQuery, matchSt, 0)...)
 		}
 
 		var content Node
 		if p.SoftWrap {
-			if useANSI || len(ranges) > 0 {
-				if lineIdx != cachedLine {
-					var spans []Span
-					if useANSI {
-						spans = ParseANSI(raw)
-					} else {
-						spans = []Span{{Text: plain}}
+			if useStyledWrap {
+				var spans []Span
+				if len(ranges) > 0 {
+					if lineIdx != cachedLine || selected != cachedSelected {
+						var baseSpans []Span
+						if p.ANSI {
+							baseSpans = ansiSpans
+						} else {
+							baseSpans = []Span{{Text: plain}}
+						}
+						baseSpans = applyRangesToSpans(baseSpans, Style{}, ranges)
+						cachedWrapped = wrapStyledSpansOpts(baseSpans, Style{}, wrapW, WrapWord, true)
+						cachedLine = lineIdx
+						cachedSelected = selected
 					}
-					if len(ranges) > 0 {
-						spans = applyRangesToSpans(spans, Style{}, ranges)
+					if subRow < len(cachedWrapped) {
+						spans = cachedWrapped[subRow].spans
 					}
-					cachedWrapped = wrapStyledSpansOpts(spans, Style{}, wrapW, WrapWord, false)
-					cachedLine = lineIdx
+				} else {
+					spans = vr.spans
 				}
-				if subRow < len(cachedWrapped) && len(cachedWrapped[subRow].spans) > 0 {
-					content = RichText(Props{Style: baseSt}, cachedWrapped[subRow].spans...)
+				if len(spans) > 0 {
+					content = RichText(Props{Style: baseSt}, spans...)
 				} else {
 					content = Text("", baseSt)
 				}
-			} else if subRow == 0 {
-				if first, rest, ok := strings.Cut(wrappedSeg, "  "); ok && first != "" {
-					content = RichText(Props{Style: baseSt}, S(first, NewStyle().FGColor(meta)), S("  "+rest))
-				} else {
-					content = Text(wrappedSeg, baseSt)
-				}
 			} else {
-				content = Text(wrappedSeg, baseSt)
+				content = Text(vr.text, baseSt)
 			}
 		} else {
 			switch {
-			case useANSI:
-				spans := ParseANSI(raw)
+			case p.ANSI:
+				spans := ansiSpans
 				if len(ranges) > 0 {
 					spans = applyRangesToSpans(spans, Style{}, ranges)
 				}
-				content = RichText(Props{Style: baseSt}, spans...)
+				if len(spans) > 0 {
+					content = RichText(Props{Style: baseSt}, spans...)
+				} else {
+					content = Text("", baseSt)
+				}
 			case len(ranges) > 0:
 				content = RichText(Props{Style: baseSt}, StyleRanges(plain, Style{}, ranges...)...)
 			default:
-				// Keep the original spacing between the leading field and message.
-				if first, rest, ok := strings.Cut(raw, "  "); ok && first != "" {
-					content = RichText(Props{Style: baseSt}, S(first, NewStyle().FGColor(meta)), S("  "+rest))
-				} else {
-					content = Text(raw, baseSt)
-				}
+				content = Text(raw, baseSt)
 			}
 		}
 
@@ -669,12 +775,15 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		if p.LeftGutter != nil {
 			var gBox Node
 			if subRow == 0 {
-				gProps := Props{Style: NewStyle().H(1).Fixed().Clip()}
-				if !gutterBound {
-					gProps.Ref = gutterRef
-					gutterBound = true
+				gSt := NewStyle().Row().H(1).Fixed().Clip()
+				if gutterW > 0 {
+					gSt.MinWidth = gutterW
 				}
-				gBox = Box(gProps, p.LeftGutter(lineIdx))
+				gutterContent := gutterNodes[i]
+				if i == lastGutterRow {
+					gutterContent = Box(Props{OnLayout: onGutterLayout, Style: NewStyle().H(1).Fixed()}, gutterContent)
+				}
+				gBox = Box(Props{Style: gSt}, gutterContent)
 			} else {
 				gBox = Box(Props{Style: NewStyle().W(gutterW).H(1).Fixed()})
 			}
@@ -684,24 +793,36 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		}
 	}
 
-	var searchBar Node
-	if hasSearch && (searching || searchQuery != "") {
-		right := ""
-		if activeQuery != "" {
-			if len(matchLines) == 0 {
-				right = "0/0"
+	right := ""
+	if hasSearch && (fb.editing || fb.query != "") && activeQuery != "" {
+		if len(matchLines) == 0 {
+			right = "0/0"
+		} else {
+			curLine := rowToLine(view.selected)
+			idx := sort.Search(len(matchLines), func(i int) bool { return matchLines[i] >= curLine })
+			if idx < len(matchLines) && matchLines[idx] == curLine {
+				right = fmt.Sprintf("%d/%d", idx+1, len(matchLines))
 			} else {
-				curLine := rowToLine(view.selected)
-				idx := sort.Search(len(matchLines), func(i int) bool { return matchLines[i] >= curLine })
-				if idx < len(matchLines) && matchLines[idx] == curLine {
-					right = fmt.Sprintf("%d/%d", idx+1, len(matchLines))
-				} else {
-					right = fmt.Sprintf("%d matches", len(matchLines))
-				}
+				right = fmt.Sprintf("%d matches", len(matchLines))
 			}
 		}
-		searchBar = renderFilterBar(th, "/", searchQuery, "Search…", searching, filterCountNode(th, right)).Key("stream-search")
 	}
+	searchBar := fb.render(th, filterBarView{
+		Key:         "stream-search",
+		Prefix:      "/",
+		Placeholder: "Search…",
+		Trailing:    filterCountNode(th, right),
+		OnNavKey: func(ev *KeyEvent) {
+			extend.Current = ev.Mod.Has(ModShift)
+			view.keyDown(ev)
+		},
+		OnSubmit: func(q string) {
+			fb.close(false, true)
+			if q != "" {
+				jumpMatch(0)
+			}
+		},
+	})
 
 	st := fillStyle(p.Style)
 	st.FlexDirection = FlexColumn
@@ -711,7 +832,6 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		AutoFocus: p.AutoFocus,
 		Style:     st,
 		OnKeyDown: keyDown,
-		OnPaste:   onPaste,
 	},
 		searchBar,
 		Row(Props{Key: "stream-body", Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},

@@ -97,6 +97,11 @@ const (
 	BorderDashed
 	BorderHalfBlock
 	BorderHidden
+	BorderASCII
+	BorderMarkdown
+	BorderOuterHalfBlock
+	BorderInnerHalfBlock
+	BorderCustom
 )
 
 // BorderSides controls which edges of a classic container border are drawn.
@@ -124,30 +129,37 @@ func (s BorderSides) HasBottom() bool { return s == 0 || s&BorderBottom != 0 }
 // HasLeft reports whether the left border side is enabled.
 func (s BorderSides) HasLeft() bool { return s == 0 || s&BorderLeft != 0 }
 
-type borderGlyphs struct {
-	topLeft, top, topRight       rune
-	left, right                  rune
-	bottomLeft, bottom, botRight rune
+// BorderGlyphs defines the eight box-drawing runes for a classic container border.
+type BorderGlyphs struct {
+	TopLeft, Top, TopRight          rune
+	Left, Right                     rune
+	BottomLeft, Bottom, BottomRight rune
 }
 
-func (b BorderKind) glyphs() borderGlyphs {
+func (b BorderKind) glyphs() BorderGlyphs {
 	switch b {
 	case BorderRounded:
-		return borderGlyphs{'╭', '─', '╮', '│', '│', '╰', '─', '╯'}
+		return BorderGlyphs{'╭', '─', '╮', '│', '│', '╰', '─', '╯'}
 	case BorderSingle:
-		return borderGlyphs{'┌', '─', '┐', '│', '│', '└', '─', '┘'}
+		return BorderGlyphs{'┌', '─', '┐', '│', '│', '└', '─', '┘'}
 	case BorderDouble:
-		return borderGlyphs{'╔', '═', '╗', '║', '║', '╚', '═', '╝'}
+		return BorderGlyphs{'╔', '═', '╗', '║', '║', '╚', '═', '╝'}
 	case BorderHeavy:
-		return borderGlyphs{'┏', '━', '┓', '┃', '┃', '┗', '━', '┛'}
+		return BorderGlyphs{'┏', '━', '┓', '┃', '┃', '┗', '━', '┛'}
 	case BorderDashed:
-		return borderGlyphs{'┌', '┄', '┐', '┆', '┆', '└', '┄', '┘'}
-	case BorderHalfBlock:
-		return borderGlyphs{'▛', '▀', '▜', '▌', '▐', '▙', '▄', '▟'}
+		return BorderGlyphs{'┌', '┄', '┐', '┆', '┆', '└', '┄', '┘'}
+	case BorderHalfBlock, BorderOuterHalfBlock:
+		return BorderGlyphs{'▛', '▀', '▜', '▌', '▐', '▙', '▄', '▟'}
+	case BorderInnerHalfBlock:
+		return BorderGlyphs{'▗', '▄', '▖', '▐', '▌', '▝', '▀', '▘'}
 	case BorderHidden:
-		return borderGlyphs{' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}
+		return BorderGlyphs{' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}
+	case BorderASCII:
+		return BorderGlyphs{'+', '-', '+', '|', '|', '+', '-', '+'}
+	case BorderMarkdown:
+		return BorderGlyphs{'|', '-', '|', '|', '|', '|', '-', '|'}
 	default:
-		return borderGlyphs{}
+		return BorderGlyphs{}
 	}
 }
 
@@ -568,11 +580,15 @@ type Style struct {
 	Layer                  bool
 
 	// Classic box-drawing border
-	Border           BorderKind
-	BorderSides      BorderSides
-	BorderColor      Color
-	BorderTitle      string
-	BorderTitleAlign TextAlign
+	Border               BorderKind
+	BorderSides          BorderSides
+	BorderColor          Color
+	BorderTitle          string
+	BorderTitleAlign     TextAlign
+	CustomBorder         BorderGlyphs
+	BorderColors         [4]Color
+	BorderGradient       []Color
+	BorderGradientOffset int
 
 	// Native Neo morphonic directional relief
 	Morph               bool
@@ -848,6 +864,32 @@ func (s Style) WithBorderTitle(title string, align ...TextAlign) Style {
 	return s
 }
 
+// WithCustomBorder configures a custom classic border using g (disabling morphonic surface mode).
+func (s Style) WithCustomBorder(g BorderGlyphs) Style {
+	s.Morph = false
+	s.Border = BorderCustom
+	s.CustomBorder = g
+	return s
+}
+
+// BorderSideColors sets per-side classic border color overrides (top, right, bottom, left).
+func (s Style) BorderSideColors(top, right, bottom, left Color) Style {
+	s.BorderColors = [4]Color{top, right, bottom, left}
+	return s
+}
+
+// BorderBlend sets perceptual OKLCH perimeter gradient stops for classic borders.
+func (s Style) BorderBlend(stops ...Color) Style {
+	s.BorderGradient = stops
+	return s
+}
+
+// BorderBlendOffset shifts the starting perimeter cell offset of [Style.BorderGradient].
+func (s Style) BorderBlendOffset(offset int) Style {
+	s.BorderGradientOffset = offset
+	return s
+}
+
 // Surface enables native Neo morphonic rendering on this box (elevation 0 flat rim by default).
 func (s Style) Surface() Style {
 	s.Morph = true
@@ -1043,6 +1085,10 @@ func (s Style) Equal(o Style) bool {
 		s.BorderColor == o.BorderColor &&
 		s.BorderTitle == o.BorderTitle &&
 		s.BorderTitleAlign == o.BorderTitleAlign &&
+		s.CustomBorder == o.CustomBorder &&
+		s.BorderColors == o.BorderColors &&
+		slices.Equal(s.BorderGradient, o.BorderGradient) &&
+		s.BorderGradientOffset == o.BorderGradientOffset &&
 		s.Morph == o.Morph &&
 		s.SurfaceElevation == o.SurfaceElevation &&
 		s.SurfacePressed == o.SurfacePressed &&
@@ -1228,6 +1274,20 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.BorderTitleAlign != TextAuto {
 		s.BorderTitleAlign = over.BorderTitleAlign
+	}
+	if over.CustomBorder != (BorderGlyphs{}) {
+		s.CustomBorder = over.CustomBorder
+	}
+	for i := range over.BorderColors {
+		if over.BorderColors[i].IsSet() {
+			s.BorderColors[i] = over.BorderColors[i]
+		}
+	}
+	if len(over.BorderGradient) > 0 {
+		s.BorderGradient = over.BorderGradient
+	}
+	if over.BorderGradientOffset != 0 {
+		s.BorderGradientOffset = over.BorderGradientOffset
 	}
 	if over.Morph {
 		s.Morph = true

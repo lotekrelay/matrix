@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 )
 
 const (
@@ -708,73 +707,6 @@ type scoredCommand struct {
 	positions []int
 }
 
-func fuzzyMatch(query, candidate string) (score int, positions []int, ok bool) {
-	if query == "" {
-		return 1, nil, true
-	}
-	qr := []rune(strings.ToLower(query))
-	cr := []rune(candidate)
-	qi := 0
-	prevMatch := -2
-	for ci, r := range cr {
-		if qi < len(qr) && unicode.ToLower(r) == qr[qi] {
-			positions = append(positions, ci)
-			score += 10
-			if ci == 0 || cr[ci-1] == ' ' || cr[ci-1] == ':' || cr[ci-1] == '-' {
-				score += 15
-			}
-			if ci == prevMatch+1 {
-				score += 12
-			}
-			prevMatch = ci
-			qi++
-		}
-	}
-	return score, positions, qi == len(qr)
-}
-
-func highlightFuzzySpans(text string, positions []int, baseFG, matchFG Color, bold bool) []Span {
-	if len(positions) == 0 {
-		st := NewStyle().FGColor(baseFG)
-		if bold {
-			st = st.Bold()
-		}
-		return []Span{S(text, st)}
-	}
-	runes := []rune(text)
-	var spans []Span
-	var cur strings.Builder
-	curHit := false
-	posIdx := 0
-	flush := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		st := NewStyle().FGColor(baseFG)
-		if bold {
-			st = st.Bold()
-		}
-		if curHit {
-			st = NewStyle().FGColor(matchFG).Bold().Underline()
-		}
-		spans = append(spans, S(cur.String(), st))
-		cur.Reset()
-	}
-	for i, r := range runes {
-		hit := posIdx < len(positions) && positions[posIdx] == i
-		if hit {
-			posIdx++
-		}
-		if i > 0 && hit != curHit {
-			flush()
-		}
-		curHit = hit
-		cur.WriteRune(r)
-	}
-	flush()
-	return spans
-}
-
 var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 	query, setQuery := UseState(c, "")
 	selIdx, setSelIdx := UseState(c, 0)
@@ -799,10 +731,10 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		q := strings.TrimSpace(query)
 		out := make([]scoredCommand, 0, len(p.Commands))
 		for _, cmd := range p.Commands {
-			sc, pos, ok := fuzzyMatch(q, cmd.Title)
+			sc, pos, ok := FuzzyMatch(q, cmd.Title)
 			if !ok && cmd.Category != "" {
 				var catOK bool
-				sc, _, catOK = fuzzyMatch(q, cmd.Category+" "+cmd.Title)
+				sc, _, catOK = FuzzyMatch(q, cmd.Category+" "+cmd.Title)
 				ok = catOK
 				pos = nil
 			}
@@ -939,7 +871,12 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			if m.cmd.Category != "" {
 				spans = append(spans, S(m.cmd.Category+": ", NewStyle().FGColor(th.FGSecondary)))
 			}
-			spans = append(spans, highlightFuzzySpans(m.cmd.Title, m.positions, fg, th.Primary, isSel)...)
+			baseSt := NewStyle().FGColor(fg)
+			if isSel {
+				baseSt = baseSt.Bold()
+			}
+			matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
+			spans = append(spans, StyleIndices(m.cmd.Title, m.positions, matchSt, baseSt)...)
 
 			var right Node
 			if m.cmd.Shortcut != "" {

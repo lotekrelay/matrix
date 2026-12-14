@@ -300,41 +300,268 @@ func WrapText(s string, maxW int, mode TextWrap) []string {
 			out = append(out, wrapChars(raw, maxW)...)
 			continue
 		}
-		words := strings.FieldsFunc(raw, isBreakingSpace)
-		if len(words) == 0 {
-			out = append(out, "")
-			continue
-		}
-		cur := ""
-		curW := 0
-		startWord := func(word string, ww int) {
-			if ww <= maxW {
-				cur, curW = word, ww
-				return
-			}
-			parts := wrapChars(word, maxW)
-			out = append(out, parts[:len(parts)-1]...)
-			cur = parts[len(parts)-1]
-			curW = StringWidth(cur)
-		}
-		for _, word := range words {
-			ww := StringWidth(word)
-			if cur == "" {
-				startWord(word, ww)
-				continue
-			}
-			if curW+1+ww <= maxW {
-				cur += " " + word
-				curW += 1 + ww
-			} else {
-				out = append(out, cur)
-				startWord(word, ww)
-			}
-		}
-		if cur != "" {
-			out = append(out, cur)
+		if isPurePrintableASCII(raw) {
+			out = append(out, wrapWordASCII(raw, maxW)...)
+		} else {
+			out = append(out, wrapWordUnicode(raw, maxW)...)
 		}
 	}
+	return out
+}
+
+func isBreakBeforeProhibited(r rune) bool {
+	switch r {
+	case '.', ',', '!', '?', ';', ':', ')', ']', '}',
+		'…', '”', '’', '»', '›',
+		'、', '。', '》', '」', '』', '】', '〕',
+		'）', '］', '｝', '，', '．', '！', '？', '；', '：':
+		return true
+	}
+	return r >= 0x80 && (unicode.Is(unicode.Pe, r) || unicode.Is(unicode.Pf, r))
+}
+
+func isBreakAfterProhibited(r rune) bool {
+	switch r {
+	case '(', '[', '{', '«', '‹', '“', '‘',
+		'「', '『', '【', '〔', '《', '（', '［', '｛':
+		return true
+	}
+	return r >= 0x80 && (unicode.Is(unicode.Ps, r) || unicode.Is(unicode.Pi, r))
+}
+
+func isCJKBreakable(r rune) bool {
+	if r < 0x2E80 {
+		return false
+	}
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r)
+}
+
+func isBreakAfterChar(r rune) bool {
+	return r == '-' || r == '/' || r == '\u2010' || r == '\u2013' || r == '\u2014' || r == '\u200b'
+}
+
+func canBreakBetween(prev, next rune, hasNonBreakContent bool) bool {
+	if isBreakBeforeProhibited(next) || isBreakAfterProhibited(prev) {
+		return false
+	}
+	if isCJKBreakable(prev) || isCJKBreakable(next) {
+		return true
+	}
+	return hasNonBreakContent && isBreakAfterChar(prev) && !isBreakAfterChar(next)
+}
+
+func wrapWordASCII(raw string, maxW int) []string {
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	flush := func() {
+		if curW > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+	}
+	pushSeg := func(seg string, hadSpace bool) {
+		sw := len(seg)
+		if curW == 0 {
+			if sw <= maxW {
+				cur.WriteString(seg)
+				curW = sw
+				return
+			}
+			for len(seg) > maxW {
+				out = append(out, seg[:maxW])
+				seg = seg[maxW:]
+			}
+			cur.WriteString(seg)
+			curW = len(seg)
+			return
+		}
+		sep := 0
+		if hadSpace {
+			sep = 1
+		}
+		if curW+sep+sw <= maxW {
+			if hadSpace {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(seg)
+			curW += sep + sw
+			return
+		}
+		flush()
+		if sw <= maxW {
+			cur.WriteString(seg)
+			curW = sw
+			return
+		}
+		for len(seg) > maxW {
+			out = append(out, seg[:maxW])
+			seg = seg[maxW:]
+		}
+		cur.WriteString(seg)
+		curW = len(seg)
+	}
+
+	i := 0
+	n := len(raw)
+	anySeg := false
+	for i < n {
+		hadSpace := false
+		for i < n && raw[i] == ' ' {
+			hadSpace = true
+			i++
+		}
+		if i >= n {
+			break
+		}
+		// Scan one non-space run, splitting at UAX #14 break opportunities (after '-' / '/').
+		hasContent := false
+		segStart := i
+		firstInRun := true
+		for i < n && raw[i] != ' ' {
+			c := rune(raw[i])
+			if i > segStart && canBreakBetween(rune(raw[i-1]), c, hasContent) {
+				pushSeg(raw[segStart:i], firstInRun && hadSpace)
+				anySeg = true
+				firstInRun = false
+				segStart = i
+				hasContent = false
+			}
+			if !isBreakAfterChar(c) && !isBreakAfterProhibited(c) {
+				hasContent = true
+			}
+			i++
+		}
+		if i > segStart {
+			pushSeg(raw[segStart:i], firstInRun && hadSpace)
+			anySeg = true
+		}
+	}
+	if !anySeg {
+		return []string{""}
+	}
+	flush()
+	return out
+}
+
+func wrapWordUnicode(raw string, maxW int) []string {
+	type cluster struct {
+		str   string
+		w     int
+		r     rune
+		space bool
+	}
+	var cls []cluster
+	gr := uniseg.NewGraphemes(raw)
+	for gr.Next() {
+		s := gr.Str()
+		r, _ := utf8.DecodeRuneInString(s)
+		cls = append(cls, cluster{
+			str:   s,
+			w:     gr.Width(),
+			r:     r,
+			space: isBreakingSpace(r) && len(s) == utf8.RuneLen(r),
+		})
+	}
+
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+	}
+	writeHardWrapped := func(seg []cluster) {
+		for _, c := range seg {
+			if curW+c.w > maxW && curW > 0 {
+				flush()
+			}
+			cur.WriteString(c.str)
+			curW += c.w
+		}
+	}
+	pushSeg := func(seg []cluster, sw int, hadSpace bool) {
+		if cur.Len() == 0 {
+			if sw <= maxW {
+				for _, c := range seg {
+					cur.WriteString(c.str)
+				}
+				curW = sw
+				return
+			}
+			writeHardWrapped(seg)
+			return
+		}
+		sep := 0
+		if hadSpace {
+			sep = 1
+		}
+		if curW+sep+sw <= maxW {
+			if hadSpace {
+				cur.WriteByte(' ')
+			}
+			for _, c := range seg {
+				cur.WriteString(c.str)
+			}
+			curW += sep + sw
+			return
+		}
+		flush()
+		if sw <= maxW {
+			for _, c := range seg {
+				cur.WriteString(c.str)
+			}
+			curW = sw
+			return
+		}
+		writeHardWrapped(seg)
+	}
+
+	i := 0
+	n := len(cls)
+	anySeg := false
+	for i < n {
+		hadSpace := false
+		for i < n && cls[i].space {
+			hadSpace = true
+			i++
+		}
+		if i >= n {
+			break
+		}
+		hasContent := false
+		segStart := i
+		segW := 0
+		firstInRun := true
+		for i < n && !cls[i].space {
+			c := cls[i]
+			if i > segStart && canBreakBetween(cls[i-1].r, c.r, hasContent) {
+				pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
+				anySeg = true
+				firstInRun = false
+				segStart = i
+				segW = 0
+				hasContent = false
+			}
+			if !isBreakAfterChar(c.r) && !isBreakAfterProhibited(c.r) {
+				hasContent = true
+			}
+			segW += c.w
+			i++
+		}
+		if i > segStart {
+			pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
+			anySeg = true
+		}
+	}
+	if !anySeg {
+		return []string{""}
+	}
+	flush()
 	return out
 }
 
@@ -415,12 +642,17 @@ type styledLine struct {
 // wrapStyledSpans wraps a sequence of inline [Span] runs across maxW columns while preserving
 // per-span styles, attributes, and hyperlinks across line breaks.
 func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styledLine {
+	return wrapStyledSpansOpts(spans, base, maxW, mode, true)
+}
+
+func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expandTabs bool) []styledLine {
 	if maxW <= 0 || len(spans) == 0 {
 		return nil
 	}
 	type graphemeTok struct {
 		str   string
 		w     int
+		r     rune
 		space bool
 		nl    bool
 		st    *Style
@@ -428,8 +660,11 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 	var toks []graphemeTok
 	for _, sp := range spans {
 		merged := base.Merge(sp.Style)
-		expanded := ExpandTabs(sp.Text, textTabWidth)
-		for idx, part := range strings.Split(expanded, "\n") {
+		text := sp.Text
+		if expandTabs {
+			text = ExpandTabs(text, textTabWidth)
+		}
+		for idx, part := range strings.Split(text, "\n") {
 			if idx > 0 {
 				toks = append(toks, graphemeTok{nl: true, st: &merged})
 			}
@@ -437,14 +672,16 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 			for gr.Next() {
 				s := gr.Str()
 				w := gr.Width()
-				if w <= 0 {
+				r, rLen := utf8.DecodeRuneInString(s)
+				isTab := !expandTabs && s == "\t"
+				if w <= 0 && !isTab && r != '\u200b' {
 					continue
 				}
-				r, _ := utf8.DecodeRuneInString(s)
 				toks = append(toks, graphemeTok{
 					str:   s,
 					w:     w,
-					space: len(s) == 1 && isBreakingSpace(r),
+					r:     r,
+					space: len(s) == rLen && isBreakingSpace(r),
 					st:    &merged,
 				})
 			}
@@ -543,51 +780,107 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 			}
 
 		default: // WrapWord
+			totalW := 0
+			for _, tk := range para {
+				totalW += tk.w
+			}
+			if totalW <= maxW {
+				var ln styledLine
+				for _, tk := range para {
+					appendTok(&ln, tk.str, tk.w, tk.st)
+				}
+				pushLine(&ln)
+				continue
+			}
+
 			var ln styledLine
-			i := 0
-			for i < len(para) {
-				if para[i].space {
-					j := i
-					for j < len(para) && para[j].space {
-						j++
-					}
-					if ln.width > 0 && j < len(para) {
-						// Find next word width to decide whether space fits on this line.
-						wordW := 0
-						for k := j; k < len(para) && !para[k].space; k++ {
-							wordW += para[k].w
+			appendSeg := func(seg []graphemeTok, segW int, spaceSt *Style) {
+				if ln.width == 0 && len(ln.spans) == 0 {
+					if segW <= maxW {
+						for _, tk := range seg {
+							appendTok(&ln, tk.str, tk.w, tk.st)
 						}
-						if ln.width+1+wordW <= maxW {
-							appendTok(&ln, " ", 1, para[i].st)
-						} else {
+						return
+					}
+					for _, tk := range seg {
+						if ln.width+tk.w > maxW && ln.width > 0 {
 							pushLine(&ln)
 						}
+						appendTok(&ln, tk.str, tk.w, tk.st)
 					}
-					i = j
-					continue
+					return
 				}
-				j := i
-				wordW := 0
-				for j < len(para) && !para[j].space {
-					wordW += para[j].w
-					j++
+				sep := 0
+				if spaceSt != nil {
+					sep = 1
 				}
-				if wordW <= maxW {
-					if ln.width+wordW > maxW && ln.width > 0 {
+				if ln.width+sep+segW <= maxW {
+					if spaceSt != nil {
+						appendTok(&ln, " ", 1, spaceSt)
+					}
+					for _, tk := range seg {
+						appendTok(&ln, tk.str, tk.w, tk.st)
+					}
+					return
+				}
+				pushLine(&ln)
+				if segW <= maxW {
+					for _, tk := range seg {
+						appendTok(&ln, tk.str, tk.w, tk.st)
+					}
+					return
+				}
+				for _, tk := range seg {
+					if ln.width+tk.w > maxW && ln.width > 0 {
 						pushLine(&ln)
 					}
-					for k := i; k < j; k++ {
-						appendTok(&ln, para[k].str, para[k].w, para[k].st)
-					}
-				} else {
-					for k := i; k < j; k++ {
-						if ln.width+para[k].w > maxW && ln.width > 0 {
-							pushLine(&ln)
-						}
-						appendTok(&ln, para[k].str, para[k].w, para[k].st)
-					}
+					appendTok(&ln, tk.str, tk.w, tk.st)
 				}
-				i = j
+			}
+
+			i := 0
+			n := len(para)
+			for i < n {
+				var spaceSt *Style
+				for i < n && para[i].space {
+					if spaceSt == nil {
+						spaceSt = para[i].st
+					}
+					i++
+				}
+				if i >= n {
+					break
+				}
+				hasContent := false
+				segStart := i
+				segW := 0
+				firstInRun := true
+				for i < n && !para[i].space {
+					tk := para[i]
+					if i > segStart && canBreakBetween(para[i-1].r, tk.r, hasContent) {
+						var sp *Style
+						if firstInRun {
+							sp = spaceSt
+						}
+						appendSeg(para[segStart:i], segW, sp)
+						firstInRun = false
+						segStart = i
+						segW = 0
+						hasContent = false
+					}
+					if !isBreakAfterChar(tk.r) && !isBreakAfterProhibited(tk.r) {
+						hasContent = true
+					}
+					segW += tk.w
+					i++
+				}
+				if i > segStart {
+					var sp *Style
+					if firstInRun {
+						sp = spaceSt
+					}
+					appendSeg(para[segStart:i], segW, sp)
+				}
 			}
 			if ln.width > 0 || len(ln.spans) > 0 {
 				pushLine(&ln)
@@ -1477,11 +1770,37 @@ func (b *Buffer) drawSpansLine(x, y, maxW int, spans []Span, base *Style, fallba
 	return col
 }
 
-func (b *Buffer) drawBorder(r Rect, kind BorderKind, sides BorderSides, fg, bg Color, title string, titleAlign TextAlign, titleFG Color) {
-	if kind == BorderNone || r.W <= 0 || r.H <= 0 {
+type borderSpec struct {
+	kind       BorderKind
+	sides      BorderSides
+	custom     BorderGlyphs
+	fg, bg     Color
+	sideColors [4]Color
+	gradient   []Color
+	gradOffset int
+	title      string
+	titleAlign TextAlign
+	titleFG    Color
+}
+
+func borderPerimeterLen(w, h int) int {
+	if w <= 1 {
+		return max(1, h)
+	}
+	if h <= 1 {
+		return w
+	}
+	return 2*(w+h) - 4
+}
+
+func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
+	if spec.kind == BorderNone || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	g := kind.glyphs()
+	g := spec.kind.glyphs()
+	if spec.kind == BorderCustom {
+		g = spec.custom
+	}
 	const maxExtent = 1 << 30
 	r.W, r.H = min(r.W, maxExtent), min(r.H, maxExtent)
 	clip := b.clipRect()
@@ -1490,50 +1809,86 @@ func (b *Buffer) drawBorder(r Rect, kind BorderKind, sides BorderSides, fg, bg C
 	x0, y0 := r.X, r.Y
 	x1, y1 := r.X+r.W-1, r.Y+r.H-1
 
-	hasTop := sides.HasTop()
-	hasBot := sides.HasBottom()
-	hasLeft := sides.HasLeft()
-	hasRight := sides.HasRight()
+	hasTop := spec.sides.HasTop()
+	hasBot := spec.sides.HasBottom()
+	hasLeft := spec.sides.HasLeft()
+	hasRight := spec.sides.HasRight()
 
-	put := func(x, y int, ch rune) {
-		b.setRune(x, y, ch, fg, bg)
+	var grad []Color
+	perim := 0
+	if len(spec.gradient) > 0 {
+		perim = borderPerimeterLen(r.W, r.H)
+		if perim <= 4096 {
+			grad = Blend1D(perim, spec.gradient...)
+		}
+	}
+	gradAt := func(idx int) Color {
+		ci := ((idx+spec.gradOffset)%perim + perim) % perim
+		if grad != nil {
+			return grad[ci]
+		}
+		if perim <= 1 {
+			return spec.gradient[0]
+		}
+		return blendStopsOKLCH(spec.gradient, float64(ci)/float64(perim-1))
+	}
+	edgeFG := func(side, perimIdx int) Color {
+		if spec.sideColors[side].IsSet() {
+			return spec.sideColors[side]
+		}
+		if perim > 0 {
+			return gradAt(perimIdx)
+		}
+		return spec.fg
+	}
+	cornerFG := func(primary, secondary, perimIdx int) Color {
+		if spec.sideColors[primary].IsSet() {
+			return spec.sideColors[primary]
+		}
+		if spec.sideColors[secondary].IsSet() {
+			return spec.sideColors[secondary]
+		}
+		if perim > 0 {
+			return gradAt(perimIdx)
+		}
+		return spec.fg
 	}
 
 	if hasTop {
 		startX := x0
 		endX := x1
 		if hasLeft {
-			put(x0, y0, g.topLeft)
+			b.setRune(x0, y0, g.TopLeft, cornerFG(0, 3, 0), spec.bg)
 			startX++
 		}
 		if hasRight && x1 > x0 {
-			put(x1, y0, g.topRight)
+			b.setRune(x1, y0, g.TopRight, cornerFG(0, 1, r.W-1), spec.bg)
 			endX--
 		}
 		for x := max(startX, clipX0); x <= min(endX, clipX1); x++ {
-			put(x, y0, g.top)
+			b.setRune(x, y0, g.Top, edgeFG(0, x-x0), spec.bg)
 		}
-		if title != "" && endX-startX >= 2 {
+		if spec.title != "" && endX-startX >= 2 {
 			avail := endX - startX + 1
-			padded := " " + title + " "
+			padded := " " + spec.title + " "
 			tw := StringWidth(padded)
 			if tw > avail {
 				padded = Truncate(padded, avail, "…")
 				tw = StringWidth(padded)
 			}
 			tx := startX + 1
-			switch titleAlign {
+			switch spec.titleAlign {
 			case TextCenter:
 				tx = startX + (avail-tw)/2
 			case TextRight:
 				tx = endX - tw
 			}
 			tx = max(startX, min(tx, endX+1-tw))
-			tfg := titleFG
+			tfg := spec.titleFG
 			if !tfg.IsSet() {
-				tfg = fg
+				tfg = edgeFG(0, tx-x0)
 			}
-			b.drawText(tx, y0, endX-tx+1, padded, tfg, bg, NoColor, AttrBold, "")
+			b.drawText(tx, y0, endX-tx+1, padded, tfg, spec.bg, NoColor, AttrBold, "")
 		}
 	}
 
@@ -1541,15 +1896,16 @@ func (b *Buffer) drawBorder(r Rect, kind BorderKind, sides BorderSides, fg, bg C
 		startX := x0
 		endX := x1
 		if hasLeft {
-			put(x0, y1, g.bottomLeft)
+			b.setRune(x0, y1, g.BottomLeft, cornerFG(2, 3, 2*(r.W-1)+(r.H-1)), spec.bg)
 			startX++
 		}
 		if hasRight && x1 > x0 {
-			put(x1, y1, g.botRight)
+			b.setRune(x1, y1, g.BottomRight, cornerFG(2, 1, (r.W-1)+(r.H-1)), spec.bg)
 			endX--
 		}
+		botBase := (r.W - 1) + (r.H - 1)
 		for x := max(startX, clipX0); x <= min(endX, clipX1); x++ {
-			put(x, y1, g.bottom)
+			b.setRune(x, y1, g.Bottom, edgeFG(2, botBase+(x1-x)), spec.bg)
 		}
 	}
 
@@ -1561,12 +1917,17 @@ func (b *Buffer) drawBorder(r Rect, kind BorderKind, sides BorderSides, fg, bg C
 	if hasBot {
 		endY--
 	}
+	leftBase := 2*(r.W-1) + (r.H - 1)
 	for y := max(startY, clipY0); y <= min(endY, clipY1); y++ {
 		if hasLeft {
-			put(x0, y, g.left)
+			idx := leftBase + (y1 - y)
+			if r.W == 1 {
+				idx = y - y0
+			}
+			b.setRune(x0, y, g.Left, edgeFG(3, idx), spec.bg)
 		}
 		if hasRight && x1 > x0 {
-			put(x1, y, g.right)
+			b.setRune(x1, y, g.Right, edgeFG(1, (r.W-1)+(y-y0)), spec.bg)
 		}
 	}
 }

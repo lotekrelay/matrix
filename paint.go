@@ -145,7 +145,13 @@ func paintHighlight(buf *Buffer, r Rect) {
 	hlFG := NeoBlueDark
 	buf.fillRect(r, hlBG, 0)
 	occludeBorderEdges(buf, r, BorderAll, buf.clipRect())
-	buf.drawBorder(r, BorderSingle, BorderAll, hlFG, NoColor, "", TextLeft, hlFG)
+	buf.drawBorder(r, borderSpec{
+		kind:       BorderSingle,
+		sides:      BorderAll,
+		fg:         hlFG,
+		titleAlign: TextLeft,
+		titleFG:    hlFG,
+	})
 }
 
 func paintClassicShadow(n *HostNode, buf *Buffer) {
@@ -452,16 +458,18 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 			if !titleFG.IsSet() {
 				titleFG = bfg
 			}
-			buf.drawBorder(
-				n.rect,
-				n.style.Border,
-				n.style.BorderSides,
-				bfg,
-				NoColor,
-				n.style.BorderTitle,
-				n.style.BorderTitleAlign,
-				titleFG,
-			)
+			buf.drawBorder(n.rect, borderSpec{
+				kind:       n.style.Border,
+				sides:      n.style.BorderSides,
+				custom:     n.style.CustomBorder,
+				fg:         bfg,
+				sideColors: n.style.BorderColors,
+				gradient:   n.style.BorderGradient,
+				gradOffset: n.style.BorderGradientOffset,
+				title:      n.style.BorderTitle,
+				titleAlign: n.style.BorderTitleAlign,
+				titleFG:    titleFG,
+			})
 		}
 	}
 

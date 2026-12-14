@@ -1894,21 +1894,21 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 			buf.setCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: cellBG})
 		}
 
-		g := borderGlyphs{'▗', '▄', '▖', '▐', '▌', '▝', '▀', '▘'}
+		g := BorderInnerHalfBlock.glyphs()
 		if clip.Y <= y0 || clip.Y+clip.H > y1 {
 			for x := max(x0+1, clip.X); x < min(x1, clip.X+clip.W); x++ {
-				putEdge(x, y0, g.top, topLit, shadowTop, false)
-				putEdge(x, y1, g.bottom, !topLit, !shadowTop, false)
+				putEdge(x, y0, g.Top, topLit, shadowTop, false)
+				putEdge(x, y1, g.Bottom, !topLit, !shadowTop, false)
 			}
 		}
 		for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
-			putEdge(x0, y, g.left, leftLit, shadowLeft, focusRail)
-			putEdge(x1, y, g.right, !leftLit, !shadowLeft, false)
+			putEdge(x0, y, g.Left, leftLit, shadowLeft, focusRail)
+			putEdge(x1, y, g.Right, !leftLit, !shadowLeft, false)
 		}
-		putCorner(x0, y0, g.topLeft, true, true, shadowTop && shadowLeft, focusRail)
-		putCorner(x1, y0, g.topRight, true, false, shadowTop && !shadowLeft, false)
-		putCorner(x0, y1, g.bottomLeft, false, true, !shadowTop && shadowLeft, focusRail)
-		putCorner(x1, y1, g.botRight, false, false, !shadowTop && !shadowLeft, false)
+		putCorner(x0, y0, g.TopLeft, true, true, shadowTop && shadowLeft, focusRail)
+		putCorner(x1, y0, g.TopRight, true, false, shadowTop && !shadowLeft, false)
+		putCorner(x0, y1, g.BottomLeft, false, true, !shadowTop && shadowLeft, focusRail)
+		putCorner(x1, y1, g.BottomRight, false, false, !shadowTop && !shadowLeft, false)
 		return
 	}
 
@@ -1961,8 +1961,8 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 			if !leftLit {
 				nearX = u
 			}
-			putOutline(x, y0, g.top, edgeCol(topLit, nearX))
-			putOutline(x, y1, g.bottom, edgeCol(!topLit, nearX))
+			putOutline(x, y0, g.Top, edgeCol(topLit, nearX))
+			putOutline(x, y1, g.Bottom, edgeCol(!topLit, nearX))
 		}
 	}
 	for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
@@ -1971,13 +1971,13 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 		if !topLit {
 			nearY = v
 		}
-		putOutline(x0, y, g.left, edgeCol(leftLit, nearY))
-		putOutline(x1, y, g.right, edgeCol(!leftLit, nearY))
+		putOutline(x0, y, g.Left, edgeCol(leftLit, nearY))
+		putOutline(x1, y, g.Right, edgeCol(!leftLit, nearY))
 	}
-	putOutline(x0, y0, g.topLeft, cornerShade(true, true, topLit, leftLit, lit, mid, dark))
-	putOutline(x1, y0, g.topRight, cornerShade(true, false, topLit, leftLit, lit, mid, dark))
-	putOutline(x0, y1, g.bottomLeft, cornerShade(false, true, topLit, leftLit, lit, mid, dark))
-	putOutline(x1, y1, g.botRight, cornerShade(false, false, topLit, leftLit, lit, mid, dark))
+	putOutline(x0, y0, g.TopLeft, cornerShade(true, true, topLit, leftLit, lit, mid, dark))
+	putOutline(x1, y0, g.TopRight, cornerShade(true, false, topLit, leftLit, lit, mid, dark))
+	putOutline(x0, y1, g.BottomLeft, cornerShade(false, true, topLit, leftLit, lit, mid, dark))
+	putOutline(x1, y1, g.BottomRight, cornerShade(false, false, topLit, leftLit, lit, mid, dark))
 }
 
 func cornerShade(isTop, isLeft, topLit, leftLit bool, lit, mid, dark Color) Color {

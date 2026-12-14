@@ -61,20 +61,14 @@ func (e *Root) run() error {
 		e.loopGID.Store(0)
 	}()
 
-	if gate, ok := e.term.(OutputGate); ok {
+	if gate, ok := e.term.(outputGate); ok {
 		gate.GateOutputOnSuspend()
 	}
 	if err := e.term.EnterRaw(); err != nil {
 		e.abortStart()
 		return err
 	}
-	defer func() {
-		if e.abandoned.Load() {
-			waitBounded(e.flushGrace, func() { _ = e.term.Restore() })
-			return
-		}
-		_ = e.term.Restore()
-	}()
+	defer e.restoreTerm()
 	if e.opts.Title != "" {
 		_ = e.term.SetTitle(e.opts.Title)
 	}
@@ -93,11 +87,10 @@ func (e *Root) run() error {
 	go e.inputLoop()
 
 	// 2. Active DA1-fenced startup capability probing (preserves user input typed during probe).
-	var earlyEvents []inputEvent
+	var earlyEvents []Event
 	if !e.opts.DisableProbe {
 		earlyEvents = e.runActiveProbe()
 	}
-	e.probeDone.Store(true)
 
 	// 3. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
 	e.startFlusher()
@@ -106,11 +99,11 @@ func (e *Root) run() error {
 	// flusher, so they never overlap render, commit or event handlers.
 
 	// Initial synchronous paint so the screen appears immediately with probed capabilities/theme.
-	e.step(0)
+	_, _ = e.stepFrame(0)
 
 	if len(earlyEvents) > 0 {
 		e.processEvents(earlyEvents)
-		e.step(0)
+		_, _ = e.stepFrame(0)
 	}
 
 	frameInterval := time.Second / time.Duration(e.opts.TargetFPS)
@@ -166,6 +159,19 @@ func (e *Root) run() error {
 		}
 	}
 
+	commitStep := func(dt time.Duration, drainTick bool) bool {
+		flushed, flushDur := e.stepFrame(dt)
+		if !flushed {
+			return false
+		}
+		lastFrameDone = time.Now()
+		lastFlushDur = flushDur
+		if drainTick {
+			drainStaleTick()
+		}
+		return true
+	}
+
 	backgroundCommitted := false
 	stepIfReady := func() {
 		e.processQueuedEvents(frameInterval)
@@ -179,11 +185,7 @@ func (e *Root) run() error {
 			}
 			return
 		}
-		if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
-			lastFrameDone = time.Now()
-			lastFlushDur = flushDur
-			drainStaleTick()
-		}
+		commitStep(now.Sub(lastTick), true)
 		lastTick = now
 	}
 
@@ -200,13 +202,11 @@ func (e *Root) run() error {
 		if e.canWorkAhead(backgroundCommitted) && len(tickCh) == 0 {
 			select {
 			case <-e.quitCh:
-				e.shutdown()
+				e.teardown(false)
 				return e.runResult()
 			default:
 			}
-			if flushed, flushDur := e.stepFrame(0); flushed {
-				lastFrameDone = time.Now()
-				lastFlushDur = flushDur
+			if commitStep(0, false) {
 				backgroundCommitted = true
 			}
 			continue
@@ -214,7 +214,7 @@ func (e *Root) run() error {
 
 		select {
 		case <-e.quitCh:
-			e.shutdown()
+			e.teardown(false)
 			return e.runResult()
 
 		case req := <-e.execCh:
@@ -235,11 +235,7 @@ func (e *Root) run() error {
 			now := time.Now()
 			minPace := max(frameInterval, max(lastFlushDur, time.Duration(e.lastWriteDur.Load())))
 			if !e.frameBackpressured() && (urgent || lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace) {
-				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
-					lastFrameDone = time.Now()
-					lastFlushDur = flushDur
-					drainStaleTick()
-				}
+				commitStep(now.Sub(lastTick), true)
 				lastTick = now
 			}
 
@@ -251,11 +247,7 @@ func (e *Root) run() error {
 					pace(wait)
 					continue
 				}
-				if flushed, flushDur := e.stepFrame(0); flushed {
-					lastFrameDone = time.Now()
-					lastFlushDur = flushDur
-					drainStaleTick()
-				}
+				commitStep(0, true)
 				lastTick = now
 			}
 
@@ -266,10 +258,7 @@ func (e *Root) run() error {
 				continue
 			}
 			e.processQueuedEvents(frameInterval)
-			if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
-				lastFrameDone = time.Now()
-				lastFlushDur = flushDur
-			}
+			commitStep(now.Sub(lastTick), false)
 			lastTick = now
 
 		case now := <-tickCh:
@@ -281,12 +270,8 @@ func (e *Root) run() error {
 			dt := now.Sub(lastTick)
 			lastTick = now
 			e.processQueuedEvents(frameInterval)
-			if flushed, flushDur := e.stepFrame(dt); flushed {
-				lastFrameDone = time.Now()
-				lastFlushDur = flushDur
-				if lastFrameDone.Sub(now) >= frameInterval {
-					drainStaleTick()
-				}
+			if commitStep(dt, false) && lastFrameDone.Sub(now) >= frameInterval {
+				drainStaleTick()
 			}
 		}
 	}
@@ -413,22 +398,39 @@ func (e *Root) startFlusher() {
 	}()
 }
 
+func (e *Root) restoreTerm() {
+	if e.abandoned.Load() {
+		waitBounded(defaultFlushGrace, func() { _ = e.term.Restore() })
+		return
+	}
+	_ = e.term.Restore()
+}
+
+func (e *Root) stopWorkersAndUnmount(afterPanic bool) {
+	e.cancel()
+	e.workerMu.Lock()
+	e.workersClosed = true
+	e.workerMu.Unlock()
+	waitBounded(defaultWorkerGrace, e.workerWG.Wait)
+	unmount := e.reconciler.Unmount
+	if afterPanic {
+		unmount = func() {
+			defer func() { _ = recover() }()
+			e.reconciler.Unmount()
+		}
+	}
+	waitBounded(defaultUnmountGrace, unmount)
+}
+
 func (e *Root) abortStart() {
 	e.mu.Lock()
 	e.tornDown = true
 	e.mu.Unlock()
 	e.forceQuit()
-	e.cancel()
-	e.workerMu.Lock()
-	e.workersClosed = true
-	e.workerMu.Unlock()
-	waitBounded(e.workerGrace, e.workerWG.Wait)
-	waitBounded(e.unmountGrace, e.reconciler.Unmount)
+	e.stopWorkersAndUnmount(false)
 	_ = e.term.Close()
 	e.runDoneOnce.Do(func() { close(e.runDone) })
 }
-
-func (e *Root) shutdown() { e.teardown(false) }
 
 func (e *Root) drainPendingQueries() {
 	if !e.queryPending.Swap(false) || e.abandoned.Load() {
@@ -470,7 +472,7 @@ func (e *Root) teardown(afterPanic bool) {
 		close(e.flushCh)
 		// A frame write that never returns (stalled PTY, SSH or pipe) must not
 		// keep shutdown from restoring the terminal.
-		if !waitBounded(e.flushGrace, e.flushWG.Wait) {
+		if !waitBounded(defaultFlushGrace, e.flushWG.Wait) {
 			e.abandoned.Store(true)
 		}
 		e.flushCh = nil
@@ -490,29 +492,13 @@ func (e *Root) teardown(afterPanic bool) {
 		}
 	}
 	e.cancel()
-	if !e.abandoned.Load() {
-		_ = e.term.Restore()
-	} else {
-		waitBounded(e.flushGrace, func() { _ = e.term.Restore() })
-	}
-
-	e.workerMu.Lock()
-	e.workersClosed = true
-	e.workerMu.Unlock()
-	waitBounded(e.workerGrace, e.workerWG.Wait)
-	unmount := e.reconciler.Unmount
-	if afterPanic {
-		unmount = func() {
-			defer func() { _ = recover() }()
-			e.reconciler.Unmount()
-		}
-	}
-	waitBounded(e.unmountGrace, unmount)
+	e.restoreTerm()
+	e.stopWorkersAndUnmount(afterPanic)
 	if afterPanic {
 		return
 	}
 	if e.abandoned.Load() {
-		waitBounded(e.flushGrace, func() { _ = e.term.Close() })
+		waitBounded(defaultFlushGrace, func() { _ = e.term.Close() })
 		return
 	}
 	_ = e.term.Close()
@@ -551,7 +537,7 @@ func (e *Root) lockTermWrite() bool {
 		case <-e.quitCh:
 			if quitAt.IsZero() {
 				quitAt = time.Now()
-			} else if time.Since(quitAt) >= e.flushGrace {
+			} else if time.Since(quitAt) >= defaultFlushGrace {
 				return false
 			}
 		default:
@@ -564,7 +550,7 @@ func (e *Root) lockTermWrite() bool {
 func (e *Root) armEmergencyExit() {
 	e.emergencyOnce.Do(func() {
 		go func() {
-			timer := time.NewTimer(e.emergencyGrace)
+			timer := time.NewTimer(defaultEmergencyGrace)
 			defer timer.Stop()
 			select {
 			case <-e.runDone:
@@ -576,10 +562,6 @@ func (e *Root) armEmergencyExit() {
 			_ = e.term.Restore()
 		}()
 	})
-}
-
-func (e *Root) step(dt time.Duration) {
-	_, _ = e.stepFrame(dt)
 }
 
 type frameWork struct {
@@ -608,9 +590,6 @@ func (e *Root) reconcile() bool {
 			w.rec.RenderDuration += st.RenderDuration
 			w.rec.CommitDuration += st.CommitDuration
 			w.rec.UnitsProcessed += st.UnitsProcessed
-			w.rec.FibersBailed += st.FibersBailed
-			w.rec.Lanes |= st.Lanes
-			w.rec.SlowComponents = append(w.rec.SlowComponents, st.SlowComponents...)
 		}
 		w.committed = true
 	}
@@ -684,14 +663,14 @@ func (e *Root) stepFrames(dt time.Duration) {
 		return
 	}
 	e.mu.Lock()
-	if len(e.frameSubs) == 0 {
+	if e.frameSubs.len() == 0 {
 		e.frameClockActive = false
 		e.mu.Unlock()
 		return
 	}
 	first := !e.frameClockActive
 	e.frameClockActive = true
-	e.frameSubSnap = append(e.frameSubSnap[:0], e.frameSubs...)
+	e.frameSubSnap = e.frameSubs.snapshot(e.frameSubSnap)
 	e.mu.Unlock()
 
 	if first {
@@ -700,11 +679,39 @@ func (e *Root) stepFrames(dt time.Duration) {
 			dt = frameInterval
 		}
 	}
-	for _, sub := range e.frameSubSnap {
-		sub.fn(dt)
+	for _, fn := range e.frameSubSnap {
+		fn(dt)
 	}
 	clear(e.frameSubSnap)
 	e.frameSubSnap = e.frameSubSnap[:0]
+}
+
+func (e *Root) emitFrame(raw []byte, stats FrameStats, recycleRendererBuf bool) time.Duration {
+	frame := outputFrame{data: raw, stats: stats}
+	var flushDur time.Duration
+	if e.flushCh == nil {
+		stats = e.writeFrame(frame)
+		flushDur = stats.FlushDuration
+		e.publishFrame(stats)
+	} else {
+		if recycleRendererBuf && len(raw) > 0 {
+			select {
+			case nextBuf := <-e.freeBufCh:
+				e.renderer.out = nextBuf[:0]
+			default:
+				e.renderer.out = make([]byte, 0, 64*1024)
+			}
+		}
+		e.flushInFlight.Add(1)
+		select {
+		case e.flushCh <- frame:
+		case <-e.quitCh:
+			e.flushInFlight.Add(-1)
+		}
+		flushDur = time.Duration(e.lastWriteDur.Load())
+	}
+	e.reconciler.FlushPassiveEffects()
+	return flushDur
 }
 
 func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
@@ -730,7 +737,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 		above = slices.Clone(e.abovePending)
 		e.abovePending = e.abovePending[:0]
 	}
-	hl := e.debugHighlight
+	var hl *Rect
 	e.mu.Unlock()
 
 	if len(above) > 0 {
@@ -743,9 +750,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 	}
 
 	committed := e.work.committed
-	if committed || forceFull || needFrame {
-		e.layoutFrame()
-	}
+	e.layoutFrame()
 
 	recDur := e.work.rec.RenderDuration + e.work.rec.CommitDuration
 	layoutDur := e.work.layoutDur
@@ -759,16 +764,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 	}
 	e.renderer.Back.Caps = e.Capabilities()
 
-	baseBG := DefaultColor
-	baseFG := DefaultColor
-	if th.initialized {
-		if th.FG.IsSet() {
-			baseFG = th.FG
-		}
-		if th.BG.IsSet() && !e.renderer.Inline {
-			baseBG = th.BG
-		}
-	}
+	baseBG, baseFG := themeBaseColors(th, e.renderer.Inline)
 
 	if e.opts.DebugHighlight && container.frame != nil && len(container.frame.damage) > 0 {
 		r := container.frame.damage[0]
@@ -788,12 +784,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 		w, h := e.width, e.height
 		e.mu.Unlock()
 		cw, ch := fullPixelCellSize(caps, w)
-		if e.compositor == nil {
-			e.compositor = newPixelCompositor(cw, ch)
-		} else {
-			e.compositor.SetCellSize(cw, ch)
-		}
-		fb, paintRes := e.compositor.CompositeTree(container, portals, w, h, baseBG, baseFG, hl)
+		fb, paintRes := e.ensureCompositor(cw, ch).CompositeTree(container, portals, w, h, baseBG, baseFG, hl)
 		mirrorBufferCells(e.renderer.Front, e.compositor.workBG)
 		paintDur := time.Since(paintStart)
 		diffStart := time.Now()
@@ -816,22 +807,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 				LayoutVisited:     layoutVisited,
 				SkippedFrames:     int(e.skippedFrames.Swap(0)),
 			}
-			frame := outputFrame{data: raw, stats: stats}
-			if e.flushCh == nil {
-				stats = e.writeFrame(frame)
-				flushDur = stats.FlushDuration
-				e.publishFrame(stats)
-			} else {
-				e.flushInFlight.Add(1)
-				select {
-				case e.flushCh <- frame:
-				case <-e.quitCh:
-					e.flushInFlight.Add(-1)
-				}
-				flushDur = time.Duration(e.lastWriteDur.Load())
-			}
-			e.reconciler.FlushPassiveEffects()
-			return true, flushDur
+			return true, e.emitFrame(raw, stats, false)
 		}
 	} else if e.wasFullPixel {
 		// Transitioning from full-frame pixel rendering to text rendering: clear any
@@ -860,31 +836,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 		PixelsOnlyPaint:   paintRes.PixelsOnly,
 		SkippedFrames:     int(e.skippedFrames.Swap(0)),
 	}
-	frame := outputFrame{data: raw, stats: stats}
-	if e.flushCh == nil {
-		stats = e.writeFrame(frame)
-		flushDur = stats.FlushDuration
-		e.publishFrame(stats)
-	} else {
-		if len(raw) > 0 {
-			select {
-			case nextBuf := <-e.freeBufCh:
-				e.renderer.out = nextBuf[:0]
-			default:
-				e.renderer.out = make([]byte, 0, 64*1024)
-			}
-		}
-		e.flushInFlight.Add(1)
-		select {
-		case e.flushCh <- frame:
-		case <-e.quitCh:
-			e.flushInFlight.Add(-1)
-		}
-		flushDur = time.Duration(e.lastWriteDur.Load())
-	}
-
-	e.reconciler.FlushPassiveEffects()
-	return true, flushDur
+	return true, e.emitFrame(raw, stats, true)
 }
 
 const (
@@ -944,7 +896,7 @@ func (e *Root) healGraphics() {
 	e.mu.Unlock()
 }
 
-func (e *Root) injectEvent(ev inputEvent) {
+func (e *Root) injectEvent(ev Event) {
 	e.reconciler.RunWithUrgentLane(func() {
 		e.flushDiscreteUpdates()
 		e.handleEvent(ev)
@@ -968,7 +920,7 @@ func (e *Root) flushSync() {
 			e.lastHeadlessFrame = now
 			e.mu.Unlock()
 		}
-		e.step(dt)
+		_, _ = e.stepFrame(dt)
 		if !e.reconciler.HasPendingWork() {
 			break
 		}
@@ -1012,8 +964,8 @@ func (e *Root) inputLoop() {
 	var lastCtrlC time.Time
 	stalled := false
 
-	push := func(ev inputEvent) {
-		if ge, ok := ev.(kittyGraphicsEvent); ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID)) {
+	push := func(ev Event) {
+		if ge, ok := isKittyStoreReply(ev); ok {
 			e.queueGraphicsReply(ge)
 			return
 		}
@@ -1031,7 +983,7 @@ func (e *Root) inputLoop() {
 			e.events.push(ev)
 			return
 		}
-		patience := e.inputStallPatience
+		patience := defaultInputStallPatience
 		if stalled {
 			patience = 0
 		}
@@ -1110,16 +1062,9 @@ func (e *Root) processQueuedEvents(budget time.Duration) (urgent bool) {
 	return urgent
 }
 
-func (e *Root) processEvents(batch []inputEvent) bool {
+func (e *Root) processEvents(batch []Event) {
 	if len(batch) == 0 {
-		return false
-	}
-	urgent := false
-	for _, ev := range batch {
-		if !isMotion(ev) {
-			urgent = true
-			break
-		}
+		return
 	}
 	e.reconciler.RunWithUrgentLane(func() {
 		for _, ev := range batch {
@@ -1127,11 +1072,10 @@ func (e *Root) processEvents(batch []inputEvent) bool {
 			e.handleEvent(ev)
 		}
 	})
-	return urgent
 }
 
 func (e *Root) acknowledgeResume() {
-	gate, ok := e.term.(OutputGate)
+	gate, ok := e.term.(outputGate)
 	if !ok {
 		return
 	}
@@ -1139,7 +1083,7 @@ func (e *Root) acknowledgeResume() {
 	gate.ResumeOutput()
 }
 
-func (e *Root) runActiveProbe() []inputEvent {
+func (e *Root) runActiveProbe() []Event {
 	base := e.Capabilities()
 	seq := probeSequence(base)
 	if seq == "" {
@@ -1160,7 +1104,7 @@ func (e *Root) runActiveProbe() []inputEvent {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	var deferred []inputEvent
+	var deferred []Event
 	for {
 		select {
 		case <-e.quitCh:
@@ -1310,7 +1254,7 @@ func (c *engineRealClock) Every(d time.Duration, fn func()) Cleanup {
 
 type eventQueue struct {
 	mu     sync.Mutex
-	items  []inputEvent
+	items  []Event
 	head   int
 	weight int
 	limit  int
@@ -1335,21 +1279,21 @@ func newEventQueue() *eventQueue {
 	}
 }
 
-func eventWeight(ev inputEvent) int {
+func eventWeight(ev Event) int {
 	if pe, ok := ev.(PasteEvent); ok {
 		return eventBaseWeight + len(pe.Text)
 	}
 	return eventBaseWeight
 }
 
-func (q *eventQueue) push(ev inputEvent) {
+func (q *eventQueue) push(ev Event) {
 	q.mu.Lock()
 	q.appendLocked(ev)
 	q.mu.Unlock()
 	q.signal()
 }
 
-func (q *eventQueue) offer(ev inputEvent, stop <-chan struct{}, patience time.Duration) bool {
+func (q *eventQueue) offer(ev Event, stop <-chan struct{}, patience time.Duration) bool {
 	q.mu.Lock()
 	var timer *time.Timer
 	for q.weight >= q.limit && q.head < len(q.items) && !q.coalescesLocked(ev) {
@@ -1387,12 +1331,12 @@ func (q *eventQueue) offer(ev inputEvent, stop <-chan struct{}, patience time.Du
 	return true
 }
 
-func (q *eventQueue) coalescesLocked(ev inputEvent) bool {
+func (q *eventQueue) coalescesLocked(ev Event) bool {
 	n := len(q.items)
 	return n > q.head && coalesces(q.items[n-1], ev)
 }
 
-func (q *eventQueue) appendLocked(ev inputEvent) {
+func (q *eventQueue) appendLocked(ev Event) {
 	if n := len(q.items); q.coalescesLocked(ev) {
 		if rs, ok := ev.(ResizeEvent); ok {
 			if prev, ok := q.items[n-1].(ResizeEvent); ok && prev.Resumed {
@@ -1416,7 +1360,7 @@ func (q *eventQueue) signal() {
 	}
 }
 
-func (q *eventQueue) pop() (inputEvent, bool) {
+func (q *eventQueue) pop() (Event, bool) {
 	q.mu.Lock()
 	if q.head == len(q.items) {
 		q.mu.Unlock()
@@ -1449,7 +1393,7 @@ func (q *eventQueue) pop() (inputEvent, bool) {
 func (q *eventQueue) compactLocked() {
 	live := len(q.items) - q.head
 	if cap(q.items) > eventQueueKeepCap && live <= cap(q.items)/4 {
-		fresh := make([]inputEvent, live, max(2*live, eventQueueCompactMin))
+		fresh := make([]Event, live, max(2*live, eventQueueCompactMin))
 		copy(fresh, q.items[q.head:])
 		q.items = fresh
 	} else {
@@ -1460,9 +1404,9 @@ func (q *eventQueue) compactLocked() {
 	q.head = 0
 }
 
-func (q *eventQueue) drain() []inputEvent {
+func (q *eventQueue) drain() []Event {
 	q.mu.Lock()
-	var batch []inputEvent
+	var batch []Event
 	if q.head < len(q.items) {
 		batch = append(batch, q.items[q.head:]...)
 		clear(q.items)
@@ -1486,7 +1430,7 @@ func (q *eventQueue) pending() int {
 	return int(q.count.Load())
 }
 
-func coalesces(prev, next inputEvent) bool {
+func coalesces(prev, next Event) bool {
 	switch n := next.(type) {
 	case MouseEvent:
 		p, ok := prev.(MouseEvent)
@@ -1505,7 +1449,7 @@ func coalesces(prev, next inputEvent) bool {
 	return false
 }
 
-func isMotion(ev inputEvent) bool {
+func isMotion(ev Event) bool {
 	mm, ok := ev.(MouseEvent)
 	return ok && (mm.Action == MouseMove || mm.Action == MouseDrag)
 }

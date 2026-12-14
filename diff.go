@@ -14,9 +14,7 @@ import (
 
 type diffStats struct {
 	CellsChanged int
-	TotalCells   int
 	DiffDuration time.Duration
-	FullRedraw   bool
 	RowsScrolled int
 }
 
@@ -32,16 +30,15 @@ type dirtyRun struct {
 }
 
 type diffRenderer struct {
-	Front            *Buffer
-	Back             *Buffer
-	Profile          ColorProfile
-	SyncOutput       bool
-	SyncHold         bool
-	Cursor           cursorState
-	Inline           bool
-	NoScrollRegions  bool
-	KittyStoreBudget int
-	Now              func() time.Time
+	Front           *Buffer
+	Back            *Buffer
+	Profile         ColorProfile
+	SyncOutput      bool
+	SyncHold        bool
+	Cursor          cursorState
+	Inline          bool
+	NoScrollRegions bool
+	Now             func() time.Time
 
 	out                  []byte
 	hasRender            bool
@@ -77,8 +74,8 @@ type diffRenderer struct {
 
 func newDiffRenderer(w, h int, profile ColorProfile) *diffRenderer {
 	return &diffRenderer{
-		Front:      NewBuffer(w, h),
-		Back:       NewBuffer(w, h),
+		Front:      newBuffer(w, h),
+		Back:       newBuffer(w, h),
 		Profile:    profile,
 		SyncOutput: true,
 		out:        make([]byte, 0, 64*1024),
@@ -86,8 +83,8 @@ func newDiffRenderer(w, h int, profile ColorProfile) *diffRenderer {
 }
 
 func (d *diffRenderer) resize(w, h int) {
-	d.Front.Resize(w, h)
-	d.Back.Resize(w, h)
+	d.Front.resize(w, h)
+	d.Back.resize(w, h)
 	d.hasRender = false
 	d.inlineErase = d.Inline && d.inlineRows > 0
 	d.invalidateGraphics()
@@ -101,8 +98,8 @@ func (d *diffRenderer) setInlineHeight(h int) {
 		return
 	}
 	w := d.Back.Width
-	d.Front.Resize(w, h)
-	d.Back.Resize(w, h)
+	d.Front.resize(w, h)
+	d.Back.resize(w, h)
 	d.hasRender = false
 }
 
@@ -199,10 +196,7 @@ func (d *diffRenderer) demoteRejectedImages(now time.Time) {
 	kept := d.Back.images[:0]
 	for i := range d.Back.images {
 		img := d.Back.images[i]
-		pb := img.pixels
-		validKitty := img.protocol == GraphicsKitty && pb != nil && pb.Width > 0 && pb.Height > 0 &&
-			len(pb.Pix) >= pb.Width*pb.Height*4 && !img.rect.Empty()
-		if validKitty && d.kitty.rejected(kittyPlanUpload(&img).Key, now) {
+		if kittyValidPlacement(&img) && d.kitty.rejected(kittyPlanUpload(&img).Key, now) {
 			d.Back.blitPlacementCells(img, img.rect)
 			continue
 		}
@@ -295,7 +289,6 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	buf := d.out[:0]
 	width := d.Back.Width
 	height := d.Back.Height
-	total := width * height
 
 	hold := d.SyncOutput && d.SyncHold
 	if d.SyncOutput && !hold {
@@ -340,14 +333,11 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		buf = d.appendInlineLayout(buf, height)
 		if forceFull {
 			buf = append(buf, seqResetSGR...)
-			blank := Cell{Rune: ' ', Width: 1, FG: DefaultColor, BG: DefaultColor}
+			blank := blankCell(DefaultColor)
 			for y := 0; y < height; y++ {
 				buf = d.appendMove(buf, y+1, 1)
 				buf = append(buf, "\x1b[2K"...)
-				row := d.Front.Cells[y*width : (y+1)*width]
-				for i := range row {
-					row[i] = blank
-				}
+				fillCells(d.Front.Cells[y*width:(y+1)*width], blank)
 				d.Back.dirtyRows[y] = true
 			}
 			if len(d.prevSixel) > 0 {
@@ -356,13 +346,11 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 			forceFull = false
 		}
 	} else if forceFull {
-		buf = append(buf, "\x1b[0m\x1b[H"...)
+		buf = append(buf, seqResetSGR...)
+		buf = append(buf, "\x1b[H"...)
 	}
 
-	now := start
-	if d.Now != nil {
-		now = d.Now()
-	}
+	now := d.clock()
 	if d.kitty.rejectCount() > 0 && len(d.Back.images) > 0 {
 		d.demoteRejectedImages(now)
 	}
@@ -442,7 +430,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 			}
 			d.kitty.Move = d.inlineMove
 		}
-		buf, kittyEmitted = d.kitty.encode(buf, d.Back.images, d.KittyStoreBudget, now, d.cellsTouched)
+		buf, kittyEmitted = d.kitty.encode(buf, d.Back.images, 0, now, d.cellsTouched)
 		graphicsEmitted = graphicsEmitted || kittyEmitted
 
 		for i := range d.Back.images {
@@ -484,29 +472,27 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	nextColored := d.cursorColored
 	nextColor := d.cursorColor
 	cursorColorEmitted := false
-	if wantCursor {
-		wantColor := d.Cursor.Color.toCellColor()
-		if wantColor.IsSet() && !wantColor.IsDefault() && d.Profile != ProfileNone {
-			if !d.cursorColored || d.cursorColor != wantColor {
-				buf = append(buf, formatOSCColor(12, wantColor)...)
-				cursorColorEmitted = true
-			}
-			nextColored = true
-			nextColor = wantColor
-		} else if d.cursorColored {
-			buf = append(buf, seqResetCursorColor...)
-			cursorColorEmitted = true
-			nextColored = false
-			nextColor = NoColor
+	wantColor := NoColor
+	if wantCursor && d.Profile != ProfileNone {
+		if c := d.Cursor.Color.toCellColor(); c.IsSet() && !c.IsDefault() {
+			wantColor = c
 		}
-		buf = appendDECSCUSR(buf, d.Cursor.Shape, d.Cursor.Blink)
-		buf = d.appendMove(buf, d.Cursor.Y+1, d.Cursor.X+1)
-		buf = append(buf, seqShowCursor...)
+	}
+	if wantColor.IsSet() {
+		if !d.cursorColored || d.cursorColor != wantColor {
+			buf = append(buf, formatOSCColor(12, wantColor)...)
+			cursorColorEmitted = true
+		}
+		nextColored, nextColor = true, wantColor
 	} else if d.cursorColored {
 		buf = append(buf, seqResetCursorColor...)
 		cursorColorEmitted = true
-		nextColored = false
-		nextColor = NoColor
+		nextColored, nextColor = false, NoColor
+	}
+	if wantCursor {
+		buf = appendDECSCUSR(buf, d.Cursor.Shape, d.Cursor.Blink)
+		buf = d.appendMove(buf, d.Cursor.Y+1, d.Cursor.X+1)
+		buf = append(buf, seqShowCursor...)
 	}
 
 	cursorChanged := wantCursor != d.cursorShown || cursorColorEmitted ||
@@ -542,9 +528,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 
 	stats := diffStats{
 		CellsChanged: changed,
-		TotalCells:   total,
 		DiffDuration: time.Since(start),
-		FullRedraw:   fullRedraw,
 		RowsScrolled: rowsScrolled,
 	}
 	return out, stats
@@ -744,8 +728,7 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 	emitFG := nc.FG
 	emitBG := nc.BG
 	// A blank cell shows no foreground, so it keeps whichever one is current.
-	blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) &&
-		nc.Attrs&(AttrUnderline|AttrCurlyUnderline|AttrDottedUnderline|AttrDashedUnderline|AttrStrikethrough|AttrReverse) == 0
+	blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) && nc.Attrs&fgVisibleOnBlank == 0
 	if dc.sgrKnown && nc.Grapheme == "" {
 		if blank {
 			emitFG = dc.curFG
@@ -942,12 +925,7 @@ func appendCursorForward(buf []byte, n int) []byte {
 }
 
 func appendCursorPos(buf []byte, row, col int) []byte {
-	buf = append(buf, '\x1b', '[')
-	buf = strconv.AppendInt(buf, int64(row), 10)
-	buf = append(buf, ';')
-	buf = strconv.AppendInt(buf, int64(col), 10)
-	buf = append(buf, 'H')
-	return buf
+	return appendCSI(buf, row, col, 'H')
 }
 
 func (d *diffRenderer) invalidateFrontRect(r Rect) {

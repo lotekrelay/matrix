@@ -1,9 +1,6 @@
 package matrix
 
-import (
-	"math"
-	"time"
-)
+import "math"
 
 // IconName identifies a built-in resolution-independent vector icon rendered via
 // anti-aliased SDF paths in pixel mode and crisp Unicode glyphs in text mode.
@@ -61,39 +58,6 @@ func (n IconName) TextGlyph() rune {
 	}
 }
 
-// IconProps configures a standalone [Icon] element.
-type IconProps struct {
-	Color Color
-	Role  ColorRole
-	// Scale controls icon size relative to min(width, height) in pixels (default 0.65).
-	Scale float64
-	Bold  bool
-	Style Style
-	ID    string
-}
-
-// Icon renders a crisp vector icon in pixel mode and a clean Unicode symbol in text mode.
-func Icon(name IconName, props ...IconProps) *Element {
-	var p IconProps
-	if len(props) > 0 {
-		p = props[0]
-	}
-	st := p.Style
-	if st.Width.IsAuto() {
-		st.Width = Cells(2)
-	}
-	if st.Height.IsAuto() {
-		st.Height = Cells(1)
-	}
-	return graphic(iconGraphic{
-		Name:  name,
-		Color: p.Color,
-		Role:  p.Role,
-		Scale: p.Scale,
-		Bold:  p.Bold,
-	}, Props{ID: p.ID, Style: st})
-}
-
 type iconGraphic struct {
 	Name  IconName
 	Color Color
@@ -106,14 +70,11 @@ func (g iconGraphic) resolveColor(th *Theme) Color {
 	if g.Color.IsSet() && !g.Color.IsDefault() {
 		return g.Color
 	}
-	if g.Role != RoleDefault {
-		return th.RoleColor(g.Role)
-	}
-	return th.FG
+	return th.RoleColor(g.Role)
 }
 
 func (g iconGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
-	if fb == nil || g.Name == IconNone {
+	if !fb.valid() || g.Name == IconNone {
 		return
 	}
 	col := okRGB(g.resolveColor(th))
@@ -127,25 +88,11 @@ func (g iconGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) 
 		scale = 0.65
 	}
 	sz := min(physW, physH) * clampF(scale, 0.25, 1.0)
-	pix := fb.Pix
-	w, h := fb.Width, fb.Height
-	for y := range h {
-		fy := float64(y) + 0.5
-		rowOff := y * w * 4
-		for x := range w {
-			fx := float64(x) + 0.5
-			cov := evalIconCoverage(g.Name, fx, fy, cx, cy, sz, g.Bold)
-			if cov <= 0 {
-				if !alphaOut {
-					off := rowOff + x*4
-					pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(0, 0, 0, 1, false, canvas)
-				}
-				continue
-			}
-			off := rowOff + x*4
-			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(col[0]*cov, col[1]*cov, col[2]*cov, 1-cov, alphaOut, canvas)
+	shadeMorphFramebuffer(fb, alphaOut, canvas, func(fx, fy float64, out *morphLayer) {
+		if cov := evalIconCoverage(g.Name, fx, fy, cx, cy, sz, g.Bold); cov > 0 {
+			out.over(col, cov)
 		}
-	}
+	})
 }
 
 func (g iconGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
@@ -154,14 +101,14 @@ func (g iconGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	cx := r.X + r.W/2
 	cy := r.Y + r.H/2
-	if !buf.Clip().Contains(cx, cy) {
+	if !buf.clipRect().Contains(cx, cy) {
 		return
 	}
 	var attrs TextAttr
 	if g.Bold {
 		attrs = AttrBold
 	}
-	buf.SetCell(cx, cy, Cell{
+	buf.setCell(cx, cy, Cell{
 		Rune:  g.Name.TextGlyph(),
 		Width: 1,
 		FG:    g.resolveColor(th),
@@ -170,154 +117,12 @@ func (g iconGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	})
 }
 
-// IconButtonProps configures an interactive circular or rounded vector [IconButton].
-type IconButtonProps struct {
-	Icon       IconName
-	Variant    ButtonVariant
-	Rounded    Radius
-	Role       ColorRole
-	Borderless bool
-	Shadow     bool
-	Disabled   bool
-	AutoFocus  bool
-	ID         string
-	Style      Style
-	OnClick    func()
-}
-
-var iconButtonComp = Component(func(c *Ctx, p IconButtonProps) Node {
-	th := UseTheme(c)
-	app := UseApp(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
-	hovered, setHovered := UseState(c, false)
-	mouseDown, setMouseDown := UseState(c, false)
-	pressedFlash, setPressedFlash := UseState(c, false)
-	flashStop := UseRef(c, (Cleanup)(nil))
-	UseEffect(c, func() Cleanup {
-		return func() {
-			if flashStop.Current != nil {
-				flashStop.Current()
-			}
-		}
-	}, OnMount)
-
-	trigger := func() {
-		if p.Disabled {
-			return
-		}
-		if flashStop.Current != nil {
-			flashStop.Current()
-		}
-		setPressedFlash(true)
-		if clk := app.Clock(); clk != nil && th.Animations {
-			flashStop.Current = clk.AfterFunc(120*time.Millisecond, func() {
-				setPressedFlash(false)
-			})
-		} else {
-			setPressedFlash(false)
-		}
-		if p.OnClick != nil {
-			p.OnClick()
-		}
-	}
-
-	st := p.Style
-	if st.Width.IsAuto() {
-		if p.Variant == ButtonText {
-			st.Width = Cells(2)
-		} else {
-			st.Width = Cells(3)
-		}
-	}
-	if st.Height.IsAuto() {
-		if p.Variant == ButtonText {
-			st.Height = Cells(1)
-		} else {
-			st.Height = Cells(2)
-		}
-	}
-	st.NoShrink = true
-	if !p.Disabled {
-		st.MouseShape = MouseShapePointer
-	}
-
-	rad := p.Rounded
-	if rad == RadiusMD {
-		rad = RadiusPill
-	}
-	role := p.Role
-	if p.Variant == ButtonSolid && role == RoleDefault {
-		role = RolePrimary
-	}
-	pressed := !p.Disabled && (mouseDown || pressedFlash)
-
-	customBG := st.BG
-	hostStyle := st
-	hostStyle.BG = NoColor
-
-	return graphic(iconButtonGraphic{
-		Icon:       p.Icon,
-		Variant:    p.Variant,
-		Rounded:    rad,
-		Role:       role,
-		Borderless: p.Borderless || p.Variant == ButtonText,
-		Shadow:     p.Shadow,
-		Disabled:   p.Disabled,
-		Hovered:    hovered && !p.Disabled,
-		Focused:    focus.Visible && !p.Disabled,
-		Pressed:    pressed,
-		CustomFG:   st.FG,
-		CustomBG:   customBG,
-	}, Props{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: p.AutoFocus,
-		Style:     hostStyle,
-		OnMouseEnter: func(*MouseEvent) {
-			if !p.Disabled {
-				setHovered(true)
-			}
-		},
-		OnMouseLeave: func(*MouseEvent) {
-			setHovered(false)
-			setMouseDown(false)
-		},
-		OnMouseDown: func(ev *MouseEvent) {
-			if ev.Button == MouseLeft && !p.Disabled {
-				ev.StopPropagation()
-				setMouseDown(true)
-			}
-		},
-		OnMouseUp: func(ev *MouseEvent) {
-			if ev.Button == MouseLeft {
-				setMouseDown(false)
-			}
-		},
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			trigger()
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if ev.Key == KeyEnter || ev.Key == KeySpace {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				trigger()
-			}
-		},
-	})
-})
-
-// IconButton renders an interactive circular or rounded icon button with distinct
-// resting, hover, keyboard focus, and pressed states in both pixel and text modes.
-func IconButton(props IconButtonProps) *Element {
-	return iconButtonComp(props)
-}
-
 type iconButtonGraphic struct {
 	Icon       IconName
 	Variant    ButtonVariant
 	Rounded    Radius
 	Role       ColorRole
+	HoverRole  ColorRole
 	Borderless bool
 	Shadow     bool
 	Disabled   bool
@@ -330,16 +135,13 @@ type iconButtonGraphic struct {
 
 func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink Color, border Color, borderAlpha float64) {
 	isDark := th.Mode == ModeDark
-	accent := th.Primary
-	if g.Role != RoleDefault {
-		accent = th.RoleColor(g.Role)
-	}
+	accent := th.accentOr(g.Role, th.Primary)
 	solid := g.Variant == ButtonSolid
 	textVar := g.Variant == ButtonText
 	flat := g.Variant == ButtonFlat
 
 	if g.Disabled {
-		ink = th.FGDisabled.BlendOver(th.BG)
+		ink = th.disabledInk()
 		if textVar {
 			return th.BG, 0, ink, th.BorderDisabled, 0
 		}
@@ -368,7 +170,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			if isDark {
 				ink = Hex("#07131A")
 			} else {
-				ink = Hex("#0F172A")
+				ink = slateInk
 			}
 		} else {
 			ink = NeoWhite
@@ -462,13 +264,16 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 					borderAlpha = 0.16
 				}
 			} else {
-				border = Hex("#0F172A")
+				border = slateInk
 				borderAlpha = 0.09
 				if g.Hovered {
 					borderAlpha = 0.18
 				}
 			}
 		}
+	}
+	if g.HoverRole != RoleDefault && (g.Hovered || g.Focused || g.Pressed) && !solid {
+		ink = th.RoleColor(g.HoverRole)
 	}
 	if g.CustomFG.IsSet() && !solid && !textVar {
 		ink = g.CustomFG
@@ -477,7 +282,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 }
 
 func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
-	if fb == nil {
+	if !fb.valid() {
 		return
 	}
 	alphaOut := caps.KittyGraphics || caps.ITerm2Graphics
@@ -486,10 +291,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	fill := okRGB(fillCol)
 	ink := okRGB(inkCol)
 	rim := okRGB(rimCol)
-	focusCol := okRGB(th.Primary)
-	if g.Role != RoleDefault {
-		focusCol = okRGB(th.RoleColor(g.Role))
-	}
+	focusCol := okRGB(th.accentOr(g.Role, th.Primary))
 	shdCol := okRGB(NeoBlack)
 	shdAlpha := 0.26
 	if th.Mode == ModeLight {
@@ -500,17 +302,13 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	cx, cy := physW*0.5, physH*0.5
 	minDim := min(physW, physH)
 
-	// Determine circle or rounded box half-extents & corner radius.
-	// Any RadiusPill IconButton that is not a wide horizontal capsule renders as a true circle.
+	// Any RadiusPill vector button that is not a wide horizontal capsule renders as a true circle.
 	isCircle := g.Rounded == RadiusPill && physW <= physH*1.35
 	var hx, hy, rad float64
 	if isCircle {
 		margin := 1.0
-		switch {
-		case minDim >= 44:
+		if minDim >= 44 {
 			margin = 3.0 // 50x60 -> r=22 (exact 44x44 circle with crisp ring-offset room)
-		case minDim >= 26:
-			margin = 1.0 // 30x40 / 30x60 -> r=14 (exact 28x28 circle)
 		}
 		r := max(4.0, minDim*0.5-margin)
 		if g.Pressed {
@@ -541,105 +339,73 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	}
 	iconBold := g.Variant == ButtonSolid || g.Role != RoleDefault
 
-	pix := fb.Pix
-	w, h := fb.Width, fb.Height
-	for y := range h {
-		fy := float64(y) + 0.5
-		rowOff := y * w * 4
-		for x := range w {
-			fx := float64(x) + 0.5
-			var pr, pg, pb float64
-			pt := 1.0
-			blend := func(c rgbF, a float64) {
-				if a <= 0 {
-					return
+	shadeMorphFramebuffer(fb, alphaOut, canvas, func(fx, fy float64, out *morphLayer) {
+		d := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
+		cov := clamp01(0.5 - d)
+
+		// Subtle drop shadow for elevated/shadowed circles & solid hover glow.
+		if cov < 1.0 && (g.Shadow || (g.Variant == ButtonSolid && g.Hovered)) {
+			dShd := sdRoundedBox(fx, fy-1.4, cx, cy, hx, hy, rad)
+			if g.Variant == ButtonSolid && g.Hovered {
+				if gw := gaussianShadowWeight(d, 3.0) * 0.24; gw > 0.004 {
+					out.over(fill, gw)
 				}
-				a = clamp01(a)
-				k := 1.0 - a
-				pr = pr*k + c[0]*a
-				pg = pg*k + c[1]*a
-				pb = pb*k + c[2]*a
-				pt *= k
+			} else if sw := gaussianShadowWeight(dShd, 2.2) * shdAlpha; sw > 0.004 {
+				out.over(shdCol, sw)
 			}
-
-			d := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
-			cov := clamp01(0.5 - d)
-
-			// Subtle drop shadow for elevated/shadowed circles & solid hover glow.
-			if cov < 1.0 && (g.Shadow || (g.Variant == ButtonSolid && g.Hovered)) {
-				dShd := sdRoundedBox(fx, fy-1.4, cx, cy, hx, hy, rad)
-				if g.Variant == ButtonSolid && g.Hovered {
-					if gw := gaussianShadowWeight(d, 3.0) * 0.24; gw > 0.004 {
-						blend(fill, gw)
-					}
-				} else if sw := gaussianShadowWeight(dShd, 2.2) * shdAlpha; sw > 0.004 {
-					blend(shdCol, sw)
-				}
-			}
-
-			// Button body fill.
-			if cov > 0 && fillA > 0 {
-				blend(fill, cov*fillA)
-			}
-
-			// Crisp 1px inner border rim (e.g. 28x28 corner theme chip).
-			if cov > 0 && rimA > 0 {
-				rimBand := clamp01(0.5-d) - clamp01(0.5-(d+1.0))
-				if rimBand > 0 {
-					blend(rim, rimBand*rimA)
-				}
-			}
-
-			// Keyboard focus ring (ONLY when Focused — never present in resting state).
-			if g.Focused {
-				// Use an offset ring (ring-offset) when room permits (e.g. 50x60),
-				// and a crisp flush ring on tight 28x28 / 20x20 boxes so it never clips.
-				var ringBand float64
-				if minDim-2*hx >= 5.5 {
-					ringBand = clamp01(0.5-(d-2.8)) - clamp01(0.5-(d-1.3))
-				} else {
-					ringBand = clamp01(0.5-(d-0.8)) - clamp01(0.5-(d+1.2))
-				}
-				if ringBand > 0 {
-					blend(focusCol, ringBand*0.92)
-				}
-			}
-
-			// Vector icon glyph centered inside the button.
-			if g.Icon != IconNone {
-				if ic := evalIconCoverage(g.Icon, fx, fy, cx, cy, iconPx, iconBold); ic > 0 {
-					blend(ink, ic)
-				}
-			}
-
-			off := rowOff + x*4
-			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(pr, pg, pb, pt, alphaOut, canvas)
 		}
-	}
+
+		// Button body fill.
+		if cov > 0 && fillA > 0 {
+			out.over(fill, cov*fillA)
+		}
+
+		// Crisp 1px inner border rim (e.g. 28x28 corner theme chip).
+		if cov > 0 && rimA > 0 {
+			rimBand := clamp01(0.5-d) - clamp01(0.5-(d+1.0))
+			if rimBand > 0 {
+				out.over(rim, rimBand*rimA)
+			}
+		}
+
+		// Keyboard focus ring (ONLY when Focused — never present in resting state).
+		if g.Focused {
+			// Use an offset ring (ring-offset) when room permits (e.g. 50x60),
+			// and a crisp flush ring on tight 28x28 / 20x20 boxes so it never clips.
+			var ringBand float64
+			if minDim-2*hx >= 5.5 {
+				ringBand = clamp01(0.5-(d-2.8)) - clamp01(0.5-(d-1.3))
+			} else {
+				ringBand = clamp01(0.5-(d-0.8)) - clamp01(0.5-(d+1.2))
+			}
+			if ringBand > 0 {
+				out.over(focusCol, ringBand*0.92)
+			}
+		}
+
+		// Vector icon glyph centered inside the button.
+		if g.Icon != IconNone {
+			if ic := evalIconCoverage(g.Icon, fx, fy, cx, cy, iconPx, iconBold); ic > 0 {
+				out.over(ink, ic)
+			}
+		}
+	})
 }
 
 func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	if buf == nil || r.Empty() {
 		return
 	}
-	clip := buf.Clip()
+	clip := buf.clipRect()
 	fillCol, fillA, inkCol, _, _ := g.colors(th)
-	accent := th.Primary
-	if g.Role != RoleDefault {
-		accent = th.RoleColor(g.Role)
-	}
+	accent := th.accentOr(g.Role, th.Primary)
 	glyph := g.Icon.TextGlyph()
 	var attrs TextAttr
 	if g.Variant == ButtonSolid || g.Focused || g.Hovered || g.Pressed || g.Role != RoleDefault {
 		attrs = AttrBold
 	}
 
-	outerAt := func(x, y int) Color {
-		if c := buf.At(x, y).BG; c.IsSet() && !c.IsDefault() {
-			return c
-		}
-		return th.BG
-	}
+	outerAt := func(x, y int) Color { return buf.bgOr(x, y, th.BG) }
 
 	// Large circular/square icon button (e.g. 5x3 = 40x40 tactile button in text mode).
 	if r.W >= 5 && r.H >= 3 && g.Variant != ButtonText {
@@ -667,7 +433,7 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 				} else if dx == 2 {
 					ch = '▖'
 				}
-				buf.SetCell(x, my-1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my-1)})
+				buf.setCell(x, my-1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my-1)})
 			}
 			if clip.Contains(x, my+1) {
 				ch := '▀'
@@ -676,14 +442,14 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 				} else if dx == 2 {
 					ch = '▘'
 				}
-				buf.SetCell(x, my+1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my+1)})
+				buf.setCell(x, my+1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my+1)})
 			}
 		}
 		if clip.Contains(mx-2, my) {
-			buf.SetCell(mx-2, my, Cell{Rune: '▐', Width: 1, FG: fillCol, BG: haloBG(mx-2, my)})
+			buf.setCell(mx-2, my, Cell{Rune: '▐', Width: 1, FG: fillCol, BG: haloBG(mx-2, my)})
 		}
 		if clip.Contains(mx+2, my) {
-			buf.SetCell(mx+2, my, Cell{Rune: '▌', Width: 1, FG: fillCol, BG: haloBG(mx+2, my)})
+			buf.setCell(mx+2, my, Cell{Rune: '▌', Width: 1, FG: fillCol, BG: haloBG(mx+2, my)})
 		}
 		for dx := -1; dx <= 1; dx++ {
 			x := mx + dx
@@ -694,7 +460,7 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			if dx == 0 {
 				ch = glyph
 			}
-			buf.SetCell(x, my, Cell{Rune: ch, Width: 1, FG: inkCol, BG: fillCol, Attrs: attrs})
+			buf.setCell(x, my, Cell{Rune: ch, Width: 1, FG: inkCol, BG: fillCol, Attrs: attrs})
 		}
 		return
 	}
@@ -722,15 +488,15 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	if g.Variant != ButtonText && r.W >= 3 {
 		if clip.Contains(cx-1, cy) {
-			buf.SetCell(cx-1, cy, Cell{Rune: '▐', Width: 1, FG: bg, BG: outerAt(cx-1, cy)})
+			buf.setCell(cx-1, cy, Cell{Rune: '▐', Width: 1, FG: bg, BG: outerAt(cx-1, cy)})
 		}
 		if clip.Contains(cx+1, cy) {
-			buf.SetCell(cx+1, cy, Cell{Rune: '▌', Width: 1, FG: bg, BG: outerAt(cx+1, cy)})
+			buf.setCell(cx+1, cy, Cell{Rune: '▌', Width: 1, FG: bg, BG: outerAt(cx+1, cy)})
 		}
-		buf.SetCell(cx, cy, Cell{Rune: glyph, Width: 1, FG: inkCol, BG: bg, Attrs: attrs})
+		buf.setCell(cx, cy, Cell{Rune: glyph, Width: 1, FG: inkCol, BG: bg, Attrs: attrs})
 		return
 	}
-	buf.SetCell(cx, cy, Cell{Rune: glyph, Width: 1, FG: inkCol, BG: bg, Attrs: attrs})
+	buf.setCell(cx, cy, Cell{Rune: glyph, Width: 1, FG: inkCol, BG: bg, Attrs: attrs})
 }
 
 // --- Resolution-independent Vector SDF Icon Primitives ---

@@ -67,10 +67,10 @@ func TestPlotInspection(t *testing.T) {
 
 func TestHelpBarFitsAndActivates(t *testing.T) {
 	hits := 0
-	keys := []m.KeyBinding{
-		m.NewBinding("a").WithHelp("a", "Add"),
-		m.NewBinding("d").WithHelp("d", "Disabled").WithDisabled(true),
-		m.NewBinding("x").WithHelp("x", "Exit").WithAction(func() { hits++ }),
+	keys := []m.CommandItem{
+		m.Command("add", "Add", nil, "a"),
+		m.Command("dis", "Disabled", nil, "d").WithDisabled(true),
+		m.Command("exit", "Exit", func() { hits++ }, "x"),
 	}
 	view := func(w int) m.Node {
 		return m.Box(m.Props{Style: m.NewStyle().W(w).PadXY(1, 0)}, m.HelpBar(keys))

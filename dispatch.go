@@ -2,7 +2,6 @@ package matrix
 
 import (
 	"io"
-	"slices"
 	"time"
 )
 
@@ -82,60 +81,50 @@ func pickMouseHandler(h *eventHandlers, kind mouseDispatchKind, capture bool) fu
 	}
 }
 
-func dispatchMouseEvent(target *HostNode, ev *MouseEvent, kind mouseDispatchKind) {
-	if ev.TimeStamp.IsZero() {
-		ev.TimeStamp = time.Now()
+func dispatchOnPath(target *HostNode, ts *time.Time, targetField, curField **HostNode, phaseField *EventPhase, stopped *bool, invoke func(n *HostNode, capture bool)) {
+	if ts.IsZero() {
+		*ts = time.Now()
 	}
-	ev.Target = target
+	*targetField = target
 	walkEventPath(target, func(n *HostNode, phase EventPhase, capture bool) bool {
-		ev.CurrentTarget = n
-		ev.Phase = phase
+		*curField = n
+		*phaseField = phase
+		invoke(n, capture)
+		return *stopped
+	})
+}
+
+func dispatchMouseEvent(target *HostNode, ev *MouseEvent, kind mouseDispatchKind) {
+	dispatchOnPath(target, &ev.TimeStamp, &ev.Target, &ev.CurrentTarget, &ev.Phase, &ev.stopped, func(n *HostNode, capture bool) {
 		ev.LocalX = ev.X - n.contentRect.X
 		ev.LocalY = ev.Y - n.contentRect.Y
 		if fn := pickMouseHandler(&n.handlers, kind, capture); fn != nil {
 			fn(ev)
 		}
-		return ev.stopped
 	})
 }
 
 func dispatchKeyEvent(target *HostNode, ev *KeyEvent) {
-	if ev.TimeStamp.IsZero() {
-		ev.TimeStamp = time.Now()
-	}
-	ev.Target = target
-	walkEventPath(target, func(n *HostNode, phase EventPhase, capture bool) bool {
-		ev.CurrentTarget = n
-		ev.Phase = phase
+	dispatchOnPath(target, &ev.TimeStamp, &ev.Target, &ev.CurrentTarget, &ev.Phase, &ev.stopped, func(n *HostNode, capture bool) {
 		var fn func(*KeyEvent)
-		if ev.Release {
-			if capture {
-				fn = n.handlers.OnKeyUpCapture
-			} else {
-				fn = n.handlers.OnKeyUp
-			}
-		} else {
-			if capture {
-				fn = n.handlers.OnKeyDownCapture
-			} else {
-				fn = n.handlers.OnKeyDown
-			}
+		switch {
+		case ev.Release && capture:
+			fn = n.handlers.OnKeyUpCapture
+		case ev.Release:
+			fn = n.handlers.OnKeyUp
+		case capture:
+			fn = n.handlers.OnKeyDownCapture
+		default:
+			fn = n.handlers.OnKeyDown
 		}
 		if fn != nil {
 			fn(ev)
 		}
-		return ev.stopped
 	})
 }
 
 func dispatchPasteEvent(target *HostNode, ev *PasteEvent) {
-	if ev.TimeStamp.IsZero() {
-		ev.TimeStamp = time.Now()
-	}
-	ev.Target = target
-	walkEventPath(target, func(n *HostNode, phase EventPhase, capture bool) bool {
-		ev.CurrentTarget = n
-		ev.Phase = phase
+	dispatchOnPath(target, &ev.TimeStamp, &ev.Target, &ev.CurrentTarget, &ev.Phase, &ev.stopped, func(n *HostNode, capture bool) {
 		fn := n.handlers.OnPaste
 		if capture {
 			fn = n.handlers.OnPasteCapture
@@ -143,49 +132,35 @@ func dispatchPasteEvent(target *HostNode, ev *PasteEvent) {
 		if fn != nil {
 			fn(ev)
 		}
-		return ev.stopped
 	})
 }
 
 func dispatchFocusEvent(target, related *HostNode, blur bool) {
-	ev := &FocusEvent{
-		Target:        target,
-		RelatedTarget: related,
-		TimeStamp:     time.Now(),
-	}
-	walkEventPath(target, func(n *HostNode, phase EventPhase, capture bool) bool {
-		ev.CurrentTarget = n
-		ev.Phase = phase
+	ev := &FocusEvent{RelatedTarget: related}
+	dispatchOnPath(target, &ev.TimeStamp, &ev.Target, &ev.CurrentTarget, &ev.Phase, &ev.stopped, func(n *HostNode, capture bool) {
 		var fn func(*FocusEvent)
-		if blur {
-			if capture {
-				fn = n.handlers.OnBlurCapture
-			} else {
-				fn = n.handlers.OnBlur
-			}
-		} else {
-			if capture {
-				fn = n.handlers.OnFocusCapture
-			} else {
-				fn = n.handlers.OnFocus
-			}
+		switch {
+		case blur && capture:
+			fn = n.handlers.OnBlurCapture
+		case blur:
+			fn = n.handlers.OnBlur
+		case capture:
+			fn = n.handlers.OnFocusCapture
+		default:
+			fn = n.handlers.OnFocus
 		}
 		if fn != nil {
 			fn(ev)
 		}
-		return ev.stopped
 	})
 }
 
 // hitTest finds the topmost visible HostNode covering terminal coordinate (x, y), checking
-// Portal overlays in descending ZIndex order before the main tree.
+// pre-sorted Portal overlays in descending ZIndex order before the main tree.
 func hitTest(root *HostNode, portals []*HostNode, x, y int) *HostNode {
-	if len(portals) > 0 {
-		ordered := orderPortals(make([]*HostNode, 0, len(portals)), portals)
-		for i := len(ordered) - 1; i >= 0; i-- {
-			if hit := hitTestNode(ordered[i], x, y); hit != nil {
-				return hit
-			}
+	for i := len(portals) - 1; i >= 0; i-- {
+		if hit := hitTestNode(portals[i], x, y); hit != nil {
+			return hit
 		}
 	}
 	return hitTestNode(root, x, y)
@@ -196,8 +171,7 @@ func hitTestNode(n *HostNode, x, y int) *HostNode {
 		return nil
 	}
 	inSelf := n.clipRect.Contains(x, y)
-	layered := n.style.Layer && (!n.style.BG.IsSet() || n.style.BG.IsOpaque())
-	if !inSelf && (!n.childOverflow || layered) {
+	if !inSelf && (!n.childOverflow || isLayer(n)) {
 		return nil
 	}
 
@@ -220,14 +194,18 @@ func hitTestNode(n *HostNode, x, y int) *HostNode {
 	return n
 }
 
-func (e *Root) scrollAncestor(start *HostNode, dx, dy int) bool {
+func (e *Root) scrollAncestor(start *HostNode, dx, dy, pageDir int) bool {
 	for cur := start; cur != nil; cur = cur.parent {
 		if cur.style.Overflow != OverflowScroll {
 			continue
 		}
+		stepY := dy
+		if pageDir != 0 {
+			stepY = pageDir * max(1, cur.contentRect.H-1)
+		}
 		maxX, maxY := cur.ScrollBounds()
 		nx := min(maxX, max(0, cur.scrollX+dx))
-		ny := min(maxY, max(0, cur.scrollY+dy))
+		ny := min(maxY, max(0, cur.scrollY+stepY))
 		if nx == cur.scrollX && ny == cur.scrollY {
 			continue
 		}
@@ -250,8 +228,8 @@ func (e *Root) scrollAncestor(start *HostNode, dx, dy int) bool {
 	return false
 }
 
-func (e *Root) handleEvent(ev inputEvent) {
-	if ge, ok := ev.(kittyGraphicsEvent); ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID)) {
+func (e *Root) handleEvent(ev Event) {
+	if ge, ok := isKittyStoreReply(ev); ok {
 		e.queueGraphicsReply(ge)
 		return
 	}
@@ -265,10 +243,10 @@ func (e *Root) handleEvent(ev inputEvent) {
 		e.height = ev.Height
 		e.forceFull = true
 		inline := e.renderer.Inline
-		subs := slices.Clone(e.sizeSubs)
-		var resumeSubs []resumeSub
+		subs := e.sizeSubs.clone()
+		var resumeSubs []func()
 		if ev.Resumed {
-			resumeSubs = slices.Clone(e.resumeSubs)
+			resumeSubs = e.resumeSubs.clone()
 		}
 		e.mu.Unlock()
 
@@ -282,14 +260,14 @@ func (e *Root) handleEvent(ev inputEvent) {
 		}
 		if ev.Resumed {
 			e.acknowledgeResume()
-			for _, rs := range resumeSubs {
-				rs.fn()
+			for _, fn := range resumeSubs {
+				fn()
 			}
 		}
 		e.host.Root.markDirty()
 		r := Rect{W: ev.Width, H: ev.Height}
-		for _, s := range subs {
-			s.fn(r)
+		for _, fn := range subs {
+			fn(r)
 		}
 		e.scheduleRootRefresh()
 
@@ -315,10 +293,10 @@ func (e *Root) handleEvent(ev inputEvent) {
 		}
 
 		e.mu.Lock()
-		subs := slices.Clone(e.keySubs)
+		subs := e.keySubs.clone()
 		e.mu.Unlock()
 		for i := len(subs) - 1; i >= 0 && !ke.PropagationStopped(); i-- {
-			subs[i].fn(&ke)
+			subs[i](&ke)
 		}
 
 		if ke.PropagationStopped() || ke.DefaultPrevented() {
@@ -338,11 +316,9 @@ func (e *Root) handleEvent(ev inputEvent) {
 		case e.opts.SpatialNavigation && ke.Mod == ModAlt && ke.Key == KeyRight:
 			e.MoveFocus(FocusRight)
 		case ke.Mod == ModNone && ke.Key == KeyPageUp && focusedNode != nil:
-			page := max(1, focusedNode.contentRect.H-1)
-			e.scrollAncestor(focusedNode, 0, -page)
+			e.scrollAncestor(focusedNode, 0, 0, -1)
 		case ke.Mod == ModNone && ke.Key == KeyPageDown && focusedNode != nil:
-			page := max(1, focusedNode.contentRect.H-1)
-			e.scrollAncestor(focusedNode, 0, page)
+			e.scrollAncestor(focusedNode, 0, 0, 1)
 		case ke.Matches("ctrl+z"):
 			_ = e.Suspend()
 		case ke.Matches("ctrl+c"):
@@ -435,19 +411,18 @@ func (e *Root) handleEvent(ev inputEvent) {
 			if !me.DefaultPrevented() {
 				switch ev.Action {
 				case MouseWheelUp:
-					e.scrollAncestor(target, 0, -3)
+					e.scrollAncestor(target, 0, -3, 0)
 				case MouseWheelDown:
-					e.scrollAncestor(target, 0, 3)
+					e.scrollAncestor(target, 0, 3, 0)
 				case MouseWheelLeft:
-					e.scrollAncestor(target, -6, 0)
+					e.scrollAncestor(target, -6, 0, 0)
 				case MouseWheelRight:
-					e.scrollAncestor(target, 6, 0)
+					e.scrollAncestor(target, 6, 0, 0)
 				}
 			}
 		}
 
-	case da1Event, decrpmEvent, kittyKeyboardEvent, kittyGraphicsEvent,
-		xtVersionEvent, backgroundColorEvent, foregroundColorEvent, cellSizeEvent, colorSchemeEvent:
+	default:
 		if e.probeState == nil {
 			e.probeState = newProbeState(e.Capabilities())
 		}

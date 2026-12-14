@@ -8,7 +8,7 @@ type DisplayTextProps struct {
 	Scale int
 	// Suffix appends a smaller baseline-aligned unit (such as "%" or "ms").
 	Suffix string
-	// SuffixFG overrides the suffix ink color (defaults to theme FGSecondary).
+	// SuffixFG overrides the suffix ink color (defaults to a muted blend of theme FG and BG).
 	SuffixFG Color
 	// FG overrides the display ink color (defaults to Role color or theme FG).
 	FG Color
@@ -74,34 +74,48 @@ var displayTextComp = Component(func(c *Ctx, a displayTextArgs) Node {
 	}, Props{ID: p.ID, Style: st})
 })
 
+type quadFontSpec struct {
+	table      map[rune][]string
+	rows       int
+	gapSub     int
+	defaultSub int
+}
+
+func displayFontSpec(scale, boxH int) quadFontSpec {
+	switch {
+	case scale <= 2 || (boxH > 0 && boxH <= 2):
+		return quadFontSpec{table: quadFont2, rows: 4, gapSub: 1, defaultSub: 4}
+	case scale == 3:
+		return quadFontSpec{table: quadFont3Compact, rows: 6, gapSub: 1, defaultSub: 5}
+	case scale == 4 || (boxH > 0 && boxH == 3):
+		return quadFontSpec{table: quadFont3, rows: 6, gapSub: 2, defaultSub: 6}
+	default:
+		return quadFontSpec{table: quadFont4, rows: 8, gapSub: 2, defaultSub: 8}
+	}
+}
+
 func displayTextIntrinsicWidth(text string, scale int) int {
+	text = strings.TrimSpace(text)
 	if text == "" {
 		return 1
 	}
-	runes := []rune(text)
-	if scale <= 2 {
-		// Compact 2-row display digits: 3 cells per char + 1 cell gap.
-		w := 0
-		for i, r := range runes {
-			if i > 0 {
-				w++
-			}
-			w += displayGlyphCols2(r)
-		}
-		return max(2, w)
-	}
-	// 3-row geometric display digits: 4 cells per digit + 1 cell gap, scaling proportionally above 3.
-	w := 0
-	for i, r := range runes {
+	spec := displayFontSpec(scale, 0)
+	subW := 0
+	for i, r := range text {
 		if i > 0 {
-			w++
+			subW += spec.gapSub
 		}
-		w += displayGlyphCols3(r)
+		if g, ok := spec.table[r]; ok && len(g) > 0 {
+			subW += len(g[0])
+		} else {
+			subW += spec.defaultSub
+		}
 	}
-	if scale > 3 {
-		w = (w * scale) / 3
+	w := (subW + 1) / 2
+	if scale > 5 {
+		w = (w * scale) / 5
 	}
-	return max(3, w)
+	return max(2, w)
 }
 
 type displayTextGraphic struct {
@@ -179,17 +193,8 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	if effScale <= 0 {
 		effScale = 3
 	}
-	var bitmap [][]byte
-	switch {
-	case effScale <= 2 || r.H <= 2:
-		bitmap = buildQuadrantBitmap2(d.Text)
-	case effScale == 3:
-		bitmap = buildQuadrantBitmap3Compact(d.Text)
-	case effScale == 4 || r.H == 3:
-		bitmap = buildQuadrantBitmap3(d.Text)
-	default:
-		bitmap = buildQuadrantBitmap4(d.Text)
-	}
+	spec := displayFontSpec(effScale, r.H)
+	bitmap := buildQuadrantBitmap(d.Text, spec.table, spec.rows, spec.gapSub)
 	if len(bitmap) == 0 {
 		full := d.Text + d.Suffix
 		free := max(0, r.W-StringWidth(full))
@@ -201,7 +206,7 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			tx = r.X + free
 		}
 		ty := r.Y + r.H/2
-		buf.DrawText(tx, ty, r.X+r.W-tx, full, fg, NoColor, NoColor, AttrBold, "")
+		buf.drawText(tx, ty, r.X+r.W-tx, full, fg, NoColor, NoColor, AttrBold, "")
 		return
 	}
 
@@ -220,7 +225,7 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		ox = r.X + r.W - totalW
 	}
 	oy := r.Y + (r.H-cellsH)/2
-	clip := buf.Clip()
+	clip := buf.clipRect()
 
 	for cy := range cellsH {
 		y := oy + cy
@@ -251,7 +256,7 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 				continue
 			}
 			outerBG := buf.At(x, y).BG
-			buf.SetCell(x, y, Cell{
+			buf.setCell(x, y, Cell{
 				Rune:  quadrantGlyphs[mask],
 				Width: 1,
 				FG:    fg,
@@ -265,7 +270,7 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			for i, sr := range sufRunes {
 				sx := ox + cellsW + i
 				if sx >= clip.X && sx < clip.X+clip.W {
-					buf.SetCell(sx, sy, Cell{
+					buf.setCell(sx, sy, Cell{
 						Rune:  sr,
 						Width: 1,
 						FG:    sfg,
@@ -437,20 +442,6 @@ var quadFont2 = map[rune][]string{
 	' ': {"..", "..", "..", ".."},
 }
 
-func displayGlyphCols3(r rune) int {
-	if g, ok := quadFont3[r]; ok && len(g) > 0 {
-		return (len(g[0]) + 1) / 2
-	}
-	return 3
-}
-
-func displayGlyphCols2(r rune) int {
-	if g, ok := quadFont2[r]; ok && len(g) > 0 {
-		return (len(g[0]) + 1) / 2
-	}
-	return 2
-}
-
 func buildQuadrantBitmap(text string, table map[rune][]string, rows, gapSub int) [][]byte {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -490,22 +481,6 @@ func buildQuadrantBitmap(text string, table map[rune][]string, rows, gapSub int)
 		x += gw
 	}
 	return out
-}
-
-func buildQuadrantBitmap4(text string) [][]byte {
-	return buildQuadrantBitmap(text, quadFont4, 8, 2)
-}
-
-func buildQuadrantBitmap3(text string) [][]byte {
-	return buildQuadrantBitmap(text, quadFont3, 6, 2)
-}
-
-func buildQuadrantBitmap3Compact(text string) [][]byte {
-	return buildQuadrantBitmap(text, quadFont3Compact, 6, 1)
-}
-
-func buildQuadrantBitmap2(text string) [][]byte {
-	return buildQuadrantBitmap(text, quadFont2, 4, 1)
 }
 
 // 3-row compact (5x5 active sub-pixels inside 6 rows = ~25x50px per digit):

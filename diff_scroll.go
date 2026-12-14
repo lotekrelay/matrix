@@ -117,13 +117,6 @@ func (d *diffRenderer) scrollCandidate(top, bottom int) int {
 	return best
 }
 
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
 func cellsDiffering(a, b []Cell, stride int) int32 {
 	n := int32(0)
 	for x := 0; x < len(a); x += stride {
@@ -173,7 +166,7 @@ func (d *diffRenderer) appendScrollBand(buf []byte, top, bottom int) ([]byte, in
 		regionTop, regionBottom = first+k, last
 		blankTop, blankBottom = first+k, first-1
 	}
-	blank := Cell{Rune: ' ', Width: 1, FG: DefaultColor, BG: DefaultColor}
+	blank := blankCell(DefaultColor)
 	before, after := int32(0), int32(0)
 	for y := regionTop; y <= regionBottom; y++ {
 		before += inPlace[y-top]
@@ -201,7 +194,7 @@ func (d *diffRenderer) appendScrollBand(buf []byte, top, bottom int) ([]byte, in
 	} else {
 		buf = appendCSI(buf, -k, 0, 'L')
 	}
-	buf = append(buf, "\x1b[r"...)
+	buf = append(buf, seqResetScrollRegion...)
 
 	front := d.Front.Cells
 	if k > 0 {
@@ -214,10 +207,7 @@ func (d *diffRenderer) appendScrollBand(buf []byte, top, bottom int) ([]byte, in
 		}
 	}
 	for y := blankTop; y <= blankBottom; y++ {
-		row := front[y*w : (y+1)*w]
-		for x := range row {
-			row[x] = blank
-		}
+		fillCells(front[y*w:(y+1)*w], blank)
 	}
 	return buf, last - first + 1
 }

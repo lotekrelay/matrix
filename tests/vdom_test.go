@@ -3,7 +3,6 @@ package matrix_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -252,5 +251,4 @@ func TestPixelsDeclarativeMemoizationAndTransitions(t *testing.T) {
 
 	h.Press("a")
 	h.WaitFor(func() bool { return h.Contains("act=7") }, time.Second)
-	_ = fmt.Sprint()
 }

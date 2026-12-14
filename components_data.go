@@ -67,7 +67,7 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 		if !p.Focusable || services == nil {
 			return nil
 		}
-		_, _, unregister := services.registerFocus(focusID, p.AutoFocus)
+		unregister := services.registerFocus(focusID, p.AutoFocus)
 		return unregister
 	}, focusID, p.Focusable, p.AutoFocus)
 
@@ -101,114 +101,28 @@ func ScrollView(props ScrollViewProps, children ...Node) *Element {
 	return scrollViewComp(props, children...)
 }
 
-// SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
-type SplitPaneProps struct {
-	DefaultRatio float64  // Initial fraction, defaults to 0.5.
-	Ratio        *float64 // Overrides any saved Dock ratio.
-	Vertical     bool     // Stack Top / Bottom instead of Left / Right
-	MinFirst     int
-	MinSecond    int
-	ID           string
-	Style        Style
-	OnChange     func(float64)
+// enabledItem searches in the requested direction, returning fallback if none match.
+func enabledItem(count, start, direction, fallback int, disabled func(int) bool) int {
+	for i := start; i >= 0 && i < count; i += direction {
+		if !disabled(i) {
+			return i
+		}
+	}
+	return fallback
 }
 
-var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
-	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID})
-	measureRef, boxRect := UseMeasure(c)
+// nearestEnabled searches from start in dir, falling back to the opposite direction.
+func nearestEnabled(count, start, dir, fallback int, disabled func(int) bool) int {
+	if i := enabledItem(count, start, dir, -1, disabled); i >= 0 {
+		return i
+	}
+	return enabledItem(count, start, -dir, fallback, disabled)
+}
 
-	dock := UseContext(c, dockContext)
-	managed := p.Ratio == nil && dock.resize != nil && p.ID != ""
-	if managed {
-		ratio, ok := dock.ratios[p.ID]
-		if !ok {
-			ratio = p.DefaultRatio
-		}
-		p.Ratio = &ratio
-	}
-	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnChange)
-	if !(ratio > 0 && ratio < 1) {
-		ratio = 0.5
-	}
-
-	total := boxRect.W - 1
-	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
-	st := fillStyle(p.Style).Row()
-	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
-	if p.Vertical {
-		total = boxRect.H - 1
-		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
-		st = st.Col()
-		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
-	}
-	minA, minB := max(2, p.MinFirst), max(2, p.MinSecond)
-	if minA+minB > total {
-		minA, minB = min(1, max(0, total/2)), min(1, max(0, total/2))
-	}
-	clamp := func(n int) int { return max(minA, min(total-minB, n)) }
-	resize := func(n int) {
-		if total <= 1 {
-			return
-		}
-		r := float64(clamp(n)) / float64(total)
-		setRatio(r)
-		if managed {
-			dock.resize(p.ID, r)
-		}
-	}
-	cells := clamp(int(math.Round(ratio * float64(total))))
-	if total > 0 {
-		first = first.Basis(Cells(cells)).Fixed()
-	} else {
-		first = first.Grow(ratio)
-	}
-	fg := th.Border.BlendOver(th.BG)
-	if focus.Visible {
-		fg = th.Primary
-	}
-	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
-	length, line, grip, gripSize := inner.H, "│", "┃", 3
-	if p.Vertical {
-		length, line, grip, gripSize = inner.W, "─", "━", 5
-	}
-	if length < gripSize+2 {
-		gripSize = 0
-	}
-	before := length/2 - gripSize/2
-	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
-		OnKeyDown: func(ev *KeyEvent) {
-			step := max(1, total/20)
-			switch ev.Key {
-			case prev:
-				resize(cells - step)
-			case next:
-				resize(cells + step)
-			default:
-				return
-			}
-			ev.StopPropagation()
-			ev.PreventDefault()
-		},
-		OnMouseMove: func(ev *MouseEvent) {
-			if ev.Action != MouseDrag {
-				return
-			}
-			ev.StopPropagation()
-			if p.Vertical {
-				resize(ev.Y - boxRect.Y)
-			} else {
-				resize(ev.X - boxRect.X)
-			}
-		},
-	}, S(strings.Repeat(line, before)+strings.Repeat(grip, gripSize)+strings.Repeat(line, length-before-gripSize)))
-	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, c.Children()[0]), divider, Box(Props{Style: second.Grow(1).Clip()}, c.Children()[1]))
-})
-
-// SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
-func SplitPane(props SplitPaneProps, first, second Node) *Element {
-	// Keep both slots even when one pane is conditionally empty.
-	return splitPaneComp(props, Fragment(first), Fragment(second))
+// windowReveal adjusts top so index sel stays inside [top, top+page) while
+// clamping top to [0, max(0, total-page)].
+func windowReveal(top, sel, page, total int) int {
+	return max(0, min(total-page, max(sel-page+1, min(top, sel))))
 }
 
 // TabItem describes one tab trigger and content panel in [Tabs].
@@ -445,7 +359,7 @@ func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, 
 	last := len(rows) - 1
 	maxTop := max(0, len(rows)-page)
 	clamp := func(i int) int { return max(0, min(i, last)) }
-	reveal := func(top, i int) int { return max(i-page+1, min(top, i)) }
+	reveal := func(top, i int) int { return windowReveal(top, i, page, len(rows)) }
 
 	followEnd = followEnd && selected == nil
 	prev, set := UseState(c, rowPosition{following: followEnd, selected: defaultSelected})
@@ -714,7 +628,7 @@ func Table[T any](props TableProps[T]) *Element {
 
 		sortCol, setSortCol := UseState(c, -1)
 		sortDesc, setSortDesc := UseState(c, false)
-		ownSel, setOwnSel := UseState(c, p.DefaultSelected)
+		selRow, setSelRow := useControlValue(c, p.Selected, p.DefaultSelected, nil)
 
 		var compare func(T, T) int
 		if sortCol >= 0 && sortCol < len(p.Columns) {
@@ -742,10 +656,6 @@ func Table[T any](props TableProps[T]) *Element {
 		ordered := sorted.rows
 
 		// Selection is a Rows index; the row window works in display order.
-		selRow := ownSel
-		if p.Selected != nil {
-			selRow = *p.Selected
-		}
 		shown := selRow
 		if sorted.pos != nil && selRow >= 0 && selRow < len(sorted.pos) {
 			shown = sorted.pos[selRow]
@@ -758,9 +668,7 @@ func Table[T any](props TableProps[T]) *Element {
 		}
 		onSelect := func(d int, row T) {
 			i := rowsIndex(d)
-			if p.Selected == nil {
-				setOwnSel(i)
-			}
+			setSelRow(i)
 			if p.OnSelect != nil {
 				p.OnSelect(i, row)
 			}
@@ -1142,12 +1050,14 @@ type HelpBarProps struct {
 }
 
 type helpBarBag struct {
-	bindings []KeyBinding
+	commands []CommandItem
 	props    HelpBarProps
 }
 
 type helpHint struct {
-	KeyBinding
+	cmd   CommandItem
+	key   string
+	desc  string
 	width int
 }
 
@@ -1188,7 +1098,7 @@ func fitHelp(hints []helpHint, first, width int, separator string, compact bool)
 	if !compact {
 		keys := 0
 		for _, h := range hints[start:end] {
-			if h.HelpKey != "" {
+			if h.key != "" {
 				keys++
 			}
 		}
@@ -1216,16 +1126,17 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		st.Height = Cells(1)
 	}
 
-	hints := make([]helpHint, 0, len(bag.bindings))
-	for _, b := range bag.bindings {
-		if !b.Enabled() || (b.HelpKey == "" && b.HelpDesc == "") {
+	hints := make([]helpHint, 0, len(bag.commands))
+	for _, cmd := range bag.commands {
+		key, desc := cmd.shortcutLabel(), cmd.Title
+		if !cmd.Enabled() || (key == "" && desc == "") {
 			continue
 		}
-		w := StringWidth(b.HelpKey) + StringWidth(b.HelpDesc)
-		if b.HelpKey != "" && b.HelpDesc != "" {
+		w := StringWidth(key) + StringWidth(desc)
+		if key != "" && desc != "" {
 			w++
 		}
-		hints = append(hints, helpHint{b, w})
+		hints = append(hints, helpHint{cmd: cmd, key: key, desc: desc, width: w})
 	}
 	separator := bag.props.Separator
 	start, end, pad, gap, more := fitHelp(hints, first, bounds.W, separator, th.Density == DensityCompact)
@@ -1251,26 +1162,26 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 			children = append(children, Text(separator, line.W(gap).FGColor(th.Border)))
 		}
 		fg, key, bg := th.FGSecondary, th.Primary, th.BGTinted
-		if hover == i && h.Handler != nil {
+		if hover == i && h.cmd.hasHandler() {
 			fg, key, bg = th.FGHighlight, contrastInk(th.Primary), th.Primary
 		}
 		var cap, label Node
 		w := h.width
-		if h.HelpKey != "" {
-			keyStyle := line.W(StringWidth(h.HelpKey) + 2*pad).Bold().FGColor(key).BGColor(bg)
+		if h.key != "" {
+			keyStyle := line.W(StringWidth(h.key) + 2*pad).Bold().FGColor(key).BGColor(bg)
 			if pad > 0 {
 				keyStyle = keyStyle.Pill().Borderless().PadXY(pad, 0)
 			}
-			cap = Text(h.HelpKey, keyStyle)
+			cap = Text(h.key, keyStyle)
 			w += 2 * pad
 		}
-		if h.HelpDesc != "" {
-			label = Text(h.HelpDesc, line.FGColor(fg))
+		if h.desc != "" {
+			label = Text(h.desc, line.FGColor(fg))
 		}
 		var click func(*MouseEvent)
-		if h.Handler != nil {
+		if h.cmd.hasHandler() {
 			click = func(ev *MouseEvent) {
-				h.Handler(&KeyEvent{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase})
+				h.cmd.invoke(&KeyEvent{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase})
 			}
 		}
 		children = append(children, Row(hintProps(i, line.W(w).GapAll(1), click), cap, label).Key(strconv.Itoa(i)))
@@ -1304,14 +1215,15 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 			Row(Props{Style: body}, children...), pager))
 })
 
-// HelpBar renders enabled shortcuts. Clicking a hint invokes its handler
-// with KeyUnknown, since there was no physical keystroke.
-func HelpBar(bindings []KeyBinding, props ...HelpBarProps) *Element {
+// HelpBar renders enabled command shortcuts. Clicking a hint invokes its
+// Action or Handler (with KeyUnknown when using Handler, since there was no
+// physical keystroke).
+func HelpBar(commands []CommandItem, props ...HelpBarProps) *Element {
 	var p HelpBarProps
 	if len(props) > 0 {
 		p = props[0]
 	}
-	return helpBarComp(helpBarBag{bindings: bindings, props: p})
+	return helpBarComp(helpBarBag{commands: commands, props: p})
 }
 
 // CompareOrdered compares table rows by an ordered field.

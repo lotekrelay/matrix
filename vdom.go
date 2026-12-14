@@ -12,38 +12,10 @@ import (
 	"time"
 )
 
-// Node is any virtual DOM node returned by a component: an [*Element], a [Stack], a [TextNode], or nil.
+// Node is any virtual DOM node returned by a component: an [*Element], a [Stack], or nil.
 type Node interface {
 	isVNode()
 }
-
-// TextNode is a lightweight primitive string [Node] for inline or child text content.
-type TextNode string
-
-func (TextNode) isVNode() {}
-
-// Str wraps a plain string as a [TextNode] [Node].
-func Str(s string) TextNode { return TextNode(s) }
-
-type elementKind uint8
-
-const (
-	kindHostBox elementKind = iota + 1
-	kindHostText
-	kindHostPixels
-	kindFunction
-	kindMemo
-	kindFragment
-	kindContextProvider
-	kindPortal
-	kindWindow
-	kindErrorBoundary
-	kindSuspense
-	kindSuspenseList
-	kindOffscreen
-	kindStrictMode
-	kindProfiler
-)
 
 // Span is an inline styled text segment inside [RichText].
 type Span struct {
@@ -107,9 +79,6 @@ type Props struct {
 
 	// Cursor positions and styles the hardware terminal cursor inside this element.
 	Cursor Cursor
-
-	// Tooltip displays a declarative VDOM overlay tooltip when this element is hovered.
-	Tooltip string
 
 	OnLayout func(Rect)
 	OnScroll func(ScrollOffset)
@@ -304,7 +273,7 @@ type WindowProps struct {
 
 // Element is an immutable virtual DOM descriptor of a component, boundary, or host node.
 type Element struct {
-	kind     elementKind
+	tag      workTag
 	key      string
 	typeID   any
 	name     string
@@ -349,7 +318,7 @@ func (k Context[T]) DefaultValue() T { return k.defaultValue }
 // Provider renders a Context provider supplying value to all descendant consumers.
 func (k Context[T]) Provider(value T, children ...Node) *Element {
 	return &Element{
-		kind:     kindContextProvider,
+		tag:      tagContextProvider,
 		typeID:   k.id,
 		name:     "Context.Provider",
 		props:    contextProviderProps{ContextID: k.id, Value: value},
@@ -404,7 +373,7 @@ type profilerProps struct {
 
 var nextComponentID atomic.Uint64
 
-func makeComponent[P any](kind elementKind, name string, fn func(c *Ctx, props P) Node, compare func(prev, next any) bool) func(P, []Node) *Element {
+func makeComponent[P any](tag workTag, name string, fn func(c *Ctx, props P) Node, compare func(prev, next any) bool) func(P, []Node) *Element {
 	id := nextComponentID.Add(1)
 	render := func(ctx any, p any) Node {
 		pp, _ := p.(P)
@@ -412,7 +381,7 @@ func makeComponent[P any](kind elementKind, name string, fn func(c *Ctx, props P
 	}
 	return func(props P, children []Node) *Element {
 		return &Element{
-			kind:     kind,
+			tag:      tag,
 			typeID:   id,
 			name:     name,
 			props:    props,
@@ -425,7 +394,7 @@ func makeComponent[P any](kind elementKind, name string, fn func(c *Ctx, props P
 
 func genericComponent[P any](name string, props P, fn func(c *Ctx, props P) Node) *Element {
 	return &Element{
-		kind:   kindFunction,
+		tag:    tagFunction,
 		typeID: reflect.TypeFor[P](),
 		name:   name,
 		props:  props,
@@ -442,7 +411,7 @@ func genericComponent[P any](name string, props P, fn func(c *Ctx, props P) Node
 //		return matrix.Text("Hello, " + name)
 //	})
 func Component[P any](fn func(c *Ctx, props P) Node) func(props P, children ...Node) *Element {
-	mk := makeComponent(kindFunction, funcNameFromPC(funcPointer(fn)), fn, nil)
+	mk := makeComponent(tagFunction, funcNameFromPC(funcPointer(fn)), fn, nil)
 	return func(props P, children ...Node) *Element { return mk(props, children) }
 }
 
@@ -453,7 +422,7 @@ func Component[P any](fn func(c *Ctx, props P) Node) func(props P, children ...N
 //		return matrix.Textf("Count: %d", count)
 //	})
 func View(fn func(c *Ctx) Node) func(children ...Node) *Element {
-	mk := makeComponent(kindFunction, funcNameFromPC(funcPointer(fn)), func(c *Ctx, _ struct{}) Node { return fn(c) }, nil)
+	mk := makeComponent(tagFunction, funcNameFromPC(funcPointer(fn)), func(c *Ctx, _ struct{}) Node { return fn(c) }, nil)
 	return func(children ...Node) *Element { return mk(struct{}{}, children) }
 }
 
@@ -472,36 +441,38 @@ func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bo
 	} else if plainKindOf(reflect.TypeFor[P]()) == plainExact {
 		cmp = exactEqualProps
 	}
-	mk := makeComponent(kindMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", fn, cmp)
+	mk := makeComponent(tagMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", fn, cmp)
 	return func(props P, children ...Node) *Element { return mk(props, children) }
 }
 
 // children is already normalized by the constructor.
-func hostBox(tag, name string, props Props, children []Node) *Element {
-	return &Element{kind: kindHostBox, key: props.Key, typeID: tag, name: name, props: props, children: children}
+// All layout containers share typeID "box" so switching between Box, Row, Col, Grid,
+// VStack, and HStack preserves descendant component state instead of remounting.
+func hostBox(name string, props Props, children []Node) *Element {
+	return &Element{tag: tagHostBox, key: props.Key, typeID: "box", name: name, props: props, children: children}
 }
 
 // Box lays out children with CSS Flexbox (vertical column by default) and optional Neo morphonic relief.
 func Box(props Props, children ...Node) *Element {
-	return hostBox("box", "Box", props, normalizeChildren(children))
+	return hostBox("Box", props, normalizeChildren(children))
 }
 
 // Row is a horizontal Flexbox [Box] ([FlexRow]).
 func Row(props Props, children ...Node) *Element {
 	props.Style.FlexDirection = FlexRow
-	return hostBox("row", "Row", props, normalizeChildren(children))
+	return hostBox("Row", props, normalizeChildren(children))
 }
 
 // Col is a vertical Flexbox [Box] ([FlexColumn]).
 func Col(props Props, children ...Node) *Element {
 	props.Style.FlexDirection = FlexColumn
-	return hostBox("col", "Col", props, normalizeChildren(children))
+	return hostBox("Col", props, normalizeChildren(children))
 }
 
 // Grid is a 2D CSS Grid container [Box] ([DisplayGrid]).
 func Grid(props Props, children ...Node) *Element {
 	props.Style.Display = DisplayGrid
-	return hostBox("grid", "Grid", props, normalizeChildren(children))
+	return hostBox("Grid", props, normalizeChildren(children))
 }
 
 // Spacer expands (`FlexGrow: 1`) to fill remaining main-axis space inside a [Row] or [Col].
@@ -516,7 +487,7 @@ func Text(content string, st ...Style) *Element {
 		p.Style = st[0]
 	}
 	return &Element{
-		kind:   kindHostText,
+		tag:    tagHostText,
 		typeID: "text",
 		name:   "Text",
 		props:  hostTextPayload{props: p, text: content},
@@ -529,7 +500,7 @@ func Textf(format string, args ...any) *Element {
 }
 
 // RichText renders inline multi-style [Span] segments with unified word wrapping, alignment,
-// truncation, hyperlinks, and full host [Props] (events, refs, IDs, tooltips).
+// truncation, hyperlinks, and full host [Props] (events, refs, IDs).
 func RichText(props Props, spans ...Span) *Element {
 	cp := make([]Span, len(spans))
 	copy(cp, spans)
@@ -538,7 +509,7 @@ func RichText(props Props, spans ...Span) *Element {
 		sb.WriteString(sp.Text)
 	}
 	return &Element{
-		kind:   kindHostText,
+		tag:    tagHostText,
 		key:    props.Key,
 		typeID: "text",
 		name:   "RichText",
@@ -564,7 +535,7 @@ func PixelsMode[D any](mode GraphicsMode, data D, props Props, draw func(fb *Fra
 		}
 	}
 	return &Element{
-		kind:   kindHostPixels,
+		tag:    tagHostPixels,
 		key:    props.Key,
 		typeID: "pixels",
 		name:   "Pixels",
@@ -604,7 +575,7 @@ func Image(fb *Framebuffer, mode GraphicsMode, props ...Props) *Element {
 // Fragment groups children without adding a host layout box.
 func Fragment(children ...Node) *Element {
 	return &Element{
-		kind:     kindFragment,
+		tag:      tagFragment,
 		typeID:   "fragment",
 		name:     "Fragment",
 		children: normalizeChildren(children),
@@ -622,7 +593,7 @@ func PortalWith(props PortalProps, children ...Node) *Element {
 		props.ZIndex = 100
 	}
 	return &Element{
-		kind:     kindPortal,
+		tag:      tagPortal,
 		typeID:   "portal",
 		name:     "Portal",
 		props:    props,
@@ -635,7 +606,7 @@ func PortalWith(props PortalProps, children ...Node) *Element {
 // while mounted, automatically restoring previous settings on unmount.
 func Window(props WindowProps, children ...Node) *Element {
 	return &Element{
-		kind:     kindWindow,
+		tag:      tagWindow,
 		typeID:   "window",
 		name:     "Window",
 		props:    props,
@@ -651,7 +622,7 @@ func ErrorBoundary(fallback ErrorBoundaryFallback, children ...Node) *Element {
 // ErrorBoundaryWith is [ErrorBoundary] with an optional onError observer callback.
 func ErrorBoundaryWith(fallback ErrorBoundaryFallback, onError func(err error, stack string), children ...Node) *Element {
 	return &Element{
-		kind:     kindErrorBoundary,
+		tag:      tagErrorBoundary,
 		typeID:   "error-boundary",
 		name:     "ErrorBoundary",
 		props:    errorBoundaryProps{Fallback: fallback, OnError: onError},
@@ -662,7 +633,7 @@ func ErrorBoundaryWith(fallback ErrorBoundaryFallback, onError func(err error, s
 // Suspense renders fallback while any descendant suspends reading a pending [Resource].
 func Suspense(fallback Node, children ...Node) *Element {
 	return &Element{
-		kind:     kindSuspense,
+		tag:      tagSuspense,
 		typeID:   "suspense",
 		name:     "Suspense",
 		props:    suspenseProps{Fallback: fallback},
@@ -673,7 +644,7 @@ func Suspense(fallback Node, children ...Node) *Element {
 // SuspenseList coordinates the reveal order of direct [Suspense] boundaries below it.
 func SuspenseList(order RevealOrder, children ...Node) *Element {
 	return &Element{
-		kind:     kindSuspenseList,
+		tag:      tagSuspenseList,
 		typeID:   "suspense-list",
 		name:     "SuspenseList",
 		props:    order,
@@ -685,7 +656,7 @@ func SuspenseList(order RevealOrder, children ...Node) *Element {
 // preserving component state and hook values (suspending layout and passive effects while hidden).
 func Activity(visible bool, children ...Node) *Element {
 	return &Element{
-		kind:     kindOffscreen,
+		tag:      tagOffscreen,
 		typeID:   "activity",
 		name:     "Activity",
 		props:    activityProps{Visible: visible},
@@ -697,7 +668,7 @@ func Activity(visible bool, children ...Node) *Element {
 // to surface impure side effects during development.
 func StrictMode(children ...Node) *Element {
 	return &Element{
-		kind:     kindStrictMode,
+		tag:      tagStrictMode,
 		typeID:   "strict-mode",
 		name:     "StrictMode",
 		children: normalizeChildren(children),
@@ -707,7 +678,7 @@ func StrictMode(children ...Node) *Element {
 // Profiler measures render timing for its subtree and reports commits to onRender.
 func Profiler(id string, onRender ProfilerCallback, children ...Node) *Element {
 	return &Element{
-		kind:     kindProfiler,
+		tag:      tagProfiler,
 		typeID:   "profiler",
 		name:     "Profiler(" + id + ")",
 		props:    profilerProps{ID: id, OnRender: onRender},
@@ -754,11 +725,7 @@ func runResourceLoader[T any](ctx context.Context, load func(context.Context) (T
 		if rec := recover(); rec != nil {
 			var zero T
 			data = zero
-			if e, ok := rec.(error); ok {
-				err = fmt.Errorf("matrix: Resource loader panicked: %w", e)
-			} else {
-				err = fmt.Errorf("matrix: Resource loader panicked: %v", rec)
-			}
+			err = fmt.Errorf("matrix: Resource loader panicked: %w", recoveredError(rec))
 		}
 	}()
 	return load(ctx)
@@ -883,8 +850,7 @@ func funcPointer(fn any) uintptr {
 	return v.Pointer()
 }
 
-// normalizeChildren copies non-nil children into an owned immutable slice and converts
-// primitive TextNode children into host text elements so reconciler tree walks are uniform.
+// normalizeChildren copies non-nil children into an owned immutable slice.
 func normalizeChildren(children []Node) []Node {
 	if len(children) == 0 {
 		return nil
@@ -901,10 +867,6 @@ func normalizeChildren(children []Node) []Node {
 	out := make([]Node, 0, count)
 	for _, ch := range children {
 		if isNilNode(ch) {
-			continue
-		}
-		if tn, ok := ch.(TextNode); ok {
-			out = append(out, Text(string(tn)))
 			continue
 		}
 		out = append(out, ch)

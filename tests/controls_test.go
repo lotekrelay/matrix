@@ -243,7 +243,7 @@ func TestIncrementalControlsVT(t *testing.T) {
 				m.Switch(m.SwitchProps{Label: "Power"}),
 				m.Checkbox(m.CheckboxProps{Label: "Track"}),
 				m.Button(m.ButtonProps{Label: "Apply", Variant: m.ButtonSolid}),
-				m.HelpBar([]m.KeyBinding{m.NewBinding("q").WithHelp("q", "Quit")}))
+				m.HelpBar([]m.CommandItem{m.Command("quit", "Quit", nil, "q")}))
 		})
 		stage.Element = m.ThemeProvider(m.ThemeProviderProps{DefaultMode: mode, DisableMotion: true}, panel())
 		stage.Frame()
@@ -600,7 +600,7 @@ func TestControlsShareFocusIndication(t *testing.T) {
 	}{
 		{"button", m.Button(m.ButtonProps{ID: "ctl", Label: "Target", Compact: true}), "Target", false},
 		{"text button", m.Button(m.ButtonProps{ID: "ctl", Label: "Target", Variant: m.ButtonText}), "Target", false},
-		{"icon button", m.HStack(m.IconButton(m.IconButtonProps{ID: "ctl", Icon: m.IconSearch}), m.Text("Target")), "Target", false},
+		{"icon button", m.HStack(m.Button(m.ButtonProps{ID: "ctl", VectorIcon: m.IconSearch}), m.Text("Target")), "Target", false},
 		{"switch", m.Switch(m.SwitchProps{ID: "ctl", Label: "Target"}), "Target", false},
 		{"checkbox", m.Checkbox(m.CheckboxProps{ID: "ctl", Label: "Target"}), "Target", false},
 		{"radio", m.RadioGroup(m.RadioGroupProps[int]{ID: "ctl", Options: []m.Choice[int]{{Label: "Target", Value: 0}, {Label: "Second", Value: 1}}}), "Target", false},

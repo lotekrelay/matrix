@@ -315,11 +315,38 @@ func BuildTheme(opts ThemeOpts) Theme {
 	if isDark {
 		toward = NeoBlack
 		t.Primary, t.Secondary = NeoBlueDark, NeoPurpleLight
-		if opts.Primary.IsSet() {
-			t.Primary = primarySeedFor(opts.Primary, bg, isDark)
-		}
 		t.Success, t.Warning, t.Error = NeoGreenLight, NeoOrangeLight, NeoRedLight
+	} else {
+		t.Primary, t.Secondary = NeoBlue, NeoPurple
+		t.Success, t.Warning, t.Error = NeoGreen, NeoOrange, NeoRed
+	}
+	if opts.Primary.IsSet() {
+		t.Primary = primarySeedFor(opts.Primary, bg, isDark)
+	}
+
+	t.Default, t.FGInverse = fg, bg
+	t.FGSecondary = Mix(fg, toward, .20)
+	t.BGTinted = Mix(bg, fg, .02)
+	t.BGTintedHover = Mix(bg, fg, .03)
+	t.BackdropFilled = Mix(bg, fg, .01)
+	t.Border = fg.Alpha(.20)
+	t.BorderDisabled = fg.Alpha(.10)
+	t.Primary50 = t.Primary.Alpha(0.50)
+	t.Error50 = t.Error.Alpha(0.50)
+	t.Error75 = t.Error.Alpha(0.75)
+	t.Success50 = t.Success.Alpha(0.50)
+	t.ErrorHighlight = t.Error.DeltaL(-0.15)
+	t.SuccessHighlight = t.Success.DeltaL(-0.15)
+	t.Close = t.Error
+	t.CloseHover = t.Error.Alpha(0.75)
+	t.CloseFocused = t.Error.Alpha(0.50)
+	t.CloseBGFocused = t.Error.Alpha(0.05)
+
+	hl := 0.10
+	if isDark {
+		hl = 0.20
 		t.FGHighlight, t.FGHover = fg.DeltaL(.15), fg.DeltaL(-.075)
+		t.FGHighlightStrong = fg.DeltaL(1)
 		t.FGDisabled = fg.Alpha(.40)
 		t.ShadowLight = bg.DeltaL(intensity + .03)
 		t.ShadowDark = bg.DeltaL(-intensity - .015)
@@ -329,17 +356,23 @@ func BuildTheme(opts ThemeOpts) Theme {
 		t.BGInset = Mix(bg, NeoBlack, .23)
 		t.FGHighlightBG = Mix(bg, t.Primary, .20)
 		t.Backdrop = bg.Alpha(backdropFogDark)
-		t.GlassShadowDark = NeoBlack.Alpha(.18)
-		t.Skeleton = fg.Alpha(.30)
+		t.BorderFocused = Mix(t.Border, t.Primary, .40)
 		t.BorderHighlight = fg.Alpha(.30)
+		t.GlassBG = Mix(bg, fg, .04).Alpha(.78)
+		t.GlassBGHover = Mix(bg, fg, .07).Alpha(.84)
+		t.GlassBGTinted = Mix(bg, t.Primary, .12).Alpha(.78)
+		t.GlassBGTintedHover = Mix(bg, t.Primary, .18).Alpha(.84)
+		t.GlassShadowLight = t.ShadowLight.Alpha(.60)
+		t.GlassShadowDark = NeoBlack.Alpha(.18)
+		t.GlassBorderFlat = Mix(t.GlassShadowLight, fg, .10)
+		t.GlassBorderFlatHighlight = Mix(t.GlassShadowLight, fg, .30)
+		t.Skeleton = fg.Alpha(.30)
+		t.GlassSkeleton = fg.Alpha(.20)
 		t.Scrollbar = fg.Alpha(.40)
+		t.CloseBGHover = t.Error.Alpha(0.10)
 	} else {
-		t.Primary, t.Secondary = NeoBlue, NeoPurple
-		if opts.Primary.IsSet() {
-			t.Primary = primarySeedFor(opts.Primary, bg, isDark)
-		}
-		t.Success, t.Warning, t.Error = NeoGreen, NeoOrange, NeoRed
 		t.FGHighlight, t.FGHover = fg.DeltaL(-.15), fg.DeltaL(.075)
+		t.FGHighlightStrong = fg.DeltaL(-1)
 		t.FGDisabled = fg.Alpha(.60)
 		t.ShadowLight = bg.DeltaL(intensity)
 		t.ShadowDark = bg.DeltaL(-intensity - .03)
@@ -349,68 +382,27 @@ func BuildTheme(opts ThemeOpts) Theme {
 		t.BGInset = Mix(bg, NeoBlack, .08)
 		t.FGHighlightBG = Mix(bg, t.Primary, .115)
 		t.Backdrop = fg.Alpha(backdropFogLight)
-		t.GlassShadowDark = NeoBlack.Alpha(.08)
-		t.Skeleton = fg.Alpha(.60)
+		t.BorderFocused = Mix(t.Border, t.Primary, .5)
 		t.BorderHighlight = fg.Alpha(.40)
+		t.GlassBG = Mix(bg, NeoWhite, .38).Alpha(.78)
+		t.GlassBGHover = Mix(bg, NeoWhite, .48).Alpha(.84)
+		t.GlassBGTinted = Mix(bg, t.Primary, .10).Alpha(.78)
+		t.GlassBGTintedHover = Mix(bg, t.Primary, .16).Alpha(.84)
+		t.GlassShadowLight = t.ShadowLight.Alpha(.60)
+		t.GlassShadowDark = NeoBlack.Alpha(.08)
+		t.GlassBorderFlat = Mix(t.GlassShadowDark, fg, .10)
+		t.GlassBorderFlatHighlight = Mix(t.GlassShadowDark, fg, .30)
+		t.Skeleton = fg.Alpha(.60)
+		t.GlassSkeleton = fg.Alpha(.40)
 		t.Scrollbar = fg.Alpha(.30)
+		t.CloseBGHover = t.Error.Alpha(0.07)
 	}
-	t.Default, t.FGInverse = fg, bg
-	t.FGSecondary = Mix(fg, toward, .20)
-	t.BGTinted = Mix(bg, fg, .02)
-	t.BGTintedHover = Mix(bg, fg, .03)
-	t.BackdropFilled = Mix(bg, fg, .01)
-	t.Border = fg.Alpha(.20)
-	t.BorderFocused = Mix(t.Border, t.Primary, .5)
-	t.BorderDisabled = fg.Alpha(.10)
-	t.GlassBG = Mix(bg, NeoWhite, .38).Alpha(.78)
-	t.GlassBGHover = Mix(bg, NeoWhite, .48).Alpha(.84)
-	t.GlassBGTinted = Mix(bg, t.Primary, .10).Alpha(.78)
-	t.GlassBGTintedHover = Mix(bg, t.Primary, .16).Alpha(.84)
-	t.GlassShadowLight = t.ShadowLight.Alpha(.60)
 	t.GlassBorder = Mix(t.ShadowLight.Alpha(.10), fg, .05)
-	t.GlassBorderFlat = Mix(t.GlassShadowDark, fg, .10)
-	t.GlassBorderFlatHighlight = Mix(t.GlassShadowDark, fg, .30)
-	t.GlassSkeleton = fg.Alpha(.40)
-	if isDark {
-		t.BorderFocused = Mix(t.Border, t.Primary, .40)
-		t.GlassBG = Mix(bg, fg, .04).Alpha(.78)
-		t.GlassBGHover = Mix(bg, fg, .07).Alpha(.84)
-		t.GlassBGTinted = Mix(bg, t.Primary, .12).Alpha(.78)
-		t.GlassBGTintedHover = Mix(bg, t.Primary, .18).Alpha(.84)
-		t.GlassBorderFlat = Mix(t.GlassShadowLight, fg, .10)
-		t.GlassBorderFlatHighlight = Mix(t.GlassShadowLight, fg, .30)
-		t.GlassSkeleton = fg.Alpha(.20)
-	}
 	t.FilledBorder = t.ShadowLight
-
-	t.Primary50 = t.Primary.Alpha(0.50)
-	t.Error50 = t.Error.Alpha(0.50)
-	t.Error75 = t.Error.Alpha(0.75)
-	t.Success50 = t.Success.Alpha(0.50)
-	t.ErrorHighlight = t.Error.DeltaL(-0.15)
-	t.SuccessHighlight = t.Success.DeltaL(-0.15)
-
-	hl := 0.10
-	if isDark {
-		hl = 0.20
-		t.FGHighlightStrong = fg.DeltaL(1)
-	} else {
-		t.FGHighlightStrong = fg.DeltaL(-1)
-	}
 	t.FGActive = Mix(fg, toward, 0.10)
 	t.FGHoverActive = Mix(t.FGHover, toward, 0.10)
 	t.FGSecondaryHover = Mix(fg, toward, 0.10)
 	t.FGSecondaryHighlight = Mix(t.FGHighlight, toward, hl)
-
-	t.Close = t.Error
-	t.CloseHover = t.Error.Alpha(0.75)
-	t.CloseFocused = t.Error.Alpha(0.50)
-	t.CloseBGFocused = t.Error.Alpha(0.05)
-	if isDark {
-		t.CloseBGHover = t.Error.Alpha(0.10)
-	} else {
-		t.CloseBGHover = t.Error.Alpha(0.07)
-	}
 
 	return t
 }
@@ -494,6 +486,10 @@ func contrastRatio(a, b Color) float64 {
 
 // RoleColor returns the semantic [Color] token corresponding to role.
 func (t Theme) RoleColor(role ColorRole) Color {
+	return t.accentOr(role, t.FG)
+}
+
+func (t Theme) accentOr(role ColorRole, fallback Color) Color {
 	switch role {
 	case RolePrimary:
 		return t.Primary
@@ -506,8 +502,12 @@ func (t Theme) RoleColor(role ColorRole) Color {
 	case RoleDanger:
 		return t.Error
 	default:
-		return t.FG
+		return fallback
 	}
+}
+
+func (t Theme) disabledInk() Color {
+	return t.FGDisabled.BlendOver(t.BG)
 }
 
 // WithLight returns a copy of t with its directional [LightSource] set to src.

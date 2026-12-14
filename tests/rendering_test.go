@@ -138,12 +138,12 @@ func TestAnimatedControlsShareFrameClock(t *testing.T) {
 	}
 }
 
-func TestKeyMapFirstMatch(t *testing.T) {
+func TestCommandsFirstMatch(t *testing.T) {
 	var calls []int
 	app := m.View(func(c *m.Ctx) m.Node {
-		m.UseKeyMap(c,
-			m.NewBinding("x").WithHandler(func(*m.KeyEvent) { calls = append(calls, 1) }),
-			m.NewBinding("x").WithHandler(func(*m.KeyEvent) { calls = append(calls, 2) }))
+		m.UseCommands(c,
+			m.Command("x1", "", nil, "x").WithHandler(func(*m.KeyEvent) { calls = append(calls, 1) }),
+			m.Command("x2", "", nil, "x").WithHandler(func(*m.KeyEvent) { calls = append(calls, 2) }))
 		return m.Text("press x")
 	})
 	h := utils.Render(t, app())

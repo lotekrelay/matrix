@@ -22,7 +22,7 @@ func walkSticky(cur, scrollport *HostNode, vp, scrollContent Rect, lp *layoutPas
 		if ch.style.Position == PositionSticky {
 			clampStickyNode(ch, scrollport, vp, scrollContent, lp)
 		}
-		if ch.style.Overflow == OverflowScroll || ch.style.Overflow == OverflowHidden {
+		if clipsChildren(ch) {
 			continue
 		}
 		if len(ch.children) > 0 {
@@ -44,49 +44,8 @@ func clampStickyNode(n, scrollport *HostNode, vp, scrollContent Rect, lp *layout
 		cb = n.parent.contentRect
 	}
 
-	targetX := flowX
-	targetY := flowY
-
-	if n.style.Top.Set {
-		minY := vp.Y + n.style.Top.Val
-		maxY := cb.Y + cb.H - h
-		if targetY < minY {
-			clamped := min(minY, maxY)
-			if clamped > targetY {
-				targetY = clamped
-			}
-		}
-	}
-	if n.style.Bottom.Set {
-		maxAllowedY := vp.Y + vp.H - h - n.style.Bottom.Val
-		minAllowedY := cb.Y
-		if targetY > maxAllowedY {
-			clamped := max(maxAllowedY, minAllowedY)
-			if clamped < targetY {
-				targetY = clamped
-			}
-		}
-	}
-	if n.style.Left.Set {
-		minX := vp.X + n.style.Left.Val
-		maxX := cb.X + cb.W - w
-		if targetX < minX {
-			clamped := min(minX, maxX)
-			if clamped > targetX {
-				targetX = clamped
-			}
-		}
-	}
-	if n.style.Right.Set {
-		maxAllowedX := vp.X + vp.W - w - n.style.Right.Val
-		minAllowedX := cb.X
-		if targetX > maxAllowedX {
-			clamped := max(maxAllowedX, minAllowedX)
-			if clamped < targetX {
-				targetX = clamped
-			}
-		}
-	}
+	targetX := clampStickyAxis(flowX, w, vp.X, vp.W, cb.X, cb.W, n.style.Left, n.style.Right)
+	targetY := clampStickyAxis(flowY, h, vp.Y, vp.H, cb.Y, cb.H, n.style.Top, n.style.Bottom)
 
 	newOffX := targetX - flowX
 	newOffY := targetY - flowY
@@ -101,6 +60,20 @@ func clampStickyNode(n, scrollport *HostNode, vp, scrollContent Rect, lp *layout
 	invalidateAncestorLayers(n)
 	translateSubtree(n, dx, dy, n.lastClip, lp)
 	updateAncestorOverflow(n, scrollport)
+}
+
+func clampStickyAxis(target, size, vpStart, vpSize, cbStart, cbSize int, startOff, endOff OptInt) int {
+	if startOff.Set {
+		if minPos := vpStart + startOff.Val; target < minPos {
+			target = max(target, min(minPos, cbStart+cbSize-size))
+		}
+	}
+	if endOff.Set {
+		if maxPos := vpStart + vpSize - size - endOff.Val; target > maxPos {
+			target = min(target, max(maxPos, cbStart))
+		}
+	}
+	return target
 }
 
 func invalidateAncestorLayers(n *HostNode) {
@@ -147,7 +120,7 @@ func resetStickyWalk(n, scrollport *HostNode, lp *layoutPass) {
 		n.stickyOffY = 0
 		updateAncestorOverflow(n, scrollport)
 	}
-	if n.style.Overflow == OverflowScroll || n.style.Overflow == OverflowHidden {
+	if clipsChildren(n) {
 		return
 	}
 	for _, ch := range n.children {
@@ -167,7 +140,7 @@ func translateSubtree(n *HostNode, dx, dy int, parentClip Rect, lp *layoutPass) 
 	n.paintPending = true
 
 	childClip := parentClip
-	if n.style.Overflow == OverflowHidden || n.style.Overflow == OverflowScroll {
+	if clipsChildren(n) {
 		childClip = n.contentRect.Intersect(parentClip)
 	}
 	for _, ch := range n.children {

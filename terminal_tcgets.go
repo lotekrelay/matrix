@@ -1,4 +1,4 @@
-//go:build aix || solaris
+//go:build linux || aix || solaris
 
 package matrix
 

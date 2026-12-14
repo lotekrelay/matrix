@@ -15,17 +15,14 @@ import (
 )
 
 type windowsTerminal struct {
+	terminalBase
 	in             *os.File
 	out            *os.File
 	ownsIn         bool
 	ownsOut        bool
 	origIn         uint32
 	origOut        uint32
-	mu             sync.Mutex
-	modes          modeTracker
-	caps           Capabilities
 	withoutSignals bool
-	resizeCh       chan ResizeEvent
 	stopCh         chan struct{}
 	watchOnce      sync.Once
 	closed         bool
@@ -66,51 +63,40 @@ func isFileTTY(f *os.File) bool {
 	return windows.GetConsoleMode(windows.Handle(f.Fd()), &mode) == nil
 }
 
-func openDefaultTTY() (Terminal, error) {
-	in := os.Stdin
-	out := os.Stdout
-	ownsIn := false
-	if !isFileTTY(in) {
-		if conIn, err := os.OpenFile("CONIN$", os.O_RDWR, 0); err == nil {
-			in = conIn
-			ownsIn = true
-		}
-	}
-	ownsOut := false
-	if !isFileTTY(out) {
-		if conOut, err := os.OpenFile("CONOUT$", os.O_RDWR, 0); err == nil {
-			out = conOut
-			ownsOut = true
-		}
-	}
-	t, err := OpenTTY(in, out)
-	if err != nil {
-		if ownsIn {
-			_ = in.Close()
-		}
-		if ownsOut {
-			_ = out.Close()
-		}
-		return nil, err
-	}
-	if wt, ok := t.(*windowsTerminal); ok {
-		wt.ownsIn = ownsIn
-		wt.ownsOut = ownsOut
-	}
+func openTTYInput() (*os.File, bool) {
+	return openTTYStreamFallback(os.Stdin, "CONIN$", os.O_RDWR)
+}
+
+func openOwnedTTY(in, out *os.File, ownsIn, ownsOut bool) (Terminal, error) {
+	t := newWindowsTerminal(in, out)
+	t.ownsIn = ownsIn
+	t.ownsOut = ownsOut
 	return t, nil
+}
+
+func openDefaultTTY() (Terminal, error) {
+	in, ownsIn := openTTYInput()
+	out, ownsOut := openTTYStreamFallback(os.Stdout, "CONOUT$", os.O_RDWR)
+	return openOwnedTTY(in, out, ownsIn, ownsOut)
 }
 
 // OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
 func OpenTTY(in, out *os.File) (Terminal, error) {
-	return &windowsTerminal{
+	return newWindowsTerminal(in, out), nil
+}
+
+func newWindowsTerminal(in, out *os.File) *windowsTerminal {
+	t := &windowsTerminal{
 		in:       in,
 		out:      out,
-		modes:    newModeTracker(true),
-		caps:     DetectCapabilities(),
-		resizeCh: make(chan ResizeEvent, 8),
 		stopCh:   make(chan struct{}),
 		resumeCh: make(chan struct{}),
-	}, nil
+	}
+	t.initBase(DetectCapabilities(), 8, func(seq string) error {
+		_, err := t.writeControl(seq)
+		return err
+	}, nil)
+	return t
 }
 
 func (t *windowsTerminal) TTYFiles() (*os.File, *os.File) {
@@ -121,69 +107,6 @@ func (t *windowsTerminal) SetWithoutSignals(without bool) {
 	t.mu.Lock()
 	t.withoutSignals = without
 	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) syncModesLocked() {
-	if !t.modes.Raw {
-		return
-	}
-	if seq := t.modes.syncCapabilities(t.caps); seq != "" {
-		_, _ = t.writeControl(seq)
-	}
-}
-
-func (t *windowsTerminal) SetAltScreen(enabled bool) {
-	t.mu.Lock()
-	t.modes.AltScreen = enabled
-	t.syncModesLocked()
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) SetMouseMode(mode MouseMode) {
-	t.mu.Lock()
-	t.modes.Mouse = mode
-	t.syncModesLocked()
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) SetBracketedPaste(enabled bool) {
-	t.mu.Lock()
-	t.modes.BracketedPaste = enabled
-	t.syncModesLocked()
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) SetFocusReporting(enabled bool) {
-	t.mu.Lock()
-	t.modes.FocusReporting = enabled
-	t.syncModesLocked()
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) SetKittyKeyboardFlags(flags int) {
-	t.mu.Lock()
-	t.modes.KittyFlags = flags
-	t.syncModesLocked()
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) Capabilities() Capabilities {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps
-}
-
-func (t *windowsTerminal) ApplyCapabilities(caps Capabilities) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if caps.CellWidthPx == 0 && t.caps.CellWidthPx > 0 {
-		caps.CellWidthPx = t.caps.CellWidthPx
-	}
-	if caps.CellHeightPx == 0 && t.caps.CellHeightPx > 0 {
-		caps.CellHeightPx = t.caps.CellHeightPx
-	}
-	t.caps = caps
-	t.syncModesLocked()
 }
 
 func (t *windowsTerminal) writeControl(seq string) (int, error) {
@@ -382,41 +305,6 @@ func (t *windowsTerminal) Write(p []byte) (int, error) {
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
 	return t.out.Write(p)
-}
-
-func (t *windowsTerminal) ResizeCh() <-chan ResizeEvent { return t.resizeCh }
-
-func (t *windowsTerminal) ColorProfile() ColorProfile {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps.ColorProfile
-}
-
-func (t *windowsTerminal) SetTitle(title string) error {
-	_, err := t.writeControl(formatWindowTitle(title))
-	return err
-}
-
-func (t *windowsTerminal) CopyClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
-	if !osc52 {
-		return nil
-	}
-	_, err := t.writeControl(formatOSC52Selection("c", text))
-	return err
-}
-
-func (t *windowsTerminal) CopyPrimaryClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
-	if !osc52 {
-		return nil
-	}
-	_, err := t.writeControl(formatOSC52Selection("p", text))
-	return err
 }
 
 func (t *windowsTerminal) Close() error {

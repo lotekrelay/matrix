@@ -229,41 +229,6 @@ func buildOptions(opts []Option) options {
 	return o
 }
 
-type keySub struct {
-	id uint64
-	fn func(*KeyEvent)
-}
-
-type sizeSub struct {
-	id uint64
-	fn func(Rect)
-}
-
-type winFocusSub struct {
-	id uint64
-	fn func(bool)
-}
-
-type clipboardSub struct {
-	id uint64
-	fn func(text string, primary bool)
-}
-
-type quitGuardSub struct {
-	id uint64
-	fn func() bool
-}
-
-type resumeSub struct {
-	id uint64
-	fn func()
-}
-
-type frameSub struct {
-	id uint64
-	fn func(time.Duration)
-}
-
 type focusMove struct{ prev, next string }
 
 type execRequest struct {
@@ -300,6 +265,7 @@ type Root struct {
 	host         *hostTree
 	reconciler   *reconciler
 	focus        *focusManager
+	app          AppHandle
 
 	rootEl Node
 
@@ -330,18 +296,16 @@ type Root struct {
 	lastPrimary      string
 	hasPrimary       bool
 	abovePending     []string
-	debugHighlight   *Rect
 	terminalReleased bool
 
-	subSeq            atomic.Uint64
-	keySubs           []keySub
-	sizeSubs          []sizeSub
-	winFocusSubs      []winFocusSub
-	clipboardSubs     []clipboardSub
-	quitGuards        []quitGuardSub
-	resumeSubs        []resumeSub
-	frameSubs         []frameSub
-	frameSubSnap      []frameSub
+	keySubs           subList[func(*KeyEvent)]
+	sizeSubs          subList[func(Rect)]
+	winFocusSubs      subList[func(bool)]
+	clipboardSubs     subList[func(string, bool)]
+	quitGuards        subList[func() bool]
+	resumeSubs        subList[func()]
+	frameSubs         subList[func(time.Duration)]
+	frameSubSnap      []func(time.Duration)
 	frameClockActive  bool
 	lastHeadlessFrame time.Time
 	hasFrameSubs      atomic.Bool
@@ -349,7 +313,6 @@ type Root struct {
 	lastStats         FrameStats
 	lastWriteDur      atomic.Int64
 	skippedFrames     atomic.Int64
-	probeDone         atomic.Bool
 	queryPending      atomic.Bool
 	interrupted       atomic.Bool
 
@@ -372,19 +335,14 @@ type Root struct {
 	baseCtx       context.Context
 	cancel        context.CancelFunc
 
-	loopActive         atomic.Bool
-	loopGID            atomic.Uint64
-	pointerPressGID    atomic.Uint64
-	runDone            chan struct{}
-	runDoneOnce        sync.Once
-	abandoned          atomic.Bool
-	tornDown           bool
-	emergencyOnce      sync.Once
-	workerGrace        time.Duration
-	flushGrace         time.Duration
-	unmountGrace       time.Duration
-	emergencyGrace     time.Duration
-	inputStallPatience time.Duration
+	loopActive      atomic.Bool
+	loopGID         atomic.Uint64
+	pointerPressGID atomic.Uint64
+	runDone         chan struct{}
+	runDoneOnce     sync.Once
+	abandoned       atomic.Bool
+	tornDown        bool
+	emergencyOnce   sync.Once
 }
 
 const (
@@ -420,9 +378,19 @@ func openConfiguredTerminal(opts options) (Terminal, error) {
 	if opts.Terminal != nil {
 		return opts.Terminal, nil
 	}
-	envCaps := DetectCapabilities()
-	if opts.HasEnv {
-		envCaps = DetectCapabilitiesEnv(opts.Env)
+	applyEnv := func(t Terminal) Terminal {
+		if opts.HasEnv {
+			if ca, ok := t.(CapabilityApplier); ok {
+				ca.ApplyCapabilities(DetectCapabilitiesEnv(opts.Env))
+			}
+		}
+		return t
+	}
+	ioCaps := func() Capabilities {
+		if opts.HasEnv {
+			return DetectCapabilitiesEnv(opts.Env)
+		}
+		return DetectCapabilities()
 	}
 	if opts.CustomIO {
 		inF, inOK := opts.Input.(*os.File)
@@ -432,52 +400,33 @@ func openConfiguredTerminal(opts options) (Terminal, error) {
 			if err != nil {
 				return nil, err
 			}
-			if opts.HasEnv {
-				if ca, ok := t.(CapabilityApplier); ok {
-					ca.ApplyCapabilities(envCaps)
-				}
-			}
-			return t, nil
+			return applyEnv(t), nil
 		}
-		return newIOTerminal(opts.Input, opts.Output, envCaps), nil
+		return newIOTerminal(opts.Input, opts.Output, ioCaps()), nil
 	}
 	if opts.Output != nil {
 		if outF, ok := opts.Output.(*os.File); ok {
-			inF := os.Stdin
-			if !isFileTTY(inF) {
-				if tty, err := openDefaultTTY(); err == nil {
-					if fp, ok := tty.(TTYFilesProvider); ok {
-						ttyIn, _ := fp.TTYFiles()
-						_ = tty.Close()
-						if ttyIn != nil {
-							if reopened, rErr := os.OpenFile(ttyIn.Name(), os.O_RDONLY, 0); rErr == nil {
-								t, tErr := OpenTTY(reopened, outF)
-								if tErr == nil {
-									return t, nil
-								}
-								_ = reopened.Close()
-							}
-						}
-					} else {
-						_ = tty.Close()
+			if !isFileTTY(os.Stdin) {
+				if inF, ownsIn := openTTYInput(); ownsIn {
+					if t, err := openOwnedTTY(inF, outF, true, false); err == nil {
+						return applyEnv(t), nil
 					}
 				}
 			} else if isFileTTY(outF) {
-				return OpenTTY(inF, outF)
+				t, err := OpenTTY(os.Stdin, outF)
+				if err != nil {
+					return nil, err
+				}
+				return applyEnv(t), nil
 			}
 		}
-		return newIOTerminal(os.Stdin, opts.Output, envCaps), nil
+		return newIOTerminal(os.Stdin, opts.Output, ioCaps()), nil
 	}
 	t, err := openDefaultTTY()
 	if err != nil {
 		return nil, err
 	}
-	if opts.HasEnv {
-		if ca, ok := t.(CapabilityApplier); ok {
-			ca.ApplyCapabilities(envCaps)
-		}
-	}
-	return t, nil
+	return applyEnv(t), nil
 }
 
 func newRoot(opts options) (*Root, error) {
@@ -509,19 +458,19 @@ func newRoot(opts options) (*Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sc, ok := t.(SignalController); ok && opts.WithoutSignals {
+	if sc, ok := t.(signalController); ok && opts.WithoutSignals {
 		sc.SetWithoutSignals(true)
 	}
 	if altSetter, ok := t.(AltScreenController); ok {
 		altSetter.SetAltScreen(!opts.Inline)
 	}
-	if mm, ok := t.(MouseModeController); ok && opts.Mouse != MouseModeInherit {
+	if mm, ok := t.(mouseModeController); ok && opts.Mouse != MouseModeInherit {
 		mm.SetMouseMode(opts.Mouse)
 	}
-	if bp, ok := t.(BracketedPasteController); ok && opts.DisableBracketPaste {
+	if bp, ok := t.(bracketedPasteController); ok && opts.DisableBracketPaste {
 		bp.SetBracketedPaste(false)
 	}
-	if fr, ok := t.(FocusReportingController); ok && opts.DisableFocusReport {
+	if fr, ok := t.(focusReportingController); ok && opts.DisableFocusReport {
 		fr.SetFocusReporting(false)
 	}
 
@@ -574,18 +523,13 @@ func newRoot(opts options) (*Root, error) {
 			bracketPaste: !opts.DisableBracketPaste,
 			kittyFlags:   defaultKittyKeyboardFlags,
 		},
-		events:             newEventQueue(),
-		execCh:             make(chan execRequest, 4),
-		wakeCh:             make(chan struct{}, 1),
-		quitCh:             make(chan struct{}),
-		baseCtx:            ctx,
-		cancel:             cancel,
-		runDone:            make(chan struct{}),
-		workerGrace:        defaultWorkerGrace,
-		flushGrace:         defaultFlushGrace,
-		unmountGrace:       defaultUnmountGrace,
-		emergencyGrace:     defaultEmergencyGrace,
-		inputStallPatience: defaultInputStallPatience,
+		events:  newEventQueue(),
+		execCh:  make(chan execRequest, 4),
+		wakeCh:  make(chan struct{}, 1),
+		quitCh:  make(chan struct{}),
+		baseCtx: ctx,
+		cancel:  cancel,
+		runDone: make(chan struct{}),
 	}
 	if opts.Clock != nil {
 		e.clock = opts.Clock
@@ -617,8 +561,11 @@ func newRoot(opts options) (*Root, error) {
 	e.reconciler.SetShouldYield(func() bool {
 		return e.events.pending() > 0
 	})
+	e.app = newAppHandle(e)
 	return e, nil
 }
+
+func (e *Root) appHandle() AppHandle { return e.app }
 
 var rootShell = Component(rootShellComponent)
 
@@ -682,19 +629,14 @@ func (e *Root) Unmount() {
 		e.tornDown = true
 		e.mu.Unlock()
 		if !already {
-			e.cancel()
-			e.workerMu.Lock()
-			e.workersClosed = true
-			e.workerMu.Unlock()
-			waitBounded(e.workerGrace, e.workerWG.Wait)
-			waitBounded(e.unmountGrace, e.reconciler.Unmount)
+			e.stopWorkersAndUnmount(false)
 		}
 		return
 	}
 	// The loop goroutine runs the cleanups and restores the terminal; wait for it
 	// unless it is the one asking, which tears down as soon as it returns.
 	if currentGoroutineID() != e.loopGID.Load() {
-		timer := time.NewTimer(e.emergencyGrace + e.unmountGrace)
+		timer := time.NewTimer(defaultEmergencyGrace + defaultUnmountGrace)
 		defer timer.Stop()
 		select {
 		case <-e.runDone:
@@ -864,7 +806,7 @@ func (e *Root) PrintfAbove(format string, args ...any) {
 // Suspend hands control back to the parent shell via POSIX job control (Ctrl+Z / SIGTSTP) and
 // automatically restores raw rendering and invokes [UseResume] callbacks on `fg` (SIGCONT).
 func (e *Root) Suspend() error {
-	sc, ok := e.term.(SuspendController)
+	sc, ok := e.term.(suspendController)
 	if !ok {
 		return nil
 	}
@@ -889,7 +831,7 @@ func (e *Root) ReleaseTerminal() error {
 	e.mu.Unlock()
 
 	e.waitFlusherIdle()
-	if ip, ok := e.term.(InputPauser); ok {
+	if ip, ok := e.term.(inputPauser); ok {
 		ip.PauseInput()
 	}
 	var err error
@@ -918,7 +860,7 @@ func (e *Root) RestoreTerminal() error {
 		err = e.term.EnterRaw()
 		e.termWriteMu.Unlock()
 	}
-	if ip, ok := e.term.(InputPauser); ok {
+	if ip, ok := e.term.(inputPauser); ok {
 		ip.ResumeInput()
 	}
 	if err != nil {
@@ -985,7 +927,7 @@ func (e *Root) runExecImmediate(cmd *exec.Cmd, fn func(error)) error {
 		return err
 	}
 	var ttyIn, ttyOut *os.File
-	if fp, ok := e.term.(TTYFilesProvider); ok {
+	if fp, ok := e.term.(ttyFilesProvider); ok {
 		ttyIn, ttyOut = fp.TTYFiles()
 	}
 	if cmd.Stdin == nil {
@@ -1037,113 +979,57 @@ func (e *Root) setWindowFocused(focused bool) {
 		return
 	}
 	e.windowFocused = focused
-	subs := slices.Clone(e.winFocusSubs)
+	subs := e.winFocusSubs.clone()
 	e.mu.Unlock()
-	for _, s := range subs {
-		s.fn(focused)
+	for _, fn := range subs {
+		fn(focused)
 	}
 }
 
 func (e *Root) subscribeWindowFocus(fn func(bool)) Cleanup {
-	id := e.subSeq.Add(1)
-	e.mu.Lock()
-	e.winFocusSubs = append(e.winFocusSubs, winFocusSub{id: id, fn: fn})
-	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, s := range e.winFocusSubs {
-			if s.id == id {
-				e.winFocusSubs = slices.Delete(e.winFocusSubs, i, i+1)
-				return
-			}
-		}
-	}
+	return subscribeLocked(&e.mu, &e.winFocusSubs, fn)
 }
-
 func (e *Root) registerBeforeQuit(guard func() bool) Cleanup {
-	id := e.subSeq.Add(1)
-	e.mu.Lock()
-	e.quitGuards = append(e.quitGuards, quitGuardSub{id: id, fn: guard})
-	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, g := range e.quitGuards {
-			if g.id == id {
-				e.quitGuards = slices.Delete(e.quitGuards, i, i+1)
-				return
-			}
-		}
-	}
+	return subscribeLocked(&e.mu, &e.quitGuards, guard)
+}
+func (e *Root) subscribeResume(fn func()) Cleanup { return subscribeLocked(&e.mu, &e.resumeSubs, fn) }
+func (e *Root) subscribeClipboard(fn func(string, bool)) Cleanup {
+	return subscribeLocked(&e.mu, &e.clipboardSubs, fn)
+}
+func (e *Root) subscribeWindowSize(fn func(Rect)) Cleanup {
+	return subscribeLocked(&e.mu, &e.sizeSubs, fn)
+}
+func (e *Root) subscribeKey(fn func(*KeyEvent)) Cleanup {
+	return subscribeLocked(&e.mu, &e.keySubs, fn)
 }
 
-func (e *Root) subscribeResume(fn func()) Cleanup {
-	id := e.subSeq.Add(1)
+func (e *Root) storeClipboard(text string, primary bool) []func(string, bool) {
 	e.mu.Lock()
-	e.resumeSubs = append(e.resumeSubs, resumeSub{id: id, fn: fn})
-	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, s := range e.resumeSubs {
-			if s.id == id {
-				e.resumeSubs = slices.Delete(e.resumeSubs, i, i+1)
-				return
-			}
-		}
+	if primary {
+		e.lastPrimary = text
+		e.hasPrimary = true
+	} else {
+		e.lastClipboard = text
+		e.hasClipboard = true
 	}
-}
-
-func (e *Root) subscribeClipboard(fn func(text string, primary bool)) Cleanup {
-	id := e.subSeq.Add(1)
-	e.mu.Lock()
-	e.clipboardSubs = append(e.clipboardSubs, clipboardSub{id: id, fn: fn})
+	subs := e.clipboardSubs.clone()
 	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, s := range e.clipboardSubs {
-			if s.id == id {
-				e.clipboardSubs = slices.Delete(e.clipboardSubs, i, i+1)
-				return
-			}
-		}
-	}
+	return subs
 }
 
 func (e *Root) deliverClipboard(text string, primary bool) {
 	e.queryPending.Store(false)
-	e.mu.Lock()
-	if primary {
-		e.lastPrimary = text
-		e.hasPrimary = true
-	} else {
-		e.lastClipboard = text
-		e.hasClipboard = true
-	}
-	subs := slices.Clone(e.clipboardSubs)
-	e.mu.Unlock()
-	for _, s := range subs {
-		s.fn(text, primary)
+	for _, fn := range e.storeClipboard(text, primary) {
+		fn(text, primary)
 	}
 }
 
 func (e *Root) copyClipboard(text string, primary bool) {
-	e.mu.Lock()
-	if primary {
-		e.lastPrimary = text
-		e.hasPrimary = true
-	} else {
-		e.lastClipboard = text
-		e.hasClipboard = true
-	}
-	subs := slices.Clone(e.clipboardSubs)
-	e.mu.Unlock()
+	subs := e.storeClipboard(text, primary)
 
 	if e.lockTermWrite() {
 		if primary {
-			if pc, ok := e.term.(PrimaryClipboardCopier); ok {
+			if pc, ok := e.term.(primaryClipboardCopier); ok {
 				_ = pc.CopyPrimaryClipboard(text)
 			} else if e.Capabilities().OSC52 {
 				_, _ = io.WriteString(e.term, formatOSC52Selection("p", text))
@@ -1154,8 +1040,8 @@ func (e *Root) copyClipboard(text string, primary bool) {
 		e.termWriteMu.Unlock()
 	}
 
-	for _, s := range subs {
-		s.fn(text, primary)
+	for _, fn := range subs {
+		fn(text, primary)
 	}
 }
 
@@ -1194,13 +1080,12 @@ func (e *Root) registerFrame(fn func(dt time.Duration)) Cleanup {
 	if fn == nil {
 		return func() {}
 	}
-	id := e.subSeq.Add(1)
 	e.mu.Lock()
-	wasEmpty := len(e.frameSubs) == 0
+	wasEmpty := e.frameSubs.len() == 0
 	if wasEmpty && e.clock != nil {
 		e.lastHeadlessFrame = e.clock.Now()
 	}
-	e.frameSubs = append(e.frameSubs, frameSub{id: id, fn: fn})
+	id := e.frameSubs.add(fn)
 	e.hasFrameSubs.Store(true)
 	e.mu.Unlock()
 	if wasEmpty {
@@ -1210,13 +1095,8 @@ func (e *Root) registerFrame(fn func(dt time.Duration)) Cleanup {
 	return func() {
 		once.Do(func() {
 			e.mu.Lock()
-			for i, s := range e.frameSubs {
-				if s.id == id {
-					e.frameSubs = slices.Delete(e.frameSubs, i, i+1)
-					break
-				}
-			}
-			active := len(e.frameSubs) > 0
+			e.frameSubs.remove(id)
+			active := e.frameSubs.len() > 0
 			e.hasFrameSubs.Store(active)
 			if !active {
 				e.frameClockActive = false
@@ -1227,49 +1107,13 @@ func (e *Root) registerFrame(fn func(dt time.Duration)) Cleanup {
 	}
 }
 
-func (e *Root) subscribeWindowSize(fn func(Rect)) Cleanup {
-	id := e.subSeq.Add(1)
-	e.mu.Lock()
-	e.sizeSubs = append(e.sizeSubs, sizeSub{id: id, fn: fn})
-	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, s := range e.sizeSubs {
-			if s.id == id {
-				e.sizeSubs = slices.Delete(e.sizeSubs, i, i+1)
-				return
-			}
-		}
-	}
-}
-
-func (e *Root) registerFocus(id string, autoFocus bool) (bool, func(), Cleanup) {
-	focused := e.focus.Register(id, autoFocus)
-	focusFn := func() { e.SetFocus(id) }
-	unreg := func() { e.focus.Unregister(id) }
-	return focused, focusFn, unreg
+func (e *Root) registerFocus(id string, autoFocus bool) Cleanup {
+	e.focus.Register(id, autoFocus)
+	return func() { e.focus.Unregister(id) }
 }
 
 func (e *Root) subscribeFocus(fn func(activeID string)) Cleanup {
 	return e.focus.Subscribe(fn)
-}
-
-func (e *Root) subscribeKey(fn func(*KeyEvent)) Cleanup {
-	id := e.subSeq.Add(1)
-	e.mu.Lock()
-	e.keySubs = append(e.keySubs, keySub{id: id, fn: fn})
-	e.mu.Unlock()
-	return func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for i, s := range e.keySubs {
-			if s.id == id {
-				e.keySubs = slices.Delete(e.keySubs, i, i+1)
-				return
-			}
-		}
-	}
 }
 
 func (e *Root) spawnWorker(ctx context.Context, fn func(context.Context)) {
@@ -1319,10 +1163,10 @@ func (e *Root) scheduleRootRefresh() {
 
 func (e *Root) allowQuit() bool {
 	e.mu.Lock()
-	guards := slices.Clone(e.quitGuards)
+	guards := e.quitGuards.clone()
 	e.mu.Unlock()
 	for i := len(guards) - 1; i >= 0; i-- {
-		if !guards[i].fn() {
+		if !guards[i]() {
 			return false
 		}
 	}
@@ -1440,7 +1284,7 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 	}
 
 	if next.mouse != prev.mouse {
-		if mm, ok := e.term.(MouseModeController); ok {
+		if mm, ok := e.term.(mouseModeController); ok {
 			if e.lockTermWrite() {
 				mm.SetMouseMode(next.mouse)
 				e.termWriteMu.Unlock()
@@ -1448,7 +1292,7 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 		}
 	}
 	if next.bracketPaste != prev.bracketPaste {
-		if bp, ok := e.term.(BracketedPasteController); ok {
+		if bp, ok := e.term.(bracketedPasteController); ok {
 			if e.lockTermWrite() {
 				bp.SetBracketedPaste(next.bracketPaste)
 				e.termWriteMu.Unlock()
@@ -1456,7 +1300,7 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 		}
 	}
 	if next.kittyFlags != prev.kittyFlags {
-		if kk, ok := e.term.(KittyKeyboardController); ok {
+		if kk, ok := e.term.(kittyKeyboardController); ok {
 			if e.lockTermWrite() {
 				kk.SetKittyKeyboardFlags(next.kittyFlags)
 				e.termWriteMu.Unlock()

@@ -104,11 +104,10 @@ func TestTerminalProtocolsProbeClipboardFocusAndKittyKeys(t *testing.T) {
 
 func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 	// 1. Declarative <Window> hoisting & unmount restoration (title, progress OSC 9;4, status OSC 7501, OSC 10/11/12).
-	showModal, setShowModal := false, func(bool) {}
+	setShowModal := func(bool) {}
 	winApp := matrix.View(func(c *matrix.Ctx) matrix.Node {
 		open, setOpen := matrix.UseState(c, false)
-		showModal, setShowModal = open, setOpen
-		_ = showModal
+		setShowModal = setOpen
 		var modalWin matrix.Node
 		if open {
 			modalWin = matrix.Window(matrix.WindowProps{

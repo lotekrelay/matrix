@@ -64,7 +64,10 @@ func NewSpring(initial float64, cfg ...SpringConfig) Spring {
 
 // AtRest reports whether the spring has converged onto Target within Config.Precision.
 func (s *Spring) AtRest() bool {
-	eps := s.Config.normalized().Precision
+	return s.atRest(s.Config.normalized().Precision)
+}
+
+func (s *Spring) atRest(eps float64) bool {
 	return math.Abs(s.Target-s.Value) <= eps && math.Abs(s.Velocity) <= eps
 }
 
@@ -72,7 +75,7 @@ func (s *Spring) AtRest() bool {
 func (s *Spring) Step(dt time.Duration) (float64, bool) {
 	cfg := s.Config.normalized()
 	s.Config = cfg
-	if s.AtRest() {
+	if s.atRest(cfg.Precision) {
 		s.Value = s.Target
 		s.Velocity = 0
 		return s.Value, true
@@ -91,7 +94,7 @@ func (s *Spring) Step(dt time.Duration) (float64, bool) {
 		s.Velocity += acc * h
 		s.Value += s.Velocity * h
 	}
-	if s.AtRest() {
+	if s.atRest(cfg.Precision) {
 		s.Value = s.Target
 		s.Velocity = 0
 		return s.Value, true
@@ -106,36 +109,39 @@ func UseSpring(c *Ctx, target float64, cfg ...SpringConfig) float64 {
 	if len(cfg) > 0 {
 		sc = cfg[0].normalized()
 	}
+	animations := UseTheme(c).Animations
 	val, setVal := UseState(c, target)
+	active, setActive := UseState(c, false)
 	spRef := UseRef(c, Spring{Value: target, Target: target, Config: sc})
-	spRef.Current.Config = sc
 
-	settled, setSettled := UseState(c, true)
-	if !UseTheme(c).Animations {
-		spRef.Current = NewSpring(target, sc)
-		if !settled {
-			setSettled(true)
+	UseLayoutEffect(c, func() Cleanup {
+		sp := &spRef.Current
+		sp.Config = sc
+		if !animations {
+			*sp = NewSpring(target, sc)
+			setVal(target)
+			setActive(false)
+			return nil
 		}
-		settled = true
-		val = target
-	} else if math.Abs(spRef.Current.Target-target) > sc.Precision {
-		spRef.Current.Target = target
-		if settled {
-			setSettled(false)
-			val = spRef.Current.Value
-			settled = false
+		if math.Abs(sp.Target-target) > sc.Precision {
+			sp.Target = target
+			setActive(true)
 		}
-	}
+		return nil
+	}, target, animations, sc)
 
-	UseFrame(c, !settled, func(dt time.Duration) {
+	UseFrame(c, animations && active, func(dt time.Duration) {
 		next, rest := spRef.Current.Step(dt)
 		setVal(next)
 		if rest {
-			setSettled(true)
+			setActive(false)
 		}
 	})
 
-	if settled {
+	if !animations {
+		return target
+	}
+	if !active && math.Abs(spRef.Current.Target-target) <= sc.Precision {
 		return target
 	}
 	return val

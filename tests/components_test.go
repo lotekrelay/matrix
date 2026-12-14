@@ -127,9 +127,9 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 
 		switched, checked, radioVal, sliderVal = sw, cb, rad, sl
 
-		bindings := matrix.UseKeyMap(c,
-			matrix.NewBinding("alt+m").WithHelp("alt+m", "toggle mode").WithAction(tc.ToggleMode),
-			matrix.NewBinding("alt+l").WithHelp("alt+l", "cycle light").WithAction(tc.CycleLight),
+		bindings := matrix.UseCommands(c,
+			matrix.Command("mode", "toggle mode", tc.ToggleMode, "alt+m"),
+			matrix.Command("light", "cycle light", tc.CycleLight, "alt+l"),
 		)
 
 		return matrix.Card(matrix.CardProps{
@@ -227,7 +227,7 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 		t.Fatalf("expected grapheme input submit 'Nick🚀', got %q", submitted)
 	}
 
-	// Toggle theme mode & light source via UseKeyMap bindings.
+	// Toggle theme mode & light source via UseCommands bindings.
 	h.Press("alt+m")
 	h.ExpectText("Studio-light-top-left-kitty")
 	h.Press("alt+l")

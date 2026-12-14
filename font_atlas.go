@@ -19,14 +19,16 @@ type cachedGlyph struct {
 	ox    int // draw offset from cell left
 	oy    int // draw offset from baseline
 	adv   int
+	fm    fontMetrics
 	ok    bool
 }
 
 type glyphKey struct {
-	r    rune
-	bold bool
-	cjk  bool
-	px   int
+	r     rune
+	bold  bool
+	cjk   bool
+	px    int
+	cellW int
 }
 
 type fontAtlas struct {
@@ -73,14 +75,14 @@ func newFontAtlas() *fontAtlas {
 		metrics: make(map[faceKey]fontMetrics),
 		glyphs:  make(map[glyphKey]cachedGlyph, 512),
 	}
-	a.regFont = loadFirstFont(monoRegularCandidates())
+	a.regFont = loadFirstFont(fontPaths(fontMonoRegular))
 	// With no system monospace font, fall back to the bundled Go Mono rather
 	// than drawing no text at all.
 	embedded := a.regFont == nil
 	if embedded {
 		a.regFont, _ = opentype.Parse(gomono.TTF)
 	}
-	a.bldFont = loadFirstFont(monoBoldCandidates())
+	a.bldFont = loadFirstFont(fontPaths(fontMonoBold))
 	if a.bldFont == nil {
 		a.bldFont = a.regFont
 		if embedded {
@@ -89,173 +91,78 @@ func newFontAtlas() *fontAtlas {
 			}
 		}
 	}
-	a.sansFont = loadFirstFont(sansDisplayCandidates())
+	a.sansFont = loadFirstFont(fontPaths(fontSansDisplay))
 	if a.sansFont == nil {
 		a.sansFont = a.bldFont
 	}
-	a.sansRegFont = loadFirstFont(sansRegularCandidates())
+	a.sansRegFont = loadFirstFont(fontPaths(fontSansRegular))
 	if a.sansRegFont == nil {
 		a.sansRegFont = a.sansFont
 	}
-	a.symFont = loadFirstFont(symbolFontCandidates())
-	a.cjkFont = loadFirstFont(cjkFontCandidates())
+	a.symFont = loadFirstFont(fontPaths(fontSymbol))
+	a.cjkFont = loadFirstFont(fontPaths(fontCJK))
 	return a
 }
 
-func symbolFontCandidates() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{
-			"/System/Library/Fonts/Menlo.ttc",
-			"/System/Library/Fonts/Apple Symbols.ttf",
-		}
-	case "windows":
-		return []string{
-			`C:\Windows\Fonts\seguisym.ttf`,
-			`C:\Windows\Fonts\DejaVuSansMono.ttf`,
-		}
-	default:
-		return []string{
-			"/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-			"/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-			"/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-		}
-	}
+type fontRole uint8
+
+const (
+	fontMonoRegular fontRole = iota
+	fontMonoBold
+	fontSansDisplay
+	fontSansRegular
+	fontSymbol
+	fontCJK
+)
+
+type osFontPaths struct {
+	darwin  []string
+	windows []string
+	unix    []string
 }
 
-func sansDisplayCandidates() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{
-			"/System/Library/Fonts/SFNS.ttf",
-			"/System/Library/Fonts/HelveticaNeue.ttc",
-			"/Library/Fonts/Inter-Bold.ttf",
-			"/Library/Fonts/Inter-SemiBold.ttf",
-		}
-	case "windows":
-		return []string{
-			`C:\Windows\Fonts\segoeuib.ttf`,
-			`C:\Windows\Fonts\seguisb.ttf`,
-			`C:\Windows\Fonts\arialbd.ttf`,
-		}
-	default:
-		return []string{
-			"/usr/share/fonts/TTF/Inter-Bold.ttf",
-			"/usr/share/fonts/inter/Inter-Bold.ttf",
-			"/usr/share/fonts/TTF/Inter-SemiBold.ttf",
-			"/usr/share/fonts/noto/NotoSans-Bold.ttf",
-			"/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
-			"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-			"/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-			"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-		}
-	}
+var fontCandidateTable = [...]osFontPaths{
+	fontMonoRegular: {
+		darwin:  []string{"/Library/Fonts/JetBrainsMono-Regular.ttf", "/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Monaco.ttf"},
+		windows: []string{`C:\Windows\Fonts\CascadiaMono.ttf`, `C:\Windows\Fonts\CascadiaCode.ttf`, `C:\Windows\Fonts\consola.ttf`, `C:\Windows\Fonts\lucon.ttf`},
+		unix:    []string{"/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Regular.ttf", "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf", "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "/usr/share/fonts/liberation/LiberationMono-Regular.ttf"},
+	},
+	fontMonoBold: {
+		darwin:  []string{"/Library/Fonts/JetBrainsMono-Bold.ttf", "/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"},
+		windows: []string{`C:\Windows\Fonts\CascadiaMono.ttf`, `C:\Windows\Fonts\consolab.ttf`},
+		unix:    []string{"/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Bold.ttf", "/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf", "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/noto/NotoSansMono-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf"},
+	},
+	fontSansDisplay: {
+		darwin:  []string{"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc", "/Library/Fonts/Inter-Bold.ttf", "/Library/Fonts/Inter-SemiBold.ttf"},
+		windows: []string{`C:\Windows\Fonts\segoeuib.ttf`, `C:\Windows\Fonts\seguisb.ttf`, `C:\Windows\Fonts\arialbd.ttf`},
+		unix:    []string{"/usr/share/fonts/TTF/Inter-Bold.ttf", "/usr/share/fonts/inter/Inter-Bold.ttf", "/usr/share/fonts/TTF/Inter-SemiBold.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf", "/usr/share/fonts/noto/NotoSans-SemiBold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"},
+	},
+	fontSansRegular: {
+		darwin:  []string{"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc", "/Library/Fonts/Inter-Medium.ttf"},
+		windows: []string{`C:\Windows\Fonts\segoeui.ttf`, `C:\Windows\Fonts\arial.ttf`},
+		unix:    []string{"/usr/share/fonts/TTF/Inter-Medium.ttf", "/usr/share/fonts/TTF/Inter-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Medium.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"},
+	},
+	fontSymbol: {
+		darwin:  []string{"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Apple Symbols.ttf"},
+		windows: []string{`C:\Windows\Fonts\seguisym.ttf`, `C:\Windows\Fonts\DejaVuSansMono.ttf`},
+		unix:    []string{"/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf", "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf"},
+	},
+	fontCJK: {
+		darwin:  []string{"/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/AppleSDGothicNeo.ttc"},
+		windows: []string{`C:\Windows\Fonts\YuGothM.ttc`, `C:\Windows\Fonts\meiryo.ttc`, `C:\Windows\Fonts\msgothic.ttc`},
+		unix:    []string{"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"},
+	},
 }
 
-func sansRegularCandidates() []string {
+func fontPaths(role fontRole) []string {
+	entry := fontCandidateTable[role]
 	switch runtime.GOOS {
 	case "darwin":
-		return []string{
-			"/System/Library/Fonts/SFNS.ttf",
-			"/System/Library/Fonts/HelveticaNeue.ttc",
-			"/Library/Fonts/Inter-Medium.ttf",
-		}
+		return entry.darwin
 	case "windows":
-		return []string{
-			`C:\Windows\Fonts\segoeui.ttf`,
-			`C:\Windows\Fonts\arial.ttf`,
-		}
+		return entry.windows
 	default:
-		return []string{
-			"/usr/share/fonts/TTF/Inter-Medium.ttf",
-			"/usr/share/fonts/TTF/Inter-Regular.ttf",
-			"/usr/share/fonts/noto/NotoSans-Medium.ttf",
-			"/usr/share/fonts/noto/NotoSans-Regular.ttf",
-			"/usr/share/fonts/TTF/DejaVuSans.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-			"/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-		}
-	}
-}
-
-func monoRegularCandidates() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{
-			"/Library/Fonts/JetBrainsMono-Regular.ttf",
-			"/System/Library/Fonts/SFNSMono.ttf",
-			"/System/Library/Fonts/Menlo.ttc",
-			"/System/Library/Fonts/Monaco.ttf",
-		}
-	case "windows":
-		return []string{
-			`C:\Windows\Fonts\CascadiaMono.ttf`,
-			`C:\Windows\Fonts\CascadiaCode.ttf`,
-			`C:\Windows\Fonts\consola.ttf`,
-			`C:\Windows\Fonts\lucon.ttf`,
-		}
-	default:
-		return []string{
-			"/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Regular.ttf",
-			"/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-			"/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-			"/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-			"/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-			"/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-			"/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-		}
-	}
-}
-
-func monoBoldCandidates() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{
-			"/Library/Fonts/JetBrainsMono-Bold.ttf",
-			"/System/Library/Fonts/SFNSMono.ttf",
-			"/System/Library/Fonts/Menlo.ttc",
-		}
-	case "windows":
-		return []string{
-			`C:\Windows\Fonts\CascadiaMono.ttf`,
-			`C:\Windows\Fonts\consolab.ttf`,
-		}
-	default:
-		return []string{
-			"/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Bold.ttf",
-			"/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf",
-			"/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf",
-			"/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
-			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-			"/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
-			"/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
-		}
-	}
-}
-
-func cjkFontCandidates() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{
-			"/System/Library/Fonts/Hiragino Sans GB.ttc",
-			"/System/Library/Fonts/AppleSDGothicNeo.ttc",
-		}
-	case "windows":
-		return []string{
-			`C:\Windows\Fonts\YuGothM.ttc`,
-			`C:\Windows\Fonts\meiryo.ttc`,
-			`C:\Windows\Fonts\msgothic.ttc`,
-		}
-	default:
-		return []string{
-			"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-			"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-		}
+		return entry.unix
 	}
 }
 
@@ -324,29 +231,51 @@ func (a *fontAtlas) faceForLocked(k faceKey) (font.Face, fontMetrics) {
 		ascent:  m.Ascent.Round(),
 		descent: m.Descent.Round(),
 	}
+	if len(a.faces) >= 128 {
+		clear(a.faces)
+		clear(a.metrics)
+	}
 	a.faces[k] = face
 	a.metrics[k] = fm
 	return face, fm
 }
 
+func copyAlphaMask(dr image.Rectangle, mask image.Image, maskp image.Point) []byte {
+	gw, gh := dr.Dx(), dr.Dy()
+	buf := make([]byte, gw*gh)
+	if am, ok := mask.(*image.Alpha); ok {
+		for y := range gh {
+			srcOff := (maskp.Y+y-am.Rect.Min.Y)*am.Stride + (maskp.X - am.Rect.Min.X)
+			copy(buf[y*gw:(y+1)*gw], am.Pix[srcOff:srcOff+gw])
+		}
+		return buf
+	}
+	for y := range gh {
+		for x := range gw {
+			_, _, _, av := mask.At(maskp.X+x, maskp.Y+y).RGBA()
+			buf[y*gw+x] = uint8(av >> 8)
+		}
+	}
+	return buf
+}
+
 func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fontMetrics) {
 	px := max(8, int(float64(cellH)*0.72))
 	cjk := isCJKRune(r) && a.cjkFont != nil
-	gk := glyphKey{r: r, bold: bold && !cjk, cjk: cjk, px: px}
+	gk := glyphKey{r: r, bold: bold && !cjk, cjk: cjk, px: px, cellW: cellW}
 	fk := faceKey{bold: gk.bold, cjk: gk.cjk, px: px}
 
 	a.mu.RLock()
 	if g, ok := a.glyphs[gk]; ok {
-		fm := a.metrics[fk]
 		a.mu.RUnlock()
-		return g, fm
+		return g, g.fm
 	}
 	a.mu.RUnlock()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if g, ok := a.glyphs[gk]; ok {
-		return g, a.metrics[fk]
+		return g, g.fm
 	}
 
 	face, fm := a.faceForLocked(fk)
@@ -370,36 +299,20 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 		}
 	}
 	if !ok || mask == nil || dr.Empty() {
-		cg := cachedGlyph{adv: adv.Round(), ok: false}
+		cg := cachedGlyph{adv: adv.Round(), fm: fm, ok: false}
 		a.glyphs[gk] = cg
 		return cg, fm
 	}
 
-	gw, gh := dr.Dx(), dr.Dy()
-	buf := make([]byte, gw*gh)
-	if alpha, ok := mask.(*image.Alpha); ok {
-		for y := range gh {
-			srcOff := (maskp.Y+y-alpha.Rect.Min.Y)*alpha.Stride + (maskp.X - alpha.Rect.Min.X)
-			copy(buf[y*gw:(y+1)*gw], alpha.Pix[srcOff:srcOff+gw])
-		}
-	} else {
-		for y := range gh {
-			for x := range gw {
-				_, _, _, av := mask.At(maskp.X+x, maskp.Y+y).RGBA()
-				buf[y*gw+x] = uint8(av >> 8)
-			}
-		}
-	}
-
 	advPx := adv.Round()
-	ox := dr.Min.X + (cellW-advPx)/2
 	cg := cachedGlyph{
-		alpha: buf,
-		w:     gw,
-		h:     gh,
-		ox:    ox,
+		alpha: copyAlphaMask(dr, mask, maskp),
+		w:     dr.Dx(),
+		h:     dr.Dy(),
+		ox:    dr.Min.X + (cellW-advPx)/2,
 		oy:    dr.Min.Y,
 		adv:   advPx,
+		fm:    fm,
 		ok:    true,
 	}
 	if len(a.glyphs) > 4096 {
@@ -419,24 +332,6 @@ func (a *fontAtlas) renderDisplayStringInRect(fb *Framebuffer, text string, fg C
 		x, y, w, h int
 		alpha      []byte
 		isSuffix   bool
-	}
-	copyMask := func(dr image.Rectangle, mask image.Image, maskp image.Point) []byte {
-		gw, gh := dr.Dx(), dr.Dy()
-		buf := make([]byte, gw*gh)
-		if am, ok := mask.(*image.Alpha); ok {
-			for y := range gh {
-				srcOff := (maskp.Y+y-am.Rect.Min.Y)*am.Stride + (maskp.X - am.Rect.Min.X)
-				copy(buf[y*gw:(y+1)*gw], am.Pix[srcOff:srcOff+gw])
-			}
-		} else {
-			for y := range gh {
-				for x := range gw {
-					_, _, _, av := mask.At(maskp.X+x, maskp.Y+y).RGBA()
-					buf[y*gw+x] = uint8(av >> 8)
-				}
-			}
-		}
-		return buf
 	}
 
 	// 2x supersampling with HintingNone yields crisp, non-pixelated anti-aliased curves
@@ -471,7 +366,7 @@ func (a *fontAtlas) renderDisplayStringInRect(fb *Framebuffer, text string, fg C
 				// Copy alpha mask immediately: opentype.Face reuses its internal alpha buffer per call.
 				rparts = append(rparts, rasterPart{
 					x: dr.Min.X, y: dr.Min.Y, w: dr.Dx(), h: dr.Dy(),
-					alpha: copyMask(dr, mask, maskp),
+					alpha: copyAlphaMask(dr, mask, maskp),
 				})
 				if !haveInk {
 					minX, minY, maxX, maxY = dr.Min.X, dr.Min.Y, dr.Max.X, dr.Max.Y
@@ -504,7 +399,7 @@ func (a *fontAtlas) renderDisplayStringInRect(fb *Framebuffer, text string, fg C
 					if ok && mask != nil && !dr.Empty() {
 						rparts = append(rparts, rasterPart{
 							x: dr.Min.X, y: dr.Min.Y, w: dr.Dx(), h: dr.Dy(),
-							alpha:    copyMask(dr, mask, maskp),
+							alpha:    copyAlphaMask(dr, mask, maskp),
 							isSuffix: true,
 						})
 						minX = min(minX, dr.Min.X)
@@ -611,25 +506,7 @@ func (a *fontAtlas) renderDisplayStringInRect(fb *Framebuffer, text string, fg C
 			} else {
 				cr, cg, cb, ca = sr, sgr, sbl, sa
 			}
-			off := dstRow + dx*4
-			da := int(pix[off+3])
-			if da == 0 {
-				pix[off] = cr
-				pix[off+1] = cg
-				pix[off+2] = cb
-				pix[off+3] = uint8(ca)
-				continue
-			}
-			// Porter-Duff source-over straight alpha blend onto existing framebuffer content.
-			outA := ca + (da*(255-ca)+127)/255
-			if outA <= 0 {
-				continue
-			}
-			inv := 255 - ca
-			pix[off] = uint8((int(cr)*ca + int(pix[off])*da*inv/255 + outA/2) / outA)
-			pix[off+1] = uint8((int(cg)*ca + int(pix[off+1])*da*inv/255 + outA/2) / outA)
-			pix[off+2] = uint8((int(cb)*ca + int(pix[off+2])*da*inv/255 + outA/2) / outA)
-			pix[off+3] = uint8(outA)
+			blendStraightOver(pix, dstRow+dx*4, cr, cg, cb, uint8(ca))
 		}
 	}
 	return true

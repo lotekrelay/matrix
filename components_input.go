@@ -11,22 +11,20 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-// A supplied value belongs to the parent, including zero values. Without
-// one, the default seeds local state once and changes still notify the parent.
-func useControlValue[T any](c *Ctx, value *T, initial T, onChange func(T)) (T, func(T)) {
-	local, set := UseState(c, initial)
-	if value != nil {
-		local = *value
-	}
-	return local, func(next T) {
-		if value == nil {
-			set(next)
-		}
-		if onChange != nil {
-			onChange(next)
-		}
-	}
-}
+const (
+	controlRowFrac     = 0.92
+	checkboxSidePx     = 22.0
+	checkboxRadiusPx   = 4.0
+	checkboxUnit       = (16.0 / 24.0 * 1.6) / (checkboxSidePx / 2)
+	controlScale       = controlRowFrac / checkboxSidePx
+	switchRailPx       = 18.0
+	switchKnobPx       = 14.0
+	switchRailAspc     = 37.2 / 18.0
+	radioSidePx        = 18.0
+	radioDotFrac       = 0.5
+	switchDefaultDepth = 2
+	rangeDefaultDepth  = 2
+)
 
 // ButtonVariant selects one appearance for a button.
 type ButtonVariant uint8
@@ -46,6 +44,7 @@ type ButtonProps struct {
 	Variant    ButtonVariant
 	Label      string
 	Icon       string
+	VectorIcon IconName
 	Glass      bool
 	Tinted     bool
 	Convex     bool
@@ -56,6 +55,7 @@ type ButtonProps struct {
 	Active     int
 	Rounded    Radius
 	Role       ColorRole
+	HoverRole  ColorRole
 
 	Toggle         bool
 	Checked        *bool // When set, the parent owns the value.
@@ -71,8 +71,6 @@ type ButtonProps struct {
 
 	OnClick  func()
 	OnChange func(bool)
-
-	hoverRole ColorRole
 }
 
 const (
@@ -81,11 +79,8 @@ const (
 	buttonWaveTick  = buttonWaveCycle / buttonWaveSteps
 )
 
-var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
-	th := UseTheme(c)
+func usePressFlash(c *Ctx, animated bool) (bool, func()) {
 	app := UseApp(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
-	hovered, setHovered := UseState(c, false)
 	pressedFlash, setPressedFlash := UseState(c, false)
 	flashStop := UseRef(c, (Cleanup)(nil))
 	UseEffect(c, func() Cleanup {
@@ -95,12 +90,131 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 			}
 		}
 	}, OnMount)
+	flash := func() {
+		if flashStop.Current != nil {
+			flashStop.Current()
+		}
+		setPressedFlash(true)
+		if clk := app.Clock(); clk != nil && animated {
+			flashStop.Current = clk.AfterFunc(120*time.Millisecond, func() {
+				setPressedFlash(false)
+			})
+		} else {
+			setPressedFlash(false)
+		}
+	}
+	return pressedFlash, flash
+}
 
+var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
+	th := UseTheme(c)
+	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+	hovered, setHovered := UseState(c, false)
+	mouseDown, setMouseDown := UseState(c, false)
+	pressedFlash, triggerFlash := usePressFlash(c, th.Animations)
 	checkedState, setCheckedState := useControlValue(c, p.Checked, p.DefaultChecked, p.OnChange)
 
-	wantWave := (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
+	vectorOnly := p.VectorIcon != IconNone && p.Icon == "" && p.Label == "" && len(c.Children()) == 0 && !p.Loading && !p.Toggle
+	wantWave := !vectorOnly && (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
 	waveStep := usePhase(c, wantWave, buttonWaveTick, buttonWaveSteps)
 	spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
+
+	trigger := func() {
+		if p.Disabled || p.Loading {
+			return
+		}
+		triggerFlash()
+		if p.Toggle {
+			setCheckedState(!checkedState)
+		}
+		if p.OnClick != nil {
+			p.OnClick()
+		}
+	}
+
+	if vectorOnly {
+		st := p.Style
+		if st.Width.IsAuto() {
+			if p.Variant == ButtonText {
+				st.Width = Cells(2)
+			} else {
+				st.Width = Cells(3)
+			}
+		}
+		if st.Height.IsAuto() {
+			if p.Variant == ButtonText {
+				st.Height = Cells(1)
+			} else {
+				st.Height = Cells(2)
+			}
+		}
+		st.NoShrink = true
+		if !p.Disabled {
+			st.MouseShape = MouseShapePointer
+		}
+		rad := p.Rounded
+		if rad == RadiusAuto {
+			rad = RadiusPill
+		}
+		role := p.Role
+		if p.Variant == ButtonSolid && role == RoleDefault {
+			role = RolePrimary
+		}
+		customBG := st.BG
+		hostStyle := st
+		hostStyle.BG = NoColor
+		return graphic(iconButtonGraphic{
+			Icon:       p.VectorIcon,
+			Variant:    p.Variant,
+			Rounded:    rad,
+			Role:       role,
+			HoverRole:  p.HoverRole,
+			Borderless: p.Borderless || p.Variant == ButtonText,
+			Shadow:     p.Shadow,
+			Disabled:   p.Disabled,
+			Hovered:    hovered && !p.Disabled,
+			Focused:    focus.Visible && !p.Disabled,
+			Pressed:    !p.Disabled && (mouseDown || pressedFlash),
+			CustomFG:   st.FG,
+			CustomBG:   customBG,
+		}, Props{
+			ID:        focus.ID,
+			Focusable: !p.Disabled,
+			AutoFocus: p.AutoFocus,
+			Style:     hostStyle,
+			OnMouseEnter: func(*MouseEvent) {
+				if !p.Disabled {
+					setHovered(true)
+				}
+			},
+			OnMouseLeave: func(*MouseEvent) {
+				setHovered(false)
+				setMouseDown(false)
+			},
+			OnMouseDown: func(ev *MouseEvent) {
+				if ev.Button == MouseLeft && !p.Disabled {
+					ev.StopPropagation()
+					setMouseDown(true)
+				}
+			},
+			OnMouseUp: func(ev *MouseEvent) {
+				if ev.Button == MouseLeft {
+					setMouseDown(false)
+				}
+			},
+			OnClick: func(ev *MouseEvent) {
+				ev.StopPropagation()
+				trigger()
+			},
+			OnKeyDown: func(ev *KeyEvent) {
+				if ev.Key == KeyEnter || ev.Key == KeySpace {
+					ev.StopPropagation()
+					ev.PreventDefault()
+					trigger()
+				}
+			},
+		})
+	}
 
 	variant := p.Variant
 	solid := variant == ButtonSolid
@@ -138,29 +252,6 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		hoverDelta = 0
 	}
 
-	trigger := func() {
-		if p.Disabled || p.Loading {
-			return
-		}
-		if flashStop.Current != nil {
-			flashStop.Current()
-		}
-		setPressedFlash(true)
-		if clk := app.Clock(); clk != nil && th.Animations {
-			flashStop.Current = clk.AfterFunc(120*time.Millisecond, func() {
-				setPressedFlash(false)
-			})
-		} else {
-			setPressedFlash(false)
-		}
-		if p.Toggle {
-			setCheckedState(!checkedState)
-		}
-		if p.OnClick != nil {
-			p.OnClick()
-		}
-	}
-
 	st := p.Style
 	if !p.Disabled && !p.Loading {
 		st.MouseShape = MouseShapePointer
@@ -172,10 +263,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		p.Role = RolePrimary
 	}
 	if variant == ButtonText && !st.BG.IsSet() {
-		accent := th.Primary
-		if p.Role != RoleDefault {
-			accent = th.RoleColor(p.Role)
-		}
+		accent := th.accentOr(p.Role, th.Primary)
 		if isPressed {
 			st.BG = Mix(th.BGSecondary, accent, .22)
 		} else if (hovered || focus.Visible) && !p.Disabled {
@@ -187,14 +275,10 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		if !borderless {
 			st.BG = th.BGSecondary
 		}
-	} else if p.hoverRole != RoleDefault && (lifted || isPressed) {
-		st.FG = th.RoleColor(p.hoverRole)
+	} else if p.HoverRole != RoleDefault && (lifted || isPressed) {
+		st.FG = th.RoleColor(p.HoverRole)
 	} else if variant == ButtonText && focus.Visible && !isPressed {
-		if p.Role != RoleDefault {
-			st.FG = th.RoleColor(p.Role)
-		} else {
-			st.FG = th.FGHighlight
-		}
+		st.FG = th.accentOr(p.Role, th.FGHighlight)
 	}
 	// Text and custom children inherit the same contrast and interaction
 	// colors from Surface. Keep the control silhouette visible inside a card.
@@ -241,6 +325,17 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 	var parts []Node
 	if icon != "" {
 		parts = append(parts, Text(icon, Style{Attrs: attrs, TextWrap: WrapNone, NoShrink: true}))
+	} else if p.VectorIcon != IconNone {
+		iconColor := st.FG
+		if !iconColor.IsSet() && solid {
+			iconColor = contrastInk(th.accentOr(p.Role, th.Primary))
+		}
+		parts = append(parts, graphic(iconGraphic{
+			Name:  p.VectorIcon,
+			Color: iconColor,
+			Role:  p.Role,
+			Bold:  attrs&AttrBold != 0,
+		}, Props{Style: NewStyle().W(2).H(1).Fixed()}))
 	}
 	if p.Label != "" {
 		parts = append(parts, Text(p.Label, Style{Attrs: attrs, TextWrap: WrapTruncate}))
@@ -263,7 +358,7 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 	if st.Padding == (Edges{}) {
 		// The painted edge already contributes one column on each side; single-glyph
 		// compact surfaced buttons need zero extra interior spaces so they stay tight.
-		singleGlyph := compact && !borderless && len(c.Children()) == 0 &&
+		singleGlyph := compact && !borderless && len(c.Children()) == 0 && p.VectorIcon == IconNone &&
 			len([]rune(icon))+len([]rune(p.Label)) == 1
 		pad := 1
 		if singleGlyph {
@@ -324,29 +419,10 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 	}, parts...)
 })
 
-// Button renders an interactive Neo morphonic button.
+// Button renders an interactive Neo morphonic button (including circular/rounded
+// vector icon buttons when VectorIcon is set without a Label or children).
 func Button(props ButtonProps, children ...Node) *Element {
 	return buttonComp(props, children...)
-}
-
-// CloseButtonProps configures a compact Neo [CloseButton].
-type CloseButtonProps struct {
-	ID       string
-	Disabled bool
-	OnClick  func()
-}
-
-// CloseButton renders a compact `✕` close button that highlights in the danger role when hovered or focused.
-func CloseButton(props CloseButtonProps) *Element {
-	return Button(ButtonProps{
-		ID:        props.ID,
-		Icon:      "✕",
-		Variant:   ButtonText,
-		Rounded:   RadiusPill,
-		Disabled:  props.Disabled,
-		OnClick:   props.OnClick,
-		hoverRole: RoleDanger,
-	})
 }
 
 // ButtonGroupProps configures a shared Neo morphonic [ButtonGroup] container.
@@ -368,7 +444,7 @@ func ButtonGroup(props ButtonGroupProps, children ...Node) *Element {
 		elev = 2
 	}
 	rad := props.Rounded
-	if rad == RadiusMD {
+	if rad == RadiusAuto {
 		rad = RadiusLG
 	}
 	st := props.Style
@@ -447,9 +523,6 @@ func graphemesFitting(line []string, width int) int {
 	return len(line)
 }
 
-// graphemeCursor maps a byte offset in s to a cursor index. An edit can merge
-// with the clusters around it, so the cursor goes behind the cluster holding
-// the offset.
 // hasControlByte reports whether s may hold a control character: a C0 byte,
 // DEL, or the lead byte shared by the C1 controls.
 func hasControlByte(s string) bool {
@@ -461,6 +534,46 @@ func hasControlByte(s string) bool {
 	return false
 }
 
+func sanitizePaste(s string, multiline bool) string {
+	if !hasControlByte(s) {
+		return s
+	}
+	if multiline {
+		s = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s)
+	} else {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n':
+			if multiline {
+				return r
+			}
+			return ' '
+		case r == '\r' || r == '\t':
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func spliceGraphemes(s []string, from, to int, ins ...string) []string {
+	next := make([]string, 0, len(s)-(to-from)+len(ins))
+	next = append(next, s[:from]...)
+	next = append(next, ins...)
+	next = append(next, s[to:]...)
+	return next
+}
+
+func isPrintableKey(ev *KeyEvent) bool {
+	return (ev.Key == KeyRune || ev.Key == KeySpace) && ev.Mod&^ModShift == 0 && ev.Rune != 0
+}
+
+// graphemeCursor maps a byte offset in s to a cursor index. An edit can merge
+// with the clusters around it, so the cursor goes behind the cluster holding
+// the offset.
 func graphemeCursor(s string, off int) int {
 	if off <= 0 {
 		return 0
@@ -580,7 +693,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		fg = th.FGSecondary
 	}
 	if p.Disabled {
-		fg = th.FGDisabled.BlendOver(th.BG)
+		fg = th.disabledInk()
 	}
 
 	var hwCursor Cursor
@@ -612,7 +725,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	if p.Prefix != "" {
 		preFG := th.Primary
 		if p.Disabled {
-			preFG = th.FGDisabled.BlendOver(th.BG)
+			preFG = th.disabledInk()
 		}
 		children = append(children, Text(p.Prefix, NewStyle().FGColor(preFG).NoWrapText().Fixed()))
 	}
@@ -653,7 +766,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 
 	rad := p.Rounded
-	if rad == RadiusMD && !p.Framed {
+	if rad == RadiusAuto && !p.Framed {
 		rad = RadiusPill
 	}
 
@@ -680,18 +793,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			}
 			ev.StopPropagation()
 			// A single-line value holds no line breaks, tabs or other controls.
-			clean := ev.Text
-			if hasControlByte(clean) {
-				clean = strings.Map(func(r rune) rune {
-					switch {
-					case r == '\n' || r == '\r' || r == '\t':
-						return ' '
-					case unicode.IsControl(r):
-						return -1
-					}
-					return r
-				}, strings.ReplaceAll(clean, "\r\n", "\n"))
-			}
+			clean := sanitizePaste(ev.Text, false)
 			if clean == "" {
 				return
 			}
@@ -729,19 +831,13 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if cursorIdx > 0 {
-					next := make([]string, 0, len(clusters)-1)
-					next = append(next, clusters[:cursorIdx-1]...)
-					next = append(next, clusters[cursorIdx:]...)
-					commitValue(next, cursorIdx-1)
+					commitValue(spliceGraphemes(clusters, cursorIdx-1, cursorIdx), cursorIdx-1)
 				}
 			case ev.Key == KeyDelete || ev.Matches("ctrl+d"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if cursorIdx < len(clusters) {
-					next := make([]string, 0, len(clusters)-1)
-					next = append(next, clusters[:cursorIdx]...)
-					next = append(next, clusters[cursorIdx+1:]...)
-					commitValue(next, cursorIdx)
+					commitValue(spliceGraphemes(clusters, cursorIdx, cursorIdx+1), cursorIdx)
 				}
 			case ev.Matches("ctrl+u"):
 				ev.StopPropagation()
@@ -761,19 +857,11 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 				for i > 0 && clusters[i-1] != " " {
 					i--
 				}
-				next := make([]string, 0, len(clusters)-(cursorIdx-i))
-				next = append(next, clusters[:i]...)
-				next = append(next, clusters[cursorIdx:]...)
-				commitValue(next, i)
-			case (ev.Key == KeyRune || ev.Key == KeySpace) && ev.Mod&^(ModShift) == 0 && ev.Rune != 0:
+				commitValue(spliceGraphemes(clusters, i, cursorIdx), i)
+			case isPrintableKey(ev):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				ins := string(ev.Rune)
-				next := make([]string, 0, len(clusters)+1)
-				next = append(next, clusters[:cursorIdx]...)
-				next = append(next, ins)
-				next = append(next, clusters[cursorIdx:]...)
-				commitValue(next, cursorIdx+1)
+				commitValue(spliceGraphemes(clusters, cursorIdx, cursorIdx, string(ev.Rune)), cursorIdx+1)
 			}
 		},
 	}, children...)
@@ -840,7 +928,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	}
 	topRow = max(0, min(len(lines)-visRows, topRow))
 	if !manual {
-		if y := max(curRow-visRows+1, min(curRow, topRow)); y != topRow {
+		if y := windowReveal(topRow, curRow, visRows, len(lines)); y != topRow {
 			topRow = y
 			setTopRow(y)
 		}
@@ -952,18 +1040,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 			}
 			ev.StopPropagation()
 			// Line breaks split lines; a tab becomes a space and other controls are dropped.
-			text := strings.Map(func(r rune) rune {
-				switch {
-				case r == '\n':
-					return r
-				case r == '\t':
-					return ' '
-				case unicode.IsControl(r):
-					return -1
-				}
-				return r
-			}, strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(ev.Text))
-			pasted := strings.Split(text, "\n")
+			pasted := strings.Split(sanitizePaste(ev.Text, true), "\n")
 			if len(pasted) == 0 {
 				return
 			}
@@ -1060,11 +1137,8 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if curCol > 0 {
-					row := make([]string, 0, len(lines[curRow])-1)
-					row = append(row, lines[curRow][:curCol-1]...)
-					row = append(row, lines[curRow][curCol:]...)
 					next := append([][]string(nil), lines...)
-					next[curRow] = row
+					next[curRow] = spliceGraphemes(lines[curRow], curCol-1, curCol)
 					commitLines(next, curRow, curCol-1)
 				} else if curRow > 0 {
 					prevLen := len(lines[curRow-1])
@@ -1079,11 +1153,8 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if curCol < len(lines[curRow]) {
-					row := make([]string, 0, len(lines[curRow])-1)
-					row = append(row, lines[curRow][:curCol]...)
-					row = append(row, lines[curRow][curCol+1:]...)
 					next := append([][]string(nil), lines...)
-					next[curRow] = row
+					next[curRow] = spliceGraphemes(lines[curRow], curCol, curCol+1)
 					commitLines(next, curRow, curCol)
 				} else if curRow < len(lines)-1 {
 					merged := append(append([]string(nil), lines[curRow]...), lines[curRow+1]...)
@@ -1093,15 +1164,11 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 					next = append(next, lines[curRow+2:]...)
 					commitLines(next, curRow, curCol)
 				}
-			case (ev.Key == KeyRune || ev.Key == KeySpace) && ev.Mod&^(ModShift) == 0 && ev.Rune != 0:
+			case isPrintableKey(ev):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				row := make([]string, 0, len(lines[curRow])+1)
-				row = append(row, lines[curRow][:curCol]...)
-				row = append(row, string(ev.Rune))
-				row = append(row, lines[curRow][curCol:]...)
 				next := append([][]string(nil), lines...)
-				next[curRow] = row
+				next[curRow] = spliceGraphemes(lines[curRow], curCol, curCol, string(ev.Rune))
 				commitLines(next, curRow, curCol+1)
 			}
 		},
@@ -1158,14 +1225,11 @@ type switchGraphic struct {
 	Role     ColorRole
 }
 
-func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
-	accentOK := th.Primary
-	if d.Role != RoleDefault {
-		accentOK = th.RoleColor(d.Role)
-	}
+func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
+	accentOK := th.accentOr(d.Role, th.Primary)
 	material := th.BG
 	if d.Tinted {
-		material = Mix(th.BG, controlAccent(d.Role, th), 0.02)
+		material = Mix(th.BG, th.RoleColor(d.Role), 0.02)
 	}
 	ml := controlWell(material, 0.25, -2, d.Depth, switchDefaultDepth, th, th.Light)
 	railOK := ml.bodyOK
@@ -1173,15 +1237,12 @@ func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities
 		railOK = accentOK
 	}
 	knobOK := NeoWhite
-	if !d.Checked && th.Mode == ModeLight {
-		knobOK = NeoWhite
-	}
 	if d.Disabled {
 		railOK = material
 		if d.Checked {
 			railOK = Mix(th.BG, th.FG, 0.10)
 		}
-		knobOK = th.FGDisabled.BlendOver(th.BG)
+		knobOK = th.disabledInk()
 	}
 
 	canvas := okRGB(th.BG)
@@ -1210,7 +1271,7 @@ func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities
 		knobCX = (cx + hx) - hy
 	}
 
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
+	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
 		dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
 		cov := clamp01(0.5 - dist)
 		if cov <= 0 {
@@ -1243,6 +1304,73 @@ func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities
 	})
 }
 
+func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	accent := th.accentOr(d.Role, th.Primary)
+	rail := Mix(th.BGSecondary, th.FG, depthTone(.22, d.Depth, switchDefaultDepth))
+	if d.Tinted {
+		rail = Mix(rail, accent, .18)
+	}
+	if d.Focused && !d.Checked {
+		if th.Mode == ModeLight {
+			rail = Mix(rail, th.ShadowDark, .16)
+		} else {
+			rail = Mix(rail, th.FG, .14)
+		}
+	}
+	if d.Checked {
+		rail = accent
+	}
+	if d.Disabled {
+		rail = Mix(rail, th.BGSecondary, .62)
+	}
+
+	if buf.Caps.RoundedCaps && r.W >= 4 {
+		knob := 1
+		if d.Checked {
+			knob = r.W - 2
+		}
+		knobFG := NeoWhite
+		if d.Disabled {
+			knobFG = th.disabledInk()
+		}
+		buf.setCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: rail})
+		buf.fillRect(Rect{r.X + 1, r.Y, r.W - 2, 1}, rail, ' ')
+		buf.setCell(r.X+r.W-1, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: rail})
+		buf.setCell(r.X+knob, r.Y, Cell{Rune: '●', Width: 1, FG: knobFG, BG: rail, Attrs: AttrBold})
+		return
+	}
+
+	// Universal Unicode 1.1 sleek track + circular thumb (zero ANSI block bricks).
+	if d.Checked {
+		track := accent
+		knobFG := accent
+		if th.Mode == ModeDark {
+			knobFG = Mix(accent, NeoWhite, .35)
+		}
+		if d.Disabled {
+			track = th.disabledInk()
+			knobFG = track
+		}
+		buf.rail(r.X, r.Y, max(1, r.W-2), track)
+		buf.setRune(r.X+max(1, r.W-2), r.Y, '●', knobFG, NoColor)
+		return
+	}
+	knobFG := th.FGSecondary
+	trackFG := th.Border
+	if d.Focused && !d.Disabled {
+		knobFG = accent
+		trackFG = Mix(th.Border, accent, .45)
+	}
+	if d.Disabled {
+		knobFG = th.disabledInk()
+		trackFG = knobFG
+	}
+	buf.setRune(r.X, r.Y, '○', knobFG, NoColor)
+	for x := r.X + 1; x < r.X+r.W-1; x++ {
+		buf.setRune(x, r.Y, '─', trackFG, NoColor)
+	}
+}
+
 func useToggle(c *Ctx, value *bool, initial, disabled bool, onChange func(bool)) (bool, func()) {
 	checked, set := useControlValue(c, value, initial, onChange)
 	return checked, func() {
@@ -1262,7 +1390,7 @@ func toggleRow(th *Theme, focus FocusHandle, autoFocus, disabled bool, st Style,
 			attrs |= AttrBold
 		}
 		if disabled {
-			lblFG = th.FGDisabled.BlendOver(th.BG)
+			lblFG = th.disabledInk()
 			attrs |= AttrDim
 		}
 		lblNode = Text(label, Style{FG: lblFG, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
@@ -1335,15 +1463,12 @@ type checkboxGraphic struct {
 	Role          ColorRole
 }
 
-func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
-	accentOK := controlAccent(d.Role, th)
-	if d.Role == RoleDefault && (d.Checked || d.Indeterminate) {
-		accentOK = th.Primary
-	}
+func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
+	accentOK := th.accentOr(d.Role, th.Primary)
 	if d.Disabled {
-		accentOK = th.FGDisabled.BlendOver(th.BG)
+		accentOK = th.disabledInk()
 	}
-	ml := resolveMorphLighting(morphVisual{Elevation: -2}, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
+	ml := resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
 	tileOK := ml.bodyOK
 	selected := d.Checked || d.Indeterminate
 	if d.Disabled {
@@ -1370,16 +1495,10 @@ func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabiliti
 	offX := ml.lx * h * 0.22
 	offY := ml.ly * h * 0.22
 	u := h * checkboxUnit
-	sdSeg := func(px, py, ax, ay, bx, by float64) float64 {
-		pax, pay := px-ax, py-ay
-		bax, bay := bx-ax, by-ay
-		t := clamp01((pax*bax + pay*bay) / max(1e-6, bax*bax+bay*bay))
-		return math.Hypot(pax-bax*t, pay-bay*t)
-	}
 	checkHW := max(0.8, u)
 	barHW := max(0.7, u*0.625)
 
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
+	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
 		dist := sdRoundedBox(fx, fy, cx, cy, h, h, rad)
 		cov := clamp01(0.5 - dist)
 		if cov <= 0 {
@@ -1400,17 +1519,60 @@ func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabiliti
 		}
 		switch {
 		case d.Indeterminate:
-			dm := sdSeg(fx, fy, cx-5*u, cy, cx+5*u, cy) - barHW
+			dm := sdSegment(fx, fy, cx-5*u, cy, cx+5*u, cy) - barHW
 			in = mixRGB(in, acc, clamp01(0.5-dm))
 		case d.Checked:
-			d1 := sdSeg(fx, fy, cx-4*u, cy-0.25*u, cx-1*u, cy+2.5*u)
-			d2 := sdSeg(fx, fy, cx-1*u, cy+2.5*u, cx+4*u, cy-2.5*u)
+			d1 := sdSegment(fx, fy, cx-4*u, cy-0.25*u, cx-1*u, cy+2.5*u)
+			d2 := sdSegment(fx, fy, cx-1*u, cy+2.5*u, cx+4*u, cy-2.5*u)
 			dc := min(d1, d2) - checkHW
 			in = mixRGB(in, acc, clamp01(0.5-dc))
 		}
 		out := mixRGB(canvas, in, cov)
 		return out[0], out[1], out[2]
 	})
+}
+
+func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	accent := th.accentOr(d.Role, th.Primary)
+	selected := d.Checked || d.Indeterminate
+	if !selected {
+		fg := th.FGSecondary
+		if d.Focused {
+			fg = accent
+		}
+		if d.Disabled {
+			fg = th.disabledInk()
+		}
+		cx := r.X + r.W/2
+		buf.setRune(cx, r.Y, '□', fg, NoColor)
+		return
+	}
+
+	tile := accent
+	if d.Disabled {
+		tile = Mix(tile, th.BGSecondary, .55)
+	}
+	glyph := '✓'
+	if d.Indeterminate {
+		glyph = '−'
+	}
+	ink := contrastInk(tile)
+	if d.Disabled {
+		ink = th.disabledInk()
+	}
+	if d.Focused && !d.Disabled {
+		tile = Mix(tile, th.ShadowLight, .18)
+	}
+	attrs := AttrBold
+	if buf.Caps.RoundedCaps && r.W >= 3 {
+		buf.setCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: tile})
+		buf.setCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
+		buf.setCell(r.X+2, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: tile})
+		return
+	}
+	buf.setCell(r.X, r.Y, Cell{Rune: '▐', Width: 1, FG: tile})
+	buf.setCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
+	buf.setCell(r.X+2, r.Y, Cell{Rune: '▌', Width: 1, FG: tile})
 }
 
 var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
@@ -1458,15 +1620,12 @@ type radioGraphic struct {
 	Role     ColorRole
 }
 
-func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
-	accentOK := th.Primary
-	if d.Role != RoleDefault {
-		accentOK = th.RoleColor(d.Role)
-	}
+func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
+	accentOK := th.accentOr(d.Role, th.Primary)
 	if d.Disabled {
-		accentOK = th.FGDisabled.BlendOver(th.BG)
+		accentOK = th.disabledInk()
 	}
-	ml := resolveMorphLighting(morphVisual{Elevation: -2}, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
+	ml := resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
 	canvas := okRGB(th.BG)
 	well := okRGB(ml.bodyOK)
 	lit := okRGB(ml.lightPeak)
@@ -1485,7 +1644,7 @@ func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities)
 	offX := ml.lx * outerR * 0.25
 	offY := ml.ly * outerR * 0.25
 
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
+	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
 		dOuter := math.Hypot(fx-cx, fy-cy) - outerR
 		cov := clamp01(0.5 - dOuter)
 		if cov <= 0 {
@@ -1510,15 +1669,30 @@ func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities)
 		}
 		if d.Checked {
 			if oc := clamp01(0.5 - (math.Hypot(fx-cx, fy-cy) - orbR)); oc > 0 {
-				nx := (fx - cx) / max(1, orbR)
-				ny := (fy - cy) / max(1, orbR)
-				spec := clamp01(0.5 - 0.5*(nx*ml.lx+ny*ml.ly))
+				spec := lightSpec((fx-cx)/max(1, orbR), (fy-cy)/max(1, orbR), ml)
 				in = mixRGB(in, mixRGB(acc, accLit, spec*0.5), oc)
 			}
 		}
 		out := mixRGB(canvas, in, cov)
 		return out[0], out[1], out[2]
 	})
+}
+
+func (d radioGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	ch, fg := '○', th.FGSecondary
+	var attrs TextAttr
+	if d.Checked {
+		ch, fg = '●', th.accentOr(d.Role, th.Primary)
+		if d.Focused {
+			attrs = AttrBold
+		}
+	} else if d.Focused {
+		fg = th.Primary
+	}
+	if d.Disabled {
+		fg = th.FGDisabled
+	}
+	buf.setCell(r.X, r.Y, Cell{Rune: ch, Width: 1, FG: fg, Attrs: attrs})
 }
 
 // RadioGroup renders an interactive Neo morphonic radio group with arrow-key & click selection.
@@ -1560,10 +1734,7 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 		}
 
 		hover, setHover := UseState(c, -1)
-		accent := th.Primary
-		if p.Role != RoleDefault {
-			accent = th.RoleColor(p.Role)
-		}
+		accent := th.accentOr(p.Role, th.Primary)
 		items := make([]Node, 0, len(p.Options))
 		for i, o := range p.Options {
 			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
@@ -1726,89 +1897,107 @@ func (d sliderGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities
 	tickR := max(1.3, hy*0.55)
 	reached := ratio + 1e-4
 
-	pix := fb.Pix
-	w, h := fb.Width, fb.Height
-	for y := range h {
-		fy := float64(y) + 0.5
-		rowOff := y * w * 4
-		for x := range w {
-			fx := float64(x) + 0.5
-			var pr, pg, pb float64
-			pt := 1.0 // transmittance (1 = transparent)
-			blend := func(c rgbF, a float64) {
-				if a <= 0 {
-					return
-				}
-				a = clamp01(a)
-				k := 1.0 - a
-				pr = pr*k + c[0]*a
-				pg = pg*k + c[1]*a
-				pb = pb*k + c[2]*a
-				pt *= k
+	shadeMorphFramebuffer(fb, alphaOut, canvas, func(fx, fy float64, out *morphLayer) {
+		// Clean pill track + accent fill.
+		dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, hy)
+		if cov := clamp01(0.5 - dist); cov > 0 {
+			in := track
+			if fx <= knobCX {
+				fillCov := clamp01(knobCX - fx + 0.5)
+				in = mixRGB(in, acc, fillCov)
 			}
-
-			// Clean pill track + accent fill.
-			dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, hy)
-			if cov := clamp01(0.5 - dist); cov > 0 {
-				in := track
-				if fx <= knobCX {
-					fillCov := clamp01(knobCX - fx + 0.5)
-					in = mixRGB(in, acc, fillCov)
-				}
-				if tickPitch > 0 {
-					j := int(math.Round((fx - tickX0) / tickPitch))
-					for i := max(0, j-1); i <= min(steps, j+1); i++ {
-						tc := clamp01(0.5 - (math.Hypot(fx-(tickX0+float64(i)*tickPitch), fy-cy) - tickR))
-						if tc <= 0 {
-							continue
-						}
-						if float64(i)/float64(steps) <= reached {
-							in = mixRGB(in, knob, tc*0.45)
-						} else {
-							in = mixRGB(in, acc, tc*0.35)
-						}
+			if tickPitch > 0 {
+				j := int(math.Round((fx - tickX0) / tickPitch))
+				for i := max(0, j-1); i <= min(steps, j+1); i++ {
+					tc := clamp01(0.5 - (math.Hypot(fx-(tickX0+float64(i)*tickPitch), fy-cy) - tickR))
+					if tc <= 0 {
+						continue
+					}
+					if float64(i)/float64(steps) <= reached {
+						in = mixRGB(in, knob, tc*0.45)
+					} else {
+						in = mixRGB(in, acc, tc*0.35)
 					}
 				}
-				blend(in, cov)
 			}
+			out.over(in, cov)
+		}
 
-			// Soft drop shadow beneath knob.
-			dShd := math.Hypot(fx-knobCX, fy-(cy+1.4)) - knobR
-			if sw := gaussianShadowWeight(dShd, max(1.6, knobR*0.38)) * shdAlpha; sw > 0.004 {
-				blend(shdCol, sw)
-			}
+		// Soft drop shadow beneath knob.
+		dShd := math.Hypot(fx-knobCX, fy-(cy+1.4)) - knobR
+		if sw := gaussianShadowWeight(dShd, max(1.6, knobR*0.38)) * shdAlpha; sw > 0.004 {
+			out.over(shdCol, sw)
+		}
 
-			// Hover halo or crisp keyboard focus ring.
-			dk := math.Hypot(fx-knobCX, fy-cy) - knobR
-			if d.Focused || d.Active {
-				ring := clamp01(0.5-(dk-2.6)) - clamp01(0.5-(dk-0.8))
-				if ring > 0 {
-					rc := prim
-					if d.Active {
-						rc = acc
-					}
-					blend(rc, ring*0.92)
-				}
-			} else if d.Hovered {
-				halo := clamp01(0.5 - (dk - 3.2))
-				if halo > 0 {
-					blend(acc, halo*0.20)
-				}
-			}
-
-			// Crisp solid circular knob.
-			if kc := clamp01(0.5 - dk); kc > 0 {
-				k := knob
+		// Hover halo or crisp keyboard focus ring.
+		dk := math.Hypot(fx-knobCX, fy-cy) - knobR
+		if d.Focused || d.Active {
+			ring := clamp01(0.5-(dk-2.6)) - clamp01(0.5-(dk-0.8))
+			if ring > 0 {
+				rc := prim
 				if d.Active {
-					k = mixRGB(knob, acc, 0.22)
+					rc = acc
 				}
-				blend(k, kc)
+				out.over(rc, ring*0.92)
 			}
+		} else if d.Hovered {
+			halo := clamp01(0.5 - (dk - 3.2))
+			if halo > 0 {
+				out.over(acc, halo*0.20)
+			}
+		}
 
-			off := rowOff + x*4
-			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(pr, pg, pb, pt, alphaOut, canvas)
+		// Crisp solid circular knob.
+		if kc := clamp01(0.5 - dk); kc > 0 {
+			k := knob
+			if d.Active {
+				k = mixRGB(knob, acc, 0.22)
+			}
+			out.over(k, kc)
+		}
+	})
+}
+
+func (d sliderGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	py := r.Y + r.H/2
+	thumb := int(math.Round(d.Ratio * float64(r.W-1)))
+	track := Mix(th.BGSecondary, th.FG, depthTone(.16, d.Depth, rangeDefaultDepth))
+	if th.Mode == ModeLight {
+		track = Mix(th.BGInset, th.ShadowDark, .16)
+	}
+	buf.rail(r.X, py, thumb, d.Accent)
+	buf.rail(r.X+thumb+1, py, r.W-thumb-1, track)
+	if ticks := min(d.Ticks, r.W-1); ticks >= 2 {
+		for j := 0; j <= ticks; j++ {
+			i := (j*(r.W-1) + ticks/2) / ticks
+			if i == thumb {
+				continue
+			}
+			if i < thumb {
+				buf.setRune(r.X+i, py, '•', d.Accent, NoColor)
+			} else {
+				buf.setRune(r.X+i, py, '·', track, NoColor)
+			}
 		}
 	}
+	outerBG := buf.bgOr(r.X+thumb, py, th.BG)
+	knobFG := th.FG
+	knobBG := outerBG
+	var attrs TextAttr
+	switch {
+	case d.Active:
+		knobFG = contrastInk(d.Accent)
+		knobBG = d.Accent
+		attrs = AttrBold
+	case d.Focused:
+		knobFG = d.Accent
+		knobBG = Mix(outerBG, d.Accent, 0.22)
+		attrs = AttrBold
+	case d.Hovered:
+		knobFG = th.FGHighlight
+		attrs = AttrBold
+	}
+	buf.setCell(r.X+thumb, py, Cell{Rune: '●', Width: 1, FG: knobFG, BG: knobBG, Attrs: attrs})
 }
 
 var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
@@ -1863,12 +2052,9 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		commitVal(minV + r*(maxV-minV))
 	}
 
-	accent := th.Primary
-	if p.Role != RoleDefault {
-		accent = th.RoleColor(p.Role)
-	}
+	accent := th.accentOr(p.Role, th.Primary)
 	if p.Disabled {
-		accent = th.FGDisabled.BlendOver(th.BG)
+		accent = th.disabledInk()
 	}
 	depth := controlDepth(p.Elevation, rangeDefaultDepth)
 
@@ -1920,7 +2106,7 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		lblFG := th.FG
 		var lblAttrs TextAttr
 		if p.Disabled {
-			lblFG = th.FGDisabled.BlendOver(th.BG)
+			lblFG = th.disabledInk()
 			lblAttrs |= AttrDim
 		} else if focus.Visible {
 			lblFG = accent
@@ -1933,7 +2119,7 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		valStr := format(val)
 		width := max(len(valStr), len(format(minV)), len(format(maxV)))
 		if step != math.Trunc(step) && width < 4 {
-			width = min(4, max(width, len(valStr)))
+			width = 4
 		}
 		afterNode = Text(valStr, NewStyle().W(width).AlignText(TextRight).FGColor(accent).Bold().NoWrapText().Fixed())
 	}
@@ -2022,16 +2208,6 @@ type SelectProps[T comparable] struct {
 	OnChange     func(T)
 }
 
-// Search in the requested direction, staying put at either end.
-func enabledItem(count, start, direction, fallback int, disabled func(int) bool) int {
-	for i := start; i >= 0 && i < count; i += direction {
-		if !disabled(i) {
-			return i
-		}
-	}
-	return fallback
-}
-
 // Select renders a tactile Neo dropdown trigger and floating Portal menu.
 func Select[T comparable](props SelectProps[T]) *Element {
 	return genericComponent("Select", props, func(c *Ctx, p SelectProps[T]) Node {
@@ -2081,16 +2257,13 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		page := max(1, menu.H-2)
 		reveal := func(i int) {
 			setHiIdx(i)
-			setTop(max(0, min(count-page, max(i-page+1, min(top, i)))))
+			setTop(windowReveal(top, i, page, count))
 		}
 		show := func() {
 			if count == 0 {
 				return
 			}
-			i := enabledItem(count, matchIdx, 1, -1, disabled)
-			if i < 0 {
-				i = enabledItem(count, matchIdx, -1, -1, disabled)
-			}
+			i := nearestEnabled(count, matchIdx, 1, -1, disabled)
 			if i < 0 {
 				return
 			}
@@ -2100,12 +2273,9 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		if open {
 			hiIdx = min(hiIdx, count-1)
 			if disabled(hiIdx) {
-				hiIdx = next(hiIdx, 1)
-				if disabled(hiIdx) {
-					hiIdx = next(hiIdx, -1)
-				}
+				hiIdx = nearestEnabled(count, hiIdx, 1, hiIdx, disabled)
 			}
-			top = max(0, min(count-page, max(hiIdx-page+1, min(top, hiIdx))))
+			top = windowReveal(top, hiIdx, page, count)
 		}
 
 		commitIdx := func(idx int) {
@@ -2156,10 +2326,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		} else {
 			st.MouseShape = MouseShapePointer
 		}
-		arrowFG := th.Primary
-		if p.Role != RoleDefault {
-			arrowFG = th.RoleColor(p.Role)
-		}
+		arrowFG := th.accentOr(p.Role, th.Primary)
 		if p.Disabled {
 			arrowFG = th.FGDisabled
 		}
@@ -2180,7 +2347,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				bg := NoColor
 				var attrs TextAttr
 				if o.Disabled {
-					fg = th.FGDisabled.BlendOver(th.BG)
+					fg = th.disabledInk()
 					attrs |= AttrDim
 				} else if isHi {
 					fg = th.Primary
@@ -2214,7 +2381,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				}, Text(prefix+o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})).Key(fmt.Sprintf("sel-%d", idx)))
 			}
 
-			popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, 350)},
+			popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, zLayerSelect)},
 				Box(Props{
 					Style: NewStyle().WPct(100).HPct(100),
 					OnWheel: wheelRows(func(delta int) {
@@ -2235,6 +2402,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 						Opaque:    true,
 						Rounded:   RadiusLG,
 						Style:     anchoredStyle(menu).Col().Clip(),
+						OnClick:   stopClick,
 					}, optNodes...),
 				),
 			)
@@ -2315,185 +2483,4 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			popup,
 		)
 	})
-}
-
-func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
-	accent := th.RoleColor(d.Role)
-	if d.Role == RoleDefault {
-		accent = th.Primary
-	}
-	rail := Mix(th.BGSecondary, th.FG, depthTone(.22, d.Depth, switchDefaultDepth))
-	if d.Tinted {
-		rail = Mix(rail, accent, .18)
-	}
-	if d.Focused && !d.Checked {
-		if th.Mode == ModeLight {
-			rail = Mix(rail, th.ShadowDark, .16)
-		} else {
-			rail = Mix(rail, th.FG, .14)
-		}
-	}
-	if d.Checked {
-		rail = accent
-	}
-	if d.Disabled {
-		rail = Mix(rail, th.BGSecondary, .62)
-	}
-
-	if buf.Caps.RoundedCaps && r.W >= 4 {
-		knob := 1
-		if d.Checked {
-			knob = r.W - 2
-		}
-		knobFG := NeoWhite
-		if d.Disabled {
-			knobFG = th.FGDisabled.BlendOver(th.BG)
-		}
-		buf.SetCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: rail})
-		buf.FillRect(Rect{r.X + 1, r.Y, r.W - 2, 1}, rail, ' ')
-		buf.SetCell(r.X+r.W-1, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: rail})
-		buf.SetCell(r.X+knob, r.Y, Cell{Rune: '●', Width: 1, FG: knobFG, BG: rail, Attrs: AttrBold})
-		return
-	}
-
-	// Universal Unicode 1.1 sleek track + circular thumb (zero ANSI block bricks).
-	if d.Checked {
-		track := accent
-		knobFG := accent
-		if th.Mode == ModeDark {
-			knobFG = Mix(accent, NeoWhite, .35)
-		}
-		if d.Disabled {
-			track = th.FGDisabled.BlendOver(th.BG)
-			knobFG = track
-		}
-		buf.rail(r.X, r.Y, max(1, r.W-2), track)
-		buf.setRune(r.X+max(1, r.W-2), r.Y, '●', knobFG, NoColor)
-		return
-	}
-	knobFG := th.FGSecondary
-	trackFG := th.Border
-	if d.Focused && !d.Disabled {
-		knobFG = accent
-		trackFG = Mix(th.Border, accent, .45)
-	}
-	if d.Disabled {
-		knobFG = th.FGDisabled.BlendOver(th.BG)
-		trackFG = knobFG
-	}
-	buf.setRune(r.X, r.Y, '○', knobFG, NoColor)
-	for x := r.X + 1; x < r.X+r.W-1; x++ {
-		buf.setRune(x, r.Y, '─', trackFG, NoColor)
-	}
-}
-
-func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
-	accent := th.Primary
-	if d.Role != RoleDefault {
-		accent = th.RoleColor(d.Role)
-	}
-	selected := d.Checked || d.Indeterminate
-	if !selected {
-		fg := th.FGSecondary
-		if d.Focused {
-			fg = accent
-		}
-		if d.Disabled {
-			fg = th.FGDisabled.BlendOver(th.BG)
-		}
-		cx := r.X + r.W/2
-		buf.setRune(cx, r.Y, '□', fg, NoColor)
-		return
-	}
-
-	tile := accent
-	if d.Disabled {
-		tile = Mix(tile, th.BGSecondary, .55)
-	}
-	glyph := '✓'
-	if d.Indeterminate {
-		glyph = '−'
-	}
-	ink := contrastInk(tile)
-	if d.Disabled {
-		ink = th.FGDisabled.BlendOver(th.BG)
-	}
-	if d.Focused && !d.Disabled {
-		tile = Mix(tile, th.ShadowLight, .18)
-	}
-	attrs := AttrBold
-	if buf.Caps.RoundedCaps && r.W >= 3 {
-		buf.SetCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: tile})
-		buf.SetCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
-		buf.SetCell(r.X+2, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: tile})
-		return
-	}
-	buf.SetCell(r.X, r.Y, Cell{Rune: '▐', Width: 1, FG: tile})
-	buf.SetCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
-	buf.SetCell(r.X+2, r.Y, Cell{Rune: '▌', Width: 1, FG: tile})
-}
-
-func (d radioGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
-	ch, fg := '○', th.FGSecondary
-	var attrs TextAttr
-	if d.Checked {
-		ch, fg = '●', th.Primary
-		if d.Role != RoleDefault {
-			fg = th.RoleColor(d.Role)
-		}
-		if d.Focused {
-			attrs = AttrBold
-		}
-	} else if d.Focused {
-		fg = th.Primary
-	}
-	if d.Disabled {
-		fg = th.FGDisabled
-	}
-	buf.SetCell(r.X, r.Y, Cell{Rune: ch, Width: 1, FG: fg, Attrs: attrs})
-}
-
-func (d sliderGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
-	py := r.Y + r.H/2
-	thumb := int(math.Round(d.Ratio * float64(r.W-1)))
-	track := Mix(th.BGSecondary, th.FG, depthTone(.16, d.Depth, rangeDefaultDepth))
-	if th.Mode == ModeLight {
-		track = Mix(th.BGInset, th.ShadowDark, .16)
-	}
-	buf.rail(r.X, py, thumb, d.Accent)
-	buf.rail(r.X+thumb+1, py, r.W-thumb-1, track)
-	if ticks := min(d.Ticks, r.W-1); ticks >= 2 {
-		for j := 0; j <= ticks; j++ {
-			i := (j*(r.W-1) + ticks/2) / ticks
-			if i == thumb {
-				continue
-			}
-			if i < thumb {
-				buf.setRune(r.X+i, py, '•', d.Accent, NoColor)
-			} else {
-				buf.setRune(r.X+i, py, '·', track, NoColor)
-			}
-		}
-	}
-	outerBG := buf.At(r.X+thumb, py).BG
-	if !outerBG.IsSet() || outerBG.IsDefault() {
-		outerBG = th.BG
-	}
-	knobFG := th.FG
-	knobBG := outerBG
-	var attrs TextAttr
-	switch {
-	case d.Active:
-		knobFG = contrastInk(d.Accent)
-		knobBG = d.Accent
-		attrs = AttrBold
-	case d.Focused:
-		knobFG = d.Accent
-		knobBG = Mix(outerBG, d.Accent, 0.22)
-		attrs = AttrBold
-	case d.Hovered:
-		knobFG = th.FGHighlight
-		attrs = AttrBold
-	}
-	buf.SetCell(r.X+thumb, py, Cell{Rune: '●', Width: 1, FG: knobFG, BG: knobBG, Attrs: attrs})
 }

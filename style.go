@@ -155,10 +155,12 @@ func (b BorderKind) glyphs() borderGlyphs {
 type Radius uint8
 
 // Radius constants enumerate Neo corner rounding presets.
+// The zero value [RadiusAuto] inherits the component's default corner rounding (or [RadiusMD] on raw surfaces).
 const (
-	RadiusMD Radius = iota // Default 0.5rem Neo corner rounding
+	RadiusAuto Radius = iota
 	RadiusNone
 	RadiusSM
+	RadiusMD
 	RadiusLG
 	RadiusPill
 	RadiusXL
@@ -167,10 +169,14 @@ const (
 // String returns the radius preset name.
 func (r Radius) String() string {
 	switch r {
+	case RadiusAuto:
+		return "auto"
 	case RadiusNone:
 		return "none"
 	case RadiusSM:
 		return "sm"
+	case RadiusMD:
+		return "md"
 	case RadiusLG:
 		return "lg"
 	case RadiusXL:
@@ -231,17 +237,6 @@ func (d Dimension) Resolve(parent int) (int, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func dimSmallerThan(d Dimension, minCells int) bool {
-	return d.unit == unitCells && int(d.value) < minCells
-}
-
-func resolvedCells(d Dimension) (int, bool) {
-	if d.unit == unitCells {
-		return int(d.value), true
-	}
-	return 0, false
 }
 
 // Edges represents top, right, bottom, and left spacing in terminal cells.
@@ -406,8 +401,6 @@ func (f GridAutoFlow) IsColumn() bool { return f == GridFlowColumn || f == GridF
 
 // IsDense reports whether auto-placement backfills earlier holes in the occupancy grid.
 func (f GridAutoFlow) IsDense() bool { return f == GridFlowRowDense || f == GridFlowColumnDense }
-
-func tracksEqual(a, b []GridTrack) bool { return slices.Equal(a, b) }
 
 // Position controls normal flow, absolute overlay, or scroll-pinned sticky positioning.
 type Position uint8
@@ -1015,8 +1008,8 @@ func (s *Style) sameGeometry(o *Style) bool {
 		s.Gap == o.Gap &&
 		s.RowGap == o.RowGap &&
 		s.ColGap == o.ColGap &&
-		tracksEqual(s.GridTemplateColumns, o.GridTemplateColumns) &&
-		tracksEqual(s.GridTemplateRows, o.GridTemplateRows) &&
+		slices.Equal(s.GridTemplateColumns, o.GridTemplateColumns) &&
+		slices.Equal(s.GridTemplateRows, o.GridTemplateRows) &&
 		s.GridAutoColumns == o.GridAutoColumns &&
 		s.GridAutoRows == o.GridAutoRows &&
 		s.GridAutoFlow == o.GridAutoFlow &&
@@ -1127,9 +1120,11 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.FlexShrink != 0 {
 		s.FlexShrink = over.FlexShrink
+		s.NoShrink = false
 	}
 	if over.NoShrink {
 		s.NoShrink = true
+		s.FlexShrink = 0
 	}
 	if !over.FlexBasis.IsAuto() {
 		s.FlexBasis = over.FlexBasis
@@ -1265,7 +1260,7 @@ func (s Style) Merge(over Style) Style {
 	if over.SurfaceShadow {
 		s.SurfaceShadow = true
 	}
-	if over.SurfaceRadius != RadiusMD {
+	if over.SurfaceRadius != RadiusAuto {
 		s.SurfaceRadius = over.SurfaceRadius
 	}
 	if over.SurfaceRole != RoleDefault {
@@ -1384,15 +1379,24 @@ func (s Style) borderInsets() Edges {
 	return e
 }
 
-func (s Style) morphInsets() Edges {
-	minDim := 5
-	if s.SurfaceBorderless {
-		minDim = 3
+func morphMinDim(borderless bool) int {
+	if borderless {
+		return 3
 	}
-	fitsDeclared := !dimSmallerThan(s.Height, minDim) && !dimSmallerThan(s.Width, minDim) &&
+	return 5
+}
+
+func hasRelief(elev int, tween surfaceTweenFrom) bool {
+	return elev != 0 || (tween.Set && tween.Elevation != 0)
+}
+
+func (s Style) morphInsets() Edges {
+	minDim := morphMinDim(s.SurfaceBorderless)
+	wOK := s.Width.unit == unitCells
+	hOK := s.Height.unit == unitCells
+	w, h := int(s.Width.value), int(s.Height.value)
+	fitsDeclared := (!hOK || h >= minDim) && (!wOK || w >= minDim) &&
 		(s.MaxWidth <= 0 || s.MaxWidth >= minDim) && (s.MaxHeight <= 0 || s.MaxHeight >= minDim)
-	w, wOK := resolvedCells(s.Width)
-	h, hOK := resolvedCells(s.Height)
 	return s.morphEdges(fitsDeclared, w, wOK, h, hOK)
 }
 
@@ -1403,10 +1407,7 @@ func (s Style) borderInsetsAt(w, h int) Edges {
 	if !s.Morph {
 		return s.borderInsets()
 	}
-	minDim := 5
-	if s.SurfaceBorderless {
-		minDim = 3
-	}
+	minDim := morphMinDim(s.SurfaceBorderless)
 	return s.morphEdges(w >= minDim && h >= minDim, w, true, h, true)
 }
 
@@ -1419,8 +1420,7 @@ func (s Style) morphEdges(fits bool, w int, wOK bool, h int, hOK bool) Edges {
 	}
 
 	var bt, bb, bl, br int
-	hasRelief := s.SurfaceElevation != 0 || (s.surfaceTween.Set && s.surfaceTween.Elevation != 0)
-	if s.SurfaceBorderless && hasRelief {
+	if s.SurfaceBorderless && hasRelief(s.SurfaceElevation, s.surfaceTween) {
 		if !hOK || h >= 3 {
 			if s.Padding.Top == 0 {
 				bt = 1

@@ -94,8 +94,41 @@ const (
 	pasteStallChunk   = 64
 )
 
-func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
-	var events []inputEvent
+func (p *inputParser) applyEscapeEvent(events []Event, ev Event) []Event {
+	switch ev := ev.(type) {
+	case nil:
+	case pasteStart:
+		p.inPaste = true
+		p.pasteSplit = false
+		p.pasteBuf.Reset()
+		p.pasteAt = time.Now()
+	case stringOverflow:
+		p.discard = ev.kind
+	default:
+		events = append(events, ev)
+	}
+	return events
+}
+
+func decodeSingleKey(b []byte, mod ModMask) (Event, int, bool) {
+	c := b[0]
+	if c < 0x20 || c == 0x7f {
+		ke := parseControlByte(c)
+		ke.Mod |= mod
+		return ke, 1, false
+	}
+	if !utf8.FullRune(b) {
+		return nil, 0, true
+	}
+	r, sz := utf8.DecodeRune(b)
+	if r == ' ' {
+		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: mod}, sz, false
+	}
+	return KeyEvent{Key: KeyRune, Rune: r, Mod: mod}, sz, false
+}
+
+func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
+	var events []Event
 	if len(data) > 0 {
 		if len(p.resume) > 0 && len(p.buf) == 0 {
 			p.buf = append(p.buf, p.resume...)
@@ -129,17 +162,7 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
 			if !needMore && consumed > p.resumeLen && isTerminalReply(ev) {
 				p.resumeLen = 0
 				p.buf = p.buf[consumed:]
-				switch ev := ev.(type) {
-				case pasteStart:
-					p.inPaste = true
-					p.pasteSplit = false
-					p.pasteBuf.Reset()
-					p.pasteAt = time.Now()
-				case stringOverflow:
-					p.discard = ev.kind
-				default:
-					events = append(events, ev)
-				}
+				events = p.applyEscapeEvent(events, ev)
 				continue
 			}
 			p.buf = p.buf[p.resumeLen:]
@@ -198,42 +221,21 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
 			}
 			if consumed > 0 {
 				p.buf = p.buf[consumed:]
-				switch ev := ev.(type) {
-				case nil:
-				case pasteStart:
-					p.inPaste = true
-					p.pasteSplit = false
-					p.pasteBuf.Reset()
-					p.pasteAt = time.Now()
-				case stringOverflow:
-					p.discard = ev.kind
-				default:
-					events = append(events, ev)
-				}
+				events = p.applyEscapeEvent(events, ev)
 				continue
 			}
 		}
 
-		if b < 0x20 || b == 0x7f {
-			p.buf = p.buf[1:]
-			events = append(events, parseControlByte(b))
-			continue
-		}
-
-		if !utf8.FullRune(p.buf) {
+		ev, sz, needMore := decodeSingleKey(p.buf, ModNone)
+		if needMore {
 			if len(p.buf) < 4 {
 				break
 			}
 			p.buf = p.buf[1:]
 			continue
 		}
-		r, size := utf8.DecodeRune(p.buf)
-		p.buf = p.buf[size:]
-		if r == ' ' {
-			events = append(events, KeyEvent{Key: KeySpace, Rune: ' '})
-		} else {
-			events = append(events, KeyEvent{Key: KeyRune, Rune: r})
-		}
+		p.buf = p.buf[sz:]
+		events = append(events, ev)
 	}
 
 	if len(flushed) > 0 && len(p.buf) == 0 {
@@ -259,10 +261,10 @@ func splitReplyPrefix(b []byte) bool {
 
 // isTerminalReply reports whether ev is something only the terminal sends: a reply to a query,
 // a clipboard read, or the start of a bracketed paste.
-func isTerminalReply(ev inputEvent) bool {
+func isTerminalReply(ev Event) bool {
 	switch ev.(type) {
 	case da1Event, decrpmEvent, kittyKeyboardEvent, kittyGraphicsEvent, xtVersionEvent,
-		foregroundColorEvent, backgroundColorEvent, cellSizeEvent, colorSchemeEvent, dsrAckEvent,
+		foregroundColorEvent, backgroundColorEvent, cellSizeEvent, colorSchemeEvent,
 		clipboardEvent, pasteStart, stringOverflow:
 		return true
 	}
@@ -273,7 +275,7 @@ type pasteStart struct{}
 
 func (pasteStart) isInputEvent() {}
 
-func (p *inputParser) emitPaste(events []inputEvent, final bool) []inputEvent {
+func (p *inputParser) emitPaste(events []Event, final bool) []Event {
 	for p.pasteBuf.Len() > maxPasteChunk {
 		data := p.pasteBuf.Bytes()
 		cut := maxPasteChunk
@@ -356,7 +358,7 @@ func allDigits(b []byte) bool {
 	return true
 }
 
-func parseEscape(b []byte, flush bool) (inputEvent, int, bool) {
+func parseEscape(b []byte, flush bool) (Event, int, bool) {
 	if len(b) < 2 {
 		return nil, 0, true
 	}
@@ -388,22 +390,14 @@ func parseEscape(b []byte, flush bool) (inputEvent, int, bool) {
 		return parseEscEsc(b, flush)
 	}
 
-	if next < 0x20 || next == 0x7f {
-		ke := parseControlByte(next)
-		ke.Mod |= ModAlt
-		return ke, 2, false
-	}
-	if !utf8.FullRune(b[1:]) {
+	ev, sz, needMore := decodeSingleKey(b[1:], ModAlt)
+	if needMore {
 		return nil, 0, true
 	}
-	r, sz := utf8.DecodeRune(b[1:])
-	if r == ' ' {
-		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: ModAlt}, 1 + sz, false
-	}
-	return KeyEvent{Key: KeyRune, Rune: r, Mod: ModAlt}, 1 + sz, false
+	return ev, 1 + sz, false
 }
 
-func parseEscEsc(b []byte, flush bool) (inputEvent, int, bool) {
+func parseEscEsc(b []byte, flush bool) (Event, int, bool) {
 	if len(b) == 2 {
 		if flush {
 			return KeyEvent{Key: KeyEscape}, 1, false
@@ -427,7 +421,7 @@ func parseEscEsc(b []byte, flush bool) (inputEvent, int, bool) {
 	return KeyEvent{Key: KeyEscape}, 1, false
 }
 
-func parseOSC(b []byte) (inputEvent, int, bool) {
+func parseOSC(b []byte) (Event, int, bool) {
 	limit := maxStringSequence
 	if len(b) >= 5 && b[2] == '5' && b[3] == '2' && b[4] == ';' {
 		limit = maxOSC52Sequence
@@ -468,7 +462,7 @@ func parseOSC(b []byte) (inputEvent, int, bool) {
 	return nil, 0, true
 }
 
-func parseStringSequence(b []byte, isAPC bool) (inputEvent, int, bool) {
+func parseStringSequence(b []byte, isAPC bool) (Event, int, bool) {
 	keys := isAPC // APC: still reading the kitty graphics control keys before ';'
 	for i := 2; i < len(b); i++ {
 		c := b[i]
@@ -513,7 +507,7 @@ func parseStringSequence(b []byte, isAPC bool) (inputEvent, int, bool) {
 	return nil, 0, true
 }
 
-func parseOSCPayload(payload string) inputEvent {
+func parseOSCPayload(payload string) Event {
 	switch {
 	case strings.HasPrefix(payload, "10;"):
 		if c, ok := parseOSC11Color(payload[3:]); ok {
@@ -547,7 +541,7 @@ func parseOSCPayload(payload string) inputEvent {
 	return nil
 }
 
-func parseDCSPayload(payload string) inputEvent {
+func parseDCSPayload(payload string) Event {
 	if strings.HasPrefix(payload, ">|") {
 		name := strings.TrimSpace(payload[2:])
 		if name != "" {
@@ -557,7 +551,7 @@ func parseDCSPayload(payload string) inputEvent {
 	return nil
 }
 
-func parseAPCPayload(payload string) inputEvent {
+func parseAPCPayload(payload string) Event {
 	if !strings.HasPrefix(payload, "G") {
 		return nil
 	}
@@ -581,7 +575,7 @@ func parseAPCPayload(payload string) inputEvent {
 	return ev
 }
 
-func parseCSI(b []byte, flush bool) (inputEvent, int, bool) {
+func parseCSI(b []byte, flush bool) (Event, int, bool) {
 	switch b[2] {
 	case '[':
 		if len(b) < 4 {
@@ -632,7 +626,7 @@ func parseCSI(b []byte, flush bool) (inputEvent, int, bool) {
 				return parseDECRPM(params[1 : len(params)-1]), consumed, false
 			}
 			if final == 'n' && params == "0" {
-				return dsrAckEvent{}, consumed, false
+				return nil, consumed, false
 			}
 			if final == 'n' && strings.HasPrefix(params, "?997;") {
 				return parseColorSchemeDSR(params[len("?997;"):]), consumed, false
@@ -692,7 +686,7 @@ func parseControlByte(b byte) KeyEvent {
 	}
 }
 
-func parseSS3(b []byte, flush bool) (inputEvent, int, bool) {
+func parseSS3(b []byte, flush bool) (Event, int, bool) {
 	i := 2
 	for i < len(b) && b[i] >= '0' && b[i] <= '9' && i-2 < maxSS3ModifierDigits {
 		i++
@@ -774,7 +768,7 @@ func decodeXtermMods(modParam int) ModMask {
 	return m
 }
 
-func parseCSIKey(params string, final byte) inputEvent {
+func parseCSIKey(params string, final byte) Event {
 	var p1, p2, p3 int
 	nParams := 0
 	if params != "" {
@@ -863,7 +857,7 @@ func parseKittyRuneSub(s string) rune {
 	return rune(v)
 }
 
-func parseKittyKey(params string) inputEvent {
+func parseKittyKey(params string) Event {
 	parts := strings.Split(params, ";")
 	if len(parts) == 0 {
 		return nil
@@ -952,7 +946,7 @@ var kittyKeypadKeys = [...]KeyEvent{
 	{Key: KeyInsert}, {Key: KeyDelete}, {Key: KeyUnknown},
 }
 
-func kittyKeyEvent(cp int, mod ModMask, repeat bool) inputEvent {
+func kittyKeyEvent(cp int, mod ModMask, repeat bool) Event {
 	ke := KeyEvent{Mod: mod, Repeat: repeat}
 	switch {
 	case cp < 0 || cp > utf8.MaxRune:
@@ -990,7 +984,7 @@ func kittyKeyEvent(cp int, mod ModMask, repeat bool) inputEvent {
 	return ke
 }
 
-func parseSGRMouse(params string, release bool) inputEvent {
+func parseSGRMouse(params string, release bool) Event {
 	parts := strings.Split(params, ";")
 	if len(parts) < 3 {
 		return nil
@@ -1004,7 +998,7 @@ func parseSGRMouse(params string, release bool) inputEvent {
 	return decodeMouse(cb, x-1, y-1, release, false)
 }
 
-func decodeMouse(cb, x, y int, release, x10 bool) inputEvent {
+func decodeMouse(cb, x, y int, release, x10 bool) Event {
 	var mod ModMask
 	if cb&4 != 0 {
 		mod |= ModShift
@@ -1070,7 +1064,7 @@ func decodeMouse(cb, x, y int, release, x10 bool) inputEvent {
 	return ev
 }
 
-func parseDA1(body string) inputEvent {
+func parseDA1(body string) Event {
 	if body == "" {
 		return nil
 	}
@@ -1094,7 +1088,7 @@ func parseDA1(body string) inputEvent {
 	return ev
 }
 
-func parseDECRPM(body string) inputEvent {
+func parseDECRPM(body string) Event {
 	parts := strings.Split(body, ";")
 	if len(parts) != 2 {
 		return nil
@@ -1107,7 +1101,7 @@ func parseDECRPM(body string) inputEvent {
 	return decrpmEvent{Mode: mode, Status: status}
 }
 
-func parseColorSchemeDSR(val string) inputEvent {
+func parseColorSchemeDSR(val string) Event {
 	switch val {
 	case "1":
 		return colorSchemeEvent{Dark: true}
@@ -1118,7 +1112,7 @@ func parseColorSchemeDSR(val string) inputEvent {
 	}
 }
 
-func parseCellSize(body string) inputEvent {
+func parseCellSize(body string) Event {
 	parts := strings.Split(body, ";")
 	if len(parts) != 2 {
 		return nil

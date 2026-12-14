@@ -13,7 +13,7 @@ const (
 )
 
 func sixelAppendImage(dst []byte, pb *Framebuffer) []byte {
-	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || len(pb.Pix) < pb.Width*pb.Height*4 {
+	if !pb.valid() {
 		return dst
 	}
 	sc := sixelScratchPool.Get().(*sixelQuantScratch)
@@ -138,11 +138,13 @@ type sixelColorBox struct {
 	totalCount uint64
 }
 
+type sixelHistAccum struct {
+	rSum, gSum, bSum uint64
+	count            uint64
+}
+
 type sixelQuantScratch struct {
-	hist [32768]struct {
-		rSum, gSum, bSum uint64
-		count            uint64
-	}
+	hist        [32768]sixelHistAccum
 	bucketToPal [32768]int16
 	touched     []uint16
 	buckets     []sixelHistBucket
@@ -175,10 +177,7 @@ var sixelScratchPool = sync.Pool{
 
 func (sc *sixelQuantScratch) release() {
 	for _, k := range sc.touched {
-		sc.hist[k] = struct {
-			rSum, gSum, bSum uint64
-			count            uint64
-		}{}
+		sc.hist[k] = sixelHistAccum{}
 	}
 	sc.touched = sc.touched[:0]
 	sc.buckets = sc.buckets[:0]
@@ -186,6 +185,12 @@ func (sc *sixelQuantScratch) release() {
 		sc.exactKeys[sc.exactUsed[i]] = 0
 	}
 	sc.exactCount = 0
+	if cap(sc.indices) > 2<<20 {
+		sc.indices = nil
+	}
+	if cap(sc.bandMasks) > 4<<20 {
+		sc.bandMasks = nil
+	}
 	sixelScratchPool.Put(sc)
 }
 

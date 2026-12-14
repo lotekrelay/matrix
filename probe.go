@@ -88,9 +88,10 @@ type colorSchemeEvent struct {
 
 func (colorSchemeEvent) isInputEvent() {}
 
-type dsrAckEvent struct{}
-
-func (dsrAckEvent) isInputEvent() {}
+func isKittyStoreReply(ev Event) (kittyGraphicsEvent, bool) {
+	ge, ok := ev.(kittyGraphicsEvent)
+	return ge, ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID))
+}
 
 func canProbeModernDCS(base Capabilities) bool {
 	return base.OSC8 && !base.InScreen
@@ -128,14 +129,10 @@ type probeState struct {
 	caps           Capabilities
 	probedKittyGfx bool
 	sawDA1         bool
-	sawSyncOut     bool
 	sawKittyKbd    bool
 	sawKittyGfx    bool
 	sawSixel       bool
 	sawOSC11       bool
-	sawColorScheme bool
-	sawXTVersion   bool
-	sawCellSize    bool
 }
 
 func newProbeState(base Capabilities) *probeState {
@@ -145,7 +142,7 @@ func newProbeState(base Capabilities) *probeState {
 	}
 }
 
-func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
+func (s *probeState) applyEvent(ev Event) (consumed bool, done bool) {
 	switch e := ev.(type) {
 	case da1Event:
 		s.sawDA1 = true
@@ -165,7 +162,6 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		s.caps.Probed = true
 		switch e.Mode {
 		case 2026:
-			s.sawSyncOut = true
 			s.caps.SyncOutput = e.supported()
 		case 2027:
 			s.caps.UnicodeCore = e.supported()
@@ -181,7 +177,7 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		return true, false
 
 	case kittyGraphicsEvent:
-		if e.ID > 0 && isKittyStoreImageID(uint32(e.ID)) {
+		if _, storeReply := isKittyStoreReply(ev); storeReply {
 			return false, false
 		}
 		s.sawKittyGfx = true
@@ -192,7 +188,6 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		return true, false
 
 	case xtVersionEvent:
-		s.sawXTVersion = true
 		s.caps.Probed = true
 		s.caps.TerminalName = e.Name
 		applyXTVersionHints(&s.caps, e.Name)
@@ -214,7 +209,6 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 
 	case cellSizeEvent:
 		if e.WidthPx > 0 && e.HeightPx > 0 {
-			s.sawCellSize = true
 			s.caps.Probed = true
 			s.caps.CellWidthPx = e.WidthPx
 			s.caps.CellHeightPx = e.HeightPx
@@ -222,7 +216,6 @@ func (s *probeState) applyEvent(ev inputEvent) (consumed bool, done bool) {
 		return true, false
 
 	case colorSchemeEvent:
-		s.sawColorScheme = true
 		s.caps.Probed = true
 		if !s.sawOSC11 || s.sawDA1 {
 			s.caps.HasBackground = true
@@ -276,36 +269,10 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 		caps.MouseShapes = true
 	}
 	if caps.ColorProfile != ProfileNone {
-		switch {
-		case strings.Contains(lower, "kitty"),
-			strings.Contains(lower, "ghostty"),
-			strings.Contains(lower, "wezterm"),
-			strings.Contains(lower, "iterm"),
-			strings.Contains(lower, "vscode"),
-			strings.Contains(lower, "xterm.js"),
-			strings.Contains(lower, "windows terminal"),
-			strings.Contains(lower, "rio"),
-			strings.Contains(lower, "tabby"),
-			strings.Contains(lower, "warp"),
-			strings.Contains(lower, "zed"):
+		if containsAny(lower, roundedCapVersionNames...) {
 			caps.RoundedCaps = true
 		}
-		switch {
-		case xtermVersion(lower) >= 331,
-			strings.HasPrefix(lower, "tmux"),
-			strings.Contains(lower, "mintty"),
-			strings.Contains(lower, "kitty"),
-			strings.Contains(lower, "ghostty"),
-			strings.Contains(lower, "wezterm"),
-			strings.Contains(lower, "alacritty"),
-			strings.Contains(lower, "foot"),
-			strings.Contains(lower, "iterm"),
-			strings.Contains(lower, "rio"),
-			strings.Contains(lower, "contour"),
-			strings.Contains(lower, "konsole"),
-			strings.Contains(lower, "vte"),
-			strings.Contains(lower, "vscode"),
-			strings.Contains(lower, "windows terminal"):
+		if xtermVersion(lower) >= 331 || strings.HasPrefix(lower, "tmux") || containsAny(lower, trueColorVersionNames...) {
 			caps.ColorProfile = ProfileTrueColor
 		}
 	}

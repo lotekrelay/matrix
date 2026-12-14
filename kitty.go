@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"compress/zlib"
-	"encoding/base64"
 	"slices"
 	"strconv"
 	"sync"
@@ -76,10 +75,7 @@ func kittyAppendChunks(dst, header, payload []byte) []byte {
 			dst = append(dst, "m="...)
 		}
 		dst = append(dst, more, ';')
-		n := base64.StdEncoding.EncodedLen(end - off)
-		dst = slices.Grow(dst, n)
-		base64.StdEncoding.Encode(dst[len(dst):len(dst)+n], payload[off:end])
-		dst = dst[:len(dst)+n]
+		dst = appendBase64(dst, payload[off:end])
 		dst = append(dst, "\x1b\\"...)
 		if end >= len(payload) {
 			return dst
@@ -88,7 +84,7 @@ func kittyAppendChunks(dst, header, payload []byte) []byte {
 }
 
 func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) []byte {
-	if id == 0 || pb == nil || pb.Width <= 0 || pb.Height <= 0 || len(pb.Pix) < pb.Width*pb.Height*4 {
+	if id == 0 || !pb.valid() {
 		return dst
 	}
 	raw := pb.Pix[:pb.Width*pb.Height*4]
@@ -256,35 +252,18 @@ func kittyPlanUpload(img *placement) kittyUploadPlan {
 	vis := img.sourceRect()
 	tw := min(vis.W, kittyMaxImageDimension)
 	th := min(vis.H, kittyMaxImageDimension)
-	h := uint64(14695981039346656037)
-	mix := func(v uint64) {
-		for range 8 {
-			h ^= v & 0xFF
-			h *= 1099511628211
-			v >>= 8
-		}
-	}
-	mix(img.hash)
-	mix(uint64(uint32(pb.Width))<<32 | uint64(uint32(pb.Height)))
-	mix(uint64(uint32(vis.X))<<32 | uint64(uint32(vis.Y)))
-	mix(uint64(uint32(vis.W))<<32 | uint64(uint32(vis.H)))
-	mix(uint64(uint32(tw))<<32 | uint64(uint32(th)))
-	mix(0x63726F70)
+	h := fnv64Offset
+	h = fnv64Mix(h, img.hash)
+	h = fnv64Mix(h, uint64(uint32(pb.Width))<<32|uint64(uint32(pb.Height)))
+	h = fnv64Mix(h, uint64(uint32(vis.X))<<32|uint64(uint32(vis.Y)))
+	h = fnv64Mix(h, uint64(uint32(vis.W))<<32|uint64(uint32(vis.H)))
+	h = fnv64Mix(h, uint64(uint32(tw))<<32|uint64(uint32(th)))
+	h = fnv64Mix(h, 0x63726F70)
 	return kittyUploadPlan{Key: kittyImageKey{Hash: h, W: tw, H: th}, Resolved: true}
 }
 
 func kittyValidPlacement(img *placement) bool {
-	pb := img.pixels
-	return img.protocol == GraphicsKitty && pb != nil && pb.Width > 0 && pb.Height > 0 &&
-		len(pb.Pix) >= pb.Width*pb.Height*4 && !img.rect.Empty()
-}
-
-func kittyAppendCursorPos(buf []byte, row, col int) []byte {
-	buf = append(buf, "\x1b["...)
-	buf = strconv.AppendInt(buf, int64(row), 10)
-	buf = append(buf, ';')
-	buf = strconv.AppendInt(buf, int64(col), 10)
-	return append(buf, 'H')
+	return img.protocol == GraphicsKitty && img.pixels.valid() && !img.rect.Empty()
 }
 
 type kittyStore struct {
@@ -463,7 +442,7 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 			pixels := pb
 			if plan.Resolved {
 				pixels = img.resolvePixels(plan.Key.W, plan.Key.H)
-				if pixels == nil || pixels.Width <= 0 || pixels.Height <= 0 || len(pixels.Pix) < pixels.Width*pixels.Height*4 {
+				if !pixels.valid() {
 					continue
 				}
 			}
@@ -491,7 +470,7 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 				}
 			}
 			for {
-				slotID = sanitizePlacementID(slotID*1664525 + 1013904223)
+				slotID = nextPlacementID(slotID)
 				if _, taken := k.claimed[slotID]; !taken {
 					break
 				}
@@ -543,7 +522,7 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 		if k.Move != nil {
 			buf = k.Move(buf, puts[i].y+1, puts[i].x+1)
 		} else {
-			buf = kittyAppendCursorPos(buf, puts[i].y+1, puts[i].x+1)
+			buf = appendCursorPos(buf, puts[i].y+1, puts[i].x+1)
 		}
 		buf = kittyAppendPlace(buf, puts[i].opts)
 		emitted = true

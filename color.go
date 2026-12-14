@@ -612,32 +612,16 @@ func srgbToLinear(c float64) float64 {
 
 func linearToSRGBExt(c float64) float64 {
 	if c < 0 {
-		return -linearToSRGBExt(-c)
+		return -linearToSRGB(-c)
 	}
-	if c <= 0.0031308 {
-		return 12.92 * c
-	}
-	return 1.055*math.Pow(c, 1.0/2.4) - 0.055
+	return linearToSRGB(c)
 }
 
 func srgbToLinearExt(c float64) float64 {
 	if c < 0 {
-		return -srgbToLinearExt(-c)
+		return -srgbToLinear(-c)
 	}
-	if c <= 0.04045 {
-		return c / 12.92
-	}
-	return math.Pow((c+0.055)/1.055, 2.4)
-}
-
-func clamp01(v float64) float64 {
-	if math.IsNaN(v) || v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
+	return srgbToLinear(c)
 }
 
 func normHue(h float64) float64 {
@@ -773,11 +757,10 @@ func nearestANSI16(r, g, b uint8) uint8 {
 		}
 		return best
 	}
+	rgb := [3]uint8{r, g, b}
 	best, bestDist := uint8(0), int(1<<30)
 	for _, i := range ansi16Neutrals {
-		c := ansi16Table[i]
-		dr, dg, db := int(r)-int(c[0]), int(g)-int(c[1]), int(b)-int(c[2])
-		if d := dr*dr + dg*dg + db*db; d < bestDist {
+		if d := rgbDistSq(rgb, ansi16Table[i]); d < bestDist {
 			best, bestDist = i, d
 		}
 	}
@@ -861,18 +844,15 @@ func cubeComponent(v uint8) int {
 }
 
 func nearestANSI256(r, g, b uint8) uint8 {
+	rgb := [3]uint8{r, g, b}
 	ir, ig, ib := cubeComponent(r), cubeComponent(g), cubeComponent(b)
 	cubeIdx := uint8(16 + 36*ir + 6*ig + ib)
-	cc := ansiPaletteRGB(cubeIdx)
-	dr, dg, db := int(r)-int(cc[0]), int(g)-int(cc[1]), int(b)-int(cc[2])
-	bestIdx, bestDist := cubeIdx, dr*dr+dg*dg+db*db
+	bestIdx, bestDist := cubeIdx, rgbDistSq(rgb, ansiPaletteRGB(cubeIdx))
 
 	avg := (int(r) + int(g) + int(b)) / 3
 	graySlot := min(23, max(0, (avg-3)/10))
 	grayIdx := uint8(232 + graySlot)
-	gc := ansiPaletteRGB(grayIdx)
-	gdr, gdg, gdb := int(r)-int(gc[0]), int(g)-int(gc[1]), int(b)-int(gc[2])
-	if gd := gdr*gdr + gdg*gdg + gdb*gdb; gd < bestDist {
+	if rgbDistSq(rgb, ansiPaletteRGB(grayIdx)) < bestDist {
 		bestIdx = grayIdx
 	}
 	return bestIdx

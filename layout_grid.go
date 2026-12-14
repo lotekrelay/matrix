@@ -125,49 +125,57 @@ func placeGridItems(parent *HostNode, flow []*HostNode) (placements []gridPlacem
 	placements = make([]gridPlacement, len(flow))
 	placed := make([]bool, len(flow))
 
-	spanOf := func(n *HostNode) (int, int) {
-		return clampGridSpan(n.style.ColSpan), clampGridSpan(n.style.RowSpan)
-	}
-
-	for i, ch := range flow {
-		if ch.style.GridColumn > 0 && ch.style.GridRow > 0 {
-			cs, rs := spanOf(ch)
-			c, cs := clampGridArea(ch.style.GridColumn-1, cs)
-			r, rs := clampGridArea(ch.style.GridRow-1, rs)
-			occ.mark(c, r, cs, rs)
-			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
-			placed[i] = true
+	axisOf := func(n *HostNode) (majLine, minLine, majSpan, minSpan int) {
+		cs, rs := clampGridSpan(n.style.ColSpan), clampGridSpan(n.style.RowSpan)
+		if flowCol {
+			return n.style.GridRow, n.style.GridColumn, rs, cs
 		}
+		return n.style.GridColumn, n.style.GridRow, cs, rs
 	}
-
-	place := func(i, c, r, cs, rs int) (int, int, int, int) {
+	blockerAxis := func(maj, minPos, majSpan, minSpan int) (int, int, bool) {
+		if flowCol {
+			bc, br, ok := occ.blocker(minPos, maj, minSpan, majSpan)
+			return br, bc, ok
+		}
+		return occ.blocker(maj, minPos, majSpan, minSpan)
+	}
+	placeAxis := func(i, maj, minPos, majSpan, minSpan int) (int, int, int, int) {
+		c, r, cs, rs := maj, minPos, majSpan, minSpan
+		if flowCol {
+			c, r, cs, rs = minPos, maj, minSpan, majSpan
+		}
 		c, cs = clampGridArea(c, cs)
 		r, rs = clampGridArea(r, rs)
 		occ.mark(c, r, cs, rs)
 		placements[i] = gridPlacement{node: flow[i], col: c, row: r, colSpan: cs, rowSpan: rs}
 		placed[i] = true
+		if flowCol {
+			return r, c, rs, cs
+		}
 		return c, r, cs, rs
 	}
 
+	// Pass 1: items locked to both a column and a row.
+	for i, ch := range flow {
+		majLine, minLine, majSpan, minSpan := axisOf(ch)
+		if majLine > 0 && minLine > 0 {
+			placeAxis(i, majLine-1, minLine-1, majSpan, minSpan)
+		}
+	}
+
+	// Pass 2: items locked to a minor-axis line only (row in row-flow, col in col-flow).
 	for i, ch := range flow {
 		if placed[i] {
 			continue
 		}
-		cs, rs := spanOf(ch)
-		if !flowCol && ch.style.GridRow > 0 {
-			r, rs := clampGridArea(ch.style.GridRow-1, rs)
-			c := 0
-			for bc, _, ok := occ.blocker(c, r, cs, rs); ok; bc, _, ok = occ.blocker(c, r, cs, rs) {
-				c = bc + 1
+		_, minLine, majSpan, minSpan := axisOf(ch)
+		if minLine > 0 {
+			minPos, minSpan := clampGridArea(minLine-1, minSpan)
+			maj := 0
+			for bMaj, _, ok := blockerAxis(maj, minPos, majSpan, minSpan); ok; bMaj, _, ok = blockerAxis(maj, minPos, majSpan, minSpan) {
+				maj = bMaj + 1
 			}
-			place(i, c, r, cs, rs)
-		} else if flowCol && ch.style.GridColumn > 0 {
-			c, cs := clampGridArea(ch.style.GridColumn-1, cs)
-			r := 0
-			for _, br, ok := occ.blocker(c, r, cs, rs); ok; _, br, ok = occ.blocker(c, r, cs, rs) {
-				r = br + 1
-			}
-			place(i, c, r, cs, rs)
+			placeAxis(i, maj, minPos, majSpan, minSpan)
 		}
 	}
 
@@ -178,127 +186,72 @@ func placeGridItems(parent *HostNode, flow []*HostNode) (placements []gridPlacem
 		if placed[i] {
 			continue
 		}
-		cs, rs := spanOf(ch)
-		line, span := ch.style.GridColumn, cs
-		if flowCol {
-			line, span = ch.style.GridRow, rs
-		}
+		majLine, _, majSpan, _ := axisOf(ch)
 		start := 0
-		if line > 0 {
-			start, span = clampGridArea(line-1, span)
+		if majLine > 0 {
+			start, majSpan = clampGridArea(majLine-1, majSpan)
 		}
-		furthest = max(furthest, start+span)
+		furthest = max(furthest, start+majSpan)
 	}
 
-	cursorRow, cursorCol := 0, 0
+	// Pass 3: major-axis locked and fully auto-placed items along the flow axis.
+	cursorMin, cursorMaj := 0, 0
+	advanceCursor := func(minPos, maj, majSpan, maxMaj int) {
+		if dense {
+			return
+		}
+		cursorMin, cursorMaj = minPos, maj+majSpan
+		if cursorMaj >= maxMaj {
+			cursorMin++
+			cursorMaj = 0
+		}
+	}
 	for i, ch := range flow {
 		if placed[i] {
 			continue
 		}
-		cs, rs := spanOf(ch)
-		if !flowCol {
-			maxCols := max(occ.cols, expCols, furthest)
-			if ch.style.GridColumn > 0 {
-				c, cs := clampGridArea(ch.style.GridColumn-1, cs)
-				r := 0
-				if !dense {
-					r = cursorRow
-					if c < cursorCol {
-						r++
-					}
-				}
-				for _, br, ok := occ.blocker(c, r, cs, rs); ok; _, br, ok = occ.blocker(c, r, cs, rs) {
-					r = br + 1
-				}
-				c, r, cs, _ = place(i, c, r, cs, rs)
-				if !dense {
-					cursorRow, cursorCol = r, c+cs
-					if cursorCol >= maxCols {
-						cursorRow++
-						cursorCol = 0
-					}
-				}
-				continue
-			}
-
-			r, c := cursorRow, cursorCol
-			if dense {
-				r, c = 0, 0
-			}
-			for {
-				if c+cs <= maxCols {
-					bc, _, ok := occ.blocker(c, r, cs, rs)
-					if !ok {
-						break
-					}
-					c = bc
-				}
-				c++
-				if c+cs > maxCols {
-					c = 0
-					r++
-				}
-			}
-			c, r, cs, _ = place(i, c, r, cs, rs)
+		majLine, _, majSpan, minSpan := axisOf(ch)
+		maxMaj := max(occ.cols, expCols, furthest)
+		if flowCol {
+			maxMaj = max(occ.rows, expRows, furthest)
+		}
+		if majLine > 0 {
+			maj, majSpan := clampGridArea(majLine-1, majSpan)
+			minPos := 0
 			if !dense {
-				cursorRow, cursorCol = r, c+cs
-				if cursorCol >= maxCols {
-					cursorRow++
-					cursorCol = 0
+				minPos = cursorMin
+				if maj < cursorMaj {
+					minPos++
 				}
 			}
-		} else {
-			maxRows := max(occ.rows, expRows, furthest)
-			if ch.style.GridRow > 0 {
-				r, rs := clampGridArea(ch.style.GridRow-1, rs)
-				c := 0
-				if !dense {
-					c = cursorCol
-					if r < cursorRow {
-						c++
-					}
-				}
-				for bc, _, ok := occ.blocker(c, r, cs, rs); ok; bc, _, ok = occ.blocker(c, r, cs, rs) {
-					c = bc + 1
-				}
-				c, r, _, rs = place(i, c, r, cs, rs)
-				if !dense {
-					cursorCol, cursorRow = c, r+rs
-					if cursorRow >= maxRows {
-						cursorCol++
-						cursorRow = 0
-					}
-				}
-				continue
+			for _, bMin, ok := blockerAxis(maj, minPos, majSpan, minSpan); ok; _, bMin, ok = blockerAxis(maj, minPos, majSpan, minSpan) {
+				minPos = bMin + 1
 			}
+			maj, minPos, majSpan, _ = placeAxis(i, maj, minPos, majSpan, minSpan)
+			advanceCursor(minPos, maj, majSpan, maxMaj)
+			continue
+		}
 
-			r, c := cursorRow, cursorCol
-			if dense {
-				r, c = 0, 0
+		minPos, maj := cursorMin, cursorMaj
+		if dense {
+			minPos, maj = 0, 0
+		}
+		for {
+			if maj+majSpan <= maxMaj {
+				bMaj, _, ok := blockerAxis(maj, minPos, majSpan, minSpan)
+				if !ok {
+					break
+				}
+				maj = bMaj
 			}
-			for {
-				if r+rs <= maxRows {
-					_, br, ok := occ.blocker(c, r, cs, rs)
-					if !ok {
-						break
-					}
-					r = br
-				}
-				r++
-				if r+rs > maxRows {
-					r = 0
-					c++
-				}
-			}
-			c, r, _, rs = place(i, c, r, cs, rs)
-			if !dense {
-				cursorCol, cursorRow = c, r+rs
-				if cursorRow >= maxRows {
-					cursorCol++
-					cursorRow = 0
-				}
+			maj++
+			if maj+majSpan > maxMaj {
+				maj = 0
+				minPos++
 			}
 		}
+		maj, minPos, majSpan, _ = placeAxis(i, maj, minPos, majSpan, minSpan)
+		advanceCursor(minPos, maj, majSpan, maxMaj)
 	}
 
 	numCols = max(occ.cols, expCols)
@@ -321,46 +274,41 @@ func trackDefAt(templates []GridTrack, autoDef GridTrack, idx int) GridTrack {
 	return autoDef
 }
 
+func resolveTrackLen(kind trackKind, val float64, avail int) int {
+	switch kind {
+	case trackKindCells:
+		return max(0, int(math.Round(val)))
+	case trackKindPct:
+		if avail <= 0 {
+			return 0
+		}
+		return max(0, int((val*float64(avail))/100.0))
+	default:
+		return 0
+	}
+}
+
 func initTracks(count int, templates []GridTrack, autoDef GridTrack, avail int) []resolvedTrack {
 	tracks := make([]resolvedTrack, count)
 	for i := 0; i < count; i++ {
 		def := trackDefAt(templates, autoDef, i)
-		var rt resolvedTrack
-		rt.maxLimit = -1
+		rt := resolvedTrack{maxLimit: -1}
 		switch def.kind {
-		case trackKindCells:
-			sz := max(0, int(math.Round(def.value)))
-			rt.base = sz
-			rt.maxLimit = sz
-		case trackKindPct:
-			sz := 0
-			if avail > 0 {
-				sz = max(0, int((def.value*float64(avail))/100.0))
-			}
-			rt.base = sz
-			rt.maxLimit = sz
+		case trackKindCells, trackKindPct:
+			sz := resolveTrackLen(def.kind, def.value, avail)
+			rt.base, rt.maxLimit = sz, sz
 		case trackKindFr:
 			rt.frWeight = def.value
 		case trackKindMinMax:
 			switch def.minKind {
-			case trackKindCells:
-				rt.base = max(0, int(math.Round(def.minVal)))
-			case trackKindPct:
-				if avail > 0 {
-					rt.base = max(0, int((def.minVal*float64(avail))/100.0))
-				}
+			case trackKindCells, trackKindPct:
+				rt.base = resolveTrackLen(def.minKind, def.minVal, avail)
 			case trackKindAuto:
 				rt.intrinsic = true
 			}
 			switch def.maxKind {
-			case trackKindCells:
-				rt.maxLimit = max(rt.base, int(math.Round(def.maxVal)))
-			case trackKindPct:
-				lim := 0
-				if avail > 0 {
-					lim = max(0, int((def.maxVal*float64(avail))/100.0))
-				}
-				rt.maxLimit = max(rt.base, lim)
+			case trackKindCells, trackKindPct:
+				rt.maxLimit = max(rt.base, resolveTrackLen(def.maxKind, def.maxVal, avail))
 			case trackKindFr:
 				rt.frWeight = def.maxVal
 			case trackKindAuto:
@@ -684,10 +632,10 @@ func spanExtent(sizes []int, start, span, gap int) int {
 
 func layoutGridChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 	var flow []*HostNode
-	var absNodes []*HostNode
+	hasAbs := false
 	for _, ch := range parent.children {
 		if ch.style.Position == PositionAbsolute {
-			absNodes = append(absNodes, ch)
+			hasAbs = true
 		} else {
 			flow = append(flow, ch)
 		}
@@ -775,21 +723,8 @@ func layoutGridChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 		}
 		ih = clampSize(ih, ch.style.MinHeight, ch.style.MaxHeight)
 
-		ix := areaX + ch.style.Margin.Left
-		switch jAlign {
-		case AlignCenter:
-			ix = areaX + ch.style.Margin.Left + (areaW-iw-ch.style.Margin.Horizontal())/2
-		case AlignEnd:
-			ix = areaX + areaW - iw - ch.style.Margin.Right
-		}
-
-		iy := areaY + ch.style.Margin.Top
-		switch aAlign {
-		case AlignCenter:
-			iy = areaY + ch.style.Margin.Top + (areaH-ih-ch.style.Margin.Vertical())/2
-		case AlignEnd:
-			iy = areaY + areaH - ih - ch.style.Margin.Bottom
-		}
+		ix := areaX + alignOffset(jAlign, areaW, iw, ch.style.Margin.Left, ch.style.Margin.Right)
+		iy := areaY + alignOffset(aAlign, areaH, ih, ch.style.Margin.Top, ch.style.Margin.Bottom)
 
 		layoutNode(ch, ix, iy, iw, ih, childClip, lp)
 	}
@@ -797,7 +732,7 @@ func layoutGridChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 	parent.contentW = totalW
 	parent.contentH = totalH
 
-	if len(absNodes) > 0 {
+	if hasAbs {
 		layoutAbsoluteChildren(parent, childClip, lp)
 	}
 }
@@ -838,22 +773,19 @@ func gridItemContribH(parent, ch *HostNode, cellW, availH int) (int, bool) {
 
 func measureWithAuto(n *HostNode, autoW, autoH bool, fn func()) {
 	savedW, savedH := n.style.Width, n.style.Height
-	savedValid, savedN, savedNext := n.intrinsicValid, n.measureN, n.measureNext
-	savedCache, savedSpill, savedSpillGen := n.measureCache, n.measureSpill, n.measureSpillGen
+	savedCache := n.measureCacheState
 	if autoW {
 		n.style.Width = Auto()
 	}
 	if autoH {
 		n.style.Height = Auto()
 	}
-	n.intrinsicValid = false
-	n.measureSpill = nil
+	n.measureCacheState = measureCacheState{}
 
 	fn()
 
 	n.style.Width, n.style.Height = savedW, savedH
-	n.intrinsicValid, n.measureN, n.measureNext = savedValid, savedN, savedNext
-	n.measureCache, n.measureSpill, n.measureSpillGen = savedCache, savedSpill, savedSpillGen
+	n.measureCacheState = savedCache
 }
 
 func gridItemHeight(parent, ch *HostNode, cellW, maxH int) (int, int, bool) {

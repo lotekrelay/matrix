@@ -11,19 +11,14 @@ import (
 type laneMask uint32
 
 const (
-	noLanes             laneMask = 0
-	syncLane            laneMask = 1 << 0 // Urgent discrete input (keypress, click, focus)
-	inputContinuousLane laneMask = 1 << 1 // Continuous pointer gestures (drag, hover, wheel)
-	defaultLane         laneMask = 1 << 2 // Standard state updates, timers, frame animations
-	transitionLane1     laneMask = 1 << 3 // Interruptible startTransition lanes
-	transitionLane2     laneMask = 1 << 4
-	transitionLane3     laneMask = 1 << 5
-	transitionLane4     laneMask = 1 << 6
-	idleLane            laneMask = 1 << 7
-	offscreenLane       laneMask = 1 << 8 // Hidden Activity background pre-render
-	allTransitionLanes  laneMask = transitionLane1 | transitionLane2 | transitionLane3 | transitionLane4
-	urgentLanes         laneMask = syncLane | inputContinuousLane
-	allLanes            laneMask = urgentLanes | defaultLane | allTransitionLanes | idleLane | offscreenLane
+	noLanes        laneMask = 0
+	syncLane       laneMask = 1 << 0 // Urgent discrete input (keypress, click, focus)
+	defaultLane    laneMask = 1 << 1 // Standard state updates, timers, frame animations
+	transitionLane laneMask = 1 << 2 // Interruptible startTransition lane
+	offscreenLane  laneMask = 1 << 3 // Hidden Activity background pre-render
+	numLanes                = 4
+	urgentLanes    laneMask = syncLane
+	allLanes       laneMask = syncLane | defaultLane | transitionLane | offscreenLane
 )
 
 func mergeLanes(a, b laneMask) laneMask         { return a | b }
@@ -53,14 +48,10 @@ func laneExpirationTimeout(lane laneMask) time.Duration {
 	switch lane {
 	case syncLane, offscreenLane:
 		return 0
-	case inputContinuousLane:
-		return 250 * time.Millisecond
 	case defaultLane:
 		return 500 * time.Millisecond
-	case transitionLane1, transitionLane2, transitionLane3, transitionLane4:
+	case transitionLane:
 		return 3 * time.Second
-	case idleLane:
-		return 10 * time.Second
 	default:
 		return 5 * time.Second
 	}
@@ -74,18 +65,17 @@ const (
 	flagPlacement     fiberFlags = 1 << 0
 	flagUpdate        fiberFlags = 1 << 1
 	flagChildDeletion fiberFlags = 1 << 2
-	flagPassive       fiberFlags = 1 << 3
-	flagLayout        fiberFlags = 1 << 4
-	flagDidCapture    fiberFlags = 1 << 5
-	flagVisibility    fiberFlags = 1 << 6
-	flagCallbacks     fiberFlags = 1 << 7
-	flagPortalStatic  fiberFlags = 1 << 8
-	flagWindowStatic  fiberFlags = 1 << 9
-	flagInsertion     fiberFlags = 1 << 10
-	flagRef           fiberFlags = 1 << 11
-	flagProfile       fiberFlags = 1 << 12
-	flagProfileMount  fiberFlags = 1 << 13
-	flagRaster        fiberFlags = 1 << 14
+	flagEffect        fiberFlags = 1 << 3
+	flagDidCapture    fiberFlags = 1 << 4
+	flagVisibility    fiberFlags = 1 << 5
+	flagCallbacks     fiberFlags = 1 << 6
+	flagPortalStatic  fiberFlags = 1 << 7
+	flagWindowStatic  fiberFlags = 1 << 8
+	flagInsertion     fiberFlags = 1 << 9
+	flagRef           fiberFlags = 1 << 10
+	flagProfile       fiberFlags = 1 << 11
+	flagProfileMount  fiberFlags = 1 << 12
+	flagRaster        fiberFlags = 1 << 13
 
 	flagStaticMask fiberFlags = flagPortalStatic | flagWindowStatic
 )
@@ -176,7 +166,6 @@ type fiber struct {
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
 	passDuration     time.Duration
-	RenderCount      uint64
 	LastCommitSeq    uint64
 }
 
@@ -190,41 +179,8 @@ func newFiber(tag workTag, pendingProps any, key string) *fiber {
 }
 
 func createFiberFromElement(el *Element, lanes laneMask) *fiber {
-	var tag workTag
-	switch el.kind {
-	case kindHostBox:
-		tag = tagHostBox
-	case kindHostText:
-		tag = tagHostText
-	case kindHostPixels:
-		tag = tagHostPixels
-	case kindFunction:
-		tag = tagFunction
-	case kindMemo:
-		tag = tagMemo
-	case kindFragment:
-		tag = tagFragment
-	case kindContextProvider:
-		tag = tagContextProvider
-	case kindPortal:
-		tag = tagPortal
-	case kindWindow:
-		tag = tagWindow
-	case kindErrorBoundary:
-		tag = tagErrorBoundary
-	case kindSuspense:
-		tag = tagSuspense
-	case kindOffscreen:
-		tag = tagOffscreen
-	case kindStrictMode:
-		tag = tagStrictMode
-	case kindProfiler:
-		tag = tagProfiler
-	case kindSuspenseList:
-		tag = tagSuspenseList
-	}
-	f := newFiber(tag, el.props, el.key)
-	switch tag {
+	f := newFiber(el.tag, el.props, el.key)
+	switch el.tag {
 	case tagPortal:
 		f.Flags |= flagPortalStatic
 	case tagWindow:
@@ -286,7 +242,6 @@ func createWorkInProgress(current *fiber, pendingProps any) *fiber {
 	wip.Hidden = current.Hidden
 	wip.Mode = current.Mode
 	wip.Index = current.Index
-	wip.RenderCount = current.RenderCount
 	wip.ActualDuration = current.ActualDuration
 	wip.TreeBaseDuration = current.TreeBaseDuration
 	wip.LastCommitSeq = current.LastCommitSeq
@@ -320,8 +275,6 @@ func nodeAsElement(n Node) *Element {
 	switch v := n.(type) {
 	case *Element:
 		return v
-	case TextNode:
-		return Text(string(v))
 	case Stack:
 		return v.element()
 	default:
@@ -358,6 +311,14 @@ func reconcileSingleElement(returnFiber, currentFirstChild *fiber, el *Element, 
 func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren []Node, lanes laneMask) *fiber {
 	var resultingFirstChild *fiber
 	var previousNewFiber *fiber
+	appendChild := func(nf *fiber) {
+		if previousNewFiber == nil {
+			resultingFirstChild = nf
+		} else {
+			previousNewFiber.Sibling = nf
+		}
+		previousNewFiber = nf
+	}
 
 	oldFiber := currentFirstChild
 	lastPlacedIndex := 0
@@ -384,12 +345,7 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren [
 			deleteChild(returnFiber, oldFiber)
 		}
 		lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-		if previousNewFiber == nil {
-			resultingFirstChild = nf
-		} else {
-			previousNewFiber.Sibling = nf
-		}
-		previousNewFiber = nf
+		appendChild(nf)
 		oldFiber = nextOldFiber
 	}
 
@@ -408,12 +364,7 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren [
 			nf.Return = returnFiber
 			inheritMode(nf, returnFiber)
 			lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-			if previousNewFiber == nil {
-				resultingFirstChild = nf
-			} else {
-				previousNewFiber.Sibling = nf
-			}
-			previousNewFiber = nf
+			appendChild(nf)
 		}
 		return resultingFirstChild
 	}
@@ -428,19 +379,10 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren [
 		nf := updateFromMap(existingChildren, returnFiber, newIdx, el, lanes)
 		if nf != nil {
 			if nf.Alternate != nil {
-				if el.key != "" {
-					delete(existingChildren, el.key)
-				} else {
-					delete(existingChildren, newIdx)
-				}
+				delete(existingChildren, elementMapKey(el, newIdx))
 			}
 			lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-			if previousNewFiber == nil {
-				resultingFirstChild = nf
-			} else {
-				previousNewFiber.Sibling = nf
-			}
-			previousNewFiber = nf
+			appendChild(nf)
 		}
 	}
 
@@ -453,6 +395,13 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren [
 	}
 
 	return resultingFirstChild
+}
+
+func elementMapKey(el *Element, idx int) any {
+	if el.key != "" {
+		return el.key
+	}
+	return idx
 }
 
 func updateSlot(returnFiber, oldFiber *fiber, el *Element, lanes laneMask) *fiber {
@@ -470,13 +419,7 @@ func updateSlot(returnFiber, oldFiber *fiber, el *Element, lanes laneMask) *fibe
 }
 
 func updateFromMap(existing map[any]*fiber, returnFiber *fiber, newIdx int, el *Element, lanes laneMask) *fiber {
-	var matched *fiber
-	if el.key != "" {
-		matched = existing[el.key]
-	} else {
-		matched = existing[newIdx]
-	}
-	return updateElement(returnFiber, matched, el, lanes)
+	return updateElement(returnFiber, existing[elementMapKey(el, newIdx)], el, lanes)
 }
 
 func updateElement(returnFiber, current *fiber, el *Element, lanes laneMask) *fiber {
@@ -559,45 +502,5 @@ func inheritMode(child, parent *fiber) {
 }
 
 func sameElementType(f *fiber, el *Element) bool {
-	if f == nil || el == nil {
-		return false
-	}
-	return f.TypeID == el.typeID && tagMatchesKind(f.Tag, el.kind)
-}
-
-func tagMatchesKind(tag workTag, kind elementKind) bool {
-	switch kind {
-	case kindHostBox:
-		return tag == tagHostBox
-	case kindHostText:
-		return tag == tagHostText
-	case kindHostPixels:
-		return tag == tagHostPixels
-	case kindFunction:
-		return tag == tagFunction
-	case kindMemo:
-		return tag == tagMemo
-	case kindFragment:
-		return tag == tagFragment
-	case kindContextProvider:
-		return tag == tagContextProvider
-	case kindPortal:
-		return tag == tagPortal
-	case kindWindow:
-		return tag == tagWindow
-	case kindErrorBoundary:
-		return tag == tagErrorBoundary
-	case kindSuspense:
-		return tag == tagSuspense
-	case kindOffscreen:
-		return tag == tagOffscreen
-	case kindStrictMode:
-		return tag == tagStrictMode
-	case kindProfiler:
-		return tag == tagProfiler
-	case kindSuspenseList:
-		return tag == tagSuspenseList
-	default:
-		return false
-	}
+	return f != nil && el != nil && f.TypeID == el.typeID && f.Tag == el.tag
 }

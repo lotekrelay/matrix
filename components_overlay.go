@@ -12,6 +12,109 @@ import (
 	"unicode"
 )
 
+const (
+	zLayerSelect         = 350
+	zLayerPopover        = 400
+	zLayerDrawer         = 450
+	zLayerDialog         = 500
+	zLayerCommandPalette = 600
+	zLayerTooltip        = 650
+	zLayerToast          = 700
+)
+
+func stopClick(ev *MouseEvent) { ev.StopPropagation() }
+
+func modalPortal(c *Ctx, level int, trap bool, backdropStyle Style, onBackdropClick func(), content Node) *Element {
+	return PortalWith(PortalProps{ZIndex: overlayLevel(c, level), FocusTrap: trap},
+		Box(Props{
+			Style: backdropStyle,
+			OnClick: func(ev *MouseEvent) {
+				ev.StopPropagation()
+				if onBackdropClick != nil {
+					onBackdropClick()
+				}
+			},
+		}, content),
+	)
+}
+
+// anchorPanel prefers one side, flips when the other has more space and
+// clamps both dimensions to the available terminal area.
+func anchorPanel(win, anchor Rect, w, h int, above, center bool) Rect {
+	w = min(max(1, w), win.W)
+	h = min(max(1, h), win.H)
+	x := anchor.X
+	if center {
+		x += (anchor.W - w) / 2
+	}
+	x = max(win.X, min(x, win.X+win.W-w))
+	before, after := anchor.Y-win.Y, win.Y+win.H-anchor.Y-anchor.H
+	if above && before < h && after > before {
+		above = false
+	}
+	if !above && after < h && before > after {
+		above = true
+	}
+	y := anchor.Y + anchor.H
+	if above {
+		if before > 0 {
+			h = min(h, before)
+		}
+		y = anchor.Y - h
+	} else if after > 0 {
+		h = min(h, after)
+	}
+	return Rect{X: x, Y: max(win.Y, min(y, win.Y+win.H-h)), W: w, H: h}
+}
+
+func anchoredStyle(r Rect) Style {
+	return NewStyle().Absolute().LeftOffset(r.X).TopOffset(r.Y).W(r.W).H(r.H)
+}
+
+// PopoverProps configures an anchored panel. Size is in cells.
+type PopoverProps struct {
+	Open          bool
+	Width, Height int
+	Above         bool
+	Content       Node
+	OnClose       func()
+	Style         Style
+}
+
+var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
+	win := UseWindowSize(c)
+	ref, anchor := UseMeasure(c)
+	useDismiss(c, p.Open, zLayerPopover, p.OnClose)
+	var popup Node
+	if p.Open && !anchor.Empty() {
+		w, h := p.Width, p.Height
+		if w <= 0 {
+			w = max(24, anchor.W)
+		}
+		if h <= 0 {
+			h = 6
+		}
+		r := anchorPanel(win, anchor, w, h, p.Above, false)
+		surfSt := anchoredStyle(r).Clip()
+		if r.W >= 16 {
+			surfSt = surfSt.PadXY(1, 0)
+		}
+		popup = modalPortal(c, zLayerPopover, true, NewStyle().WPct(100).HPct(100), p.OnClose,
+			Surface(SurfaceProps{
+				Style:     surfSt,
+				Opaque:    true,
+				Elevation: 3,
+				Rounded:   RadiusLG,
+				OnClick:   stopClick,
+			}, p.Content),
+		)
+	}
+	return Fragment(Box(Props{Style: p.Style, Ref: ref}, c.Children()...), popup)
+})
+
+// Popover displays Content beside its trigger and dismisses on Escape or an outside click.
+func Popover(props PopoverProps, trigger Node) *Element { return popoverComp(props, trigger) }
+
 // Keep a child panel above its owner for both painting and hit testing.
 // Top-level panels retain their normal order relative to unrelated overlays.
 func overlayLevel(c *Ctx, level int) int {
@@ -113,7 +216,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	th := UseTheme(c)
 	win := UseWindowSize(c)
 
-	useDismiss(c, p.Open, 500, p.OnClose)
+	useDismiss(c, p.Open, zLayerDialog, p.OnClose)
 	if !p.Open {
 		return nil
 	}
@@ -123,7 +226,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 		w = min(max(24, win.W-6), 60)
 	}
 	rad := p.Rounded
-	if rad == RadiusMD {
+	if rad == RadiusAuto {
 		rad = RadiusLG
 	}
 
@@ -140,11 +243,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	}
 	st.Overflow = OverflowHidden
 
-	card := Box(Props{
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-		},
-	}, Card(CardProps{
+	card := Box(Props{OnClick: stopClick}, Card(CardProps{
 		ID:        p.ID,
 		Title:     p.Title,
 		Subtitle:  p.Subtitle,
@@ -160,23 +259,13 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 		Style:     st,
 	}, c.Children()...))
 
-	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 500), FocusTrap: true},
-		Box(Props{
-			Style: Style{
-				Width:          Pct(100),
-				Height:         Pct(100),
-				BG:             backdropBG,
-				JustifyContent: JustifyCenter,
-				AlignItems:     AlignCenter,
-			},
-			OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				if p.OnClose != nil {
-					p.OnClose()
-				}
-			},
-		}, card),
-	)
+	return modalPortal(c, zLayerDialog, true, Style{
+		Width:          Pct(100),
+		Height:         Pct(100),
+		BG:             backdropBG,
+		JustifyContent: JustifyCenter,
+		AlignItems:     AlignCenter,
+	}, p.OnClose, card)
 })
 
 // Dialog renders a focus-trapped modal Neo morphonic dialog with backdrop fog and Escape dismissal.
@@ -201,7 +290,7 @@ type DrawerProps struct {
 	Side    DrawerSide
 	Title   string
 	Footer  Node
-	Size    int // Width for Left/Right (default 36), Height for Top/Bottom (default 12)
+	Size    int // Width for Left/Right (default half width, clamped to [20, 40]), Height for Top/Bottom (half height, clamped to [8, 16]).
 	Glass   bool
 	ID      string
 	OnClose func()
@@ -217,7 +306,7 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 	}
 	prog := UseSpring(c, target, SpringSmooth)
 
-	useDismiss(c, p.Open, 450, p.OnClose)
+	useDismiss(c, p.Open, zLayerDrawer, p.OnClose)
 	if !p.Open && prog <= 0.02 {
 		return nil
 	}
@@ -248,9 +337,7 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 		cardStyle = NewStyle().W(fullSize).HPct(100).Translate(offset, 0)
 	}
 
-	sheet := Box(Props{
-		OnClick: func(ev *MouseEvent) { ev.StopPropagation() },
-	}, Card(CardProps{
+	sheet := Box(Props{OnClick: stopClick}, Card(CardProps{
 		ID:        p.ID,
 		Title:     p.Title,
 		Footer:    p.Footer,
@@ -262,25 +349,15 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 		Style:     cardStyle,
 	}, c.Children()...))
 
-	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 450), FocusTrap: p.Open},
-		Box(Props{
-			Style: Style{
-				Width:          Pct(100),
-				Height:         Pct(100),
-				FlexDirection:  dir,
-				JustifyContent: jc,
-				AlignItems:     AlignStretch,
-				Overflow:       OverflowHidden,
-				BG:             th.Backdrop.Alpha(th.Backdrop.FloatAlpha() * clamp01(prog)),
-			},
-			OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				if p.OnClose != nil {
-					p.OnClose()
-				}
-			},
-		}, sheet),
-	)
+	return modalPortal(c, zLayerDrawer, p.Open, Style{
+		Width:          Pct(100),
+		Height:         Pct(100),
+		FlexDirection:  dir,
+		JustifyContent: jc,
+		AlignItems:     AlignStretch,
+		Overflow:       OverflowHidden,
+		BG:             th.Backdrop.Alpha(th.Backdrop.FloatAlpha() * clamp01(prog)),
+	}, p.OnClose, sheet)
 })
 
 // Drawer renders an edge-anchored modal Neo morphonic sheet animated smoothly via [UseSpring].
@@ -328,7 +405,7 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 	var bubble Node
 	if visible && !anchor.Empty() {
 		tip := anchorPanel(win, anchor, StringWidth(p.Text)+4, 3, true, true)
-		bubble = PortalWith(PortalProps{ZIndex: overlayLevel(c, 650)},
+		bubble = PortalWith(PortalProps{ZIndex: overlayLevel(c, zLayerTooltip)},
 			Surface(SurfaceProps{
 				Elevation: 3,
 				Opaque:    !p.Glass,
@@ -440,48 +517,70 @@ var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 	entries, setEntries := UseUpdater(c, ([]toastEntry)(nil))
 	hovering, setHovering := UseState(c, false)
 
+	appRef := UseRef(c, app)
+	appRef.Current = app
 	nowFn := func() time.Time {
-		if clk := app.Clock(); clk != nil {
+		if clk := appRef.Current.Clock(); clk != nil {
 			return clk.Now()
 		}
 		return time.Now()
 	}
 
-	dismiss := func(id string) {
-		setEntries(func(prev []toastEntry) []toastEntry {
-			out := make([]toastEntry, 0, len(prev))
-			for _, e := range prev {
-				if e.item.ID != id {
-					out = append(out, e)
+	handle := UseMemo(c, func() ToastHandle {
+		dismiss := func(id string) {
+			setEntries(func(prev []toastEntry) []toastEntry {
+				out := make([]toastEntry, 0, len(prev))
+				for _, e := range prev {
+					if e.item.ID != id {
+						out = append(out, e)
+					}
 				}
+				return out
+			})
+		}
+		push := func(it ToastItem) string {
+			if it.ID == "" {
+				it.ID = fmt.Sprintf("toast-%d", nextToastSeq.Add(1))
 			}
-			return out
-		})
-	}
-
-	push := func(it ToastItem) string {
-		if it.ID == "" {
-			it.ID = fmt.Sprintf("toast-%d", nextToastSeq.Add(1))
+			dur := it.Duration
+			if dur == 0 {
+				dur = 4 * time.Second
+			}
+			e := toastEntry{
+				item:   it,
+				sticky: dur < 0,
+			}
+			if dur > 0 {
+				e.expires = nowFn().Add(dur)
+			}
+			setEntries(func(prev []toastEntry) []toastEntry {
+				next := make([]toastEntry, 0, len(prev)+1)
+				next = append(next, prev...)
+				next = append(next, e)
+				return next
+			})
+			return it.ID
 		}
-		dur := it.Duration
-		if dur == 0 {
-			dur = 4 * time.Second
+		return ToastHandle{
+			Push: push,
+			Info: func(title, msg string) string {
+				return push(ToastItem{Title: title, Message: msg, Level: ToastInfo})
+			},
+			Success: func(title, msg string) string {
+				return push(ToastItem{Title: title, Message: msg, Level: ToastSuccess})
+			},
+			Warning: func(title, msg string) string {
+				return push(ToastItem{Title: title, Message: msg, Level: ToastWarning})
+			},
+			Error: func(title, msg string) string {
+				return push(ToastItem{Title: title, Message: msg, Level: ToastError})
+			},
+			Dismiss: dismiss,
+			Clear: func() {
+				setEntries(func([]toastEntry) []toastEntry { return nil })
+			},
 		}
-		e := toastEntry{
-			item:   it,
-			sticky: dur < 0,
-		}
-		if dur > 0 {
-			e.expires = nowFn().Add(dur)
-		}
-		setEntries(func(prev []toastEntry) []toastEntry {
-			next := make([]toastEntry, 0, len(prev)+1)
-			next = append(next, prev...)
-			next = append(next, e)
-			return next
-		})
-		return it.ID
-	}
+	}, OnMount)
 
 	iv := time.Duration(0)
 	if len(entries) > 0 && !hovering {
@@ -509,26 +608,6 @@ var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 			return kept
 		})
 	})
-
-	handle := ToastHandle{
-		Push: push,
-		Info: func(title, msg string) string {
-			return push(ToastItem{Title: title, Message: msg, Level: ToastInfo})
-		},
-		Success: func(title, msg string) string {
-			return push(ToastItem{Title: title, Message: msg, Level: ToastSuccess})
-		},
-		Warning: func(title, msg string) string {
-			return push(ToastItem{Title: title, Message: msg, Level: ToastWarning})
-		},
-		Error: func(title, msg string) string {
-			return push(ToastItem{Title: title, Message: msg, Level: ToastError})
-		},
-		Dismiss: dismiss,
-		Clear: func() {
-			setEntries(func([]toastEntry) []toastEntry { return nil })
-		},
-	}
 
 	var viewport Node
 	if len(entries) > 0 {
@@ -572,7 +651,7 @@ var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 				ID:        item.ID,
 				Header:    hdr,
 				Closable:  true,
-				OnClose:   func() { dismiss(item.ID) },
+				OnClose:   func() { handle.Dismiss(item.ID) },
 				Elevation: 3,
 				Opaque:    !p.Glass,
 				Glass:     p.Glass,
@@ -584,7 +663,7 @@ var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 		if p.Top {
 			jc = JustifyStart
 		}
-		viewport = PortalWith(PortalProps{ZIndex: overlayLevel(c, 700)},
+		viewport = PortalWith(PortalProps{ZIndex: overlayLevel(c, zLayerToast)},
 			Box(Props{
 				Style: NewStyle().WPct(100).HPct(100).PadAll(1).Justify(jc).Align(AlignEnd).IgnorePointer(),
 			},
@@ -610,17 +689,6 @@ var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 // ToastProvider supplies [UseToast] to descendant components and renders stacked Neo notifications via [Portal].
 func ToastProvider(props ToastProviderProps, children ...Node) *Element {
 	return toastProviderComp(props, children...)
-}
-
-// CommandItem defines an executable command entry in a [CommandPalette].
-type CommandItem struct {
-	ID       string
-	Title    string
-	Category string
-	Shortcut string   // Display label, also used as the binding when Keys is empty.
-	Keys     []string // Alternative key patterns, in precedence order.
-	Disabled bool
-	Action   func()
 }
 
 // CommandPaletteProps configures a modal fuzzy-filtering [CommandPalette].
@@ -753,23 +821,18 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 	disabled := func(i int) bool { return matches[i].cmd.Disabled }
 	selIdx = max(0, min(len(matches)-1, selIdx))
 	if len(matches) > 0 && disabled(selIdx) {
-		selIdx = enabledItem(len(matches), selIdx, 1, -1, disabled)
-		if selIdx < 0 {
-			selIdx = enabledItem(len(matches), len(matches)-1, -1, 0, disabled)
-		}
+		selIdx = nearestEnabled(len(matches), selIdx, 1, 0, disabled)
 	}
 
 	runCmd := func(idx int) {
 		if idx < 0 || idx >= len(matches) || matches[idx].cmd.Disabled {
 			return
 		}
-		act := matches[idx].cmd.Action
+		cmd := matches[idx].cmd
 		if p.OnClose != nil {
 			p.OnClose()
 		}
-		if act != nil {
-			act()
-		}
+		cmd.invoke(nil)
 	}
 
 	// Reserve the frame and input before sizing the result window. Space
@@ -791,7 +854,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		rowGap = 1
 	}
 	first, setFirst := UseState(c, 0)
-	start := max(0, min(len(matches)-maxList, max(selIdx-maxList+1, min(first, selIdx))))
+	start := windowReveal(first, selIdx, maxList, len(matches))
 	if start != first {
 		setFirst(start)
 	}
@@ -805,21 +868,17 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		if delta < 0 {
 			dir = -1
 		}
-		i := enabledItem(len(matches), target, dir, -1, disabled)
-		if i < 0 {
-			i = enabledItem(len(matches), target, -dir, selIdx, disabled)
-		}
-		setSelIdx(i)
+		setSelIdx(nearestEnabled(len(matches), target, dir, selIdx, disabled))
 	}
 
-	onTop := useTopOverlay(c, p.Open, overlayLevel(c, 600))
+	onTop := useTopOverlay(c, p.Open, overlayLevel(c, zLayerCommandPalette))
 	UseKey(c, func(ev *KeyEvent) {
-		if !p.Open {
+		if !p.Open || !onTop() {
 			return
 		}
 		switch ev.Key {
 		case KeyEscape:
-			if p.OnClose != nil && onTop() {
+			if p.OnClose != nil {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				p.OnClose()
@@ -871,7 +930,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			bg := NoColor
 			fg := th.FG
 			if m.cmd.Disabled {
-				fg = th.FGDisabled.BlendOver(th.BG)
+				fg = th.disabledInk()
 			} else if isSel {
 				bg = th.FGHighlightBG
 				fg = th.FGHighlight
@@ -932,9 +991,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		w = min(max(32, win.W-6), 56)
 	}
 
-	paletteCard := Box(Props{
-		OnClick: func(ev *MouseEvent) { ev.StopPropagation() },
-	}, Surface(SurfaceProps{
+	paletteCard := Surface(SurfaceProps{
 		ID:        p.ID,
 		Elevation: 4,
 		Opaque:    !p.Glass,
@@ -942,29 +999,20 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Shadow:    shadow,
 		Rounded:   RadiusLG,
 		Style:     NewStyle().W(min(w, win.W)).Col().PadXY(2, padY).GapAll(gap).Clip(),
+		OnClick:   stopClick,
 	},
 		searchInput,
 		Col(Props{Style: NewStyle().WPct(100).GapAll(rowGap), OnWheel: wheelRows(move)}, listNodes...),
-	))
-
-	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 600), FocusTrap: true},
-		Box(Props{
-			Style: Style{
-				Width:          Pct(100),
-				Height:         Pct(100),
-				Padding:        PadTRBL(top, 0, 0, 0),
-				BG:             th.Backdrop,
-				JustifyContent: JustifyStart,
-				AlignItems:     AlignCenter,
-			},
-			OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				if p.OnClose != nil {
-					p.OnClose()
-				}
-			},
-		}, paletteCard),
 	)
+
+	return modalPortal(c, zLayerCommandPalette, true, Style{
+		Width:          Pct(100),
+		Height:         Pct(100),
+		Padding:        PadTRBL(top, 0, 0, 0),
+		BG:             th.Backdrop,
+		JustifyContent: JustifyStart,
+		AlignItems:     AlignCenter,
+	}, p.OnClose, paletteCard)
 })
 
 // CommandPalette renders a modal fuzzy-filtering Neo command launcher.

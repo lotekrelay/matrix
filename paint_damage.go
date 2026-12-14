@@ -12,8 +12,7 @@ type paintFrame struct {
 	overlays       []*HostNode
 	highlight      Rect
 
-	ordered []*HostNode
-	damage  []Rect
+	damage []Rect
 }
 
 const (
@@ -55,10 +54,7 @@ func (n *HostNode) forgetPainted(child *HostNode) {
 	for root.parent != nil {
 		root = root.parent
 	}
-	root.paintOrphans = forgetSubtree(child, root.paintOrphans)
-	if len(root.paintOrphans) > maxDamageRects {
-		root.paintOrphans = append(root.paintOrphans[:0], boundingRect(root.paintOrphans))
-	}
+	root.paintOrphans = collapseDamage(forgetSubtree(child, root.paintOrphans), maxDamageRects)
 }
 
 func forgetSubtree(n *HostNode, out []Rect) []Rect {
@@ -80,12 +76,15 @@ func forgetSubtree(n *HostNode, out []Rect) []Rect {
 	return out
 }
 
-func boundingRect(rects []Rect) Rect {
+func collapseDamage(rects []Rect, limit int) []Rect {
+	if len(rects) <= limit {
+		return rects
+	}
 	var u Rect
 	for _, r := range rects {
 		u = u.Union(r)
 	}
-	return u
+	return append(rects[:0], u)
 }
 
 type damageList struct {
@@ -108,10 +107,7 @@ func (d *damageList) add(r Rect) bool {
 			return true
 		}
 	}
-	if len(d.rects) >= maxDamageRects {
-		d.rects = append(d.rects[:0], boundingRect(d.rects))
-	}
-	d.rects = append(d.rects, r)
+	d.rects = append(collapseDamage(d.rects, maxDamageRects-1), r)
 	return true
 }
 
@@ -127,9 +123,7 @@ func (d *damageList) forget(n *HostNode) {
 	if len(d.rects) > before {
 		d.nonPixels = true
 	}
-	if len(d.rects) > maxDamageRects {
-		d.rects = append(d.rects[:0], boundingRect(d.rects))
-	}
+	d.rects = collapseDamage(d.rects, maxDamageRects)
 }
 
 func (d *damageList) collectTree(root *HostNode, viewport Rect) {
@@ -290,8 +284,6 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, base
 			paintHighlight(buf, highlight)
 			grow := buf.endRegion()
 			if grow.Empty() {
-				res.LayerHits += pass.LayerHits
-				res.LayerRepaints += pass.LayerRepaints
 				if pass.cursorRequests > 0 {
 					found = pass.Cursor
 					requests += pass.cursorRequests

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -102,73 +101,56 @@ type AltScreenController interface {
 	SetAltScreen(enabled bool)
 }
 
-// MouseModeController is an optional interface implemented by [Terminal] backends
-// supporting dynamic mouse mode updates (None, Cell, All).
-type MouseModeController interface {
-	SetMouseMode(mode MouseMode)
-}
-
-// BracketedPasteController is an optional interface implemented by [Terminal] backends
-// supporting dynamic bracketed paste mode toggles.
-type BracketedPasteController interface {
-	SetBracketedPaste(enabled bool)
-}
-
-// FocusReportingController is an optional interface implemented by [Terminal] backends
-// supporting DECSET 1004 window focus reporting toggles.
-type FocusReportingController interface {
-	SetFocusReporting(enabled bool)
-}
-
-// KittyKeyboardController is an optional interface implemented by [Terminal] backends
-// supporting custom Kitty keyboard enhancement bitflags.
-type KittyKeyboardController interface {
-	SetKittyKeyboardFlags(flags int)
-}
-
-// SignalController is an optional interface implemented by [Terminal] backends
-// that can disable process OS signal handlers ([WithoutSignals]).
-type SignalController interface {
-	SetWithoutSignals(without bool)
-}
-
-// SuspendController is an optional interface implemented by [Terminal] backends
-// capable of suspending the foreground process via job control (Ctrl+Z / SIGTSTP).
-type SuspendController interface {
-	SuspendProcess() error
-}
-
-// TTYFilesProvider is an optional interface implemented by OS [Terminal] backends
-// exposing their underlying TTY descriptors for interactive [Root.Exec] subprocesses.
-type TTYFilesProvider interface {
-	TTYFiles() (in *os.File, out *os.File)
-}
-
-// OutputGate is an optional interface implemented by [Terminal] backends whose process
-// can be suspended and continued by POSIX job control (SIGTSTP / SIGCONT).
-type OutputGate interface {
-	GateOutputOnSuspend()
-	ResumeOutput()
-}
-
-// InputPauser is an optional interface implemented by [Terminal] backends that can park
-// their input reader cleanly while an interactive [Root.Exec] subprocess owns the TTY.
-type InputPauser interface {
-	PauseInput()
-	ResumeInput()
-}
-
 // ClipboardReader is an optional interface implemented by [Terminal] backends
 // that support reading host clipboard contents synchronously.
 type ClipboardReader interface {
 	ReadClipboard() (string, error)
 }
 
-// PrimaryClipboardCopier is an optional interface implemented by [Terminal] backends
-// supporting X11/Wayland primary selection writes via OSC 52 `p`.
-type PrimaryClipboardCopier interface {
-	CopyPrimaryClipboard(text string) error
+// Internal optional interfaces implemented by Matrix's built-in TTY and I/O backends.
+type (
+	mouseModeController      interface{ SetMouseMode(mode MouseMode) }
+	bracketedPasteController interface{ SetBracketedPaste(enabled bool) }
+	focusReportingController interface{ SetFocusReporting(enabled bool) }
+	kittyKeyboardController  interface{ SetKittyKeyboardFlags(flags int) }
+	signalController         interface{ SetWithoutSignals(without bool) }
+	suspendController        interface{ SuspendProcess() error }
+	ttyFilesProvider         interface {
+		TTYFiles() (in *os.File, out *os.File)
+	}
+	outputGate interface {
+		GateOutputOnSuspend()
+		ResumeOutput()
+	}
+	inputPauser interface {
+		PauseInput()
+		ResumeInput()
+	}
+	primaryClipboardCopier interface{ CopyPrimaryClipboard(text string) error }
+)
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
+
+var (
+	trueColorTermNames = []string{
+		"kitty", "ghostty", "wezterm", "alacritty", "foot", "contour", "iterm",
+	}
+	trueColorVersionNames = []string{
+		"mintty", "kitty", "ghostty", "wezterm", "alacritty", "foot", "iterm",
+		"rio", "contour", "konsole", "vte", "vscode", "windows terminal",
+	}
+	roundedCapVersionNames = []string{
+		"kitty", "ghostty", "wezterm", "iterm", "vscode", "xterm.js",
+		"windows terminal", "rio", "tabby", "warp", "zed",
+	}
+)
 
 // envLookup returns a key lookup closure over an `os.Environ()`-formatted `KEY=VALUE` slice.
 func envLookup(env []string) func(string) string {
@@ -180,50 +162,6 @@ func envLookup(env []string) func(string) string {
 			}
 		}
 		return ""
-	}
-}
-
-// detectColorProfileFromEnv inspects environment variables supplied by getenv to determine
-// the highest color fidelity the terminal is known to support.
-func detectColorProfileFromEnv(getenv func(string) string) ColorProfile {
-	if getenv == nil {
-		getenv = func(string) string { return "" }
-	}
-	if getenv("NO_COLOR") != "" {
-		return ProfileNone
-	}
-	ct := strings.ToLower(getenv("COLORTERM"))
-	if strings.Contains(ct, "truecolor") || strings.Contains(ct, "24bit") {
-		return ProfileTrueColor
-	}
-	t := strings.ToLower(getenv("TERM"))
-	for _, name := range [...]string{"direct", "kitty", "wezterm", "ghostty", "alacritty", "foot", "contour", "iterm"} {
-		if strings.Contains(t, name) {
-			return ProfileTrueColor
-		}
-	}
-	if getenv("STY") == "" {
-		for _, key := range [...]string{"KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_EXECUTABLE", "WT_SESSION", "KONSOLE_VERSION", "VTE_VERSION"} {
-			if getenv(key) != "" {
-				return ProfileTrueColor
-			}
-		}
-		switch strings.ToLower(getenv("TERM_PROGRAM")) {
-		case "iterm.app", "wezterm", "ghostty", "vscode", "hyper", "mintty", "rio", "warpterminal", "tabby", "zed":
-			return ProfileTrueColor
-		}
-	}
-	switch {
-	case strings.Contains(t, "256color"):
-		return ProfileANSI256
-	case t == "", t == "dumb", t == "linux", t == "ansi", t == "cygwin", t == "screen", t == "tmux", t == "eterm",
-		strings.HasPrefix(t, "vt"), strings.HasPrefix(t, "cons"):
-		if t == "dumb" {
-			return ProfileNone
-		}
-		return ProfileANSI16
-	default:
-		return ProfileANSI256
 	}
 }
 
@@ -255,12 +193,33 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	isFoot := strings.Contains(t, "foot")
 	isITerm := tp == "iterm.app"
 	isWT := getenv("WT_SESSION") != ""
+	hasKonsole := getenv("KONSOLE_VERSION") != ""
 	isLegacy := t == "dumb" || t == "linux" || tp == "apple_terminal"
-	isKonsole := getenv("KONSOLE_VERSION") != "" && tp == "" && !inTmux && !inScreen && !inVSCode &&
+	isKonsole := hasKonsole && tp == "" && !inTmux && !inScreen && !inVSCode &&
 		!isKitty && !isGhostty && !isWezTerm && !isAlacritty && !isFoot && !isWT
 
+	profile := ProfileANSI256
+	ct := strings.ToLower(getenv("COLORTERM"))
+	switch {
+	case getenv("NO_COLOR") != "":
+		profile = ProfileNone
+	case strings.Contains(ct, "truecolor") || strings.Contains(ct, "24bit"),
+		strings.Contains(t, "direct") || containsAny(t, trueColorTermNames...):
+		profile = ProfileTrueColor
+	case !inScreen && (isKitty || isGhostty || isWezTerm || isWT || hasKonsole || getenv("VTE_VERSION") != "" ||
+		tp == "iterm.app" || tp == "vscode" || tp == "hyper" || tp == "mintty" || tp == "rio" || tp == "warpterminal" || tp == "tabby" || tp == "zed"):
+		profile = ProfileTrueColor
+	case strings.Contains(t, "256color"):
+		profile = ProfileANSI256
+	case t == "dumb":
+		profile = ProfileNone
+	case t == "", t == "linux", t == "ansi", t == "cygwin", t == "screen", t == "tmux", t == "eterm",
+		strings.HasPrefix(t, "vt"), strings.HasPrefix(t, "cons"):
+		profile = ProfileANSI16
+	}
+
 	caps := Capabilities{
-		ColorProfile:   detectColorProfileFromEnv(getenv),
+		ColorProfile:   profile,
 		SyncOutput:     !isLegacy,
 		UnicodeCore:    !inTmux && !inScreen && (isKitty || isGhostty || isWezTerm || isFoot),
 		SyncHold:       isKonsole && !isLegacy,
@@ -637,65 +596,66 @@ func mouseSequence(prev, next MouseMode) string {
 	return seq
 }
 
-func (m *modeTracker) beginEnter(caps Capabilities) string {
-	m.Raw = true
-	m.AltScreenEntered = m.AltScreen
+func syncBoolMode(sb *strings.Builder, on *bool, want bool, enableSeq, disableSeq string) {
+	if want && !*on {
+		sb.WriteString(enableSeq)
+		*on = true
+	} else if !want && *on {
+		sb.WriteString(disableSeq)
+		*on = false
+	}
+}
+
+func (m *modeTracker) syncModes(sb *strings.Builder, caps Capabilities) {
+	syncBoolMode(sb, &m.UnicodeCoreOn, caps.UnicodeCore && caps.ColorProfile != ProfileNone, seqEnableUnicodeCore, seqDisableUnicodeCore)
+	syncBoolMode(sb, &m.BracketedPasteOn, m.BracketedPaste && !caps.NoInput, seqEnableBracketPaste, seqDisableBracketPaste)
+	syncBoolMode(sb, &m.FocusReportingOn, m.FocusReporting && !caps.NoInput, seqEnableFocus, seqDisableFocus)
+
 	wantMouse := m.resolvedMouse(caps)
-	m.ActiveMouse = wantMouse
-	m.BracketedPasteOn = m.BracketedPaste && !caps.NoInput
-	m.FocusReportingOn = m.FocusReporting && !caps.NoInput
+	if seq := mouseSequence(m.ActiveMouse, wantMouse); seq != "" {
+		sb.WriteString(seq)
+		m.ActiveMouse = wantMouse
+	}
+
 	wantFlags := m.KittyFlags
 	if wantFlags <= 0 {
 		wantFlags = defaultKittyKeyboardFlags
 	}
-	m.KittyPushed = caps.KittyKeyboard && !caps.NoInput
-	if m.KittyPushed {
+	wantKitty := caps.KittyKeyboard && !caps.NoInput
+	switch {
+	case wantKitty && !m.KittyPushed:
+		if m.ModifyOtherOn {
+			sb.WriteString(seqDisableModifyOtherKeys)
+			m.ModifyOtherOn = false
+		}
+		sb.WriteString(formatPushKittyKeyboard(wantFlags))
+		m.KittyPushed = true
 		m.KittyPushedFlags = wantFlags
-	} else {
+	case wantKitty && m.KittyPushed && m.KittyPushedFlags != wantFlags:
+		sb.WriteString(seqPopKittyKeyboard)
+		sb.WriteString(formatPushKittyKeyboard(wantFlags))
+		m.KittyPushedFlags = wantFlags
+	case !wantKitty && m.KittyPushed:
+		sb.WriteString(seqPopKittyKeyboard)
+		m.KittyPushed = false
 		m.KittyPushedFlags = 0
 	}
-	m.ModifyOtherOn = !m.KittyPushed && caps.MouseSGR && !caps.InScreen && !caps.NoInput && caps.Probed
-	m.UnicodeCoreOn = caps.UnicodeCore && caps.ColorProfile != ProfileNone
-	m.SchemeNotifyOn = caps.ColorSchemeNotify && !caps.NoInput
 
+	syncBoolMode(sb, &m.ModifyOtherOn, !wantKitty && caps.MouseSGR && !caps.InScreen && !caps.NoInput && caps.Probed, seqEnableModifyOtherKeys, seqDisableModifyOtherKeys)
+	syncBoolMode(sb, &m.SchemeNotifyOn, caps.ColorSchemeNotify && !caps.NoInput, seqEnableColorSchemeNotify, seqDisableColorSchemeNotify)
+}
+
+func (m *modeTracker) beginEnter(caps Capabilities) string {
+	m.Raw = true
+	m.AltScreenEntered = m.AltScreen
 	var sb strings.Builder
 	sb.Grow(96)
 	if m.AltScreenEntered {
 		sb.WriteString(seqEnterAltScreen)
 	}
 	sb.WriteString(seqHideCursor)
-	if m.UnicodeCoreOn {
-		sb.WriteString(seqEnableUnicodeCore)
-	}
-	if m.BracketedPasteOn {
-		sb.WriteString(seqEnableBracketPaste)
-	}
-	if m.FocusReportingOn {
-		sb.WriteString(seqEnableFocus)
-	}
-	sb.WriteString(mouseSequence(MouseModeNone, m.ActiveMouse))
-	if m.KittyPushed {
-		sb.WriteString(formatPushKittyKeyboard(m.KittyPushedFlags))
-	} else if m.ModifyOtherOn {
-		sb.WriteString(seqEnableModifyOtherKeys)
-	}
-	if m.SchemeNotifyOn {
-		sb.WriteString(seqEnableColorSchemeNotify)
-	}
+	m.syncModes(&sb, caps)
 	return sb.String()
-}
-
-func (m *modeTracker) rollbackEnter() {
-	m.Raw = false
-	m.AltScreenEntered = false
-	m.ActiveMouse = MouseModeNone
-	m.BracketedPasteOn = false
-	m.FocusReportingOn = false
-	m.KittyPushed = false
-	m.KittyPushedFlags = 0
-	m.ModifyOtherOn = false
-	m.UnicodeCoreOn = false
-	m.SchemeNotifyOn = false
 }
 
 func (m *modeTracker) endRestore(syncHold bool) string {
@@ -771,464 +731,164 @@ func (m *modeTracker) syncCapabilities(caps Capabilities) string {
 		m.AltScreenEntered = m.AltScreen
 	}
 
-	wantUnicode := caps.UnicodeCore && caps.ColorProfile != ProfileNone
-	if wantUnicode && !m.UnicodeCoreOn {
-		sb.WriteString(seqEnableUnicodeCore)
-		m.UnicodeCoreOn = true
-	} else if !wantUnicode && m.UnicodeCoreOn {
-		sb.WriteString(seqDisableUnicodeCore)
-		m.UnicodeCoreOn = false
-	}
-
-	wantPaste := m.BracketedPaste && !caps.NoInput
-	if wantPaste && !m.BracketedPasteOn {
-		sb.WriteString(seqEnableBracketPaste)
-		m.BracketedPasteOn = true
-	} else if !wantPaste && m.BracketedPasteOn {
-		sb.WriteString(seqDisableBracketPaste)
-		m.BracketedPasteOn = false
-	}
-
-	wantFocus := m.FocusReporting && !caps.NoInput
-	if wantFocus && !m.FocusReportingOn {
-		sb.WriteString(seqEnableFocus)
-		m.FocusReportingOn = true
-	} else if !wantFocus && m.FocusReportingOn {
-		sb.WriteString(seqDisableFocus)
-		m.FocusReportingOn = false
-	}
-
-	wantMouse := m.resolvedMouse(caps)
-	if seq := mouseSequence(m.ActiveMouse, wantMouse); seq != "" {
-		sb.WriteString(seq)
-		m.ActiveMouse = wantMouse
-	}
-
-	wantFlags := m.KittyFlags
-	if wantFlags <= 0 {
-		wantFlags = defaultKittyKeyboardFlags
-	}
-	wantKitty := caps.KittyKeyboard && !caps.NoInput
-	switch {
-	case wantKitty && !m.KittyPushed:
-		if m.ModifyOtherOn {
-			sb.WriteString(seqDisableModifyOtherKeys)
-			m.ModifyOtherOn = false
-		}
-		sb.WriteString(formatPushKittyKeyboard(wantFlags))
-		m.KittyPushed = true
-		m.KittyPushedFlags = wantFlags
-	case wantKitty && m.KittyPushed && m.KittyPushedFlags != wantFlags:
-		sb.WriteString(seqPopKittyKeyboard)
-		sb.WriteString(formatPushKittyKeyboard(wantFlags))
-		m.KittyPushedFlags = wantFlags
-	case !wantKitty && m.KittyPushed:
-		sb.WriteString(seqPopKittyKeyboard)
-		m.KittyPushed = false
-		m.KittyPushedFlags = 0
-	}
-
-	wantModifyOther := !wantKitty && caps.MouseSGR && !caps.InScreen && !caps.NoInput && caps.Probed
-	if wantModifyOther && !m.ModifyOtherOn {
-		sb.WriteString(seqEnableModifyOtherKeys)
-		m.ModifyOtherOn = true
-	} else if !wantModifyOther && m.ModifyOtherOn {
-		sb.WriteString(seqDisableModifyOtherKeys)
-		m.ModifyOtherOn = false
-	}
-
-	wantScheme := caps.ColorSchemeNotify && !caps.NoInput
-	if wantScheme && !m.SchemeNotifyOn {
-		sb.WriteString(seqEnableColorSchemeNotify)
-		m.SchemeNotifyOn = true
-	} else if !wantScheme && m.SchemeNotifyOn {
-		sb.WriteString(seqDisableColorSchemeNotify)
-		m.SchemeNotifyOn = false
-	}
+	m.syncModes(&sb, caps)
 	return sb.String()
 }
 
-func clampTerminalSize(w, h int) (int, int) {
-	if w <= 0 {
-		w = 80
-	} else if w > 1024 {
-		w = 1024
-	}
-	if h <= 0 {
-		h = 24
-	} else if h > 512 {
-		h = 512
-	}
-	return w, h
-}
-
-// StreamTerminal implements [Terminal], [CapabilityProvider], [CapabilityApplier],
-// [AltScreenController], [MouseModeController], [BracketedPasteController],
-// [FocusReportingController], [KittyKeyboardController], and [PrimaryClipboardCopier]
-// over a byte output callback and feedable input stream, enabling Matrix applications
-// over SSH channels, WebSockets, or custom RPC transports.
-type StreamTerminal struct {
-	mu      sync.Mutex
-	writeMu sync.Mutex
-	readMu  sync.Mutex
-
-	writeFn func([]byte) error
-	closeFn func() error
-	modes   modeTracker
-	caps    Capabilities
-	w, h    int
-	closed  bool
-
-	inCh     chan []byte
-	doneCh   chan struct{}
-	readRem  []byte
+// terminalBase holds capability/mode tracking and OSC helpers shared by built-in [Terminal] backends.
+type terminalBase struct {
+	mu       sync.Mutex
+	modes    modeTracker
+	caps     Capabilities
 	resizeCh chan ResizeEvent
+	writeSeq func(string) error
+	writeOut func(string) error // used by SetTitle/CopyClipboard; defaults to writeSeq when nil
+	onAlt    func(bool)
+	onCaps   func(*Capabilities)
 }
 
-// NewStreamTerminal constructs a [StreamTerminal] initialized with size (w, h), caps, and
-// write/close hooks.
-func NewStreamTerminal(w, h int, caps Capabilities, writeFn func([]byte) error, closeFn func() error) *StreamTerminal {
-	cw, ch := clampTerminalSize(w, h)
-	return &StreamTerminal{
-		writeFn:  writeFn,
-		closeFn:  closeFn,
-		caps:     caps,
-		w:        cw,
-		h:        ch,
-		modes:    newModeTracker(true),
-		inCh:     make(chan []byte, 256),
-		doneCh:   make(chan struct{}),
-		resizeCh: make(chan ResizeEvent, 8),
-	}
+func (b *terminalBase) initBase(caps Capabilities, resizeBuf int, writeSeq, writeOut func(string) error) {
+	b.modes = newModeTracker(true)
+	b.caps = caps
+	b.resizeCh = make(chan ResizeEvent, resizeBuf)
+	b.writeSeq = writeSeq
+	b.writeOut = writeOut
 }
 
-func (t *StreamTerminal) syncLocked() {
-	if t.closed || !t.modes.Raw {
+func (b *terminalBase) syncModesLocked() {
+	if !b.modes.Raw {
 		return
 	}
-	seq := t.modes.syncCapabilities(t.caps)
-	fn := t.writeFn
-	t.mu.Unlock()
-	if seq != "" && fn != nil {
-		_ = fn([]byte(seq))
-	}
-	t.mu.Lock()
-}
-
-// SetAltScreen toggles whether the stream uses the alternate screen buffer.
-func (t *StreamTerminal) SetAltScreen(enabled bool) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	t.modes.AltScreen = enabled
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// SetMouseMode updates active mouse reporting mode on the stream.
-func (t *StreamTerminal) SetMouseMode(mode MouseMode) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	t.modes.Mouse = mode
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// SetBracketedPaste toggles bracketed paste mode on the stream.
-func (t *StreamTerminal) SetBracketedPaste(enabled bool) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	t.modes.BracketedPaste = enabled
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// SetFocusReporting toggles DECSET 1004 window focus reporting on the stream.
-func (t *StreamTerminal) SetFocusReporting(enabled bool) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	t.modes.FocusReporting = enabled
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// SetKittyKeyboardFlags updates Kitty keyboard enhancement flags on the stream.
-func (t *StreamTerminal) SetKittyKeyboardFlags(flags int) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	t.mu.Lock()
-	t.modes.KittyFlags = flags
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// Capabilities returns a snapshot of the terminal's active [Capabilities].
-func (t *StreamTerminal) Capabilities() Capabilities {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps
-}
-
-// ApplyCapabilities updates active capabilities and syncs mode toggles if currently raw.
-func (t *StreamTerminal) ApplyCapabilities(caps Capabilities) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	if caps.CellWidthPx == 0 && t.caps.CellWidthPx > 0 {
-		caps.CellWidthPx = t.caps.CellWidthPx
-	}
-	if caps.CellHeightPx == 0 && t.caps.CellHeightPx > 0 {
-		caps.CellHeightPx = t.caps.CellHeightPx
-	}
-	if caps.TerminalName == "" && t.caps.TerminalName != "" {
-		caps.TerminalName = t.caps.TerminalName
-	}
-	t.caps = caps
-	t.syncLocked()
-	t.mu.Unlock()
-}
-
-// SetSize clamps (w, h) to safe cell bounds (1..1024 x 1..512), updates stored dimensions, and emits a [ResizeEvent].
-func (t *StreamTerminal) SetSize(w, h int) {
-	cw, ch := clampTerminalSize(w, h)
-	t.mu.Lock()
-	t.w = cw
-	t.h = ch
-	closed := t.closed
-	t.mu.Unlock()
-	if !closed {
-		sendLatestResize(t.resizeCh, ResizeEvent{Width: cw, Height: ch})
+	if seq := b.modes.syncCapabilities(b.caps); seq != "" && b.writeSeq != nil {
+		_ = b.writeSeq(seq)
 	}
 }
 
-// FeedInput queues raw client input bytes for [StreamTerminal.Read].
-func (t *StreamTerminal) FeedInput(data []byte) bool {
-	if len(data) == 0 {
-		return true
+func (b *terminalBase) writeLive(seq string) error {
+	fn := b.writeOut
+	if fn == nil {
+		fn = b.writeSeq
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	select {
-	case <-t.doneCh:
-		return false
-	default:
-	}
-	select {
-	case t.inCh <- cp:
-		return true
-	case <-t.doneCh:
-		return false
-	}
-}
-
-// EnterRaw configures the remote stream terminal for raw full-screen or inline TUI rendering.
-func (t *StreamTerminal) EnterRaw() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return net.ErrClosed
-	}
-	if t.modes.Raw {
-		t.mu.Unlock()
+	if fn == nil {
 		return nil
 	}
-	seq := t.modes.beginEnter(t.caps)
-	fn := t.writeFn
-	t.mu.Unlock()
-
-	if fn != nil {
-		if err := fn([]byte(seq)); err != nil {
-			t.mu.Lock()
-			t.modes.rollbackEnter()
-			t.mu.Unlock()
-			return err
-		}
-	}
-	return nil
+	return fn(seq)
 }
 
-// Restore exits raw application modes and restores cursor visibility and normal screen state.
-func (t *StreamTerminal) Restore() error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	if t.closed || !t.modes.Raw {
-		t.mu.Unlock()
-		return nil
-	}
-	seq := t.modes.endRestore(t.caps.SyncHold)
-	fn := t.writeFn
-	t.mu.Unlock()
-
-	if seq == "" || fn == nil {
-		return nil
-	}
-	return fn([]byte(seq))
+func (b *terminalBase) Capabilities() Capabilities {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.caps
 }
 
-// Write forwards encoded ANSI bytes to the underlying stream transport.
-func (t *StreamTerminal) Write(p []byte) (int, error) {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	closed := t.closed
-	fn := t.writeFn
-	t.mu.Unlock()
-
-	if closed {
-		return 0, net.ErrClosed
+func (b *terminalBase) ApplyCapabilities(caps Capabilities) {
+	b.mu.Lock()
+	if caps.CellWidthPx == 0 && b.caps.CellWidthPx > 0 {
+		caps.CellWidthPx = b.caps.CellWidthPx
 	}
-	if fn != nil {
-		if err := fn(p); err != nil {
-			return 0, err
-		}
+	if caps.CellHeightPx == 0 && b.caps.CellHeightPx > 0 {
+		caps.CellHeightPx = b.caps.CellHeightPx
 	}
-	return len(p), nil
+	if caps.TerminalName == "" && b.caps.TerminalName != "" {
+		caps.TerminalName = b.caps.TerminalName
+	}
+	if b.onCaps != nil {
+		b.onCaps(&caps)
+	}
+	b.caps = caps
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-// Read delivers queued input bytes or [io.EOF] once closed and drained.
-func (t *StreamTerminal) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		t.readMu.Lock()
-		hasBuffered := len(t.readRem) > 0 || len(t.inCh) > 0
-		t.readMu.Unlock()
-		if hasBuffered {
-			return 0, nil
-		}
-		select {
-		case <-t.doneCh:
-			return 0, io.EOF
-		default:
-			return 0, nil
-		}
+func (b *terminalBase) SetAltScreen(enabled bool) {
+	b.mu.Lock()
+	b.modes.AltScreen = enabled
+	if b.onAlt != nil {
+		b.onAlt(enabled)
 	}
-
-	t.readMu.Lock()
-	defer t.readMu.Unlock()
-
-	if len(t.readRem) > 0 {
-		n := copy(p, t.readRem)
-		t.readRem = t.readRem[n:]
-		return n, nil
-	}
-
-	select {
-	case chunk := <-t.inCh:
-		return t.consumeChunk(p, chunk), nil
-	default:
-	}
-
-	select {
-	case chunk := <-t.inCh:
-		return t.consumeChunk(p, chunk), nil
-	case <-t.doneCh:
-		select {
-		case chunk := <-t.inCh:
-			return t.consumeChunk(p, chunk), nil
-		default:
-			return 0, io.EOF
-		}
-	}
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-func (t *StreamTerminal) consumeChunk(p, chunk []byte) int {
-	n := copy(p, chunk)
-	if n < len(chunk) {
-		t.readRem = chunk[n:]
-	}
-	return n
+func (b *terminalBase) SetMouseMode(mode MouseMode) {
+	b.mu.Lock()
+	b.modes.Mouse = mode
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-// Size returns the terminal width and height in cells.
-func (t *StreamTerminal) Size() (int, int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.w, t.h, nil
+func (b *terminalBase) SetBracketedPaste(enabled bool) {
+	b.mu.Lock()
+	b.modes.BracketedPaste = enabled
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-// ResizeCh returns the channel notified of terminal size changes.
-func (t *StreamTerminal) ResizeCh() <-chan ResizeEvent { return t.resizeCh }
-
-// ColorProfile returns the active [ColorProfile].
-func (t *StreamTerminal) ColorProfile() ColorProfile {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps.ColorProfile
+func (b *terminalBase) SetFocusReporting(enabled bool) {
+	b.mu.Lock()
+	b.modes.FocusReporting = enabled
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-// SetTitle sends an OSC 2 window title update over the stream transport.
-func (t *StreamTerminal) SetTitle(title string) error {
-	_, err := t.Write([]byte(formatWindowTitle(title)))
-	return err
+func (b *terminalBase) SetKittyKeyboardFlags(flags int) {
+	b.mu.Lock()
+	b.modes.KittyFlags = flags
+	b.syncModesLocked()
+	b.mu.Unlock()
 }
 
-// CopyClipboard sends text to the client system clipboard via OSC 52 when supported.
-func (t *StreamTerminal) CopyClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
+func (b *terminalBase) ResizeCh() <-chan ResizeEvent { return b.resizeCh }
+
+func (b *terminalBase) ColorProfile() ColorProfile {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.caps.ColorProfile
+}
+
+func (b *terminalBase) SetTitle(title string) error {
+	return b.writeLive(formatWindowTitle(title))
+}
+
+func (b *terminalBase) copySelection(sel, text string) error {
+	b.mu.Lock()
+	osc52 := b.caps.OSC52
+	b.mu.Unlock()
 	if !osc52 {
 		return nil
 	}
-	_, err := t.Write([]byte(formatOSC52Selection("c", text)))
-	return err
+	return b.writeLive(formatOSC52Selection(sel, text))
 }
 
-// CopyPrimaryClipboard sends text to the client primary selection via OSC 52 when supported.
-func (t *StreamTerminal) CopyPrimaryClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
-	if !osc52 {
-		return nil
-	}
-	_, err := t.Write([]byte(formatOSC52Selection("p", text)))
-	return err
+func (b *terminalBase) CopyClipboard(text string) error {
+	return b.copySelection("c", text)
 }
 
-// Close restores raw modes, closes the input stream, and invokes closeFn if provided.
-func (t *StreamTerminal) Close() error {
-	_ = t.Restore()
+func (b *terminalBase) CopyPrimaryClipboard(text string) error {
+	return b.copySelection("p", text)
+}
 
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil
+func openTTYStreamFallback(cur *os.File, path string, flag int) (f *os.File, owned bool) {
+	if isFileTTY(cur) {
+		return cur, false
 	}
-	t.closed = true
-	close(t.doneCh)
-	fn := t.closeFn
-	t.mu.Unlock()
-
-	if fn != nil {
-		return fn()
+	if tty, err := os.OpenFile(path, flag, 0); err == nil {
+		return tty, true
 	}
-	return nil
+	return cur, false
 }
 
 // ioTerminal wraps arbitrary io.Reader / io.Writer streams (for [WithIO] and [WithOutput] when not
 // backed by a platform TTY). When in is nil, input reading blocks quietly until Close and all
 // terminal queries are suppressed.
 type ioTerminal struct {
-	mu       sync.Mutex
-	outMu    sync.Mutex
-	in       io.Reader
-	out      io.Writer
-	modes    modeTracker
-	caps     Capabilities
-	w, h     int
-	resizeCh chan ResizeEvent
-	doneCh   chan struct{}
-	closed   bool
+	terminalBase
+	outMu  sync.Mutex
+	in     io.Reader
+	out    io.Writer
+	w, h   int
+	doneCh chan struct{}
+	closed bool
 }
 
 func newIOTerminal(in io.Reader, out io.Writer, caps Capabilities) *ioTerminal {
@@ -1238,103 +898,21 @@ func newIOTerminal(in io.Reader, out io.Writer, caps Capabilities) *ioTerminal {
 	if in == nil {
 		caps.NoInput = true
 	}
-	return &ioTerminal{
-		in:       in,
-		out:      out,
-		modes:    newModeTracker(true),
-		caps:     caps,
-		w:        80,
-		h:        24,
-		resizeCh: make(chan ResizeEvent, 4),
-		doneCh:   make(chan struct{}),
+	t := &ioTerminal{
+		in:     in,
+		out:    out,
+		w:      80,
+		h:      24,
+		doneCh: make(chan struct{}),
 	}
-}
-
-func (t *ioTerminal) Capabilities() Capabilities {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps
-}
-
-func (t *ioTerminal) ApplyCapabilities(caps Capabilities) {
-	t.mu.Lock()
-	if t.in == nil {
-		caps.NoInput = true
+	t.initBase(caps, 4, func(seq string) error {
+		_, err := t.Write([]byte(seq))
+		return err
+	}, nil)
+	if in == nil {
+		t.onCaps = func(c *Capabilities) { c.NoInput = true }
 	}
-	t.caps = caps
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
-}
-
-func (t *ioTerminal) SetAltScreen(enabled bool) {
-	t.mu.Lock()
-	t.modes.AltScreen = enabled
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(t.caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
-}
-
-func (t *ioTerminal) SetMouseMode(mode MouseMode) {
-	t.mu.Lock()
-	t.modes.Mouse = mode
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(t.caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
-}
-
-func (t *ioTerminal) SetBracketedPaste(enabled bool) {
-	t.mu.Lock()
-	t.modes.BracketedPaste = enabled
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(t.caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
-}
-
-func (t *ioTerminal) SetFocusReporting(enabled bool) {
-	t.mu.Lock()
-	t.modes.FocusReporting = enabled
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(t.caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
-}
-
-func (t *ioTerminal) SetKittyKeyboardFlags(flags int) {
-	t.mu.Lock()
-	t.modes.KittyFlags = flags
-	seq := ""
-	if t.modes.Raw {
-		seq = t.modes.syncCapabilities(t.caps)
-	}
-	t.mu.Unlock()
-	if seq != "" {
-		_, _ = t.Write([]byte(seq))
-	}
+	return t
 }
 
 func (t *ioTerminal) EnterRaw() error {
@@ -1367,41 +945,6 @@ func (t *ioTerminal) Size() (int, int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.w, t.h, nil
-}
-
-func (t *ioTerminal) ResizeCh() <-chan ResizeEvent { return t.resizeCh }
-
-func (t *ioTerminal) ColorProfile() ColorProfile {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.caps.ColorProfile
-}
-
-func (t *ioTerminal) SetTitle(title string) error {
-	_, err := t.Write([]byte(formatWindowTitle(title)))
-	return err
-}
-
-func (t *ioTerminal) CopyClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
-	if !osc52 {
-		return nil
-	}
-	_, err := t.Write([]byte(formatOSC52Selection("c", text)))
-	return err
-}
-
-func (t *ioTerminal) CopyPrimaryClipboard(text string) error {
-	t.mu.Lock()
-	osc52 := t.caps.OSC52
-	t.mu.Unlock()
-	if !osc52 {
-		return nil
-	}
-	_, err := t.Write([]byte(formatOSC52Selection("p", text)))
-	return err
 }
 
 func (t *ioTerminal) Read(p []byte) (int, error) {

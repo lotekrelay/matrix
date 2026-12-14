@@ -3,6 +3,7 @@ package matrix
 import (
 	"maps"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -85,87 +86,6 @@ var motionComp = Component(func(c *Ctx, p MotionProps) Node {
 // Key each moving item by its data identity to animate reordering.
 func Motion(props MotionProps, children ...Node) *Element { return motionComp(props, children...) }
 
-// PopoverProps configures an anchored panel. Size is in cells.
-type PopoverProps struct {
-	Open          bool
-	Width, Height int
-	Above         bool
-	Content       Node
-	OnClose       func()
-	Style         Style
-}
-
-// anchorPanel prefers one side, flips when the other has more space and
-// clamps both dimensions to the available terminal area.
-func anchorPanel(win, anchor Rect, w, h int, above, center bool) Rect {
-	w = min(max(1, w), win.W)
-	h = min(max(1, h), win.H)
-	x := anchor.X
-	if center {
-		x += (anchor.W - w) / 2
-	}
-	x = max(win.X, min(x, win.X+win.W-w))
-	before, after := anchor.Y-win.Y, win.Y+win.H-anchor.Y-anchor.H
-	if above && before < h && after > before {
-		above = false
-	}
-	if !above && after < h && before > after {
-		above = true
-	}
-	y := anchor.Y + anchor.H
-	if above {
-		if before > 0 {
-			h = min(h, before)
-		}
-		y = anchor.Y - h
-	} else if after > 0 {
-		h = min(h, after)
-	}
-	return Rect{X: x, Y: max(win.Y, min(y, win.Y+win.H-h)), W: w, H: h}
-}
-
-func anchoredStyle(r Rect) Style {
-	return NewStyle().Absolute().LeftOffset(r.X).TopOffset(r.Y).W(r.W).H(r.H)
-}
-
-var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
-	win := UseWindowSize(c)
-	ref, anchor := UseMeasure(c)
-	useDismiss(c, p.Open, 400, p.OnClose)
-	var popup Node
-	if p.Open && !anchor.Empty() {
-		w, h := p.Width, p.Height
-		if w <= 0 {
-			w = max(24, anchor.W)
-		}
-		if h <= 0 {
-			h = 6
-		}
-		r := anchorPanel(win, anchor, w, h, p.Above, false)
-		surfSt := anchoredStyle(r).Clip()
-		if r.W >= 16 {
-			surfSt = surfSt.PadXY(1, 0)
-		}
-		popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, 400), FocusTrap: true},
-			Box(Props{Style: NewStyle().WPct(100).HPct(100), OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				if p.OnClose != nil {
-					p.OnClose()
-				}
-			}}, Surface(SurfaceProps{
-				Style:     surfSt,
-				Opaque:    true,
-				Elevation: 3,
-				Rounded:   RadiusLG,
-				OnClick:   func(ev *MouseEvent) { ev.StopPropagation() },
-			}, p.Content)))
-	}
-	return Fragment(Box(Props{Style: p.Style, Ref: ref}, c.Children()...), popup)
-})
-
-// Popover displays Content beside its trigger and dismisses on Escape or an outside click.
-func Popover(props PopoverProps, trigger Node) *Element { return popoverComp(props, trigger) }
-
 // DockProps lets a parent persist the ratios of named [SplitPane] descendants.
 type DockProps struct {
 	Ratios   map[string]float64
@@ -201,3 +121,113 @@ var dockComp = Component(func(c *Ctx, p DockProps) Node {
 
 // Dock shares saved split ratios by ID. Nest [SplitPane] elements to build the layout.
 func Dock(props DockProps, children ...Node) *Element { return dockComp(props, children...) }
+
+// SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
+type SplitPaneProps struct {
+	DefaultRatio float64  // Initial fraction, defaults to 0.5.
+	Ratio        *float64 // Overrides any saved Dock ratio.
+	Vertical     bool     // Stack Top / Bottom instead of Left / Right
+	MinFirst     int
+	MinSecond    int
+	ID           string
+	Style        Style
+	OnChange     func(float64)
+}
+
+var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
+	th := UseTheme(c)
+	focus := UseFocus(c, FocusOpts{ID: p.ID})
+	measureRef, boxRect := UseMeasure(c)
+
+	dock := UseContext(c, dockContext)
+	managed := p.Ratio == nil && dock.resize != nil && p.ID != ""
+	if managed {
+		ratio, ok := dock.ratios[p.ID]
+		if !ok {
+			ratio = p.DefaultRatio
+		}
+		p.Ratio = &ratio
+	}
+	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnChange)
+	if !(ratio > 0 && ratio < 1) {
+		ratio = 0.5
+	}
+
+	total := boxRect.W - 1
+	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
+	st := fillStyle(p.Style).Row()
+	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
+	if p.Vertical {
+		total = boxRect.H - 1
+		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
+		st = st.Col()
+		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
+	}
+	minA, minB := max(2, p.MinFirst), max(2, p.MinSecond)
+	if minA+minB > total {
+		minA, minB = min(1, max(0, total/2)), min(1, max(0, total/2))
+	}
+	clamp := func(n int) int { return max(minA, min(total-minB, n)) }
+	resize := func(n int) {
+		if total <= 1 {
+			return
+		}
+		r := float64(clamp(n)) / float64(total)
+		setRatio(r)
+		if managed {
+			dock.resize(p.ID, r)
+		}
+	}
+	cells := clamp(int(math.Round(ratio * float64(total))))
+	if total > 0 {
+		first = first.Basis(Cells(cells)).Fixed()
+	} else {
+		first = first.Grow(ratio)
+	}
+	fg := th.Border.BlendOver(th.BG)
+	if focus.Visible {
+		fg = th.Primary
+	}
+	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
+	length, line, grip, gripSize := inner.H, "│", "┃", 3
+	if p.Vertical {
+		length, line, grip, gripSize = inner.W, "─", "━", 5
+	}
+	if length < gripSize+2 {
+		gripSize = 0
+	}
+	before := length/2 - gripSize/2
+	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
+		OnKeyDown: func(ev *KeyEvent) {
+			step := max(1, total/20)
+			switch ev.Key {
+			case prev:
+				resize(cells - step)
+			case next:
+				resize(cells + step)
+			default:
+				return
+			}
+			ev.StopPropagation()
+			ev.PreventDefault()
+		},
+		OnMouseMove: func(ev *MouseEvent) {
+			if ev.Action != MouseDrag {
+				return
+			}
+			ev.StopPropagation()
+			if p.Vertical {
+				resize(ev.Y - boxRect.Y)
+			} else {
+				resize(ev.X - boxRect.X)
+			}
+		},
+	}, S(strings.Repeat(line, before)+strings.Repeat(grip, gripSize)+strings.Repeat(line, length-before-gripSize)))
+	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, c.Children()[0]), divider, Box(Props{Style: second.Grow(1).Clip()}, c.Children()[1]))
+})
+
+// SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
+func SplitPane(props SplitPaneProps, first, second Node) *Element {
+	// Keep both slots even when one pane is conditionally empty.
+	return splitPaneComp(props, Fragment(first), Fragment(second))
+}

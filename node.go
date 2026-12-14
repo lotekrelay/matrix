@@ -44,11 +44,6 @@ type eventHandlers struct {
 	OnScroll           func(ScrollOffset)
 }
 
-type layoutObserver struct {
-	id uint64
-	fn func(Rect)
-}
-
 // HostNode is a read-only handle to a mounted host element's computed layout geometry,
 // scroll metrics, and truncation state (obtained via [Props.Ref] or synthetic event Target fields).
 // All UI mutations must flow through React VDOM state updates — HostNode exposes no imperative mutation methods.
@@ -62,7 +57,6 @@ type HostNode struct {
 	spans            []Span
 	spanWidth        int
 	singleLineSpans  bool
-	tooltip          string
 	scrollX          int
 	scrollY          int
 	controlledScroll bool
@@ -80,7 +74,6 @@ type HostNode struct {
 
 	focusID       string
 	focusable     bool
-	autoFocus     bool
 	focusTabIndex int
 	focusTrap     bool
 
@@ -97,9 +90,7 @@ type HostNode struct {
 
 	onLayout   func(Rect)
 	obsMu      sync.Mutex
-	obsSeq     uint64
-	layoutObs  []layoutObserver
-	lastSent   Rect
+	layoutObs  subList[func(Rect)]
 	hasSentRec bool
 
 	dirty           bool
@@ -117,17 +108,12 @@ type HostNode struct {
 	childOverflow   bool
 	layoutGen       uint64
 	pendingOnLayout []*HostNode
-	intrinsicValid  bool
-	measureN        uint8
-	measureNext     uint8
-	measureCache    [measureCacheSize]measureEntry
+	measureCacheState
 	// The widest unbreakable run of the text, kept until the text or wrap mode changes.
-	minWordText     string
-	minWordWidth    int
-	minWordChars    bool
-	minWordKnown    bool
-	measureSpill    []measureEntry
-	measureSpillGen uint64
+	minWordText  string
+	minWordWidth int
+	minWordChars bool
+	minWordKnown bool
 
 	layerBuf             *Buffer
 	layerW               int
@@ -225,9 +211,7 @@ func (n *HostNode) observeLayout(fn func(Rect)) Cleanup {
 		return func() {}
 	}
 	n.obsMu.Lock()
-	n.obsSeq++
-	id := n.obsSeq
-	n.layoutObs = append(n.layoutObs, layoutObserver{id: id, fn: fn})
+	id := n.layoutObs.add(fn)
 	cur := n.rect
 	ready := !n.dirty && (!cur.Empty() || n.hasSentRec)
 	n.obsMu.Unlock()
@@ -236,12 +220,7 @@ func (n *HostNode) observeLayout(fn func(Rect)) Cleanup {
 	}
 	return func() {
 		n.obsMu.Lock()
-		for i := range n.layoutObs {
-			if n.layoutObs[i].id == id {
-				n.layoutObs = slices.Delete(n.layoutObs, i, i+1)
-				break
-			}
-		}
+		n.layoutObs.remove(id)
 		n.obsMu.Unlock()
 	}
 }
@@ -251,7 +230,7 @@ func (n *HostNode) hasLayoutListeners() bool {
 		return true
 	}
 	n.obsMu.Lock()
-	has := len(n.layoutObs) > 0
+	has := n.layoutObs.len() > 0
 	n.obsMu.Unlock()
 	return has
 }
@@ -263,15 +242,7 @@ func (n *HostNode) fireLayoutObservers() {
 	}
 	n.obsMu.Lock()
 	n.hasSentRec = true
-	n.lastSent = r
-	if len(n.layoutObs) == 0 {
-		n.obsMu.Unlock()
-		return
-	}
-	fns := make([]func(Rect), len(n.layoutObs))
-	for i, o := range n.layoutObs {
-		fns[i] = o.fn
-	}
+	fns := n.layoutObs.clone()
 	n.obsMu.Unlock()
 	for _, fn := range fns {
 		fn(r)
@@ -279,6 +250,15 @@ func (n *HostNode) fireLayoutObservers() {
 }
 
 const measureCacheSize = 4
+
+type measureCacheState struct {
+	intrinsicValid  bool
+	measureN        uint8
+	measureNext     uint8
+	measureCache    [measureCacheSize]measureEntry
+	measureSpill    []measureEntry
+	measureSpillGen uint64
+}
 
 type measureEntry struct {
 	lo, hi   int32
@@ -485,10 +465,8 @@ func applyCommonProps(n *HostNode, prev *Props, p *Props, th Theme) {
 	}
 	n.handlers = p.eventHandlers()
 	n.cursor = p.Cursor
-	n.tooltip = p.Tooltip
 	n.focusID = p.ID
 	n.focusable = p.Focusable
-	n.autoFocus = p.AutoFocus
 	n.focusTabIndex = p.TabIndex
 	n.focusTrap = p.FocusTrap
 	n.onLayout = p.OnLayout
@@ -503,40 +481,34 @@ func applyPortalProps(n *HostNode, p PortalProps) {
 	n.focusTrap = p.FocusTrap
 }
 
-func (h *hostTree) createBox(tag string, props Props, th Theme) *HostNode {
-	n := newHostNode(kindBox, tag)
+func (h *hostTree) initNode(kind nodeKind, tag string, props *Props, th Theme) *HostNode {
+	n := newHostNode(kind, tag)
 	n.tree = h
-	applyCommonProps(n, nil, &props, th)
+	applyCommonProps(n, nil, props, th)
 	if n.focusable || n.focusID != "" {
 		h.focusTargetsChanged = true
 	}
 	return n
 }
 
+func (h *hostTree) createBox(tag string, props Props, th Theme) *HostNode {
+	return h.initNode(kindBox, tag, &props, th)
+}
+
 func (h *hostTree) createText(tag string, payload hostTextPayload, th Theme) *HostNode {
-	n := newHostNode(kindText, tag)
-	n.tree = h
+	n := h.initNode(kindText, tag, &payload.props, th)
 	n.text = payload.text
 	n.spans = payload.spans
 	n.spanWidth, n.singleLineSpans = payload.unwrappedSpanWidth()
-	applyCommonProps(n, nil, &payload.props, th)
-	if n.focusable || n.focusID != "" {
-		h.focusTargetsChanged = true
-	}
 	return n
 }
 
 func (h *hostTree) createPixels(tag string, payload hostPixelsPayload, th Theme) *HostNode {
-	n := newHostNode(kindPixels, tag)
-	n.tree = h
+	n := h.initNode(kindPixels, tag, &payload.props, th)
 	n.pixelsMode = payload.mode
 	n.pixelsData = payload.data
 	n.pixelsDraw = payload.draw
 	n.pixelsDirty = true
-	applyCommonProps(n, nil, &payload.props, th)
-	if n.focusable || n.focusID != "" {
-		h.focusTargetsChanged = true
-	}
 	return n
 }
 
@@ -656,8 +628,9 @@ func (h *hostTree) updatePortal(node *HostNode, props PortalProps) {
 }
 
 func (h *hostTree) setPortals(portals []*HostNode) {
-	if !slices.Equal(h.Portals, portals) {
-		h.Portals = slices.Clone(portals)
+	ordered := orderPortals(make([]*HostNode, 0, len(portals)), portals)
+	if !slices.Equal(h.Portals, ordered) {
+		h.Portals = ordered
 		h.focusTargetsChanged = true
 	}
 }

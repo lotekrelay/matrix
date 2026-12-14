@@ -4,7 +4,7 @@
 
 ![Matrix Workbench — Dark Mode](docs/workbench.png)
 
-[Examples](#showcase-examples) · [Components](docs/components.md) · [API](https://pkg.go.dev/github.com/nickheyer/matrix) · [Benchmarks](docs/performance.md)
+[Examples](#showcase-examples) · [Components](docs/components.md) · [API](https://pkg.go.dev/github.com/nickheyer/matrix)
 
 ## Why Matrix
 

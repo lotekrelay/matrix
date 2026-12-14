@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"image/png"
+	"io"
 	"math"
 	"math/bits"
 	"slices"
@@ -98,14 +100,7 @@ func subcellDimensions(mode GraphicsMode, caps Capabilities) (int, int) {
 	case GraphicsASCII:
 		return 1, 1
 	case GraphicsKitty, GraphicsSixel:
-		cw, ch := caps.CellWidthPx, caps.CellHeightPx
-		if cw <= 0 {
-			cw = 8
-		}
-		if ch <= 0 {
-			ch = 16
-		}
-		return cw, ch
+		return cellPixels(caps)
 	default:
 		return 1, 2
 	}
@@ -197,6 +192,65 @@ type Framebuffer struct {
 	Width  int
 	Height int
 	Pix    []byte // Length = Width * Height * 4 (R, G, B, A)
+}
+
+func (fb *Framebuffer) valid() bool {
+	return fb != nil && fb.Width > 0 && fb.Height > 0 && len(fb.Pix) >= fb.Width*fb.Height*4
+}
+
+var fastPNGEncoder = png.Encoder{CompressionLevel: png.BestSpeed}
+
+// EncodePNG writes the straight-alpha RGBA framebuffer as a fast-compressed PNG to w.
+func (fb *Framebuffer) EncodePNG(w io.Writer) error {
+	if !fb.valid() {
+		return nil
+	}
+	return fastPNGEncoder.Encode(w, &image.NRGBA{
+		Pix:    fb.Pix[:fb.Width*fb.Height*4],
+		Stride: fb.Width * 4,
+		Rect:   image.Rect(0, 0, fb.Width, fb.Height),
+	})
+}
+
+func blendOverOpaque(pix []byte, off int, r, g, b, a uint8) {
+	if a == 0 {
+		return
+	}
+	if a == 255 {
+		pix[off], pix[off+1], pix[off+2], pix[off+3] = r, g, b, 255
+		return
+	}
+	au, ia := uint32(a), uint32(255-a)
+	pix[off] = uint8((uint32(r)*au + uint32(pix[off])*ia + 127) / 255)
+	pix[off+1] = uint8((uint32(g)*au + uint32(pix[off+1])*ia + 127) / 255)
+	pix[off+2] = uint8((uint32(b)*au + uint32(pix[off+2])*ia + 127) / 255)
+	pix[off+3] = 255
+}
+
+func blendStraightOver(pix []byte, off int, sr, sg, sb, sa uint8) {
+	if sa == 0 {
+		return
+	}
+	if sa == 255 || pix[off+3] == 0 {
+		pix[off], pix[off+1], pix[off+2], pix[off+3] = sr, sg, sb, sa
+		return
+	}
+	da := uint32(pix[off+3])
+	sAlpha := uint32(sa)
+	invSA := 255 - sAlpha
+	outA := sAlpha + (da*invSA+127)/255
+	if outA == 0 {
+		return
+	}
+	denom := outA * 255
+	half := denom / 2
+	r := (uint32(sr)*sAlpha*255 + uint32(pix[off+0])*da*invSA + half) / denom
+	g := (uint32(sg)*sAlpha*255 + uint32(pix[off+1])*da*invSA + half) / denom
+	b := (uint32(sb)*sAlpha*255 + uint32(pix[off+2])*da*invSA + half) / denom
+	pix[off+0] = uint8(min(r, 255))
+	pix[off+1] = uint8(min(g, 255))
+	pix[off+2] = uint8(min(b, 255))
+	pix[off+3] = uint8(min(outA, 255))
 }
 
 // NewFramebuffer allocates a transparent Width x Height RGBA [Framebuffer].
@@ -383,38 +437,7 @@ func (fb *Framebuffer) SetPixel(x, y int, c Color) {
 		return
 	}
 	sr, sg, sb := c.ResolveRGB()
-	sa := c.A
-	if sa == 0 {
-		return
-	}
-	off := (y*fb.Width + x) * 4
-	if sa == 255 || fb.Pix[off+3] == 0 {
-		fb.Pix[off+0] = sr
-		fb.Pix[off+1] = sg
-		fb.Pix[off+2] = sb
-		fb.Pix[off+3] = sa
-		return
-	}
-
-	da := uint32(fb.Pix[off+3])
-	sAlpha := uint32(sa)
-	invSA := 255 - sAlpha
-	outA := sAlpha + (da*invSA+127)/255
-	if outA == 0 {
-		return
-	}
-	dr := uint32(fb.Pix[off+0])
-	dg := uint32(fb.Pix[off+1])
-	db := uint32(fb.Pix[off+2])
-
-	r := (uint32(sr)*sAlpha*255 + dr*da*invSA + (outA*255)/2) / (outA * 255)
-	g := (uint32(sg)*sAlpha*255 + dg*da*invSA + (outA*255)/2) / (outA * 255)
-	b := (uint32(sb)*sAlpha*255 + db*da*invSA + (outA*255)/2) / (outA * 255)
-
-	fb.Pix[off+0] = uint8(min(r, 255))
-	fb.Pix[off+1] = uint8(min(g, 255))
-	fb.Pix[off+2] = uint8(min(b, 255))
-	fb.Pix[off+3] = uint8(min(outA, 255))
+	blendStraightOver(fb.Pix, (y*fb.Width+x)*4, sr, sg, sb, c.A)
 }
 
 // FillRect fills an axis-aligned pixel rectangle (x, y, w, h) with c.
@@ -721,7 +744,7 @@ func (fb *Framebuffer) ScaleInto(dst *Framebuffer, dstW, dstH int) {
 	if dst == nil {
 		return
 	}
-	if dstW <= 0 || dstH <= 0 || fb == nil || fb.Width <= 0 || fb.Height <= 0 || len(fb.Pix) < fb.Width*fb.Height*4 {
+	if dstW <= 0 || dstH <= 0 || !fb.valid() {
 		dst.Resize(max(0, dstW), max(0, dstH))
 		return
 	}
@@ -755,15 +778,19 @@ func (fb *Framebuffer) ScaleInto(dst *Framebuffer, dstW, dstH int) {
 }
 
 func (fb *Framebuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) (uint8, uint8, uint8, uint8) {
+	return fb.sampleRectAreaOrBilinear(0, 0, fb.Width, fb.Height, dx, dy, scaleX, scaleY)
+}
+
+func (fb *Framebuffer) sampleRectAreaOrBilinear(rx, ry, rw, rh, dx, dy int, scaleX, scaleY float64) (uint8, uint8, uint8, uint8) {
 	if scaleX >= 1.0 && scaleY >= 1.0 {
-		sx0 := int(float64(dx) * scaleX)
-		sy0 := int(float64(dy) * scaleY)
-		sx1 := max(sx0+1, int(math.Ceil(float64(dx+1)*scaleX)))
-		sy1 := max(sy0+1, int(math.Ceil(float64(dy+1)*scaleY)))
-		sx0 = clampInt(sx0, 0, fb.Width-1)
-		sy0 = clampInt(sy0, 0, fb.Height-1)
-		sx1 = clampInt(sx1, sx0+1, fb.Width)
-		sy1 = clampInt(sy1, sy0+1, fb.Height)
+		sx0 := rx + int(float64(dx)*scaleX)
+		sy0 := ry + int(float64(dy)*scaleY)
+		sx1 := max(sx0+1, rx+int(math.Ceil(float64(dx+1)*scaleX)))
+		sy1 := max(sy0+1, ry+int(math.Ceil(float64(dy+1)*scaleY)))
+		sx0 = clampInt(sx0, rx, rx+rw-1)
+		sy0 = clampInt(sy0, ry, ry+rh-1)
+		sx1 = clampInt(sx1, sx0+1, rx+rw)
+		sy1 = clampInt(sy1, sy0+1, ry+rh)
 
 		stepX := max(1, (sx1-sx0)/4)
 		stepY := max(1, (sy1-sy0)/4)
@@ -791,16 +818,16 @@ func (fb *Framebuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) 
 		return avgR, avgG, avgB, avgA
 	}
 
-	fx := (float64(dx)+0.5)*scaleX - 0.5
-	fy := (float64(dy)+0.5)*scaleY - 0.5
+	fx := float64(rx) + (float64(dx)+0.5)*scaleX - 0.5
+	fy := float64(ry) + (float64(dy)+0.5)*scaleY - 0.5
 	x0 := int(math.Floor(fx))
 	y0 := int(math.Floor(fy))
 	wx := fx - float64(x0)
 	wy := fy - float64(y0)
-	x1 := clampInt(x0+1, 0, fb.Width-1)
-	y1 := clampInt(y0+1, 0, fb.Height-1)
-	x0 = clampInt(x0, 0, fb.Width-1)
-	y0 = clampInt(y0, 0, fb.Height-1)
+	x1 := clampInt(x0+1, rx, rx+rw-1)
+	y1 := clampInt(y0+1, ry, ry+rh-1)
+	x0 = clampInt(x0, rx, rx+rw-1)
+	y0 = clampInt(y0, ry, ry+rh-1)
 
 	get := func(px, py int) (float64, float64, float64, float64) {
 		off := (py*fb.Width + px) * 4
@@ -899,20 +926,6 @@ func xxh64(b []byte, seed uint64) uint64 {
 	return h
 }
 
-func clampInt(v, lo, hi int) int {
-	return min(hi, max(lo, v))
-}
-
-func clampByte(v float64) uint8 {
-	if v <= 0 {
-		return 0
-	}
-	if v >= 255 {
-		return 255
-	}
-	return uint8(math.Round(v))
-}
-
 func blendRGBOverCellBG(r, g, b, a uint8, cellBG, backdrop Color) Color {
 	if a == 0 {
 		return cellBG.toCellColor()
@@ -936,9 +949,8 @@ func (b *Buffer) writeBlitCell(cellRow []Cell, cx, cy int, ch rune, fg, bg Color
 	b.setRune(cx, cy, ch, fg, bg)
 }
 
-// BlitHalfBlock renders fb into rect at 1x2 subpixel resolution using U+2580 / U+2584.
-func (b *Buffer) BlitHalfBlock(rect Rect, fb *Framebuffer) {
-	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
+func (b *Buffer) blitHalfBlock(rect Rect, fb *Framebuffer) {
+	if b == nil || !fb.valid() || rect.Empty() {
 		return
 	}
 	vis := rect.Intersect(b.clip)
@@ -948,7 +960,7 @@ func (b *Buffer) BlitHalfBlock(rect Rect, fb *Framebuffer) {
 	dstPixW := rect.W
 	dstPixH := rect.H * 2
 	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH && len(pix) >= fb.Width*fb.Height*4
+	exact := fb.Width == dstPixW && fb.Height == dstPixH
 	pixStride := fb.Width * 4
 	scaleX := float64(fb.Width) / float64(dstPixW)
 	scaleY := float64(fb.Height) / float64(dstPixH)
@@ -1015,96 +1027,7 @@ var quadrantGlyphs = [16]rune{
 	'▄', '▙', '▟', '█',
 }
 
-// BlitQuadrant renders fb into rect at 2x2 subcell resolution using Unicode quadrants.
-func (b *Buffer) BlitQuadrant(rect Rect, fb *Framebuffer) {
-	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
-		return
-	}
-	vis := rect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-	dstPixW := rect.W * 2
-	dstPixH := rect.H * 2
-	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH && len(pix) >= fb.Width*fb.Height*4
-	pixStride := fb.Width * 4
-	scaleX := float64(fb.Width) / float64(dstPixW)
-	scaleY := float64(fb.Height) / float64(dstPixH)
-	backdrop := b.Caps.defaultBackdrop()
-
-	var samples [4][3]uint8
-	var raw [4][4]uint8
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		ly := cy - rect.Y
-		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
-		rowDirty := false
-		r0Base := (ly * 2) * pixStride
-		r1Base := r0Base + pixStride
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			lx := cx - rect.X
-			if exact {
-				lx8 := lx * 8
-				o0 := r0Base + lx8
-				o1 := r1Base + lx8
-				raw[0] = [4]uint8{pix[o0], pix[o0+1], pix[o0+2], pix[o0+3]}
-				raw[1] = [4]uint8{pix[o0+4], pix[o0+5], pix[o0+6], pix[o0+7]}
-				raw[2] = [4]uint8{pix[o1], pix[o1+1], pix[o1+2], pix[o1+3]}
-				raw[3] = [4]uint8{pix[o1+4], pix[o1+5], pix[o1+6], pix[o1+7]}
-			} else {
-				px0, py0 := lx*2, ly*2
-				raw[0][0], raw[0][1], raw[0][2], raw[0][3] = fb.sampleAreaOrBilinear(px0, py0, scaleX, scaleY)
-				raw[1][0], raw[1][1], raw[1][2], raw[1][3] = fb.sampleAreaOrBilinear(px0+1, py0, scaleX, scaleY)
-				raw[2][0], raw[2][1], raw[2][2], raw[2][3] = fb.sampleAreaOrBilinear(px0, py0+1, scaleX, scaleY)
-				raw[3][0], raw[3][1], raw[3][2], raw[3][3] = fb.sampleAreaOrBilinear(px0+1, py0+1, scaleX, scaleY)
-			}
-			allOpaque := raw[0][3] & raw[1][3] & raw[2][3] & raw[3][3]
-			anyOpaque := raw[0][3] | raw[1][3] | raw[2][3] | raw[3][3]
-			if anyOpaque == 0 {
-				continue
-			}
-
-			var mask uint8
-			var fg, bg Color
-			if allOpaque == 255 {
-				samples[0] = [3]uint8{raw[0][0], raw[0][1], raw[0][2]}
-				samples[1] = [3]uint8{raw[1][0], raw[1][1], raw[1][2]}
-				samples[2] = [3]uint8{raw[2][0], raw[2][1], raw[2][2]}
-				samples[3] = [3]uint8{raw[3][0], raw[3][1], raw[3][2]}
-				mask, fg, bg = partitionTwoColors(samples[:])
-			} else {
-				existingBG := cellRow[cx].BG
-				var clearMask uint8
-				for i := range 4 {
-					p := raw[i]
-					c := blendRGBOverCellBG(p[0], p[1], p[2], p[3], existingBG, backdrop)
-					if p[3] == 0 {
-						clearMask |= 1 << uint(i)
-						if !c.IsSet() || c.IsDefault() {
-							c = backdrop
-						}
-					}
-					cr, cg, cb := c.ResolveRGB()
-					samples[i] = [3]uint8{cr, cg, cb}
-				}
-				mask, fg, bg = subpixelColors(samples[:], clearMask, existingBG)
-			}
-			r := quadrantGlyphs[mask&0x0F]
-			switch r {
-			case ' ':
-				b.writeBlitCell(cellRow, cx, cy, ' ', bg, bg)
-			case '█':
-				b.writeBlitCell(cellRow, cx, cy, ' ', fg, fg)
-			default:
-				b.writeBlitCell(cellRow, cx, cy, r, fg, bg)
-			}
-			rowDirty = true
-		}
-		if rowDirty {
-			b.dirtyRows[cy] = true
-		}
-	}
-}
+func quadrantRune(mask uint8) rune { return quadrantGlyphs[mask&0x0F] }
 
 func sextantRune(mask uint8) rune {
 	switch mask & 0x3F {
@@ -1129,9 +1052,16 @@ func sextantRune(mask uint8) rune {
 	}
 }
 
-// BlitSextant renders fb into rect at 2x3 subcell resolution using Unicode 13.0 sextants.
-func (b *Buffer) BlitSextant(rect Rect, fb *Framebuffer) {
-	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
+func (b *Buffer) blitQuadrant(rect Rect, fb *Framebuffer) {
+	b.blitSubcell2xN(rect, fb, 2, quadrantRune)
+}
+
+func (b *Buffer) blitSextant(rect Rect, fb *Framebuffer) {
+	b.blitSubcell2xN(rect, fb, 3, sextantRune)
+}
+
+func (b *Buffer) blitSubcell2xN(rect Rect, fb *Framebuffer, subH int, glyph func(uint8) rune) {
+	if b == nil || !fb.valid() || rect.Empty() {
 		return
 	}
 	vis := rect.Intersect(b.clip)
@@ -1139,47 +1069,48 @@ func (b *Buffer) BlitSextant(rect Rect, fb *Framebuffer) {
 		return
 	}
 	dstPixW := rect.W * 2
-	dstPixH := rect.H * 3
+	dstPixH := rect.H * subH
 	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH && len(pix) >= fb.Width*fb.Height*4
+	exact := fb.Width == dstPixW && fb.Height == dstPixH
 	pixStride := fb.Width * 4
 	scaleX := float64(fb.Width) / float64(dstPixW)
 	scaleY := float64(fb.Height) / float64(dstPixH)
 	backdrop := b.Caps.defaultBackdrop()
+	n := subH * 2
 
-	var samples [6][3]uint8
-	var raw [6][4]uint8
+	var samplesBuf [6][3]uint8
+	var rawBuf [6][4]uint8
+	samples := samplesBuf[:n]
+	raw := rawBuf[:n]
+
 	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
 		ly := cy - rect.Y
 		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
 		rowDirty := false
-		r0Base := (ly * 3) * pixStride
-		r1Base := r0Base + pixStride
-		r2Base := r1Base + pixStride
+		rBase := (ly * subH) * pixStride
 		for cx := vis.X; cx < vis.X+vis.W; cx++ {
 			lx := cx - rect.X
 			if exact {
 				lx8 := lx * 8
-				o0 := r0Base + lx8
-				o1 := r1Base + lx8
-				o2 := r2Base + lx8
-				raw[0] = [4]uint8{pix[o0], pix[o0+1], pix[o0+2], pix[o0+3]}
-				raw[1] = [4]uint8{pix[o0+4], pix[o0+5], pix[o0+6], pix[o0+7]}
-				raw[2] = [4]uint8{pix[o1], pix[o1+1], pix[o1+2], pix[o1+3]}
-				raw[3] = [4]uint8{pix[o1+4], pix[o1+5], pix[o1+6], pix[o1+7]}
-				raw[4] = [4]uint8{pix[o2], pix[o2+1], pix[o2+2], pix[o2+3]}
-				raw[5] = [4]uint8{pix[o2+4], pix[o2+5], pix[o2+6], pix[o2+7]}
+				for row := range subH {
+					o := rBase + row*pixStride + lx8
+					raw[row*2] = [4]uint8{pix[o], pix[o+1], pix[o+2], pix[o+3]}
+					raw[row*2+1] = [4]uint8{pix[o+4], pix[o+5], pix[o+6], pix[o+7]}
+				}
 			} else {
-				px0, py0 := lx*2, ly*3
-				raw[0][0], raw[0][1], raw[0][2], raw[0][3] = fb.sampleAreaOrBilinear(px0, py0, scaleX, scaleY)
-				raw[1][0], raw[1][1], raw[1][2], raw[1][3] = fb.sampleAreaOrBilinear(px0+1, py0, scaleX, scaleY)
-				raw[2][0], raw[2][1], raw[2][2], raw[2][3] = fb.sampleAreaOrBilinear(px0, py0+1, scaleX, scaleY)
-				raw[3][0], raw[3][1], raw[3][2], raw[3][3] = fb.sampleAreaOrBilinear(px0+1, py0+1, scaleX, scaleY)
-				raw[4][0], raw[4][1], raw[4][2], raw[4][3] = fb.sampleAreaOrBilinear(px0, py0+2, scaleX, scaleY)
-				raw[5][0], raw[5][1], raw[5][2], raw[5][3] = fb.sampleAreaOrBilinear(px0+1, py0+2, scaleX, scaleY)
+				px0, py0 := lx*2, ly*subH
+				for row := range subH {
+					i := row * 2
+					raw[i][0], raw[i][1], raw[i][2], raw[i][3] = fb.sampleAreaOrBilinear(px0, py0+row, scaleX, scaleY)
+					raw[i+1][0], raw[i+1][1], raw[i+1][2], raw[i+1][3] = fb.sampleAreaOrBilinear(px0+1, py0+row, scaleX, scaleY)
+				}
 			}
-			allOpaque := raw[0][3] & raw[1][3] & raw[2][3] & raw[3][3] & raw[4][3] & raw[5][3]
-			anyOpaque := raw[0][3] | raw[1][3] | raw[2][3] | raw[3][3] | raw[4][3] | raw[5][3]
+			allOpaque := uint8(255)
+			anyOpaque := uint8(0)
+			for i := range n {
+				allOpaque &= raw[i][3]
+				anyOpaque |= raw[i][3]
+			}
 			if anyOpaque == 0 {
 				continue
 			}
@@ -1187,17 +1118,14 @@ func (b *Buffer) BlitSextant(rect Rect, fb *Framebuffer) {
 			var mask uint8
 			var fg, bg Color
 			if allOpaque == 255 {
-				samples[0] = [3]uint8{raw[0][0], raw[0][1], raw[0][2]}
-				samples[1] = [3]uint8{raw[1][0], raw[1][1], raw[1][2]}
-				samples[2] = [3]uint8{raw[2][0], raw[2][1], raw[2][2]}
-				samples[3] = [3]uint8{raw[3][0], raw[3][1], raw[3][2]}
-				samples[4] = [3]uint8{raw[4][0], raw[4][1], raw[4][2]}
-				samples[5] = [3]uint8{raw[5][0], raw[5][1], raw[5][2]}
-				mask, fg, bg = partitionTwoColors(samples[:])
+				for i := range n {
+					samples[i] = [3]uint8{raw[i][0], raw[i][1], raw[i][2]}
+				}
+				mask, fg, bg = partitionTwoColors(samples)
 			} else {
 				existingBG := cellRow[cx].BG
 				var clearMask uint8
-				for i := range 6 {
+				for i := range n {
 					p := raw[i]
 					c := blendRGBOverCellBG(p[0], p[1], p[2], p[3], existingBG, backdrop)
 					if p[3] == 0 {
@@ -1209,9 +1137,9 @@ func (b *Buffer) BlitSextant(rect Rect, fb *Framebuffer) {
 					cr, cg, cb := c.ResolveRGB()
 					samples[i] = [3]uint8{cr, cg, cb}
 				}
-				mask, fg, bg = subpixelColors(samples[:], clearMask, existingBG)
+				mask, fg, bg = subpixelColors(samples, clearMask, existingBG)
 			}
-			r := sextantRune(mask)
+			r := glyph(mask)
 			switch r {
 			case ' ':
 				b.writeBlitCell(cellRow, cx, cy, ' ', bg, bg)
@@ -1235,9 +1163,8 @@ var brailleBit = [4][2]uint8{
 	{0x40, 0x80},
 }
 
-// BlitBraille renders fb into rect at 2x4 subpixel resolution using Unicode Braille dots.
-func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
-	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
+func (b *Buffer) blitBraille(rect Rect, fb *Framebuffer) {
+	if b == nil || !fb.valid() || rect.Empty() {
 		return
 	}
 	vis := rect.Intersect(b.clip)
@@ -1247,7 +1174,7 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 	dstPixW := rect.W * 2
 	dstPixH := rect.H * 4
 	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH && len(pix) >= fb.Width*fb.Height*4
+	exact := fb.Width == dstPixW && fb.Height == dstPixH
 	pixStride := fb.Width * 4
 	scaleX := float64(fb.Width) / float64(dstPixW)
 	scaleY := float64(fb.Height) / float64(dstPixH)
@@ -1261,6 +1188,7 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 			lx := cx - rect.X
 			existingBG := cellRow[cx].BG
 			bgR, bgG, bgB := existingBG.ResolveRGB()
+			bgRGB := [3]uint8{bgR, bgG, bgB}
 			bgUnset := !existingBG.IsSet() || existingBG.IsDefault()
 
 			var mask uint8
@@ -1277,17 +1205,15 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 					} else {
 						r, g, bl, a = fb.sampleAreaOrBilinear(lx*2+sx, ly*4+sy, scaleX, scaleY)
 					}
-					samples[sy*2+sx] = [3]uint8{r, g, bl}
+					rgb := [3]uint8{r, g, bl}
+					samples[sy*2+sx] = rgb
 					if a == 255 {
 						opaque++
 					}
 					if a < 64 {
 						continue
 					}
-					dr := int(r) - int(bgR)
-					dg := int(g) - int(bgG)
-					db := int(bl) - int(bgB)
-					if dr*dr+dg*dg+db*db >= 400 || bgUnset {
+					if bgUnset || rgbDistSq(rgb, bgRGB) >= 400 {
 						mask |= brailleBit[sy][sx]
 						sumR += uint32(r)
 						sumG += uint32(g)
@@ -1339,9 +1265,8 @@ func (b *Buffer) writeBrailleTwoColor(cellRow []Cell, cx, cy int, samples [][3]u
 
 const asciiRamp = " .:-=+*#%@"
 
-// BlitASCII renders fb into rect at 1x1 cell resolution using an ASCII luminance ramp.
-func (b *Buffer) BlitASCII(rect Rect, fb *Framebuffer) {
-	if b == nil || fb == nil || fb.Width <= 0 || fb.Height <= 0 || rect.Empty() {
+func (b *Buffer) blitASCII(rect Rect, fb *Framebuffer) {
+	if b == nil || !fb.valid() || rect.Empty() {
 		return
 	}
 	vis := rect.Intersect(b.clip)
@@ -1349,7 +1274,7 @@ func (b *Buffer) BlitASCII(rect Rect, fb *Framebuffer) {
 		return
 	}
 	pix := fb.Pix
-	exact := fb.Width == rect.W && fb.Height == rect.H && len(pix) >= fb.Width*fb.Height*4
+	exact := fb.Width == rect.W && fb.Height == rect.H
 	pixStride := fb.Width * 4
 	scaleX := float64(fb.Width) / float64(rect.W)
 	scaleY := float64(fb.Height) / float64(rect.H)

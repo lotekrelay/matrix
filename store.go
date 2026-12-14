@@ -7,16 +7,12 @@ import "sync"
 type Store[T any] struct {
 	mu   sync.RWMutex
 	val  T
-	seq  uint64
-	subs map[uint64]func()
+	subs subList[func()]
 }
 
 // NewStore creates a [*Store] initialized with initial.
 func NewStore[T any](initial T) *Store[T] {
-	return &Store[T]{
-		val:  initial,
-		subs: make(map[uint64]func()),
-	}
+	return &Store[T]{val: initial}
 }
 
 // Get returns the current snapshot value.
@@ -29,17 +25,7 @@ func (s *Store[T]) Get() T {
 
 // Set replaces the stored snapshot with v (skipping notifications if plain-equal) and wakes subscribers.
 func (s *Store[T]) Set(v T) {
-	s.mu.Lock()
-	if identicalState(s.val, v) {
-		s.mu.Unlock()
-		return
-	}
-	s.val = v
-	fns := s.snapshotSubsLocked()
-	s.mu.Unlock()
-	for _, fn := range fns {
-		fn()
-	}
+	s.Update(func(T) T { return v })
 }
 
 // Update atomically transforms the current snapshot with fn, stores the result, and wakes subscribers.
@@ -51,7 +37,7 @@ func (s *Store[T]) Update(fn func(T) T) T {
 		return next
 	}
 	s.val = next
-	fns := s.snapshotSubsLocked()
+	fns := s.subs.clone()
 	s.mu.Unlock()
 	for _, fn := range fns {
 		fn()
@@ -65,47 +51,38 @@ func (s *Store[T]) Subscribe(fn func()) Cleanup {
 		return func() {}
 	}
 	s.mu.Lock()
-	s.seq++
-	id := s.seq
-	s.subs[id] = fn
+	id := s.subs.add(fn)
 	s.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			s.mu.Lock()
-			delete(s.subs, id)
+			s.subs.remove(id)
 			s.mu.Unlock()
 		})
 	}
 }
 
-func (s *Store[T]) snapshotSubsLocked() []func() {
-	if len(s.subs) == 0 {
-		return nil
-	}
-	out := make([]func(), 0, len(s.subs))
-	for _, fn := range s.subs {
-		out = append(out, fn)
-	}
-	return out
-}
+func noopSubscribe(func()) Cleanup { return func() {} }
 
 // UseStore subscribes the component to store and re-renders whenever its value changes.
 func UseStore[T any](c *Ctx, store *Store[T]) T {
-	if store == nil {
-		var zero T
-		return zero
+	sub := noopSubscribe
+	get := func() T { var zero T; return zero }
+	if store != nil {
+		sub = store.Subscribe
+		get = store.Get
 	}
-	return UseSyncExternalStore(c, store.Subscribe, store.Get, store)
+	return UseSyncExternalStore(c, sub, get, store)
 }
 
 // UseStoreSelect subscribes to a derived slice of store, re-rendering only when the selected value changes.
 func UseStoreSelect[T, R any](c *Ctx, store *Store[T], selector func(T) R) R {
-	if store == nil || selector == nil {
-		var zero R
-		return zero
+	sub := noopSubscribe
+	get := func() R { var zero R; return zero }
+	if store != nil && selector != nil {
+		sub = store.Subscribe
+		get = func() R { return selector(store.Get()) }
 	}
-	return UseSyncExternalStore(c, store.Subscribe, func() R {
-		return selector(store.Get())
-	}, store)
+	return UseSyncExternalStore(c, sub, get, store)
 }

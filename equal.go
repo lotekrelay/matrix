@@ -29,43 +29,57 @@ func depsEqual(a, b []any) bool {
 	return true
 }
 
+// plainEqual handles fast scalar and plain-struct equality shared by valuesEqual and identicalState.
+// It returns (equal, handled).
+func plainEqual(a, b any) (bool, bool) {
+	switch av := a.(type) {
+	case nil:
+		return b == nil, true
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv, true
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv, true
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv, true
+	case uint64:
+		bv, ok := b.(uint64)
+		return ok && av == bv, true
+	case uint:
+		bv, ok := b.(uint)
+		return ok && av == bv, true
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv, true
+	case float64:
+		bv, ok := b.(float64)
+		return ok && floatsIdentical(av, bv), true
+	case float32:
+		bv, ok := b.(float32)
+		return ok && float32sIdentical(av, bv), true
+	case struct{}:
+		_, ok := b.(struct{})
+		return ok, true
+	case Color:
+		bv, ok := b.(Color)
+		return ok && av == bv, true
+	}
+	if b == nil {
+		return false, true
+	}
+	return false, false
+}
+
 // valuesEqual is the structural equality used for Hook dependencies, Memo props, and Context values.
 // Scalars compare by value (floats bit-for-bit except NaN == NaN), pointers and channels by identity,
 // functions by closure identity, and structs, arrays, slices, maps, and interfaces element-by-element.
 func valuesEqual(a, b any) bool {
+	if eq, ok := plainEqual(a, b); ok {
+		return eq
+	}
 	switch av := a.(type) {
-	case nil:
-		return b == nil
-	case string:
-		bv, ok := b.(string)
-		return ok && av == bv
-	case int:
-		bv, ok := b.(int)
-		return ok && av == bv
-	case int64:
-		bv, ok := b.(int64)
-		return ok && av == bv
-	case uint64:
-		bv, ok := b.(uint64)
-		return ok && av == bv
-	case uint:
-		bv, ok := b.(uint)
-		return ok && av == bv
-	case bool:
-		bv, ok := b.(bool)
-		return ok && av == bv
-	case float64:
-		bv, ok := b.(float64)
-		return ok && floatsIdentical(av, bv)
-	case float32:
-		bv, ok := b.(float32)
-		return ok && float32sIdentical(av, bv)
-	case struct{}:
-		_, ok := b.(struct{})
-		return ok
-	case Color:
-		bv, ok := b.(Color)
-		return ok && av == bv
 	case Style:
 		bv, ok := b.(Style)
 		return ok && av.Equal(bv)
@@ -77,24 +91,7 @@ func valuesEqual(a, b any) bool {
 		return ok && (av == nil) == (bv == nil) && spansEqual(av, bv)
 	case []Node:
 		bv, ok := b.([]Node)
-		if !ok || (av == nil) != (bv == nil) || len(av) != len(bv) {
-			return false
-		}
-		if len(av) == 0 {
-			return true
-		}
-		if &av[0] == &bv[0] {
-			return true
-		}
-		for i := range av {
-			if !valuesEqual(av[i], bv[i]) {
-				return false
-			}
-		}
-		return true
-	}
-	if b == nil {
-		return false
+		return ok && (av == nil) == (bv == nil) && nodesEqual(av, bv)
 	}
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
 	t := va.Type()
@@ -267,24 +264,8 @@ func needsAddressableCompare(t reflect.Type) bool {
 // identicalState reports whether a state update left the state provably untouched (allowing the
 // dispatch to skip scheduling a render). Only plain immutable values qualify.
 func identicalState(a, b any) bool {
-	switch av := a.(type) {
-	case nil:
-		return b == nil
-	case bool:
-		bv, ok := b.(bool)
-		return ok && av == bv
-	case int:
-		bv, ok := b.(int)
-		return ok && av == bv
-	case string:
-		bv, ok := b.(string)
-		return ok && av == bv
-	case float64:
-		bv, ok := b.(float64)
-		return ok && floatsIdentical(av, bv)
-	}
-	if b == nil {
-		return false
+	if eq, ok := plainEqual(a, b); ok {
+		return eq
 	}
 	t := reflect.TypeOf(a)
 	if t != reflect.TypeOf(b) {
@@ -300,6 +281,18 @@ func identicalState(a, b any) bool {
 		return reflectEqual(reflect.ValueOf(a), reflect.ValueOf(b), 0)
 	}
 	return false
+}
+
+func spansEqual(a, b []Span) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Text != b[i].Text || !a[i].Style.Equal(b[i].Style) {
+			return false
+		}
+	}
+	return true
 }
 
 func floatsIdentical(x, y float64) bool {

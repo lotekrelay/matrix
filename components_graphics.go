@@ -355,7 +355,7 @@ func (d plotData) paintCells(buf *Buffer, r Rect, th *Theme) {
 		stroke = 1
 	}
 	guide := th.FG.toCellColor().Alpha(.23)
-	vis := r.Intersect(buf.Clip())
+	vis := r.Intersect(buf.clipRect())
 	for y := vis.Y; y < vis.Y+vis.H; y++ {
 		sy := (y-r.Y)*4 - inset
 		shade := d.shade(sy, h).toCellColor()

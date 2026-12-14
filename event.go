@@ -15,7 +15,22 @@ type Event interface {
 	isInputEvent()
 }
 
-type inputEvent = Event
+type eventPropagation struct {
+	stopped   bool
+	prevented bool
+}
+
+// StopPropagation stops the event from reaching any further node or subscriber.
+func (e *eventPropagation) StopPropagation() { e.stopped = true }
+
+// PropagationStopped reports whether StopPropagation has been called.
+func (e *eventPropagation) PropagationStopped() bool { return e.stopped }
+
+// PreventDefault cancels the runtime's default action for the event.
+func (e *eventPropagation) PreventDefault() { e.prevented = true }
+
+// DefaultPrevented reports whether PreventDefault has been called.
+func (e *eventPropagation) DefaultPrevented() bool { return e.prevented }
 
 // EventPhase describes where in the capture/target/bubble propagation walk an event currently is.
 type EventPhase uint8
@@ -108,23 +123,10 @@ type KeyEvent struct {
 	Phase         EventPhase
 	TimeStamp     time.Time
 
-	stopped   bool
-	prevented bool
+	eventPropagation
 }
 
 func (KeyEvent) isInputEvent() {}
-
-// StopPropagation stops the key event from reaching any further node or root key subscriber.
-func (k *KeyEvent) StopPropagation() { k.stopped = true }
-
-// PropagationStopped reports whether [KeyEvent.StopPropagation] has been called.
-func (k *KeyEvent) PropagationStopped() bool { return k.stopped }
-
-// PreventDefault cancels the runtime's default action (focus cycling, scrolling, Ctrl+Z, or Ctrl+C quit).
-func (k *KeyEvent) PreventDefault() { k.prevented = true }
-
-// DefaultPrevented reports whether [KeyEvent.PreventDefault] has been called.
-func (k *KeyEvent) DefaultPrevented() bool { return k.prevented }
 
 // String formats the key event in canonical shortcut notation (e.g. "ctrl+k", "shift+tab", "f12").
 func (k KeyEvent) String() string {
@@ -295,23 +297,10 @@ type MouseEvent struct {
 	Phase          EventPhase
 	TimeStamp      time.Time
 
-	stopped   bool
-	prevented bool
+	eventPropagation
 }
 
 func (MouseEvent) isInputEvent() {}
-
-// StopPropagation stops the mouse event from reaching any further node.
-func (e *MouseEvent) StopPropagation() { e.stopped = true }
-
-// PropagationStopped reports whether [MouseEvent.StopPropagation] has been called.
-func (e *MouseEvent) PropagationStopped() bool { return e.stopped }
-
-// PreventDefault cancels the runtime's default action for the mouse event.
-func (e *MouseEvent) PreventDefault() { e.prevented = true }
-
-// DefaultPrevented reports whether [MouseEvent.PreventDefault] has been called.
-func (e *MouseEvent) DefaultPrevented() bool { return e.prevented }
 
 // FocusEvent reports keyboard focus moving onto ([Props.OnFocus]) or off ([Props.OnBlur]) a node.
 // RelatedTarget is the node focus came from or moved to.
@@ -322,21 +311,8 @@ type FocusEvent struct {
 	Phase         EventPhase
 	TimeStamp     time.Time
 
-	stopped   bool
-	prevented bool
+	eventPropagation
 }
-
-// StopPropagation stops the focus event from reaching any further node.
-func (e *FocusEvent) StopPropagation() { e.stopped = true }
-
-// PropagationStopped reports whether [FocusEvent.StopPropagation] has been called.
-func (e *FocusEvent) PropagationStopped() bool { return e.stopped }
-
-// PreventDefault marks the focus event's default action as canceled.
-func (e *FocusEvent) PreventDefault() { e.prevented = true }
-
-// DefaultPrevented reports whether [FocusEvent.PreventDefault] has been called.
-func (e *FocusEvent) DefaultPrevented() bool { return e.prevented }
 
 // PasteEvent carries text delivered via terminal bracketed paste mode (including dropped file paths).
 type PasteEvent struct {
@@ -346,23 +322,10 @@ type PasteEvent struct {
 	Phase         EventPhase
 	TimeStamp     time.Time
 
-	stopped   bool
-	prevented bool
+	eventPropagation
 }
 
 func (PasteEvent) isInputEvent() {}
-
-// StopPropagation stops the paste event from reaching any further node.
-func (e *PasteEvent) StopPropagation() { e.stopped = true }
-
-// PropagationStopped reports whether [PasteEvent.StopPropagation] has been called.
-func (e *PasteEvent) PropagationStopped() bool { return e.stopped }
-
-// PreventDefault marks the paste event's default action as canceled.
-func (e *PasteEvent) PreventDefault() { e.prevented = true }
-
-// DefaultPrevented reports whether [PasteEvent.PreventDefault] has been called.
-func (e *PasteEvent) DefaultPrevented() bool { return e.prevented }
 
 // ResizeEvent is emitted whenever the terminal viewport dimensions change (or after SIGCONT resume).
 type ResizeEvent struct {

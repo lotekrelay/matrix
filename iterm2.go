@@ -2,46 +2,18 @@ package matrix
 
 import (
 	"bytes"
-	"encoding/base64"
-	"image"
-	"image/png"
-	"io"
-	"slices"
 	"strconv"
 	"sync"
 )
-
-// ToRGBAImage returns a zero-copy *image.RGBA view backed by the framebuffer's pixels.
-func (fb *Framebuffer) ToRGBAImage() *image.RGBA {
-	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || len(fb.Pix) < fb.Width*fb.Height*4 {
-		return nil
-	}
-	return &image.RGBA{
-		Pix:    fb.Pix[:fb.Width*fb.Height*4],
-		Stride: fb.Width * 4,
-		Rect:   image.Rect(0, 0, fb.Width, fb.Height),
-	}
-}
-
-var fastPNGEncoder = png.Encoder{CompressionLevel: png.BestSpeed}
 
 var pngBufPool = sync.Pool{
 	New: func() any { return bytes.NewBuffer(make([]byte, 0, 64*1024)) },
 }
 
-// EncodePNG writes the framebuffer as a fast-compressed PNG to w.
-func (fb *Framebuffer) EncodePNG(w io.Writer) error {
-	img := fb.ToRGBAImage()
-	if img == nil {
-		return nil
-	}
-	return fastPNGEncoder.Encode(w, img)
-}
-
 // iterm2AppendImage encodes pb using the iTerm2 Inline Image Protocol (OSC 1337),
 // supported by iTerm2, VS Code (xterm-addon-image), WezTerm, Tabby, Warp, Rio, and Mintty.
 func iterm2AppendImage(dst []byte, pb *Framebuffer, cols, rows int) []byte {
-	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || cols <= 0 || rows <= 0 {
+	if !pb.valid() || cols <= 0 || rows <= 0 {
 		return dst
 	}
 	buf := pngBufPool.Get().(*bytes.Buffer)
@@ -63,13 +35,8 @@ func iterm2AppendImage(dst []byte, pb *Framebuffer, cols, rows int) []byte {
 	dst = append(dst, ";height="...)
 	dst = strconv.AppendInt(dst, int64(rows), 10)
 	dst = append(dst, ";preserveAspectRatio=0:"...)
-
-	n := base64.StdEncoding.EncodedLen(len(raw))
-	dst = slices.Grow(dst, n+1)
-	base64.StdEncoding.Encode(dst[len(dst):len(dst)+n], raw)
-	dst = dst[:len(dst)+n]
-	dst = append(dst, '\x07')
-	return dst
+	dst = appendBase64(dst, raw)
+	return append(dst, '\x07')
 }
 
 // tmuxWrapPassthrough wraps an escape sequence payload inside a tmux DCS
@@ -83,24 +50,23 @@ func tmuxWrapPassthrough(dst, seq []byte) []byte {
 			dst = append(dst, b)
 		}
 	}
-	dst = append(dst, "\x1b\\"...)
-	return dst
+	return append(dst, "\x1b\\"...)
 }
 
 // encodeFullPixelFrame encodes a unified composited RGBA framebuffer for in-terminal
 // full-frame presentation across Kitty Graphics, iTerm2 OSC 1337, or DEC Sixel.
 func encodeFullPixelFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capabilities, frameID uint32) ([]byte, bool) {
-	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || cols <= 0 || rows <= 0 {
+	if !fb.valid() || cols <= 0 || rows <= 0 {
 		return dst, false
 	}
+	origLen := len(dst)
 	syncOut := caps.SyncOutput
 	if syncOut {
 		dst = append(dst, seqBeginSyncOutput...)
 	}
-	// Home cursor & hide cursor for atomic full-frame paint.
-	dst = append(dst, "\x1b[?25l\x1b[1;1H"...)
+	dst = append(dst, seqHideCursor...)
+	dst = appendCursorPos(dst, 1, 1)
 
-	var payload []byte
 	var innerBuf []byte
 	target := &dst
 	if caps.InTmux {
@@ -110,9 +76,9 @@ func encodeFullPixelFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capa
 	ok := false
 	switch {
 	case caps.KittyGraphics:
-		// Ping-pong between two dedicated image IDs inside the same DEC 2026 frame:
-		// zero flicker on swap and bounded GPU memory (never leaks per-frame image IDs).
-		const fullFrameIDBase uint32 = 0x4D58FF00
+		// Ping-pong between two dedicated image IDs outside kittyStore's ID range:
+		// zero flicker on swap and bounded GPU memory.
+		const fullFrameIDBase uint32 = 0x4E590000
 		curID := fullFrameIDBase + 1 + (frameID & 1)
 		prevID := fullFrameIDBase + 1 + ((frameID ^ 1) & 1)
 		*target = kittyAppendTransmit(*target, fb, curID, true)
@@ -121,7 +87,6 @@ func encodeFullPixelFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capa
 			PlacementID: 1,
 			Cols:        cols,
 			Rows:        rows,
-			ZIndex:      0,
 		})
 		if frameID > 1 {
 			*target = kittyAppendDelete(*target, prevID)
@@ -136,11 +101,10 @@ func encodeFullPixelFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capa
 	}
 
 	if !ok {
-		return dst[:0], false
+		return dst[:origLen], false
 	}
 	if caps.InTmux {
-		payload = innerBuf
-		dst = tmuxWrapPassthrough(dst, payload)
+		dst = tmuxWrapPassthrough(dst, innerBuf)
 	}
 	if syncOut {
 		dst = append(dst, seqEndSyncOutput...)

@@ -33,8 +33,7 @@ type focusManager struct {
 	unchecked bool
 	onChange  func(prev, next string)
 	notified  string
-	subs      []focusSub
-	subSeq    uint64
+	subs      subList[func(activeID string)]
 
 	// Only the commit loop changes the stack of modal return targets.
 	traps []focusReturn
@@ -45,11 +44,6 @@ type focusReturn struct {
 	target string
 }
 
-type focusSub struct {
-	id uint64
-	fn func(activeID string)
-}
-
 func newFocusManager(onChange func(prev, next string)) *focusManager {
 	return &focusManager{onChange: onChange}
 }
@@ -58,21 +52,7 @@ func (fm *focusManager) Subscribe(fn func(activeID string)) func() {
 	if fn == nil {
 		return func() {}
 	}
-	fm.mu.Lock()
-	fm.subSeq++
-	id := fm.subSeq
-	fm.subs = append(fm.subs, focusSub{id: id, fn: fn})
-	fm.mu.Unlock()
-	return func() {
-		fm.mu.Lock()
-		defer fm.mu.Unlock()
-		for i, s := range fm.subs {
-			if s.id == id {
-				fm.subs = append(fm.subs[:i], fm.subs[i+1:]...)
-				return
-			}
-		}
-	}
+	return subscribeLocked(&fm.mu, &fm.subs, fn)
 }
 
 func (fm *focusManager) notify() {
@@ -80,15 +60,11 @@ func (fm *focusManager) notify() {
 	active := fm.activeID
 	prev := fm.notified
 	fm.notified = active
-	var subs []focusSub
-	if len(fm.subs) > 0 {
-		subs = make([]focusSub, len(fm.subs))
-		copy(subs, fm.subs)
-	}
+	subs := fm.subs.clone()
 	cb := fm.onChange
 	fm.mu.Unlock()
-	for _, s := range subs {
-		s.fn(active)
+	for _, fn := range subs {
+		fn(active)
 	}
 	if cb != nil {
 		cb(prev, active)
@@ -159,35 +135,24 @@ func (fm *focusManager) FocusVisible() bool {
 	return fm.activeID != "" && !fm.pointer
 }
 
-func (fm *focusManager) SetFocus(id string) {
+func (fm *focusManager) setFocus(id string, updatePointer, pointer bool) {
 	fm.mu.Lock()
-	if fm.activeID == id && !fm.pointer {
+	if fm.activeID == id && (!updatePointer || fm.pointer == pointer) {
 		fm.mu.Unlock()
 		return
 	}
 	fm.activeID = id
-	fm.pointer = false
+	if updatePointer {
+		fm.pointer = pointer
+	}
 	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
 	fm.mu.Unlock()
 	fm.notify()
 }
 
-func (fm *focusManager) SetPointerFocus(id string) {
-	fm.mu.Lock()
-	if fm.activeID == id && fm.pointer {
-		fm.mu.Unlock()
-		return
-	}
-	fm.activeID = id
-	fm.pointer = true
-	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
-	fm.mu.Unlock()
-	fm.notify()
-}
-
-func (fm *focusManager) Blur() {
-	fm.SetFocus("")
-}
+func (fm *focusManager) SetFocus(id string)        { fm.setFocus(id, true, false) }
+func (fm *focusManager) SetPointerFocus(id string) { fm.setFocus(id, true, true) }
+func (fm *focusManager) Blur()                     { fm.setFocus("", true, false) }
 
 // Reveal shows the focus indicator again after a pointer press hid it.
 func (fm *focusManager) Reveal() {
@@ -202,17 +167,7 @@ func (fm *focusManager) Reveal() {
 }
 
 // moveFocus hands focus to id without changing whether it is indicated.
-func (fm *focusManager) moveFocus(id string) {
-	fm.mu.Lock()
-	if fm.activeID == id {
-		fm.mu.Unlock()
-		return
-	}
-	fm.activeID = id
-	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
-	fm.mu.Unlock()
-	fm.notify()
-}
+func (fm *focusManager) moveFocus(id string) { fm.setFocus(id, false, false) }
 
 func (fm *focusManager) needsRepair() bool {
 	fm.mu.Lock()
@@ -382,96 +337,72 @@ func spatialScore(cur Rect, curCX, curCY float64, cand Rect, dir FocusDirection)
 	candCX := float64(cand.X) + float64(cand.W)/2.0
 	candCY := float64(cand.Y) + float64(cand.H)/2.0
 
-	xOverlap := min(cur.X+cur.W, cand.X+cand.W) - max(cur.X, cand.X)
-	yOverlap := min(cur.Y+cur.H, cand.Y+cand.H) - max(cur.Y, cand.Y)
-
-	var primaryDist float64
-	var edgeOrthoDist float64
-	var centerOrtho float64
+	var curStart, curEnd, candStart, candEnd, orthoOverlap int
+	var curC, candC, centerOrtho float64
+	var forward bool
 
 	switch dir {
-	case FocusRight:
-		if cand.X >= cur.X+cur.W {
-			primaryDist = float64(cand.X - (cur.X + cur.W))
-		} else if yOverlap > 0 && cand.X > cur.X && cand.X+cand.W > cur.X+cur.W {
-			primaryDist = candCX - curCX
-		} else {
-			return 0, false
-		}
-		if yOverlap <= 0 {
-			edgeOrthoDist = float64(-yOverlap)
-		}
+	case FocusRight, FocusLeft:
+		curStart, curEnd = cur.X, cur.X+cur.W
+		candStart, candEnd = cand.X, cand.X+cand.W
+		curC, candC = curCX, candCX
+		orthoOverlap = min(cur.Y+cur.H, cand.Y+cand.H) - max(cur.Y, cand.Y)
 		centerOrtho = math.Abs(candCY - curCY)
-
-	case FocusLeft:
-		if cand.X+cand.W <= cur.X {
-			primaryDist = float64(cur.X - (cand.X + cand.W))
-		} else if yOverlap > 0 && cand.X < cur.X && cand.X+cand.W < cur.X+cur.W {
-			primaryDist = curCX - candCX
-		} else {
-			return 0, false
-		}
-		if yOverlap <= 0 {
-			edgeOrthoDist = float64(-yOverlap)
-		}
-		centerOrtho = math.Abs(candCY - curCY)
-
-	case FocusDown:
-		if cand.Y >= cur.Y+cur.H {
-			primaryDist = float64(cand.Y - (cur.Y + cur.H))
-		} else if xOverlap > 0 && cand.Y > cur.Y && cand.Y+cand.H > cur.Y+cur.H {
-			primaryDist = candCY - curCY
-		} else {
-			return 0, false
-		}
-		if xOverlap <= 0 {
-			edgeOrthoDist = float64(-xOverlap)
-		}
+		forward = dir == FocusRight
+	case FocusDown, FocusUp:
+		curStart, curEnd = cur.Y, cur.Y+cur.H
+		candStart, candEnd = cand.Y, cand.Y+cand.H
+		curC, candC = curCY, candCY
+		orthoOverlap = min(cur.X+cur.W, cand.X+cand.W) - max(cur.X, cand.X)
 		centerOrtho = math.Abs(candCX - curCX)
-
-	case FocusUp:
-		if cand.Y+cand.H <= cur.Y {
-			primaryDist = float64(cur.Y - (cand.Y + cand.H))
-		} else if xOverlap > 0 && cand.Y < cur.Y && cand.Y+cand.H < cur.Y+cur.H {
-			primaryDist = curCY - candCY
-		} else {
-			return 0, false
-		}
-		if xOverlap <= 0 {
-			edgeOrthoDist = float64(-xOverlap)
-		}
-		centerOrtho = math.Abs(candCX - curCX)
-
+		forward = dir == FocusDown
 	default:
 		return 0, false
 	}
 
+	var primaryDist float64
+	if forward {
+		switch {
+		case candStart >= curEnd:
+			primaryDist = float64(candStart - curEnd)
+		case orthoOverlap > 0 && candStart > curStart && candEnd > curEnd:
+			primaryDist = candC - curC
+		default:
+			return 0, false
+		}
+	} else {
+		switch {
+		case candEnd <= curStart:
+			primaryDist = float64(curStart - candEnd)
+		case orthoOverlap > 0 && candStart < curStart && candEnd < curEnd:
+			primaryDist = curC - candC
+		default:
+			return 0, false
+		}
+	}
+
+	var edgeOrthoDist float64
+	if orthoOverlap <= 0 {
+		edgeOrthoDist = float64(-orthoOverlap)
+	}
 	if primaryDist < 0 {
 		primaryDist = 0
 	}
 	return primaryDist + 4.0*edgeOrthoDist + 0.15*centerOrtho, true
 }
 
-func sortedPortals(portals []*HostNode) []*HostNode {
-	if len(portals) == 0 {
-		return nil
-	}
-	return orderPortals(make([]*HostNode, 0, len(portals)), portals)
-}
-
 func focusScope(root *HostNode, portals []*HostNode) (scope []*HostNode, trapped bool) {
-	ordered := sortedPortals(portals)
-	for i := len(ordered) - 1; i >= 0; i-- {
-		if trap := lastFocusTrap(ordered[i]); trap != nil {
+	for i := len(portals) - 1; i >= 0; i-- {
+		if trap := lastFocusTrap(portals[i]); trap != nil {
 			return []*HostNode{trap}, true
 		}
 	}
 	if trap := lastFocusTrap(root); trap != nil {
 		return []*HostNode{trap}, true
 	}
-	scope = make([]*HostNode, 0, len(ordered)+1)
+	scope = make([]*HostNode, 0, len(portals)+1)
 	scope = append(scope, root)
-	scope = append(scope, ordered...)
+	scope = append(scope, portals...)
 	return scope, false
 }
 
@@ -524,7 +455,7 @@ func walkFocusableNodes(n *HostNode, out *[]*HostNode) {
 	if n == nil {
 		return
 	}
-	if n.focusable && n.focusID != "" && !n.rect.Empty() && !n.clipRect.Empty() {
+	if n.focusable && n.focusID != "" && n.focusTabIndex >= 0 && !n.rect.Empty() && !n.clipRect.Empty() {
 		*out = append(*out, n)
 	}
 	for _, ch := range n.children {
@@ -579,9 +510,8 @@ func findFocusedNode(root *HostNode, portals []*HostNode, activeID string) *Host
 	if activeID == "" {
 		return nil
 	}
-	ordered := sortedPortals(portals)
-	for i := len(ordered) - 1; i >= 0; i-- {
-		if found := findNodeByFocusID(ordered[i], activeID); found != nil {
+	for i := len(portals) - 1; i >= 0; i-- {
+		if found := findNodeByFocusID(portals[i], activeID); found != nil {
 			return found
 		}
 	}

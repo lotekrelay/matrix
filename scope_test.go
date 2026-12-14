@@ -12,7 +12,7 @@ func TestLaneOwnership(t *testing.T) {
 	}
 	r.StartTransition(func() {
 		outer := r.RequestUpdateLane()
-		if !includesSomeLane(outer, allTransitionLanes) {
+		if !includesSomeLane(outer, transitionLane) {
 			t.Fatal("missing transition")
 		}
 		r.RunWithUrgentLane(func() {

@@ -90,7 +90,7 @@ func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layo
 	innerH := max(0, h-border.Vertical()-pad.Vertical())
 	n.contentRect = Rect{X: innerX, Y: innerY, W: innerW, H: innerH}
 
-	isScrollport := n.style.Overflow == OverflowHidden || n.style.Overflow == OverflowScroll
+	isScrollport := clipsChildren(n)
 	childClip := parentClip
 	if isScrollport {
 		childClip = n.contentRect.Intersect(parentClip)
@@ -289,8 +289,10 @@ func minContentWidth(n *HostNode) int {
 // minContentContribution is the room ch needs inside its parent at min-content:
 // a fixed width as given, otherwise its min-content width, plus margins.
 func minContentContribution(ch *HostNode) int {
-	w, ok := resolvedCells(ch.style.Width)
-	if !ok {
+	w := 0
+	if ch.style.Width.unit == unitCells {
+		w = int(ch.style.Width.value)
+	} else {
 		w = minContentWidth(ch)
 	}
 	return clampSize(max(0, w), ch.style.MinWidth, ch.style.MaxWidth) + ch.style.Margin.Horizontal()
@@ -478,16 +480,53 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 }
 
 func clampFloat(v float64, minV, maxV int) float64 {
-	if maxV > 0 && v > float64(maxV) {
-		v = float64(maxV)
+	if maxV > 0 {
+		v = min(v, float64(maxV))
 	}
-	if v < float64(minV) {
-		v = float64(minV)
+	return max(0, max(float64(minV), v))
+}
+
+func alignOffset(align AlignItems, container, item, m0, m1 int) int {
+	switch align {
+	case AlignCenter:
+		return m0 + (container-item-m0-m1)/2
+	case AlignEnd:
+		return container - item - m1
+	default:
+		return m0
 	}
-	if v < 0 {
-		v = 0
+}
+
+func nextFlexLine(items []flexItem, start, mainAvail, mainGap int, wrap bool) int {
+	if !wrap || mainAvail <= 0 {
+		return len(items)
 	}
-	return v
+	lineMain := 0
+	for i := start; i < len(items); i++ {
+		span := items[i].hypMain + items[i].marginM0 + items[i].marginM1
+		gapAdd := 0
+		if i > start {
+			gapAdd = mainGap
+		}
+		if i > start && lineMain+gapAdd+span > mainAvail {
+			return i
+		}
+		lineMain += gapAdd + span
+	}
+	return len(items)
+}
+
+func collectFlexItems(parent *HostNode, items []flexItem, isRow, wrap bool, mainAvail, crossAvail int) ([]flexItem, bool) {
+	hasAbs := false
+	for _, ch := range parent.children {
+		if ch.style.Position == PositionAbsolute {
+			hasAbs = true
+			continue
+		}
+		items = append(items, flexItem{})
+		newFlexItem(parent, ch, isRow, wrap, mainAvail, crossAvail, &items[len(items)-1])
+	}
+	return items, hasAbs
 }
 
 func justifyOffset(j JustifyContent, rem, k, count int) int {
@@ -555,38 +594,15 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 		defer putFlexItems(pooled, len(parent.children))
 		items = *pooled
 	}
-	hasAbs := false
-	for _, ch := range parent.children {
-		if ch.style.Position == PositionAbsolute {
-			hasAbs = true
-			continue
-		}
-		items = append(items, flexItem{})
-		newFlexItem(parent, ch, isRow, wrap, mainAvail, crossAvail, &items[len(items)-1])
-	}
+	var hasAbs bool
+	items, hasAbs = collectFlexItems(parent, items, isRow, wrap, mainAvail, crossAvail)
 
 	var linesBuf [4]flexLine
 	lines := linesBuf[:0]
-	if wrap && len(items) > 0 && mainAvail > 0 {
-		lineStart := 0
-		lineMain := 0
-		for i := range items {
-			itemSpan := items[i].hypMain + items[i].marginM0 + items[i].marginM1
-			gapAdd := 0
-			if i > lineStart {
-				gapAdd = mainGap
-			}
-			if i > lineStart && lineMain+gapAdd+itemSpan > mainAvail {
-				lines = append(lines, flexLine{start: lineStart, end: i})
-				lineStart = i
-				lineMain = itemSpan
-			} else {
-				lineMain += gapAdd + itemSpan
-			}
-		}
-		lines = append(lines, flexLine{start: lineStart, end: len(items)})
-	} else if len(items) > 0 {
-		lines = append(lines, flexLine{start: 0, end: len(items)})
+	for start := 0; start < len(items); {
+		end := nextFlexLine(items, start, mainAvail, mainGap, wrap)
+		lines = append(lines, flexLine{start: start, end: end})
+		start = end
 	}
 
 	allowShrink := parent.style.Overflow != OverflowScroll
@@ -682,13 +698,7 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 				itemCross = max(0, line.crossSize-it.marginC0-it.marginC1)
 			}
 
-			crossOffset := it.marginC0
-			switch align {
-			case AlignCenter:
-				crossOffset = it.marginC0 + (line.crossSize-itemCross-it.marginC0-it.marginC1)/2
-			case AlignEnd:
-				crossOffset = line.crossSize - itemCross - it.marginC1
-			}
+			crossOffset := alignOffset(align, line.crossSize, itemCross, it.marginC0, it.marginC1)
 
 			mainPos := mainCursor + justifyOffset(justify, rem, k, count) + it.marginM0
 			var cx, cy, cw, chH int
@@ -1031,11 +1041,7 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 type percentStash struct {
 	node                *HostNode
 	width, height, base Dimension
-	valid               bool
-	measureN, next      uint8
-	cache               [measureCacheSize]measureEntry
-	spill               []measureEntry
-	spillGen            uint64
+	cache               measureCacheState
 }
 
 // percentsAsAuto makes n's children's percentage sizes auto, with fresh
@@ -1061,8 +1067,7 @@ func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
 		}
 		*stash = append(*stash, percentStash{
 			node: ch, width: ch.style.Width, height: ch.style.Height, base: ch.style.FlexBasis,
-			valid: ch.intrinsicValid, measureN: ch.measureN, next: ch.measureNext,
-			cache: ch.measureCache, spill: ch.measureSpill, spillGen: ch.measureSpillGen,
+			cache: ch.measureCacheState,
 		})
 		if autoW {
 			ch.style.Width = Auto()
@@ -1073,8 +1078,7 @@ func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
 		if autoB {
 			ch.style.FlexBasis = Auto()
 		}
-		ch.intrinsicValid = false
-		ch.measureSpill = nil
+		ch.measureCacheState = measureCacheState{}
 	}
 	return stash
 }
@@ -1087,8 +1091,7 @@ func restorePercents(stash *[]percentStash) {
 		s := &(*stash)[i]
 		ch := s.node
 		ch.style.Width, ch.style.Height, ch.style.FlexBasis = s.width, s.height, s.base
-		ch.intrinsicValid, ch.measureN, ch.measureNext = s.valid, s.measureN, s.next
-		ch.measureCache, ch.measureSpill, ch.measureSpillGen = s.cache, s.spill, s.spillGen
+		ch.measureCacheState = s.cache
 	}
 	clear(*stash)
 	*stash = (*stash)[:0]
@@ -1413,32 +1416,13 @@ func measureShrunkRowHeight(n *HostNode, lineW, innerMaxW, innerMaxH, mainGap, c
 		defer putFlexItems(pooled, len(n.children))
 		items = *pooled
 	}
-	for _, ch := range n.children {
-		if ch.style.Position != PositionAbsolute {
-			items = append(items, flexItem{})
-			newFlexItem(n, ch, true, wrap, innerMaxW, innerMaxH, &items[len(items)-1])
-		}
-	}
+	items, _ = collectFlexItems(n, items, true, wrap, innerMaxW, innerMaxH)
 	allowShrink := n.style.Overflow != OverflowScroll
 	total := 0
 	dependsH := false
 	rng := anyWidth
 	for start := 0; start < len(items); {
-		end := len(items)
-		if wrap && lineW > 0 {
-			lineMain := 0
-			for i := start; i < len(items); i++ {
-				span := items[i].hypMain + items[i].marginM0 + items[i].marginM1
-				if i > start && lineMain+mainGap+span > lineW {
-					end = i
-					break
-				}
-				if i > start {
-					lineMain += mainGap
-				}
-				lineMain += span
-			}
-		}
+		end := nextFlexLine(items, start, lineW, mainGap, wrap)
 		line := items[start:end]
 		resolveFlexibleLengths(line, lineW, max(0, len(line)-1)*mainGap, allowShrink)
 		lineCross := 0

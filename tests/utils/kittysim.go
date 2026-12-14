@@ -375,7 +375,27 @@ func isSixelDCS(body string) bool {
 }
 
 func (s *KittySim) applyCSI(params string, final byte) {
+	csiParam := func(def int) int {
+		if params == "" {
+			return def
+		}
+		n, err := strconv.Atoi(params)
+		if err != nil || n <= 0 {
+			return def
+		}
+		return n
+	}
 	switch final {
+	case 'A':
+		s.curY = max(0, s.curY-csiParam(1))
+	case 'B':
+		s.curY += csiParam(1)
+	case 'C':
+		s.curX += csiParam(1)
+	case 'D':
+		s.curX = max(0, s.curX-csiParam(1))
+	case 'G':
+		s.curX = max(0, csiParam(1)-1)
 	case 'H', 'f':
 		row, col := 1, 1
 		parts := strings.Split(params, ";")

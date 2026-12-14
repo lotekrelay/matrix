@@ -596,11 +596,13 @@ func safeCallCleanup(fn Cleanup) {
 	fn()
 }
 
+func sameScroll(a, b *ScrollOffset) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
 func diffHostProps(a, b *Props, themeChanged bool) fiberFlags {
 	if themeChanged ||
-		a.ScrollX != b.ScrollX ||
-		a.ScrollY != b.ScrollY ||
-		a.ControlledScroll != b.ControlledScroll ||
+		!sameScroll(a.Scroll, b.Scroll) ||
 		a.ID != b.ID ||
 		a.Focusable != b.Focusable ||
 		a.AutoFocus != b.AutoFocus ||
@@ -639,9 +641,7 @@ func diffHostPixels(a, b *hostPixelsPayload, themeChanged bool) fiberFlags {
 }
 
 func hostPropsOnlyPositionChanged(a, b *Props) bool {
-	if a.ScrollX != b.ScrollX ||
-		a.ScrollY != b.ScrollY ||
-		a.ControlledScroll != b.ControlledScroll ||
+	if !sameScroll(a.Scroll, b.Scroll) ||
 		a.ID != b.ID ||
 		a.Focusable != b.Focusable ||
 		a.TabIndex != b.TabIndex ||

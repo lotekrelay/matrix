@@ -241,7 +241,7 @@ func (e *Root) scrollAncestor(start *HostNode, dx, dy int) bool {
 			e.wake()
 		}
 		if cur.handlers.OnScroll != nil {
-			cur.handlers.OnScroll(nx, ny)
+			cur.handlers.OnScroll(ScrollOffset{X: nx, Y: ny})
 		}
 		return true
 	}
@@ -254,6 +254,30 @@ func (e *Root) handleEvent(ev inputEvent) {
 		return
 	}
 	switch ev := ev.(type) {
+	case nativePixelResizeEvent:
+		if cols, rows, err := e.term.Size(); err == nil && cols > 0 && rows > 0 {
+			if e.compositor != nil && e.nativeSurf != nil {
+				caps := e.Capabilities()
+				if caps.CellWidthPx <= 0 && ev.WidthPx > 0 && ev.HeightPx > 0 {
+					sc := max(1, e.nativeSurf.Scale())
+					e.compositor.SetCellSize(max(4, ev.WidthPx/cols)*sc, max(8, ev.HeightPx/rows)*sc)
+				}
+			}
+			e.handleEvent(ResizeEvent{Width: cols, Height: rows})
+			return
+		}
+		caps := e.Capabilities()
+		cw, ch := caps.CellWidthPx, caps.CellHeightPx
+		if cw <= 0 {
+			cw = 10
+		}
+		if ch <= 0 {
+			ch = 20
+		}
+		cols := max(10, ev.WidthPx/max(1, cw))
+		rows := max(4, ev.HeightPx/max(1, ch))
+		e.handleEvent(ResizeEvent{Width: cols, Height: rows})
+		return
 	case ResizeEvent:
 		if ev.Width <= 0 || ev.Height <= 0 {
 			return
@@ -396,7 +420,7 @@ func (e *Root) handleEvent(ev inputEvent) {
 			}
 			for cur := target; cur != nil; cur = cur.parent {
 				if cur.focusable && cur.focusID != "" {
-					e.focus.SetFocus(cur.focusID)
+					e.focus.SetPointerFocus(cur.focusID)
 					break
 				}
 			}

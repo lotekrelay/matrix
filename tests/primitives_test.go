@@ -75,7 +75,7 @@ func TestDelegatedClicks(t *testing.T) {
 	if selected != 4 {
 		t.Fatalf("list selected %d\n%s", selected, h.PlainText())
 	}
-	h.ReRender(m.Table(m.TableProps[string]{Rows: data, Columns: []m.TableColumn[string]{{Title: "Name", Render: func(s string) string { return s }}}, OnSelect: pick}))
+	h.ReRender(m.Table(m.TableProps[string]{Rows: data, Columns: []m.TableColumn[string]{{Title: "Name", Cell: func(s string, _ bool) m.Node { return m.Text(s, m.NewStyle().Truncate()) }}}, OnSelect: pick}))
 	h.Click(3, 4)
 	if selected != 1 {
 		t.Fatalf("table selected %d\n%s", selected, h.PlainText())
@@ -131,9 +131,10 @@ func TestStream(t *testing.T) {
 func TestWorkspace(t *testing.T) {
 	var ratios map[string]float64
 	render := func(saved map[string]float64) m.Node {
-		return m.Dock(m.DockProps{Ratios: saved, OnChange: func(r map[string]float64) { ratios = r }, Root: m.DockPane{ID: "split",
-			First:  &m.DockPane{Content: m.Inspector(m.InspectorProps{AutoFocus: true, Value: map[string]any{"a": []int{23, 42}, "b": true}})},
-			Second: &m.DockPane{Content: m.Text("side")}}})
+		return m.Dock(m.DockProps{Ratios: saved, OnChange: func(r map[string]float64) { ratios = r }},
+			m.SplitPane(m.SplitPaneProps{ID: "split"},
+				m.Inspector(m.InspectorProps{AutoFocus: true, Value: map[string]any{"a": []int{23, 42}, "b": true}}),
+				m.Text("side")))
 	}
 	h := utils.Render(t, render(nil), utils.WithSize(41, 4))
 	h.Press("down")
@@ -185,17 +186,47 @@ func TestGraphicsControls(t *testing.T) {
 func TestControlOwnership(t *testing.T) {
 	for _, controlled := range []bool{true, false} {
 		var change string
-		h := utils.Render(t, m.Input(m.InputProps{Controlled: controlled, AutoFocus: true, Value: "initial", OnChange: func(next string) { change = next }}))
+		props := m.InputProps{AutoFocus: true, DefaultValue: "initial", OnChange: func(next string) { change = next }}
+		if controlled {
+			props.Value = new("initial")
+		}
+		h := utils.Render(t, m.Input(props))
 		h.Type("!")
 		if h.Contains("initial!") == controlled || change != "initial!" {
 			t.Fatalf("controlled %v received %q\n%s", controlled, change, h.PlainText())
 		}
 	}
-	h := utils.Render(t, m.TextArea(m.TextAreaProps{Rows: 3, AutoFocus: true, Value: "first\n2\n3\n4\n5\nlast"}))
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{Rows: 3, AutoFocus: true, DefaultValue: "first\n2\n3\n4\n5\nlast"}))
 	h.Wheel(2, 2, m.MouseWheelUp)
 	h.ExpectText("first")
 	h.Press("left")
 	h.ExpectText("last")
+}
+
+func TestParentCanRejectEditsAtZero(t *testing.T) {
+	name, checked := "", false
+	var proposed string
+	var toggles []bool
+	view := func() m.Node {
+		return m.VStack(
+			m.Input(m.InputProps{AutoFocus: true, Value: &name, DefaultValue: "fallback", Placeholder: "Empty",
+				OnChange: func(next string) { proposed = next }}),
+			m.Checkbox(m.CheckboxProps{Checked: &checked, DefaultChecked: true,
+				OnChange: func(next bool) { toggles = append(toggles, next) }}),
+		)
+	}
+	h := utils.Render(t, view())
+	h.Type("a")
+	h.ExpectText("Empty")
+	if proposed != "a" {
+		t.Fatalf("input proposed %q", proposed)
+	}
+	h.Press("tab")
+	h.Press("space")
+	h.Press("space")
+	if len(toggles) != 2 || !toggles[0] || !toggles[1] {
+		t.Fatalf("checkbox proposals after rejected edits: %v", toggles)
+	}
 }
 
 func TestTabStateFollowsID(t *testing.T) {
@@ -205,7 +236,7 @@ func TestTabStateFollowsID(t *testing.T) {
 	})
 	tab := func(id string) m.TabItem { return m.TabItem{ID: id, Label: id, Content: panel(id)} }
 	show := func(id string, items ...m.TabItem) m.Node {
-		return m.Tabs(m.TabsProps{KeepMounted: true, ActiveID: id, Controlled: true, Items: items})
+		return m.Tabs(m.TabsProps{KeepMounted: true, ActiveID: &id, Items: items})
 	}
 	h := utils.Render(t, show("A", tab("A"), tab("B")))
 	h.ExpectText("Panel A")
@@ -217,7 +248,7 @@ func TestTabStateFollowsID(t *testing.T) {
 
 func TestTableReplacesComparator(t *testing.T) {
 	render := func(dir int) m.Node {
-		return m.Table(m.TableProps[int]{Rows: []int{2, 1}, Columns: []m.TableColumn[int]{{Title: "Rank", Compare: func(a, b int) int { return dir * (a - b) }, Render: func(n int) string { return []string{"", "one", "two"}[n] }}}})
+		return m.Table(m.TableProps[int]{Rows: []int{2, 1}, Columns: []m.TableColumn[int]{{Title: "Rank", Compare: func(a, b int) int { return dir * (a - b) }, Cell: func(n int, _ bool) m.Node { return m.Text([]string{"", "one", "two"}[n], m.NewStyle().Truncate()) }}}})
 	}
 	h := utils.Render(t, render(1), utils.WithSize(20, 9))
 	h.Click(4, 1)
@@ -232,10 +263,14 @@ func TestTableReplacesComparator(t *testing.T) {
 	check("two")
 }
 
-func TestReplacedPropResetsEdits(t *testing.T) {
-	input := func(value string) m.Node { return m.Input(m.InputProps{Value: value, AutoFocus: true}) }
+func TestInputDefaultAndIdentity(t *testing.T) {
+	input := func(value string) m.Node {
+		return m.Input(m.InputProps{DefaultValue: value, AutoFocus: true}).Key(value)
+	}
 	h := utils.Render(t, input("old"))
 	h.Type("!")
+	h.ExpectText("old!")
+	h.ReRender(m.Input(m.InputProps{DefaultValue: "changed", AutoFocus: true}).Key("old"))
 	h.ExpectText("old!")
 	h.ReRender(input("new"))
 	h.ExpectText("new")

@@ -1,89 +1,653 @@
+// Neo Studio showcases Matrix's perceptual OKLCH theme engine, analytic SDF
+// morphonic surfaces, directional lighting, nested scoped theme islands, FLIP
+// spring motion, and the full tactile component suite in a single file.
 package main
 
 import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	m "github.com/nickheyer/matrix"
 )
 
-type palettePreset struct {
-	Name   string
-	DarkBG m.Color
-	Light  m.Color
+type paletteSeed struct {
+	Name  string
+	Dark  m.Color
+	Light m.Color
 }
 
-var presets = []palettePreset{
-	{Name: "Slate", DarkBG: m.Hex("#1E222A"), Light: m.Hex("#E6EBF2")},
-	{Name: "Cobalt", DarkBG: m.OKLCH(0.24, 0.045, 255), Light: m.OKLCH(0.92, 0.025, 255)},
-	{Name: "Emerald", DarkBG: m.OKLCH(0.24, 0.045, 155), Light: m.OKLCH(0.92, 0.025, 155)},
-	{Name: "Violet", DarkBG: m.OKLCH(0.24, 0.050, 300), Light: m.OKLCH(0.92, 0.028, 300)},
-	{Name: "Amber", DarkBG: m.OKLCH(0.25, 0.045, 75), Light: m.OKLCH(0.93, 0.028, 75)},
+var seeds = []paletteSeed{
+	{Name: "Obsidian Slate", Dark: m.Hex("#181C24"), Light: m.Hex("#E8EDF5")},
+	{Name: "Deep Cobalt", Dark: m.OKLCH(0.22, 0.045, 255), Light: m.OKLCH(0.92, 0.025, 255)},
+	{Name: "Emerald Pine", Dark: m.OKLCH(0.22, 0.042, 160), Light: m.OKLCH(0.93, 0.022, 160)},
+	{Name: "Ultraviolet", Dark: m.OKLCH(0.22, 0.052, 298), Light: m.OKLCH(0.92, 0.028, 298)},
+	{Name: "Warm Amber", Dark: m.OKLCH(0.23, 0.042, 72), Light: m.OKLCH(0.94, 0.024, 72)},
+	{Name: "Rose Quartz", Dark: m.OKLCH(0.23, 0.048, 355), Light: m.OKLCH(0.93, 0.024, 355)},
 }
 
-var studioBody = m.View(func(c *m.Ctx) m.Node {
-	tc, win := m.UseThemeControls(c), m.UseWindowSize(c)
-	th := tc.Theme
-	preset, setPreset := m.UseState(c, 0)
-	glass, setGlass := m.UseState(c, false)
-	convex, setConvex := m.UseState(c, false)
-	load, setLoad := m.UseState(c, .65)
-	role, setRole := m.UseState(c, m.RolePrimary)
-	apply := func(i int, mode m.ThemeMode) {
-		setPreset(i)
-		color := presets[i].DarkBG
-		if mode == m.ModeLight {
-			color = presets[i].Light
-		}
-		tc.SetBackground(color)
+type elevSpec struct {
+	ID    string
+	Name  string
+	Depth int
+}
+
+var defaultDeck = []elevSpec{
+	{ID: "deep", Name: "Deep", Depth: -4},
+	{ID: "inset", Name: "Inset", Depth: -2},
+	{ID: "flat", Name: "Flat", Depth: 0},
+	{ID: "raised", Name: "Raised", Depth: 2},
+	{ID: "high", Name: "High", Depth: 4},
+}
+
+const sampleSnippet = `card := m.Card(m.CardProps{
+    Title:     "Perceptual OKLCH",
+    Elevation: 3,
+    Shadow:    true,
+    Glass:     glass,
+}, children...)`
+
+// scopedIsland renders an independent nested ThemeProvider island in the
+// opposite polarity so dark and light surfaces can be compared side by side.
+var scopedIsland = m.Component(func(c *m.Ctx, role m.ColorRole) m.Node {
+	th := m.UseTheme(c)
+	win := m.UseWindowSize(c)
+	enabled, setEnabled := m.UseState(c, true)
+	val, setVal := m.UseState(c, 0.72)
+	toast := m.UseToast(c)
+	bgL, bgC, bgH, _ := th.BG.ToOKLCH()
+
+	title := "Light Island"
+	if th.Mode == m.ModeDark {
+		title = "Dark Island"
 	}
-	mode := m.Command("mode", "Mode", func() { tc.ToggleMode(); apply(preset, tc.Mode.Toggle()) }, "m")
-	light := m.Command("light", "Light", tc.CycleLight, "l")
-	render := m.Command("render", "Renderer", tc.CycleRenderMode, "p")
-	keys := m.UseCommands(c, mode, light, render,
-		m.Command("color", "Palette", func() { apply((preset+1)%len(presets), tc.Mode) }, "c"),
-		m.Command("glass", "Glass", func() { setGlass(!glass) }, "g"),
-		m.Command("quit", "Quit", m.UseApp(c).Quit, "q", "esc"))
-	colors := make([]m.SelectOption[int], len(presets))
-	for i, p := range presets {
-		colors[i] = m.SelectOption[int]{Label: p.Name, Value: i}
-	}
-	tiles := make([]m.Node, 5)
-	for i, name := range []string{"Deep", "Inset", "Flat", "Raised", "High"} {
-		depth := 2*i - 4
-		tiles[i] = m.Surface(m.SurfaceProps{Elevation: depth, Glass: glass, Convex: convex && depth > 0, Shadow: depth > 0 && win.H >= 30,
-			Style: m.NewStyle().Grow(1).Basis(m.Cells(0)).HPct(100).Col().Justify(m.JustifyCenter).Align(m.AlignCenter)},
-			m.Heading(name), m.Text(fmt.Sprintf("%+d", depth), m.NewStyle().FGColor(th.FGSecondary)))
-	}
-	compact := win.W < 100 || win.H < 28
-	panel := m.NewStyle().HPct(100).GapAll(1).PadXY(1, 0)
-	controls := m.Card(m.CardProps{Title: "Controls", Glass: glass, Style: panel.Grow(1)},
-		m.HStack(m.Switch(m.SwitchProps{Label: "Glass", Checked: glass, AutoFocus: true, Role: role, OnChange: setGlass}),
-			m.Checkbox(m.CheckboxProps{Label: "Convex", Checked: convex, Role: role, OnChange: setConvex})).Gap(3),
-		m.RadioGroup(m.RadioGroupProps[m.ColorRole]{Horizontal: true, Value: role, Role: role, OnChange: setRole, Options: []m.RadioOption[m.ColorRole]{
-			{Label: "Blue", Value: m.RolePrimary}, {Label: "Green", Value: m.RoleSuccess}, {Label: "Gold", Value: m.RoleWarning}, {Label: "Red", Value: m.RoleDanger}}}),
-		m.Slider(m.SliderProps{Label: "Load", Value: load, Max: 1, Step: .05, Role: role, OnChange: setLoad}),
-		m.Progress(m.ProgressProps{Value: load, ShowPercent: true, Role: role}))
-	options := m.Card(m.CardProps{Title: "Palette", Glass: glass, Style: panel.W(max(26, win.W/3)).Fixed()},
-		m.Select(m.SelectProps[int]{Width: m.Pct(100), Options: colors, Value: preset, OnChange: func(i int) { apply(i, tc.Mode) }}),
-		m.HStack(mode.Button(m.ButtonProps{Compact: compact, Role: role}), light.Button(m.ButtonProps{Compact: compact})).Gap(1),
-		render.Button(m.ButtonProps{Compact: compact, Variant: m.ButtonFlat}))
-	frame := m.VStack(
-		m.HStack(m.Text("◈  NEO STUDIO", m.NewStyle().FGColor(th.Primary).Bold()), m.Text(fmt.Sprintf("%s   /   %s   /   %s   /   %s", presets[preset].Name, tc.Mode, tc.Light, tc.Render), m.NewStyle().Truncate())).Gap(3),
-		m.HStack(tiles...).Gap(2).Style(m.NewStyle().H(max(5, win.H/5)).Fixed()),
-		m.HStack(controls, options).Gap(2).Style(m.NewStyle().H(max(12, min(16, win.H-12))).Fixed()),
-		m.HelpBar(keys),
-	).Gap(1).Style(m.NewStyle().WPct(100).MaxW(120).PadXY(2, 0))
-	return m.VStack(frame).Style(m.NewStyle().HPct(100).WPct(100).Justify(m.JustifyCenter).Align(m.AlignCenter))
+	compact := win.H < 32
+
+	return m.Card(m.CardProps{
+		Title:     title,
+		Subtitle:  fmt.Sprintf("OKLCH(%.2f, %.3f, %.0f°)", bgL, bgC, bgH),
+		Elevation: 3,
+		Shadow:    !compact,
+		Rounded:   m.RadiusLG,
+		Role:      role,
+		Style:     m.NewStyle().WPct(100).Grow(1).PadXY(2, 0).GapAll(1),
+	},
+		m.Switch(m.SwitchProps{
+			ID:       "island-sw",
+			Label:    "Enabled",
+			Checked:  &enabled,
+			Role:     role,
+			OnChange: setEnabled,
+		}),
+		m.Slider(m.SliderProps{
+			ID:        "island-sl",
+			Label:     "Contrast",
+			Min:       0,
+			Max:       1,
+			Step:      0.05,
+			Value:     &val,
+			ShowValue: true,
+			Role:      role,
+			OnChange:  setVal,
+		}),
+		m.Progress(m.ProgressProps{Value: val, ShowPercent: true, Role: role}),
+		m.HStack(
+			m.Button(m.ButtonProps{
+				ID:      "island-btn",
+				Label:   "Notify",
+				Variant: m.ButtonSolid,
+				Compact: true,
+				Role:    role,
+				OnClick: func() {
+					toast.Success(title, fmt.Sprintf("Contrast %.0f%% in %s mode", val*100, th.Mode))
+				},
+			}),
+			m.Button(m.ButtonProps{
+				ID:      "island-flat",
+				Label:   "Reset",
+				Variant: m.ButtonFlat,
+				Compact: true,
+				OnClick: func() { setVal(0.72) },
+			}),
+		).Gap(1),
+	)
 })
 
-func studio() m.Node {
-	return m.ThemeProvider(m.ThemeProviderProps{Background: presets[0].DarkBG}, studioBody())
+func tokenSwatch(th m.Theme, name string, col m.Color, wide bool) m.Node {
+	l, ch, h, _ := col.ToOKLCH()
+	comp := col.BlendOver(th.BG)
+	swatchFG := comp
+	swatchCh := "██"
+	if comp.HexString() == th.BG.HexString() {
+		swatchFG = th.Border
+		swatchCh = "▒▒"
+	}
+	var lch m.Node
+	if wide {
+		lch = m.Text(fmt.Sprintf("L=%.2f C=%.2f H=%3.0f°", l, ch, h), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+	} else {
+		lch = m.Text(fmt.Sprintf("L=%.2f", l), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+	}
+	return m.HStack(
+		m.Text(swatchCh, m.NewStyle().FGColor(swatchFG).Fixed()),
+		m.Text(fmt.Sprintf("%-11s", name), m.NewStyle().Bold().Fixed()),
+		m.Text(comp.HexString(), m.NewStyle().FGColor(th.FGSecondary).Fixed()),
+		m.Spacer(),
+		lch,
+	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed())
 }
 
+type studioProps struct {
+	density    m.Density
+	setDensity func(m.Density)
+}
+
+var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
+	app := m.UseApp(c)
+	tc := m.UseThemeControls(c)
+	th := tc.Theme
+	win := m.UseWindowSize(c)
+	toast := m.UseToast(c)
+
+	seedIdx, setSeedIdx := m.UseState(c, 0)
+	density, setDensity := props.density, props.setDensity
+	activeTab, setActiveTab := m.UseState(c, "controls")
+	glass, setGlass := m.UseState(c, false)
+	convex, setConvex := m.UseState(c, false)
+	shadow, setShadow := m.UseState(c, true)
+	syncWin, setSyncWin := m.UseState(c, true)
+	role, setRole := m.UseState(c, m.RolePrimary)
+	load, setLoad := m.UseState(c, 0.65)
+	smoothLoad := m.UseSpring(c, load, m.SpringSnappy)
+	sampleInput, setSampleInput := m.UseState(c, "Hello, Matrix")
+	codeText, setCodeText := m.UseState(c, sampleSnippet)
+	deck, setDeck := m.UseState(c, defaultDeck)
+	showPopover, setShowPopover := m.UseState(c, false)
+	showKeys, setShowKeys := m.UseState(c, false)
+	showPalette, setShowPalette := m.UseState(c, false)
+	pulseBtn, setPulseBtn := m.UseState(c, false)
+
+	applySeed := func(i int, mode m.ThemeMode) {
+		i = (i + len(seeds)) % len(seeds)
+		setSeedIdx(i)
+		bg := seeds[i].Dark
+		if mode == m.ModeLight {
+			bg = seeds[i].Light
+		}
+		tc.SetBackground(bg)
+	}
+
+	shuffleDeck := func() {
+		next := slices.Clone(deck)
+		first := next[0]
+		copy(next, next[1:])
+		next[len(next)-1] = first
+		setDeck(next)
+	}
+
+	modeCmd := m.Command("mode", "Toggle Dark / Light", func() {
+		next := tc.Mode.Toggle()
+		tc.SetMode(next)
+		applySeed(seedIdx, next)
+	}, "m")
+	lightCmd := m.Command("light", "Rotate Light Source", func() {
+		tc.CycleLight()
+	}, "l")
+	shaderCmd := m.Command("shader", "Cycle Render Mode", tc.CycleRenderMode, "p")
+	seedCmd := m.Command("seed", "Next Palette Seed", func() { applySeed(seedIdx+1, tc.Mode) }, "c")
+	glassCmd := m.Command("glass", "Toggle Glass", func() { setGlass(!glass) }, "g")
+	orderCmd := m.Command("shuffle", "Reorder Elevation Deck", shuffleDeck, "o")
+	paletteCmd := m.Command("palette", "Commands", func() { setShowPalette(true) }, "ctrl+k")
+	quitCmd := m.Command("quit", "Quit", app.Quit, "q")
+
+	allCommands := []m.CommandItem{
+		modeCmd, lightCmd, shaderCmd, seedCmd, glassCmd, orderCmd,
+		m.Command("convex", "Toggle Convex Bevel", func() { setConvex(!convex) }, "v"),
+		m.Command("shadow", "Toggle Drop Shadow", func() { setShadow(!shadow) }, "s"),
+		m.Command("tab-controls", "Controls Tab", func() { setActiveTab("controls") }, "1"),
+		m.Command("tab-tokens", "Palette & Island Tab", func() { setActiveTab("tokens") }, "2"),
+		m.Command("tab-surfaces", "Forms Tab", func() { setActiveTab("surfaces") }, "3"),
+		quitCmd,
+	}
+	m.UseCommands(c, paletteCmd, modeCmd, lightCmd, shaderCmd, seedCmd, glassCmd, orderCmd, quitCmd,
+		m.Command("keys", "Shortcuts", func() { setShowKeys(!showKeys) }, "?"),
+	)
+	m.UseCommands(c, allCommands[6:len(allCommands)-1]...)
+
+	seedChoices := make([]m.Choice[int], len(seeds))
+	for i, s := range seeds {
+		seedChoices[i] = m.Choice[int]{Label: s.Name, Value: i}
+	}
+
+	short := win.H < 32
+	narrow := win.W < 112
+
+	keyRow := func(k, desc string) m.Node {
+		return m.HStack(
+			m.Text(k, m.NewStyle().W(8).Bold().FGColor(th.RoleColor(role)).NoWrapText().Fixed()),
+			m.Text(desc, m.NewStyle().FGColor(th.FGSecondary).NoWrapText()),
+		)
+	}
+	keysPopover := m.Popover(m.PopoverProps{
+		Open:    showKeys,
+		Width:   34,
+		Height:  10,
+		OnClose: func() { setShowKeys(false) },
+		Content: m.VStack(
+			m.Heading("Shortcuts"),
+			keyRow("M / L", "Theme / Light angle"),
+			keyRow("C / P", "Palette / Render mode"),
+			keyRow("G / V", "Glass / Convex"),
+			keyRow("S / O", "Shadow / Reorder deck"),
+			keyRow("1 – 3", "Switch tabs"),
+			keyRow("Ctrl+K", "Command palette"),
+			keyRow("Q", "Quit"),
+		),
+	}, m.Button(m.ButtonProps{
+		ID:      "btn-keys",
+		Label:   "?",
+		Variant: m.ButtonFlat,
+		Compact: true,
+		OnClick: func() { setShowKeys(!showKeys) },
+	}))
+
+	header := m.HStack(
+		m.Text("Neo Studio", m.NewStyle().Bold().Gradient(th.Primary, th.Secondary).Fixed()),
+		m.Badge(m.BadgeProps{
+			Label:  fmt.Sprintf("%s · %s", seeds[seedIdx].Name, tc.Mode),
+			Role:   role,
+			Filled: true,
+		}),
+		m.Spacer(),
+		paletteCmd.Button(m.ButtonProps{Label: "Ctrl+K", Variant: m.ButtonFlat, Compact: true}),
+		keysPopover,
+	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter))
+
+	// 5-tile Elevation Deck with FLIP Spring Motion and real OKLCH lightness readouts.
+	elevColor := func(depth int) m.Color {
+		switch {
+		case depth < 0:
+			return m.Mix(th.BGInset, th.ShadowDark, 0.14*float64(-depth))
+		case depth > 0:
+			return m.Mix(th.BG, th.ShadowLight, 0.10*float64(depth))
+		default:
+			return th.BG
+		}
+	}
+	tiles := make([]m.Node, len(deck))
+	tileH := 5
+	if short {
+		tileH = 3
+	} else if win.H >= 34 {
+		tileH = 6
+	}
+	for i, spec := range deck {
+		depth := spec.Depth
+		tileL, _, _, _ := elevColor(depth).ToOKLCH()
+		var detail m.Node
+		if !short {
+			detail = m.Text(fmt.Sprintf("%+d · L=%.2f", depth, tileL),
+				m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate())
+		}
+		tileLabel := spec.Name
+		if short {
+			tileLabel = fmt.Sprintf("%s %+d", spec.Name, depth)
+		}
+		hasShadow := shadow && depth > 0 && tileH >= 6
+		tile := m.Surface(m.SurfaceProps{
+			Elevation: depth,
+			Glass:     glass,
+			Convex:    convex && depth > 0,
+			Shadow:    hasShadow,
+			Rounded:   m.RadiusLG,
+			Role:      role,
+			Tinted:    depth == 4,
+			Style: m.NewStyle().WPct(100).HPct(100).Col().
+				Justify(m.JustifyCenter).Align(m.AlignCenter),
+		},
+			m.Heading(tileLabel),
+			detail,
+		)
+		motionSt := m.NewStyle().WPct(100).HPct(100)
+		if tileH >= 6 && shadow && !hasShadow {
+			motionSt = motionSt.PadXY(1, 1)
+		}
+		tiles[i] = m.Motion(m.MotionProps{
+			Spring: m.SpringBouncy,
+			Style:  motionSt,
+		}, tile).Key("elev-" + spec.ID)
+	}
+	elevDeck := m.Grid(m.Props{
+		Style: m.NewStyle().WPct(100).H(tileH).Fixed().
+			Grid(m.Fr(1), m.Fr(1), m.Fr(1), m.Fr(1), m.Fr(1)).
+			GridRows(m.Fr(1)).GapXY(2, 0),
+	}, tiles...)
+
+	// Tab 1: Interactive Controls.
+	popoverTrigger := m.Button(m.ButtonProps{
+		ID:      "btn-popover",
+		Label:   "Popover ▾",
+		Variant: m.ButtonRaised,
+		Compact: true,
+		Role:    role,
+		OnClick: func() { setShowPopover(!showPopover) },
+	})
+	popoverNode := m.Popover(m.PopoverProps{
+		Open:    showPopover,
+		Width:   34,
+		Height:  7,
+		OnClose: func() { setShowPopover(false) },
+		Content: m.VStack(
+			m.Heading("Anchored Popover"),
+			m.Text("Flips at viewport edges, traps focus, and closes on Escape.",
+				m.NewStyle().FGColor(th.FGSecondary)),
+			m.Button(m.ButtonProps{
+				Label:   "Close",
+				Variant: m.ButtonSolid,
+				Compact: true,
+				Role:    role,
+				OnClick: func() { setShowPopover(false) },
+			}),
+		).Gap(1),
+	}, popoverTrigger)
+
+	cardGap := 1
+	cardPadY := 1
+	if short {
+		cardGap = 0
+		cardPadY = 0
+	}
+
+	stackControls := narrow || win.H < 26
+	ctrlCardStyle := m.NewStyle().WPct(100).PadXY(2, cardPadY).GapAll(cardGap)
+	if !stackControls {
+		ctrlCardStyle = ctrlCardStyle.HPct(100)
+	}
+
+	controlsLeft := m.Card(m.CardProps{
+		Title:     "Controls",
+		Elevation: 2,
+		Glass:     glass,
+		Shadow:    shadow && !short,
+		Rounded:   m.RadiusLG,
+		Style:     ctrlCardStyle,
+	},
+		m.HStack(
+			m.Switch(m.SwitchProps{ID: "sw-glass", Label: "Glass", Checked: &glass, AutoFocus: true, Role: role, OnChange: setGlass}),
+			m.Switch(m.SwitchProps{ID: "sw-convex", Label: "Convex", Checked: &convex, Role: role, OnChange: setConvex}),
+			m.Switch(m.SwitchProps{ID: "sw-shadow", Label: "Shadow", Checked: &shadow, Role: role, OnChange: setShadow}),
+			m.Checkbox(m.CheckboxProps{ID: "cb-osc", Label: "Tab progress", Checked: &syncWin, Role: role, OnChange: setSyncWin}),
+		).Style(m.NewStyle().WrapItems().GapXY(2, 0).Align(m.AlignCenter)),
+		m.RadioGroup(m.RadioGroupProps[m.ColorRole]{
+			ID:         "rg-role",
+			Horizontal: true,
+			Value:      &role,
+			Role:       role,
+			OnChange:   setRole,
+			Options: []m.Choice[m.ColorRole]{
+				{Label: "Blue", Value: m.RolePrimary},
+				{Label: "Violet", Value: m.RoleSecondary},
+				{Label: "Green", Value: m.RoleSuccess},
+				{Label: "Amber", Value: m.RoleWarning},
+				{Label: "Red", Value: m.RoleDanger},
+			},
+		}),
+		m.Slider(m.SliderProps{
+			ID:        "sl-load",
+			Label:     "Load",
+			Min:       0,
+			Max:       1,
+			Step:      0.05,
+			Ticks:     5,
+			Value:     &load,
+			ShowValue: true,
+			Role:      role,
+			OnChange:  setLoad,
+		}),
+		m.Progress(m.ProgressProps{
+			Value:       smoothLoad,
+			Buffer:      min(1, smoothLoad+0.12),
+			ShowPercent: true,
+			SyncWindow:  syncWin,
+			Role:        role,
+		}),
+		m.HStack(
+			m.Button(m.ButtonProps{ID: "v-solid", Label: "Solid", Variant: m.ButtonSolid, Compact: true, Role: role, Pulse: pulseBtn,
+				OnClick: func() {
+					setPulseBtn(!pulseBtn)
+					toast.Info("Solid", "Toggled wave animation")
+				}}),
+			m.Button(m.ButtonProps{ID: "v-raised", Label: "Raised", Variant: m.ButtonRaised, Compact: true, Convex: convex, Role: role,
+				OnClick: func() { toast.Info("Raised", "Elevated surface button") }}),
+			m.Button(m.ButtonProps{ID: "v-flat", Label: "Flat", Variant: m.ButtonFlat, Compact: true,
+				OnClick: func() { toast.Info("Flat", "Low-profile button") }}),
+			m.Button(m.ButtonProps{ID: "v-filled", Label: "Filled", Variant: m.ButtonFilled, Compact: true,
+				OnClick: func() { toast.Info("Filled", "Opaque surface button") }}),
+			popoverNode,
+		).Style(m.NewStyle().WrapItems().GapXY(1, 0).Align(m.AlignCenter)),
+	)
+
+	controlsRight := m.Card(m.CardProps{
+		Title:     "Theme",
+		Elevation: 2,
+		Glass:     glass,
+		Shadow:    shadow && !short,
+		Rounded:   m.RadiusLG,
+		Style:     ctrlCardStyle,
+	},
+		m.Select(m.SelectProps[int]{
+			ID:      "sel-seed",
+			Compact: true,
+			Style:   m.NewStyle().WPct(100),
+			Role:    role,
+			Options: seedChoices,
+			Value:   &seedIdx,
+			OnChange: func(i int) {
+				applySeed(i, tc.Mode)
+				toast.Success("Palette", "Switched to "+seeds[i].Name)
+			},
+		}),
+		m.RadioGroup(m.RadioGroupProps[m.Density]{
+			ID:         "rg-density",
+			Horizontal: true,
+			Value:      &density,
+			Role:       role,
+			OnChange:   setDensity,
+			Options: []m.Choice[m.Density]{
+				{Label: "Compact", Value: m.DensityCompact},
+				{Label: "Comfy", Value: m.DensityComfortable},
+				{Label: "Spacious", Value: m.DensitySpacious},
+			},
+		}),
+		m.Input(m.InputProps{
+			ID:          "in-sample",
+			Value:       &sampleInput,
+			Placeholder: "Type anything…",
+			Role:        role,
+			OnChange:    setSampleInput,
+		}),
+		m.ButtonGroup(m.ButtonGroupProps{Elevation: -2, Glass: glass, Gap: 1},
+			modeCmd.Button(m.ButtonProps{Label: "Mode: " + tc.Mode.String(), Compact: true, Role: role}),
+			lightCmd.Button(m.ButtonProps{Label: "Light: " + tc.Light.String(), Compact: true}),
+		),
+		m.HStack(
+			shaderCmd.Button(m.ButtonProps{Label: "Render: " + tc.Render.String(), Variant: m.ButtonFlat, Compact: true}),
+			orderCmd.Button(m.ButtonProps{Label: "Reorder", Variant: m.ButtonSolid, Compact: true, Role: role}),
+		).Gap(1),
+	)
+
+	controlsTab := m.Grid(m.Props{
+		Style: m.NewStyle().WPct(100).Grow(1).
+			Grid(m.Fr(3), m.Fr(2)).GridRows(m.Fr(1)).GapXY(2, 0),
+	}, controlsLeft, controlsRight)
+	if stackControls {
+		controlsTab = m.ScrollView(m.ScrollViewProps{Style: m.NewStyle().WPct(100).Grow(1)},
+			m.VStack(controlsLeft, controlsRight).Gap(1).Style(m.NewStyle().WPct(100)),
+		)
+	}
+
+	// Tab 2: Derived OKLCH Palette + Nested Scoped Theme Island.
+	islandMode := tc.Mode.Toggle()
+	islandSeed := seeds[(seedIdx+1)%len(seeds)]
+	islandBG := islandSeed.Dark
+	if islandMode == m.ModeLight {
+		islandBG = islandSeed.Light
+	}
+	wideSwatches := win.W >= 112
+
+	tokensCard := m.Card(m.CardProps{
+		Title:     "Derived Palette",
+		Subtitle:  fmt.Sprintf("%s (%s)", seeds[seedIdx].Name, th.BG.HexString()),
+		Elevation: 2,
+		Glass:     glass,
+		Rounded:   m.RadiusLG,
+		Style:     m.NewStyle().Grow(1).HPct(100).PadXY(2, 0).GapAll(0),
+	},
+		tokenSwatch(th, "BG", th.BG, wideSwatches),
+		tokenSwatch(th, "BGInset", th.BGInset, wideSwatches),
+		tokenSwatch(th, "BGSecondary", th.BGSecondary, wideSwatches),
+		tokenSwatch(th, "ShadowLight", th.ShadowLight, wideSwatches),
+		tokenSwatch(th, "ShadowDark", th.ShadowDark, wideSwatches),
+		tokenSwatch(th, "FG", th.FG, wideSwatches),
+		tokenSwatch(th, "Primary", th.Primary, wideSwatches),
+		tokenSwatch(th, "Secondary", th.Secondary, wideSwatches),
+		tokenSwatch(th, "Success", th.Success, wideSwatches),
+		tokenSwatch(th, "Warning", th.Warning, wideSwatches),
+		tokenSwatch(th, "Error", th.Error, wideSwatches),
+	)
+
+	islandPanel := m.Box(m.Props{Style: m.NewStyle().Grow(1).HPct(100)},
+		m.ThemeProvider(m.ThemeProviderProps{
+			Mode:       &islandMode,
+			Background: islandBG,
+			Light:      &tc.Light,
+			RenderMode: &tc.Render,
+			Style:      m.NewStyle().WPct(100).HPct(100).PadAll(1),
+		}, scopedIsland(role)),
+	)
+
+	var tokensTab m.Node = m.HStack(tokensCard, islandPanel).Gap(2).Style(m.NewStyle().WPct(100).Grow(1))
+	if narrow || win.H < 28 {
+		tokensTab = m.ScrollView(m.ScrollViewProps{Style: m.NewStyle().WPct(100).Grow(1)},
+			m.VStack(tokensCard, islandPanel).Gap(1).Style(m.NewStyle().WPct(100)),
+		)
+	}
+
+	// Tab 3: Editor & Disclosures.
+	editorRows := 6
+	if short {
+		editorRows = 4
+	}
+	editorCard := m.Card(m.CardProps{
+		Title:     "Editor",
+		Elevation: 2,
+		Glass:     glass,
+		Rounded:   m.RadiusLG,
+		Style:     m.NewStyle().Grow(1).HPct(100).PadXY(2, 0).GapAll(1),
+	},
+		m.TextArea(m.TextAreaProps{
+			ID:              "studio-code",
+			Value:           &codeText,
+			Rows:            editorRows,
+			ShowLineNumbers: true,
+			Role:            role,
+			OnChange:        setCodeText,
+		}),
+		m.HStack(
+			m.LoadingMatrix(m.LoadingMatrixProps{Label: "Loading", Role: role}),
+			m.Spacer(),
+			m.Badge(m.BadgeProps{Label: fmt.Sprintf("%d chars", len(codeText)), Role: m.RoleSuccess, Filled: true}),
+		).Style(m.NewStyle().Align(m.AlignCenter)),
+	)
+
+	disclosureCard := m.Card(m.CardProps{
+		Title:     "Disclosures",
+		Elevation: 2,
+		Glass:     glass,
+		Rounded:   m.RadiusLG,
+		Style:     m.NewStyle().Grow(1).HPct(100).PadXY(2, 0).GapAll(1),
+	},
+		m.Accordion(m.AccordionProps{
+			ID:       "studio-acc",
+			Multiple: true,
+			Items: []m.AccordionItem{
+				{
+					ID:       "acc-badges",
+					Title:    "Semantic Badges",
+					Expanded: true,
+					Content: m.HStack(
+						m.Badge(m.BadgeProps{Label: "Primary", Role: m.RolePrimary, Filled: true}),
+						m.Badge(m.BadgeProps{Label: "Success", Role: m.RoleSuccess, Filled: true}),
+						m.Badge(m.BadgeProps{Label: "Warning", Role: m.RoleWarning, Filled: true}),
+						m.Badge(m.BadgeProps{Label: "Danger", Role: m.RoleDanger, Filled: true}),
+						m.Pill(m.PillProps{Label: "Glass", Glass: true, Role: role}),
+					).Gap(1).Style(m.NewStyle().WrapItems()),
+				},
+				{
+					ID:       "acc-skel",
+					Title:    "Skeleton Placeholder",
+					Expanded: true,
+					Content:  m.Surface(m.SurfaceProps{Skeleton: true, Glass: glass, Style: m.NewStyle().WPct(100).H(2)}),
+				},
+			},
+		}),
+	)
+
+	var surfacesTab m.Node = m.HStack(editorCard, disclosureCard).Gap(2).Style(m.NewStyle().WPct(100).Grow(1))
+	if narrow || win.H < 28 {
+		surfacesTab = m.ScrollView(m.ScrollViewProps{Style: m.NewStyle().WPct(100).Grow(1)},
+			m.VStack(editorCard, disclosureCard).Gap(1).Style(m.NewStyle().WPct(100)),
+		)
+	}
+
+	tabs := m.Tabs(m.TabsProps{
+		ID:          "studio-tabs",
+		ActiveID:    &activeTab,
+		KeepMounted: true,
+		Glass:       glass,
+		Role:        role,
+		OnChange:    setActiveTab,
+		Style:       m.NewStyle().WPct(100).Grow(1).Basis(m.Cells(0)),
+		Items: []m.TabItem{
+			{ID: "controls", Label: "Controls", Content: controlsTab},
+			{ID: "tokens", Label: "Palette & Island", Content: tokensTab},
+			{ID: "surfaces", Label: "Forms", Content: surfacesTab},
+		},
+	})
+
+	rootPadY := 1
+	if short {
+		rootPadY = 0
+	}
+	return m.VStack(
+		m.Window(m.WindowProps{
+			Title:    fmt.Sprintf("Neo Studio · %s (%s)", seeds[seedIdx].Name, tc.Mode),
+			HasTitle: true,
+		}),
+		header,
+		elevDeck,
+		tabs,
+		m.CommandPalette(m.CommandPaletteProps{
+			ID:       "studio-palette",
+			Open:     showPalette,
+			Glass:    glass,
+			Commands: allCommands,
+			OnClose:  func() { setShowPalette(false) },
+		}),
+	).Gap(1).Style(m.NewStyle().WPct(100).HPct(100).PadXY(2, rootPadY))
+})
+
+var studio = m.View(func(c *m.Ctx) m.Node {
+	density, setDensity := m.UseState(c, m.DensityComfortable)
+	return m.ThemeProvider(
+		m.ThemeProviderProps{Background: seeds[0].Dark, Density: density},
+		m.ToastProvider(m.ToastViewportProps{Top: true}, studioBody(studioProps{density: density, setDensity: setDensity})),
+	)
+})
+
 func main() {
-	if err := m.Run(studio()); err != nil && !errors.Is(err, m.ErrInterrupted) {
+	if err := m.Run(studio(), m.WithFPS(60)); err != nil && !errors.Is(err, m.ErrInterrupted) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

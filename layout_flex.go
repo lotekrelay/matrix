@@ -796,6 +796,10 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	case kindText:
 		availTextW := max(1, innerMaxW)
 		if len(n.spans) > 0 {
+			if n.singleLineSpans {
+				w, h, cr = n.spanWidth+extraW, 1+extraH, anyWidth
+				break
+			}
 			lines := wrapStyledSpans(n.spans, n.style, availTextW, s.TextWrap)
 			maxLineW := 0
 			for _, ln := range lines {

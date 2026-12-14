@@ -251,6 +251,11 @@ func (s *probeState) finalize() Capabilities {
 	}
 	if !s.sawSixel {
 		caps.Sixel = false
+		if caps.InVSCode {
+			// VS Code loads @xterm/addon-image (both Sixel & iTerm2 OSC 1337) only when
+			// terminal.integrated.enableImages is enabled, advertising DA1 param 4.
+			caps.ITerm2Graphics = false
+		}
 	}
 	return caps
 }
@@ -271,6 +276,20 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 		caps.MouseShapes = true
 	}
 	if caps.ColorProfile != ProfileNone {
+		switch {
+		case strings.Contains(lower, "kitty"),
+			strings.Contains(lower, "ghostty"),
+			strings.Contains(lower, "wezterm"),
+			strings.Contains(lower, "iterm"),
+			strings.Contains(lower, "vscode"),
+			strings.Contains(lower, "xterm.js"),
+			strings.Contains(lower, "windows terminal"),
+			strings.Contains(lower, "rio"),
+			strings.Contains(lower, "tabby"),
+			strings.Contains(lower, "warp"),
+			strings.Contains(lower, "zed"):
+			caps.RoundedCaps = true
+		}
 		switch {
 		case xtermVersion(lower) >= 331,
 			strings.HasPrefix(lower, "tmux"),

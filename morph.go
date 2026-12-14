@@ -69,6 +69,7 @@ type morphVisual struct {
 	CustomFG     Color
 	Tween        SurfaceTweenFrom
 	TweenT       float64
+	AsymRight    bool
 }
 
 func morphVisualFromStyle(s Style, th Theme) morphVisual {
@@ -208,14 +209,6 @@ func surfaceIsPlain(vis morphVisual) bool {
 	return !vis.Filled && !vis.Tinted && !vis.Glass && !vis.Skeleton && !vis.Opaque && !vis.CustomBG.IsSet()
 }
 
-func surfaceWellTone(elev int, th *Theme) Color {
-	per := 0.14
-	if th.Mode == ModeDark {
-		per = 0.21
-	}
-	return Mix(th.BG, th.ShadowDark, min(0.70, per*float64(absInt(elev))))
-}
-
 func surfaceInteriorBG(vis morphVisual, th *Theme) Color {
 	if vis.CustomBG.IsSet() {
 		return vis.CustomBG
@@ -225,60 +218,64 @@ func surfaceInteriorBG(vis morphVisual, th *Theme) Color {
 		if vis.Glass {
 			sk = th.GlassSkeleton
 		}
-		sk = sk.Alpha(sk.FloatAlpha() * skeletonPulseOpacity(vis.PulsePhase))
-		return sk.BlendOver(th.BG)
+		return sk.Alpha(sk.FloatAlpha() * skeletonPulseOpacity(vis.PulsePhase)).BlendOver(th.BG)
 	}
-
-	roleCol := th.RoleColor(vis.Role)
+	accent := th.RoleColor(vis.Role)
+	pressed := vis.Active || vis.Pressed
 	if vis.Filled {
-		bg := th.FG
-		if vis.Role != RoleDefault {
-			bg = roleCol
+		if pressed {
+			return Mix(accent, th.BG, .13)
 		}
 		if vis.Hovered {
-			if th.Mode == ModeDark {
-				bg = bg.DeltaL(-0.04)
-			} else {
-				bg = bg.DeltaL(0.04)
-			}
+			return Mix(accent, th.FG, .16)
 		}
-		if vis.Active || vis.Pressed {
-			bg = bg.DeltaL(-0.06)
-		}
-		return bg
+		return accent
 	}
-
-	tint := th.FG
-	if vis.Role != RoleDefault {
-		tint = roleCol
-	}
-	recessedHover := (vis.Hovered || vis.Active) && vis.Elevation < 0
-
 	if vis.Glass {
-		a := th.GlassBG.FloatAlpha()
-		switch {
-		case vis.Tinted && recessedHover:
-			a = th.GlassBGTintedHover.FloatAlpha()
-		case vis.Tinted:
-			a = th.GlassBGTinted.FloatAlpha()
-		case recessedHover:
-			a = th.GlassBGHover.FloatAlpha()
+		glass := th.GlassBG
+		if vis.Hovered {
+			glass = th.GlassBGHover
 		}
-		return tint.Alpha(a)
+		if vis.Tinted {
+			a := th.GlassBGTinted.FloatAlpha()
+			if vis.Hovered {
+				a = th.GlassBGTintedHover.FloatAlpha()
+			}
+			glass = accent.Alpha(a)
+		}
+		if vis.Elevation < 0 {
+			return th.ShadowDark.Alpha(.45)
+		}
+		return glass
 	}
-
 	bg := th.BG
-	if recessedHover {
-		bg = th.BGHover
+	switch {
+	case vis.Elevation < 0:
+		bg = Mix(th.BGInset, th.ShadowDark, .14*float64(-vis.Elevation))
+	case vis.Elevation > 0:
+		bg = Mix(bg, th.ShadowLight, .10*float64(vis.Elevation))
+	}
+	if vis.Role == RoleDefault {
+		accent = th.Primary
 	}
 	if vis.Tinted {
-		amt := 0.02
-		if recessedHover {
-			amt = 0.03
-		}
-		bg = Mix(th.BG, tint, amt)
+		bg = Mix(bg, accent, .12)
+	}
+	if pressed || vis.Focused {
+		return Mix(bg, accent, .13)
+	}
+	if vis.Hovered {
+		return Mix(bg, accent, .08)
 	}
 	return bg
+}
+
+// Select ink using the luminance of the actual fill, including custom colors.
+func contrastInk(bg Color) Color {
+	if bg.Luminance() > .179 {
+		return NeoBlack
+	}
+	return NeoWhite
 }
 
 func surfaceTextColor(vis morphVisual, th *Theme) Color {
@@ -289,55 +286,20 @@ func surfaceTextColor(vis morphVisual, th *Theme) Color {
 		return surfaceInteriorBG(vis, th)
 	}
 	if vis.Filled {
-		bg := surfaceInteriorBG(vis, th)
-		l, _, _, _ := bg.ToOKLCH()
-		if l < 0.62 {
-			return NeoWhiteSoft
-		}
-		return NeoGrey
-	}
-	activeMix := func(c Color) Color {
-		if th.Mode == ModeDark {
-			return Mix(c, NeoBlack, 0.10)
-		}
-		return Mix(c, NeoWhite, 0.10)
+		return contrastInk(surfaceInteriorBG(vis, th))
 	}
 	if vis.Role != RoleDefault {
-		col := th.RoleColor(vis.Role)
-		if vis.Active {
-			return activeMix(col)
-		}
-		if vis.Hovered {
-			if th.Mode == ModeDark {
-				col = col.DeltaL(-0.075)
-			} else {
-				col = col.DeltaL(0.075)
-			}
-		}
-		return col
+		return th.RoleColor(vis.Role)
 	}
-	if vis.Active {
-		return th.FGActive
-	}
-	if vis.Hovered {
-		return th.FGHover
+	if vis.Hovered || vis.Active {
+		return th.FGHighlight
 	}
 	return th.FG
 }
 
 type morphLighting struct {
-	canvasOK  Color
-	bodyOK    Color
-	lightPeak Color
-	darkPeak  Color
-	rimLit    Color
-	rimDark   Color
-	rimMid    Color
-	lx, ly    float64
-	elevNorm  float64
-	isInset   bool
-	isRaised  bool
-	isFlat    bool
+	bodyOK, lightPeak, darkPeak Color
+	lx, ly                      float64
 }
 
 func lightDirVec(src LightSource) (lx, ly float64) {
@@ -372,61 +334,7 @@ func resolveMorphLighting(cfg morphVisual, bgOK Color, th *Theme, src LightSourc
 		}
 	}
 
-	ml := morphLighting{
-		canvasOK:  th.BG,
-		bodyOK:    bgOK,
-		lightPeak: lightPeak,
-		darkPeak:  darkPeak,
-		lx:        lx,
-		ly:        ly,
-		elevNorm:  elevNorm,
-		isInset:   cfg.Elevation < 0 && !cfg.Pressed,
-		isRaised:  cfg.Elevation > 0,
-		isFlat:    cfg.Elevation == 0,
-	}
-
-	roleCol := th.RoleColor(cfg.Role)
-	bgL, _, _, _ := bgOK.ToOKLCH()
-
-	switch {
-	case cfg.Filled:
-		ml.rimLit = bgOK.DeltaL(0.14 + 0.08*elevNorm)
-		ml.rimDark = bgOK.DeltaL(-0.14 - 0.08*elevNorm)
-		if bgL > 0.84 {
-			ml.rimLit = NeoWhite
-		}
-		if cfg.Focused {
-			ml.rimLit = Mix(ml.rimLit, NeoWhite, 0.35)
-		}
-		ml.rimMid = bgOK
-	case cfg.Pressed && cfg.Elevation < 0:
-		ml.rimLit = Mix(bgOK, lightPeak, 0.72)
-		ml.rimDark = Mix(bgOK, darkPeak, 0.85)
-		ml.rimMid = Mix(ml.rimLit, ml.rimDark, 0.5)
-	case ml.isInset:
-		depthStr := 0.62 + 0.38*elevNorm
-		ml.rimDark = Mix(bgOK, darkPeak, clamp01(depthStr))
-		ml.rimLit = Mix(bgOK, lightPeak, clamp01(depthStr*0.95))
-		ml.rimMid = Mix(ml.rimLit, ml.rimDark, 0.5)
-	default:
-		rimStr := 0.32 + 0.30*elevNorm
-		ml.rimLit = Mix(bgOK, lightPeak, clamp01(rimStr))
-		ml.rimDark = Mix(bgOK, darkPeak, clamp01(rimStr*0.88))
-		ml.rimMid = bgOK
-	}
-
-	if cfg.Role != RoleDefault && !cfg.Filled && !cfg.Glass {
-		ml.rimLit = Mix(ml.rimLit, roleCol, 0.22)
-		ml.rimDark = Mix(ml.rimDark, roleCol, 0.22)
-		ml.rimMid = Mix(ml.rimMid, roleCol, 0.16)
-	}
-	if cfg.Focused && !cfg.Filled && !cfg.Glass {
-		ml.rimLit = Mix(ml.rimLit, th.Primary, 0.58)
-		ml.rimDark = Mix(ml.rimDark, th.Primary, 0.58)
-		ml.rimMid = Mix(ml.rimMid, th.Primary, 0.58)
-	}
-
-	return ml
+	return morphLighting{bodyOK: bgOK, lightPeak: lightPeak, darkPeak: darkPeak, lx: lx, ly: ly}
 }
 
 func isCompactCapsule(rect, body Rect) bool {
@@ -493,15 +401,17 @@ func radiusPixels(r Radius, minDim, cellH float64) float64 {
 	var px float64
 	switch r {
 	case RadiusNone:
-		px = 1.5 * scale
+		px = 0
 	case RadiusSM:
 		px = 6.0 * scale
 	case RadiusLG:
 		px = 16.0 * scale
+	case RadiusXL:
+		px = 19.2 * scale
 	case RadiusPill:
 		px = 32.0 * scale
 	default: // RadiusMD
-		px = 8.0 * scale
+		px = 10.0 * scale
 	}
 	return min(px, max(1.0, minDim*0.49))
 }
@@ -666,6 +576,12 @@ func computeMorphPixelGeometry(rect, body Rect, cfg morphVisual, physCW, physCH 
 	} else {
 		g.padX = math.Round((float64(halo) + 0.5) * fcw)
 		g.padY = math.Round((float64(halo) + 0.5) * fch)
+		// Modern elevated Opaque+CustomBG cards inset horizontally to ringX so even-width
+		// centered cards hit exact web dimensions (e.g. 36 cols -> 320px) with generous
+		// drop-shadow room and zero corner clipping (paintNativePixelPerimeter widens side strips).
+		if cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Shadow && halo >= 1 && pixW >= 120 {
+			g.padX = ringX
+		}
 		if g.padX*2 >= pixW-2 {
 			g.padX = max(0, math.Floor((pixW-2)*0.25))
 		}
@@ -838,6 +754,9 @@ func resolveSurfaceRim(cfg morphVisual, th *Theme) (uint8, Color) {
 	if cfg.Borderless || cfg.Skeleton {
 		return rimNone, Transparent
 	}
+	if cfg.Focused {
+		return rimAll, th.BorderFocused
+	}
 	switch {
 	case cfg.Glass && cfg.Elevation == 0:
 		if cfg.Hovered {
@@ -846,6 +765,11 @@ func resolveSurfaceRim(cfg morphVisual, th *Theme) (uint8, Color) {
 		return rimAll, th.GlassBorderFlat
 	case cfg.Glass && cfg.Elevation > 0 && !cfg.Convex:
 		return rimLit, th.GlassBorder
+	case cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Elevation > 0 && !cfg.Convex:
+		if th.Mode == ModeDark {
+			return rimAll, NeoWhite.Alpha(0.065)
+		}
+		return rimAll, Hex("#0F172A").Alpha(0.075)
 	case cfg.Opaque && cfg.Elevation > 0 && !cfg.Convex:
 		return rimLit, th.FilledBorder
 	case cfg.Elevation == 0:
@@ -866,12 +790,32 @@ func surfaceShadows(cfg morphVisual, topLeft bool, th *Theme, scale, cellW, cell
 	if cfg.Skeleton {
 		return morphShadows{}
 	}
-	to := resolveMorphShadows(cfg.Elevation, cfg.Pressed, cfg.Convex, cfg.Glass, topLeft, th, scale, cellW, cellH)
+	resolve := func(v morphVisual) morphShadows {
+		if v.Opaque && v.CustomBG.IsSet() && v.Elevation > 0 && !v.Convex && !v.Glass {
+			// Modern flat-elevated card with distinct CustomBG: cast a clean dark ambient
+			// drop shadow instead of a bright top-left neumorphic outer glow.
+			var s morphShadows
+			shd := NeoBlack.Alpha(0.50)
+			if th.Mode == ModeLight {
+				shd = Hex("#0F172A").Alpha(0.11)
+			}
+			r, g, b, a := shd.ToSRGB()
+			absE := float64(min(v.Elevation, MaxElevation))
+			s[1] = shadowLayer{
+				off:   (2.0 + 1.4*absE) * scale,
+				sigma: (3.2 + 1.5*absE) * scale,
+				r:     r, g: g, b: b, a: a,
+			}
+			return s
+		}
+		return resolveMorphShadows(v.Elevation, v.Pressed, v.Convex, v.Glass, topLeft, th, scale, cellW, cellH)
+	}
+	to := resolve(cfg)
 	from, ok := cfg.fromVisual()
 	if !ok {
 		return to
 	}
-	a := resolveMorphShadows(from.Elevation, from.Pressed, from.Convex, from.Glass, topLeft, th, scale, cellW, cellH)
+	a := resolve(from)
 	return lerpMorphShadows(a, to, surfaceTweenEase(cfg.TweenT))
 }
 
@@ -1247,13 +1191,6 @@ func surfaceBodyRect(rect Rect, cfg morphVisual) Rect {
 	}
 }
 
-func surfaceBodyColor(cfg morphVisual, body Rect, th *Theme) Color {
-	if body.H == 1 && cfg.Borderless && cfg.Elevation < 0 && surfaceIsPlain(cfg) {
-		return surfaceWellTone(cfg.Elevation, th)
-	}
-	return surfaceInteriorBG(cfg, th)
-}
-
 // morphOcclusionRect returns the opaque terminal cell interior of a floating morphonic surface
 // so lower Kitty/Sixel placements are split cleanly around crisp text while straight-alpha
 // Kitty perimeter shadow strips blend translucently over whatever lies behind them.
@@ -1282,106 +1219,62 @@ func morphOcclusionRect(buf *Buffer, rect Rect, st Style, th Theme) Rect {
 	return inner
 }
 
-func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme) {
+func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight bool) {
 	if buf == nil || rect.Empty() {
 		return
 	}
 	cfg := morphVisualFromStyle(st, th)
+	cfg.AsymRight = asymRight
 	body := surfaceBodyRect(rect, cfg)
 	if body.Empty() {
 		return
 	}
-	if _, native := isNativePixelProto(cfg.RenderMode, buf.Caps); !native || cfg.TweenT <= 0 || cfg.TweenT >= 1 {
+	proto, native := isNativePixelProto(cfg.RenderMode, buf.Caps)
+	if !native || cfg.TweenT <= 0 || cfg.TweenT >= 1 {
 		cfg.Tween = SurfaceTweenFrom{}
 		cfg.TweenT = 0
 	}
 
-	snap := capturePerimeterSnapshot(buf, rect, body, cfg)
-	bgOK := surfaceBodyColor(cfg, body, &th)
+	if cfg.Borderless && surfaceIsPlain(cfg) && !surfaceDrawsPerimeter(body, cfg) {
+		return
+	}
+	bgOK := surfaceInteriorBG(cfg, &th)
 	if from, ok := cfg.fromVisual(); ok {
-		bgFrom := surfaceBodyColor(from, body, &th)
-		if body.H == 1 && cfg.Borderless && surfaceIsPlain(cfg) {
-			switch {
-			case from.Elevation >= 0 && cfg.Elevation < 0:
-				bgFrom = bgOK.Alpha(0)
-			case from.Elevation < 0 && cfg.Elevation >= 0:
-				bgOK = bgFrom.Alpha(0)
-			}
-		}
-		bgOK = Mix(bgFrom, bgOK, surfaceTweenEase(cfg.TweenT))
+		bgOK = Mix(surfaceInteriorBG(from, &th), bgOK, surfaceTweenEase(cfg.TweenT))
 	}
 
-	paintSurfaceInterior(buf, rect, body, cfg, bgOK, &th, th.Light)
-	paintUnifiedMorphonicPerimeter(buf, rect, body, cfg, bgOK, &th, th.Light, &snap)
-}
-
-func paintSurfaceInterior(buf *Buffer, rect, body Rect, cfg morphVisual, bgOK Color, th *Theme, src LightSource) {
-	proto, useNativePixel := isNativePixelProto(cfg.RenderMode, buf.Caps)
 	fill := body
-	if useNativePixel && proto == GraphicsKitty {
-		if inner, ok := surfacePixelInterior(rect, body, cfg); ok {
-			fill = inner
-		}
-	}
-
-	if cfg.Borderless && surfaceIsPlain(cfg) {
-		switch {
-		case !surfaceHasRelief(cfg):
-			return
-		case body.H == 1:
-			if surfaceHasRecess(cfg) {
-				buf.FillRect(fill, bgOK, ' ')
+	if inner, ok := surfacePixelInterior(rect, body, cfg); ok {
+		fill = inner
+		if native {
+			if cfg.Glass && body.H >= 3 {
+				clearPerimeterGlyphs(buf, body)
 			}
-			return
-		case body.H == 2:
-			return
+			var snap bgSnapshot
+			if proto == GraphicsSixel {
+				snap = capturePerimeterSnapshot(buf, rect, body, cfg)
+			}
+			paintNativePixelPerimeter(buf, rect, body, cfg, bgOK, &th, th.Light, &snap, proto)
+			// When left/right strips were widened by 1 col to cover large corner radii at padX == ringX,
+			// keep those 2 outermost interior columns unpainted so transparent curve shadows don't expose cell BG.
+			halo := body.X - rect.X
+			if cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Shadow && halo >= 1 && rect.W >= 8 && fill.W > 2 {
+				fill.X++
+				fill.W -= 2
+			}
+		} else {
+			paintCellPerimeter(buf, rect, body, cfg, bgOK, &th)
 		}
 	}
 	if fill.Empty() {
 		return
 	}
-
-	if !useNativePixel && body.H > 1 && !cfg.Filled && !cfg.Skeleton && !(cfg.Convex && cfg.Elevation > 0) {
-		if isCompactCapsule(rect, body) {
-			buf.FillRect(Rect{X: body.X, Y: body.Y + 1, W: body.W, H: 1}, th.BG, ' ')
-			return
-		}
-		buf.FillRect(body, th.BG, ' ')
-		return
-	}
-
-	if isCompactCapsule(rect, body) && !(cfg.Convex && cfg.Elevation > 0 && !useNativePixel) {
-		fill = fill.Intersect(Rect{X: body.X, Y: body.Y + 1, W: body.W, H: 1})
-		if fill.Empty() {
-			return
-		}
-	}
-
-	if cfg.Glass {
-		clipped := fill.Intersect(buf.Clip())
-		if clipped.Empty() {
-			return
-		}
-		for y := clipped.Y; y < clipped.Y+clipped.H; y++ {
-			for x := clipped.X; x < clipped.X+clipped.W; x++ {
-				cur := buf.At(x, y)
-				buf.SetCell(x, y, Cell{
-					Rune:  ' ',
-					Width: 1,
-					FG:    cur.FG,
-					BG:    bgOK.BlendOver(cur.BG),
-				})
-			}
-		}
-		return
-	}
-
-	if !useNativePixel && cfg.Convex && cfg.Elevation > 0 && !cfg.Skeleton {
-		area := body.Intersect(buf.Clip())
+	if !native && cfg.Convex && cfg.Elevation > 0 && !cfg.Skeleton {
+		area := fill.Intersect(buf.Clip())
 		if area.Empty() {
 			return
 		}
-		ml := resolveMorphLighting(cfg, bgOK, th, src)
+		ml := resolveMorphLighting(cfg, bgOK, &th, th.Light)
 		toLight, toDark := newSRGBMix(bgOK, ml.lightPeak), newSRGBMix(bgOK, ml.darkPeak)
 		strength := float64(cfg.Elevation) / float64(MaxElevation)
 		denomX := float64(max(1, rect.W))
@@ -1391,7 +1284,7 @@ func paintSurfaceInterior(buf *Buffer, rect, body Rect, cfg morphVisual, bgOK Co
 			for x := area.X; x < area.X+area.W; x++ {
 				nx := (float64(x-rect.X) + 0.5) / denomX
 				var dist float64
-				switch src {
+				switch th.Light {
 				case LightTopRight:
 					dist = 0.5*(1.0-nx) + 0.5*ny
 				case LightBottomRight:
@@ -1413,20 +1306,142 @@ func paintSurfaceInterior(buf *Buffer, rect, body Rect, cfg morphVisual, bgOK Co
 		return
 	}
 
+	if cfg.Glass && !cfg.Skeleton {
+		paintGlassInterior(buf, fill, bgOK)
+		return
+	}
+
 	buf.FillRect(fill, bgOK, ' ')
 }
 
-func paintUnifiedMorphonicPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bgOK Color, th *Theme, src LightSource, snapshotBG *bgSnapshot) {
-	if buf == nil || rect.Empty() || body.Empty() || !surfaceDrawsPerimeter(body, cfg) {
+type glassBlurScratch struct {
+	src [][3]uint16
+	tmp [][3]uint16
+}
+
+var glassBlurPool = sync.Pool{
+	New: func() any { return &glassBlurScratch{} },
+}
+
+// clearPerimeterGlyphs clears underlying text runes on the 1-cell border ring of
+// a native Kitty Glass panel so sharp unblurred glyphs don't poke through the translucent rim.
+func clearPerimeterGlyphs(buf *Buffer, body Rect) {
+	clip := buf.Clip()
+	x0, y0 := body.X, body.Y
+	x1, y1 := x0+body.W-1, y0+body.H-1
+	clearCell := func(x, y int) {
+		if !clip.Contains(x, y) {
+			return
+		}
+		cur := buf.At(x, y)
+		if cur.Rune != ' ' && cur.Rune != 0 {
+			buf.SetCell(x, y, Cell{Rune: ' ', Width: 1, FG: DefaultColor, BG: cur.BG})
+		}
+	}
+	for x := max(x0, clip.X); x <= min(x1, clip.X+clip.W-1); x++ {
+		clearCell(x, y0)
+		clearCell(x, y1)
+	}
+	for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
+		clearCell(x0, y)
+		clearCell(x1, y)
+	}
+}
+
+// paintGlassInterior blurs underlying cell backgrounds (2-pass separable box blur)
+// before blending the frosted glass veil, preventing sharp single-cell background
+// rectangles from bleeding through foreground text while keeping ambient color tint.
+func paintGlassInterior(buf *Buffer, fill Rect, veil Color) {
+	area := fill.Intersect(buf.Clip())
+	if area.Empty() {
 		return
 	}
-	proto, useNativePixel := isNativePixelProto(cfg.RenderMode, buf.Caps)
-	if useNativePixel {
-		paintNativePixelPerimeter(buf, rect, body, cfg, bgOK, th, src, snapshotBG, proto)
+	w, h := area.W, area.H
+	if w*h <= 1 {
+		buf.FillRect(area, veil, ' ')
 		return
 	}
-	ml := resolveMorphLighting(cfg, bgOK, th, src)
-	paintCurvedTextPerimeter(buf, rect, body, cfg, ml, th, snapshotBG)
+	backdrop := buf.Caps.defaultBackdrop()
+	sc := glassBlurPool.Get().(*glassBlurScratch)
+	defer glassBlurPool.Put(sc)
+	need := w * h
+	if cap(sc.src) < need {
+		sc.src = make([][3]uint16, need)
+		sc.tmp = make([][3]uint16, need)
+	}
+	src := sc.src[:need]
+	tmp := sc.tmp[:need]
+
+	uniform := true
+	var first Color
+	var firstRGB [3]uint16
+	for y := range h {
+		rowOff := (area.Y + y) * buf.Width
+		dstOff := y * w
+		for x := range w {
+			bg := buf.Cells[rowOff+area.X+x].BG
+			if !bg.IsSet() || bg.IsDefault() {
+				bg = backdrop
+			}
+			r, g, b := bg.ResolveRGB()
+			c := [3]uint16{uint16(r), uint16(g), uint16(b)}
+			if x == 0 && y == 0 {
+				first = bg
+				firstRGB = c
+			} else if c != firstRGB {
+				uniform = false
+			}
+			src[dstOff+x] = c
+		}
+	}
+	if uniform {
+		outBG := compositeOver(veil, first, backdrop)
+		buf.FillRect(area, outBG, ' ')
+		return
+	}
+	const rad = 2
+	for y := range h {
+		row := y * w
+		for x := range w {
+			var sr, sg, sb uint32
+			x0, x1 := max(0, x-rad), min(w-1, x+rad)
+			n := uint32(x1 - x0 + 1)
+			for kx := x0; kx <= x1; kx++ {
+				c := src[row+kx]
+				sr += uint32(c[0])
+				sg += uint32(c[1])
+				sb += uint32(c[2])
+			}
+			half := n / 2
+			tmp[row+x] = [3]uint16{uint16((sr + half) / n), uint16((sg + half) / n), uint16((sb + half) / n)}
+		}
+	}
+	vr, vg, vb, va := veil.toSRGBRaw()
+	vr, vg, vb = clamp01(vr*va), clamp01(vg*va), clamp01(vb*va)
+	invA := 1.0 - va
+	for y := range h {
+		y0, y1 := max(0, y-rad), min(h-1, y+rad)
+		n := uint32(y1 - y0 + 1)
+		half := n / 2
+		for x := range w {
+			var sr, sg, sb uint32
+			for ky := y0; ky <= y1; ky++ {
+				c := tmp[ky*w+x]
+				sr += uint32(c[0])
+				sg += uint32(c[1])
+				sb += uint32(c[2])
+			}
+			br := float64((sr+half)/n) / 255.0
+			bg := float64((sg+half)/n) / 255.0
+			bb := float64((sb+half)/n) / 255.0
+			outBG := RGB(
+				srgbFloatToByte(vr+br*invA),
+				srgbFloatToByte(vg+bg*invA),
+				srgbFloatToByte(vb+bb*invA),
+			)
+			buf.SetCell(area.X+x, area.Y+y, Cell{Rune: ' ', Width: 1, FG: DefaultColor, BG: outBG})
+		}
+	}
 }
 
 func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bgOK Color, th *Theme, src LightSource, snapshotBG *bgSnapshot, proto GraphicsMode) {
@@ -1494,6 +1509,13 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 	botRows := halo + 1
 	leftCols := halo + 1
 	rightCols := halo + 1
+	// When Opaque+CustomBG sets padX == ringX, the vertical rim and rounded corner curve
+	// extend into the outermost column of inner; widen left/right strips by 1 cell (z < 0,
+	// painting over cell BG and under text/children) so large radii never show a square step.
+	if cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Shadow && halo >= 1 && rect.W >= 8 {
+		leftCols = halo + 2
+		rightCols = halo + 2
+	}
 
 	topStrip := Rect{X: rect.X, Y: rect.Y, W: rect.W, H: topRows}
 	botStrip := Rect{X: rect.X, Y: rect.Y + rect.H - botRows, W: rect.W, H: botRows}
@@ -1660,7 +1682,19 @@ func buildMorphCap(body Rect, cfg morphVisual, ml morphLighting, th *Theme, snap
 		cellX = body.X + body.W - 1
 	}
 	capCY := fch * 0.5
-	kx := rad / max(1.0, fcw*0.90)
+	insetFrac := 0.90
+	if cfg.Rounded == RadiusSM && body.W <= 3 {
+		// Compact 1:1 rounded-square geometry (~21x20px) for single-glyph icon buttons.
+		insetFrac = 0.55
+	} else if cfg.AsymRight {
+		if isRight {
+			// Pull right cap gently inward so odd-parity text centers without pinching the curve.
+			insetFrac = 0.62
+		} else {
+			insetFrac = 0.98
+		}
+	}
+	kx := rad / max(1.0, fcw*insetFrac)
 
 	canvas := uniformRGB
 	if !alpha && !uniformBG {
@@ -1670,16 +1704,30 @@ func buildMorphCap(body Rect, cfg morphVisual, ml morphLighting, th *Theme, snap
 	bodyA = clamp01(bodyA)
 
 	sd := func(x, y float64) float64 {
+		if cfg.Rounded == RadiusNone {
+			return -1
+		}
+		if cfg.Rounded == RadiusSM {
+			// Crisp rounded-square end cap for compact icon buttons instead of a stretched pill.
+			cr := fch * 0.26
+			edgeX := fcw * (1.0 - insetFrac)
+			if isRight {
+				edgeX = fcw * insetFrac
+			}
+			var qx float64
+			if isRight {
+				qx = x - (edgeX - cr)
+			} else {
+				qx = (edgeX + cr) - x
+			}
+			qy := math.Abs(y-capCY) - (fch*0.5 - cr)
+			return math.Hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - cr
+		}
 		dx := x - capCX
 		if (dx < 0) != isRight && dx != 0 {
 			return math.Hypot(dx*kx, y-capCY) - rad
 		}
 		return math.Abs(y-capCY) - rad
-	}
-
-	var layers morphShadows
-	if surfaceHasRecess(cfg) {
-		layers = surfaceShadows(cfg, ml.lx < 0 && ml.ly < 0, th, fch/16.0, fcw, fch)
 	}
 
 	for sy := range bufCH {
@@ -1692,22 +1740,9 @@ func buildMorphCap(body Rect, cfg morphVisual, ml morphLighting, th *Theme, snap
 			var iR, iG, iB float64
 			iT := 1.0
 			if cov > 0 {
+				// Keep 1-row pill end caps color-continuous with the flat cell interior so
+				// there is never a bruised crescent or vertical seam at the cap boundary.
 				iR, iG, iB, iT = bR*bodyA, bG*bodyA, bB*bodyA, 1-bodyA
-				seam := math.Abs(px - capCX)
-				for i := 2; i < 4; i++ {
-					l := &layers[i]
-					if l.a <= 0 {
-						continue
-					}
-					dir := 1.0
-					if i == 2 {
-						dir = -1.0
-					}
-					dl := sd(px+ml.lx*l.off*dir, py+ml.ly*l.off*dir) + l.spread
-					w := gaussianShadowWeight(-dl, l.sigma) * l.a * smoothstep01(0, clampF(1.7*l.sigma, 1.5, fcw*0.9), seam)
-					k1 := 1 - w
-					iR, iG, iB, iT = iR*k1+l.r*w, iG*k1+l.g*w, iB*k1+l.b*w, iT*k1
-				}
 			}
 			off := rowOff + sx*4
 			pb.Pix[off+0], pb.Pix[off+1], pb.Pix[off+2], pb.Pix[off+3] =
@@ -1717,307 +1752,277 @@ func buildMorphCap(body Rect, cfg morphVisual, ml morphLighting, th *Theme, snap
 	return pb
 }
 
-func paintCurvedTextPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, ml morphLighting, th *Theme, snapshotBG *bgSnapshot) {
-	canvasCol := th.BG
-	if cfg.Opaque && !cfg.Glass {
-		snapshotBG = nil
+// colorsNearEqual reports whether two opaque colors resolve to nearly identical sRGB values.
+func colorsNearEqual(a, b Color) bool {
+	ar, ag, ab := a.ResolveRGB()
+	br, bg, bb := b.ResolveRGB()
+	return absInt(int(ar)-int(br)) <= 2 &&
+		absInt(int(ag)-int(bg)) <= 2 &&
+		absInt(int(ab)-int(bb)) <= 2
+}
+
+// paintCellPerimeter renders seamless elevated half-block surfaces with directional
+// flush drop shadows, crisp focus accents, curved outlines for flat cards, and smooth
+// parent-blended pill end-caps for first-class text rendering across every terminal.
+func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color, th *Theme) {
+	x0, y0 := body.X, body.Y
+	x1, y1 := x0+body.W-1, y0+body.H-1
+	clip := buf.Clip()
+
+	outerBGAt := func(x, y int) Color {
+		if cur := buf.At(x, y).BG; cur.IsSet() && !cur.IsDefault() {
+			return cur
+		}
+		return th.BG
 	}
-	topLit := ml.ly < 0
-	leftLit := ml.lx < 0
+	fillAt := func(outer Color) Color {
+		if cfg.Glass {
+			return bg.BlendOver(outer)
+		}
+		return bg
+	}
+	accent := th.Primary
+	if cfg.Role != RoleDefault {
+		accent = th.RoleColor(cfg.Role)
+	}
 
 	if body.H == 1 {
-		if body.W < 2 {
+		outerL := outerBGAt(x0, y0)
+		outerR := outerBGAt(x1, y0)
+		fgL := fillAt(outerL)
+		fgR := fillAt(outerR)
+		if cfg.Rounded == RadiusNone {
+			buf.FillRect(Rect{x0, y0, 1, 1}, fgL, ' ')
+			buf.FillRect(Rect{x1, y0, 1, 1}, fgR, ' ')
 			return
 		}
-		pillOK := ml.bodyOK
-		if cfg.Glass {
-			bgSnap := snapshotCellOK(snapshotBG, body.X+1, body.Y, th.BG)
-			pillOK = pillOK.BlendOver(bgSnap)
+		if cfg.Rounded == RadiusSM {
+			// Compact 1:1 icon square (5px + 10px + 5px = 20x20px for 3-cell single-glyph buttons).
+			buf.SetCell(x0, y0, Cell{Rune: '▐', Width: 1, FG: fgL, BG: outerL})
+			buf.SetCell(x1, y0, Cell{Rune: '▌', Width: 1, FG: fgR, BG: outerR})
+			return
 		}
-		leftBG := snapshotCellBG(snapshotBG, body.X, body.Y, canvasCol)
-		rightBG := snapshotCellBG(snapshotBG, body.X+body.W-1, body.Y, canvasCol)
-		buf.SetCell(body.X, body.Y, Cell{Rune: '▐', Width: 1, FG: pillOK, BG: leftBG})
-		buf.SetCell(body.X+body.W-1, body.Y, Cell{Rune: '▌', Width: 1, FG: pillOK, BG: rightBG})
-		return
-	}
-
-	x0, y0 := body.X, body.Y
-	x1, y1 := body.X+body.W-1, body.Y+body.H-1
-	if x1 <= x0 || y1 <= y0 {
-		return
-	}
-
-	if isCompactCapsule(rect, body) && ml.isInset && !cfg.Filled && !cfg.Tinted && !cfg.Glass && isNestedInsideHorizBar(buf, body) {
-		midY := y0 + 1
-		wellStr := 0.24
-		if th.Mode == ModeDark {
-			wellStr = 0.42
+		if buf.Caps.RoundedCaps {
+			buf.SetCell(x0, y0, Cell{Rune: '\uE0B6', Width: 1, FG: fgL, BG: outerL})
+			buf.SetCell(x1, y0, Cell{Rune: '\uE0B4', Width: 1, FG: fgR, BG: outerR})
+			return
 		}
-		wellCol := Mix(th.BG, ml.darkPeak, wellStr)
-		clip := buf.Clip()
-		for x := x0 + 1; x < x1; x++ {
-			if !clip.Contains(x, midY) {
-				continue
+		if cfg.Elevation < 0 && !cfg.Filled {
+			// Recessed 1-row inputs/selects use a subtle left accent rail in legacy terminals
+			// so they read as form fields instead of flat button bricks.
+			rail := th.Border.BlendOver(outerL)
+			if cfg.Focused {
+				rail = accent
 			}
-			cur := buf.At(x, midY)
-			buf.SetCell(x, midY, Cell{Rune: cur.Rune, Grapheme: cur.Grapheme, Width: max(1, cur.Width), FG: cur.FG, BG: wellCol, Attrs: cur.Attrs})
+			buf.SetCell(x0, y0, Cell{Rune: '▎', Width: 1, FG: rail, BG: fgL})
+			buf.FillRect(Rect{x1, y0, 1, 1}, fgR, ' ')
+			return
 		}
-		lBG := snapshotCellBG(snapshotBG, x0, midY, canvasCol)
-		rBG := snapshotCellBG(snapshotBG, x1, midY, canvasCol)
-		buf.SetCell(x0, midY, Cell{Rune: '▐', Width: 1, FG: wellCol, BG: lBG})
-		buf.SetCell(x1, midY, Cell{Rune: '▌', Width: 1, FG: wellCol, BG: rBG})
+		buf.SetCell(x0, y0, Cell{Rune: '▐', Width: 1, FG: fgL, BG: outerL})
+		buf.SetCell(x1, y0, Cell{Rune: '▌', Width: 1, FG: fgR, BG: outerR})
 		return
 	}
 
-	bodyOK := ml.bodyOK
-	if cfg.Glass {
-		bodyOK = bodyOK.BlendOver(th.BG)
-	}
-
-	if cfg.Filled || cfg.Skeleton {
-		paintSolidFilledBlock(buf, body, cfg, ml, th, snapshotBG)
+	if cfg.Filled && !cfg.Glass && cfg.Rounded == RadiusNone {
+		buf.FillRect(Rect{x0, y0, body.W, 1}, bg, ' ')
+		buf.FillRect(Rect{x0, y1, body.W, 1}, bg, ' ')
+		buf.FillRect(Rect{x0, y0 + 1, 1, body.H - 2}, bg, ' ')
+		buf.FillRect(Rect{x1, y0 + 1, 1, body.H - 2}, bg, ' ')
 		return
 	}
 
-	if ml.isFlat || (cfg.Glass && cfg.Elevation == 0) {
-		rimOK := th.Border.BlendOver(th.BG)
-		if cfg.Glass {
-			rimOK = th.GlassBorderFlat.BlendOver(th.BG)
-		} else if cfg.Hovered {
-			rimOK = th.BorderHighlight.BlendOver(th.BG)
+	lx, ly := lightDirVec(th.Light)
+	shadowTop := ly > 0
+	shadowLeft := lx > 0
+	if cfg.Elevation < 0 {
+		lx, ly = -lx, -ly
+	}
+	topLit := ly <= 0
+	leftLit := lx <= 0
+
+	// Flat outlined cards (where interior matches the backdrop) use a curved 1px outline
+	// with zero floating gap; every elevated, recessed, shadowed, glass, filled, tinted,
+	// or focused surface renders as a seamless half-block surface contour with flush shadow.
+	outerSample := outerBGAt(x0, y0)
+	isFlatOutline := !cfg.Glass && !cfg.Filled && !cfg.Shadow && !cfg.Borderless && !cfg.Skeleton &&
+		cfg.Elevation == 0 && colorsNearEqual(bg, outerSample)
+
+	if !isFlatOutline {
+		// Subtle directional micro-shading preserves light-source cues without creating
+		// chunky half-cell stripes.
+		microLit, microDark := 0.04, 0.04
+		if cfg.Filled && !cfg.Glass {
+			microLit, microDark = 0.07, 0.09
+		} else if cfg.Skeleton || cfg.Elevation == 0 {
+			microLit, microDark = 0.0, 0.0
 		}
-		if cfg.Tinted || cfg.Role != RoleDefault {
-			roleCol := th.RoleColor(cfg.Role)
-			if cfg.Role == RoleDefault {
-				roleCol = th.Primary
+		shadeEdge := func(base Color, litEdge bool) Color {
+			out := base
+			if microLit > 0 {
+				if litEdge {
+					out = Mix(out, th.ShadowLight, microLit)
+				} else {
+					out = Mix(out, th.ShadowDark, microDark)
+				}
 			}
-			rimOK = Mix(rimOK, roleCol, 0.72)
+			if cfg.Wave > 0 {
+				_, alpha := wavePulse(cfg.Wave)
+				out = Mix(out, th.Primary, alpha*0.45)
+			}
+			return out
 		}
-		if cfg.Focused {
-			rimOK = th.Primary
+
+		castShadow := (cfg.Elevation > 0 || cfg.Shadow) && !cfg.Skeleton
+		shadowAlpha := 0.0
+		if castShadow {
+			elevNorm := clamp01(float64(max(1, cfg.Elevation)) / float64(MaxElevation))
+			if th.Mode == ModeLight {
+				shadowAlpha = 0.11 + 0.08*elevNorm
+				if cfg.Shadow {
+					shadowAlpha = max(shadowAlpha, 0.17)
+				}
+			} else {
+				shadowAlpha = 0.24 + 0.14*elevNorm
+				if cfg.Shadow {
+					shadowAlpha = max(shadowAlpha, 0.34)
+				}
+			}
+			if th.ShadowIntensity > 0 {
+				scale := min(1.6, th.ShadowIntensity/DefaultShadowIntensity)
+				shadowAlpha = clamp01(shadowAlpha * scale)
+			}
 		}
-		putRim := func(cx, cy int, ch rune) {
-			buf.SetCell(cx, cy, Cell{Rune: ch, Width: 1, FG: rimOK, BG: snapshotCellBG(snapshotBG, cx, cy, canvasCol)})
+
+		focusRail := cfg.Focused && !cfg.Filled && !cfg.Skeleton
+		putEdge := func(x, y int, r rune, fgLit, isShadow, isRail bool) {
+			if !clip.Contains(x, y) {
+				return
+			}
+			outer := outerBGAt(x, y)
+			fg := shadeEdge(fillAt(outer), fgLit)
+			if isRail {
+				fg = accent
+			}
+			cellBG := outer
+			if isShadow && shadowAlpha > 0 {
+				cellBG = Mix(outer, th.ShadowDark, shadowAlpha)
+			}
+			buf.SetCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: cellBG})
 		}
-		putRim(x0, y0, '╭')
-		putRim(x1, y0, '╮')
-		putRim(x0, y1, '╰')
-		putRim(x1, y1, '╯')
-		for x := x0 + 1; x < x1; x++ {
-			putRim(x, y0, '─')
-			putRim(x, y1, '─')
+		putCorner := func(x, y int, r rune, isTop, isLeft, isShadow, isRail bool) {
+			if !clip.Contains(x, y) {
+				return
+			}
+			outer := outerBGAt(x, y)
+			base := fillAt(outer)
+			var fg Color
+			if isRail {
+				fg = accent
+			} else {
+				fg = cornerShade(isTop, isLeft, topLit, leftLit,
+					shadeEdge(base, true), base, shadeEdge(base, false))
+			}
+			cellBG := outer
+			if isShadow && shadowAlpha > 0 {
+				cellBG = Mix(outer, th.ShadowDark, shadowAlpha)
+			}
+			buf.SetCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: cellBG})
 		}
-		for y := y0 + 1; y < y1; y++ {
-			putRim(x0, y, '│')
-			putRim(x1, y, '│')
+
+		g := borderGlyphs{'▗', '▄', '▖', '▐', '▌', '▝', '▀', '▘'}
+		if clip.Y <= y0 || clip.Y+clip.H > y1 {
+			for x := max(x0+1, clip.X); x < min(x1, clip.X+clip.W); x++ {
+				putEdge(x, y0, g.top, topLit, shadowTop, false)
+				putEdge(x, y1, g.bottom, !topLit, !shadowTop, false)
+			}
 		}
+		for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
+			putEdge(x0, y, g.left, leftLit, shadowLeft, focusRail)
+			putEdge(x1, y, g.right, !leftLit, !shadowLeft, false)
+		}
+		putCorner(x0, y0, g.topLeft, true, true, shadowTop && shadowLeft, focusRail)
+		putCorner(x1, y0, g.topRight, true, false, shadowTop && !shadowLeft, false)
+		putCorner(x0, y1, g.bottomLeft, false, true, !shadowTop && shadowLeft, focusRail)
+		putCorner(x1, y1, g.botRight, false, false, !shadowTop && !shadowLeft, false)
 		return
 	}
 
-	if cfg.Glass {
-		paintCurvedTextGlass(buf, body, cfg, ml, th, bodyOK, snapshotBG)
-		return
+	// Curved directional OKLCH outline for flat cards where interior == outer backdrop.
+	baseBorder := th.Border.BlendOver(outerSample)
+	lit, dark := baseBorder, baseBorder
+	if cfg.Hovered {
+		lit = th.BorderHighlight.BlendOver(outerSample)
+		dark = lit
 	}
-
-	paintDirectionalBezierSurface(buf, body, cfg, ml, th, topLit, leftLit, snapshotBG)
-}
-
-func paintSolidFilledBlock(buf *Buffer, body Rect, cfg morphVisual, ml morphLighting, th *Theme, snapshotBG *bgSnapshot) {
-	canvasCol := th.BG
-	x0, y0 := body.X, body.Y
-	x1, y1 := body.X+body.W-1, body.Y+body.H-1
-
-	fillOK := ml.bodyOK
-	if cfg.Focused {
-		if th.Mode == ModeDark {
-			fillOK = fillOK.DeltaL(0.05)
-		} else {
-			fillOK = fillOK.DeltaL(-0.04)
-		}
-	}
-
-	inner := Rect{X: x0 + 1, Y: y0 + 1, W: x1 - x0 - 1, H: y1 - y0 - 1}.Intersect(buf.Clip())
-	for y := inner.Y; y < inner.Y+inner.H; y++ {
-		for x := inner.X; x < inner.X+inner.W; x++ {
-			cur := buf.At(x, y)
-			buf.SetCell(x, y, Cell{Rune: cur.Rune, Grapheme: cur.Grapheme, Width: max(1, cur.Width), FG: cur.FG, BG: fillOK, Attrs: cur.Attrs})
-		}
-	}
-
-	buf.SetCell(x0, y0, Cell{Rune: '▗', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x0, y0, canvasCol)})
-	buf.SetCell(x1, y0, Cell{Rune: '▖', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x1, y0, canvasCol)})
-	buf.SetCell(x0, y1, Cell{Rune: '▝', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x0, y1, canvasCol)})
-	buf.SetCell(x1, y1, Cell{Rune: '▘', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x1, y1, canvasCol)})
-
-	for x := x0 + 1; x < x1; x++ {
-		buf.SetCell(x, y0, Cell{Rune: '▄', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x, y0, canvasCol)})
-		buf.SetCell(x, y1, Cell{Rune: '▀', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x, y1, canvasCol)})
-	}
-	for y := y0 + 1; y < y1; y++ {
-		buf.SetCell(x0, y, Cell{Rune: '▐', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x0, y, canvasCol)})
-		buf.SetCell(x1, y, Cell{Rune: '▌', Width: 1, FG: fillOK, BG: snapshotCellBG(snapshotBG, x1, y, canvasCol)})
-	}
-}
-
-func isNestedInsideHorizBar(buf *Buffer, body Rect) bool {
-	y0, y1 := body.Y, body.Y+body.H-1
-	x0, x1 := body.X, body.X+body.W-1
-	isBarRune := func(r rune) bool {
-		return r == '─' || r == '╭' || r == '╮' || r == '╰' || r == '╯'
-	}
-	return isBarRune(buf.At(x0, y0).Rune) && isBarRune(buf.At(x1, y0).Rune) &&
-		isBarRune(buf.At(x0, y1).Rune) && isBarRune(buf.At(x1, y1).Rune)
-}
-
-func paintCurvedTextGlass(buf *Buffer, body Rect, cfg morphVisual, ml morphLighting, th *Theme, bodyOK Color, snapshotBG *bgSnapshot) {
-	canvasCol := th.BG
-	topLit := ml.ly < 0
-	leftLit := ml.lx < 0
-
-	baseBorder := th.Border.BlendOver(th.BG)
-	litRim := th.GlassBorder.BlendOver(bodyOK)
-	if th.Mode == ModeLight {
-		litRim = Mix(baseBorder, th.BG, 0.24)
-	} else {
-		litRim = Mix(litRim, ml.lightPeak, 0.55)
-	}
-	if cfg.Role != RoleDefault {
-		litRim = Mix(litRim, th.RoleColor(cfg.Role), 0.30)
+	if cfg.Tinted || cfg.Role != RoleDefault {
+		lit = Mix(lit, accent, .38)
+		dark = Mix(dark, accent, .28)
 	}
 	if cfg.Focused {
-		litRim = th.Primary
+		lit = Mix(lit, accent, .72)
+		dark = Mix(dark, accent, .62)
+	}
+	if cfg.Wave > 0 {
+		_, alpha := wavePulse(cfg.Wave)
+		lit = Mix(lit, th.Primary, alpha)
+		dark = Mix(dark, th.Primary, alpha)
+	}
+	mid := Mix(lit, dark, .5)
+	toNear := newSRGBMix(mid, lit)
+	toFar := newSRGBMix(mid, dark)
+	edgeCol := func(isLit bool, w float64) Color {
+		if isLit {
+			return toNear.at(.20 + .80*w)
+		}
+		return toFar.at(.20 + .80*(1.0-w))
 	}
 
-	shdA := clamp01((0.35 + 0.30*ml.elevNorm) * th.GlassShadowDark.FloatAlpha())
-	shdRim := th.GlassShadowDark.Alpha(shdA).BlendOver(th.BG)
-	if th.Mode == ModeLight {
-		shdRim = Mix(baseBorder, ml.darkPeak, 0.38)
-	} else {
-		shdRim = Mix(shdRim, baseBorder, 0.45)
+	putOutline := func(x, y int, r rune, fg Color) {
+		if !clip.Contains(x, y) {
+			return
+		}
+		buf.SetCell(x, y, Cell{Rune: r, Width: 1, FG: fg, BG: outerBGAt(x, y)})
 	}
-	midRim := Mix(litRim, shdRim, 0.5)
-	paintShadedOutline(buf, body, newSRGBMix(midRim, litRim), newSRGBMix(midRim, shdRim), 0.20, 0.80, topLit, leftLit, snapshotBG, canvasCol)
-}
-
-func paintShadedOutline(buf *Buffer, body Rect, toNear, toFar srgbMix, lo, span float64, topLit, leftLit bool, snapshotBG *bgSnapshot, canvasCol Color) {
-	x0, y0 := body.X, body.Y
-	x1, y1 := body.X+body.W-1, body.Y+body.H-1
+	g := BorderRounded.glyphs()
+	if cfg.Rounded == RadiusNone {
+		g = BorderSingle.glyphs()
+	}
 	spanX := float64(max(1, x1-x0))
 	spanY := float64(max(1, y1-y0))
-	clip := buf.Clip()
-	inRow := func(y int) bool { return y >= clip.Y && y < clip.Y+clip.H }
-	inCol := func(x int) bool { return x >= clip.X && x < clip.X+clip.W }
-	put := func(x, y int, ch rune, fg Color) {
-		buf.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: fg, BG: snapshotCellBG(snapshotBG, x, y, canvasCol)})
-	}
-	edge := func(lit bool, w float64) Color {
-		if lit {
-			return toNear.at(lo + span*w)
-		}
-		return toFar.at(lo + span*(1.0-w))
-	}
-
-	if topIn, botIn := inRow(y0), inRow(y1); topIn || botIn {
+	if clip.Y <= y0 || clip.Y+clip.H > y1 {
 		for x := max(x0+1, clip.X); x < min(x1, clip.X+clip.W); x++ {
 			u := float64(x-x0) / spanX
 			nearX := 1.0 - u
 			if !leftLit {
 				nearX = u
 			}
-			if topIn {
-				put(x, y0, '─', edge(topLit, nearX))
-			}
-			if botIn {
-				put(x, y1, '─', edge(!topLit, nearX))
-			}
+			putOutline(x, y0, g.top, edgeCol(topLit, nearX))
+			putOutline(x, y1, g.bottom, edgeCol(!topLit, nearX))
 		}
 	}
-
-	if leftIn, rightIn := inCol(x0), inCol(x1); leftIn || rightIn {
-		for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
-			v := float64(y-y0) / spanY
-			nearY := 1.0 - v
-			if !topLit {
-				nearY = v
-			}
-			if leftIn {
-				put(x0, y, '│', edge(leftLit, nearY))
-			}
-			if rightIn {
-				put(x1, y, '│', edge(!leftLit, nearY))
-			}
+	for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
+		v := float64(y-y0) / spanY
+		nearY := 1.0 - v
+		if !topLit {
+			nearY = v
 		}
+		putOutline(x0, y, g.left, edgeCol(leftLit, nearY))
+		putOutline(x1, y, g.right, edgeCol(!leftLit, nearY))
 	}
-
-	type corner struct {
-		cx, cy int
-		isT    bool
-		isL    bool
-		ch     rune
-	}
-	for _, c := range [4]corner{
-		{x0, y0, true, true, '╭'},
-		{x1, y0, true, false, '╮'},
-		{x0, y1, false, true, '╰'},
-		{x1, y1, false, false, '╯'},
-	} {
-		if !clip.Contains(c.cx, c.cy) {
-			continue
-		}
-		fg := toNear.a
-		if c.isT == topLit && c.isL == leftLit {
-			fg = toNear.b
-		} else if c.isT != topLit && c.isL != leftLit {
-			fg = toFar.b
-		}
-		put(c.cx, c.cy, c.ch, fg)
-	}
+	putOutline(x0, y0, g.topLeft, cornerShade(true, true, topLit, leftLit, lit, mid, dark))
+	putOutline(x1, y0, g.topRight, cornerShade(true, false, topLit, leftLit, lit, mid, dark))
+	putOutline(x0, y1, g.bottomLeft, cornerShade(false, true, topLit, leftLit, lit, mid, dark))
+	putOutline(x1, y1, g.botRight, cornerShade(false, false, topLit, leftLit, lit, mid, dark))
 }
 
-func paintDirectionalBezierSurface(buf *Buffer, body Rect, cfg morphVisual, ml morphLighting, th *Theme, topLit, leftLit bool, snapshotBG *bgSnapshot) {
-	canvasCol := th.BG
-	isCarved := cfg.Elevation < 0
-	baseBorder := th.Border.BlendOver(th.BG)
-
-	var litEdge, shdEdge Color
-	if th.Mode == ModeLight {
-		litEdge = Mix(baseBorder, th.BG, 0.22-0.06*ml.elevNorm)
-		shdEdge = Mix(baseBorder, ml.darkPeak, 0.42+0.20*ml.elevNorm)
-		if isCarved {
-			litEdge = Mix(baseBorder, th.BG, 0.30)
-			shdEdge = Mix(baseBorder, ml.darkPeak, 0.54+0.16*ml.elevNorm)
-		}
-	} else {
-		litEdge = Mix(baseBorder, ml.lightPeak, 0.44+0.20*ml.elevNorm)
-		shdEdge = Mix(baseBorder, ml.darkPeak, 0.38+0.18*ml.elevNorm)
-		if isCarved {
-			litEdge = Mix(baseBorder, ml.lightPeak, 0.50+0.16*ml.elevNorm)
-			shdEdge = Mix(baseBorder, ml.darkPeak, 0.50+0.16*ml.elevNorm)
-		}
+func cornerShade(isTop, isLeft, topLit, leftLit bool, lit, mid, dark Color) Color {
+	if isTop == topLit && isLeft == leftLit {
+		return lit
 	}
-	midEdge := Mix(litEdge, shdEdge, 0.5)
-
-	if cfg.Tinted || cfg.Role != RoleDefault {
-		roleCol := th.RoleColor(cfg.Role)
-		if cfg.Role == RoleDefault {
-			roleCol = th.Primary
-		}
-		litEdge = Mix(litEdge, roleCol, 0.72)
-		shdEdge = Mix(shdEdge, roleCol, 0.80)
-		midEdge = Mix(litEdge, shdEdge, 0.5)
+	if isTop != topLit && isLeft != leftLit {
+		return dark
 	}
-
-	if cfg.Focused {
-		litEdge = Mix(litEdge, th.Primary, 0.75)
-		shdEdge = Mix(shdEdge, th.Primary, 0.75)
-		midEdge = Mix(midEdge, th.Primary, 0.75)
-	}
-
-	nearEdge, farEdge := litEdge, shdEdge
-	if isCarved {
-		nearEdge, farEdge = shdEdge, litEdge
-	}
-	paintShadedOutline(buf, body, newSRGBMix(midEdge, nearEdge), newSRGBMix(midEdge, farEdge), 0.25, 0.75, topLit, leftLit, snapshotBG, canvasCol)
+	return mid
 }
 
 // --- Bounded Morphonic Strip & Backdrop Snapshot Cache ---
@@ -2078,6 +2083,7 @@ type surfaceVisualKey struct {
 	waveElev     int
 	tween        SurfaceTweenFrom
 	tweenT       float64
+	asymRight    bool
 }
 
 func makeSurfaceVisualKey(cfg morphVisual) surfaceVisualKey {
@@ -2098,6 +2104,7 @@ func makeSurfaceVisualKey(cfg morphVisual) surfaceVisualKey {
 		focused:    cfg.Focused,
 		active:     cfg.Active,
 		customBG:   cfg.CustomBG,
+		asymRight:  cfg.AsymRight,
 	}
 	if cfg.Skeleton {
 		k.pulsePhase = normZero(cfg.PulsePhase)
@@ -2252,26 +2259,8 @@ func (s *bgSnapshot) addInline(x, y int, c Color) {
 	s.inlineN++
 }
 
-func sampleRingSnapshot(buf *Buffer, r Rect, ring int, clip *Rect) bgSnapshot {
-	if buf == nil || r.Empty() || ring <= 0 {
-		return bgSnapshot{}
-	}
-	if clip != nil {
-		if r.Intersect(*clip).Empty() {
-			return bgSnapshot{}
-		}
-		if 2*ring < r.W && 2*ring < r.H &&
-			clip.X >= r.X+ring && clip.X+clip.W <= r.X+r.W-ring &&
-			clip.Y >= r.Y+ring && clip.Y+clip.H <= r.Y+r.H-ring {
-			return bgSnapshot{}
-		}
-	}
-	read := func(x, y int) Color {
-		if clip != nil && !clip.Contains(x, y) {
-			return NoColor
-		}
-		return buf.At(x, y).BG
-	}
+func sampleRingSnapshot(buf *Buffer, r Rect, ring int) bgSnapshot {
+	read := func(x, y int) Color { return buf.At(x, y).BG }
 	w, h := r.W, r.H
 	full := 2*ring >= w || 2*ring >= h
 	if full {
@@ -2347,55 +2336,16 @@ func (s *bgSnapshot) at(cx, cy int) Color {
 }
 
 func capturePerimeterSnapshot(buf *Buffer, rect, body Rect, cfg morphVisual) bgSnapshot {
-	if !surfaceDrawsPerimeter(body, cfg) {
-		return bgSnapshot{}
+	if body.H != 1 {
+		return sampleRingSnapshot(buf, rect, body.X-rect.X+1)
 	}
-	proto, useNativePixel := isNativePixelProto(cfg.RenderMode, buf.Caps)
-	if useNativePixel {
-		if proto == GraphicsKitty {
-			return bgSnapshot{}
-		}
-		if _, ok := surfacePixelInterior(rect, body, cfg); !ok {
-			return bgSnapshot{}
-		}
-		if body.H == 1 {
-			var snap bgSnapshot
-			snap.addInline(body.X, body.Y, buf.At(body.X, body.Y).BG)
-			if body.W > 1 {
-				snap.addInline(body.X+body.W-1, body.Y, buf.At(body.X+body.W-1, body.Y).BG)
-			}
-			if cfg.Glass && body.W > 2 {
-				snap.addInline(body.X+1, body.Y, buf.At(body.X+1, body.Y).BG)
-			}
-			return snap
-		}
-		halo := body.X - rect.X
-		return sampleRingSnapshot(buf, rect, halo+1, nil)
+	var snap bgSnapshot
+	snap.addInline(body.X, body.Y, buf.At(body.X, body.Y).BG)
+	snap.addInline(body.X+body.W-1, body.Y, buf.At(body.X+body.W-1, body.Y).BG)
+	if cfg.Glass && body.W > 2 {
+		snap.addInline(body.X+1, body.Y, buf.At(body.X+1, body.Y).BG)
 	}
-
-	clip := buf.Clip()
-	if body.H == 1 {
-		if body.W < 2 {
-			return bgSnapshot{}
-		}
-		var snap bgSnapshot
-		leftIn := clip.Contains(body.X, body.Y)
-		rightIn := clip.Contains(body.X+body.W-1, body.Y)
-		if leftIn {
-			snap.addInline(body.X, body.Y, buf.At(body.X, body.Y).BG)
-		}
-		if rightIn {
-			snap.addInline(body.X+body.W-1, body.Y, buf.At(body.X+body.W-1, body.Y).BG)
-		}
-		if cfg.Glass && (leftIn || rightIn) && (body.W > 2 || !rightIn) {
-			snap.addInline(body.X+1, body.Y, buf.At(body.X+1, body.Y).BG)
-		}
-		return snap
-	}
-	if body.W < 2 || body.H < 2 {
-		return bgSnapshot{}
-	}
-	return sampleRingSnapshot(buf, body, 1, &clip)
+	return snap
 }
 
 func snapshotCellBG(snapshotBG *bgSnapshot, cx, cy int, fallback Color) Color {
@@ -2403,15 +2353,6 @@ func snapshotCellBG(snapshotBG *bgSnapshot, cx, cy int, fallback Color) Color {
 		return c
 	}
 	return fallback
-}
-
-func snapshotCellOK(snapshotBG *bgSnapshot, cx, cy int, fallback Color) Color {
-	col := snapshotCellBG(snapshotBG, cx, cy, NoColor)
-	if !col.IsSet() {
-		return fallback
-	}
-	r, g, b := col.ResolveRGB()
-	return FromSRGB(float64(r)/255.0, float64(g)/255.0, float64(b)/255.0, 1.0)
 }
 
 func snapshotCellSRGB(snapshotBG *bgSnapshot, cx, cy int, fallback Color) (float64, float64, float64) {

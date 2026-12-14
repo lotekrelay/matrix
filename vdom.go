@@ -80,6 +80,11 @@ type Cursor struct {
 	Color  Color
 }
 
+// ScrollOffset is a scroll position in cells relative to the content origin.
+type ScrollOffset struct {
+	X, Y int
+}
+
 // Props configures a host virtual DOM element ([Box], [Row], [Col], [Grid], [RichText], [Pixels]).
 type Props struct {
 	// Key identifies the element among siblings across renders.
@@ -96,11 +101,9 @@ type Props struct {
 	TabIndex  int
 	FocusTrap bool
 
-	// ScrollX and ScrollY set controlled scroll offsets when ControlledScroll is true,
-	// or initial scroll offsets when ControlledScroll is false.
-	ScrollX          int
-	ScrollY          int
-	ControlledScroll bool
+	// Scroll is parent-owned when set. DefaultScroll is read only on mount.
+	Scroll        *ScrollOffset
+	DefaultScroll ScrollOffset
 
 	// Cursor positions and styles the hardware terminal cursor inside this element.
 	Cursor Cursor
@@ -109,7 +112,7 @@ type Props struct {
 	Tooltip string
 
 	OnLayout func(Rect)
-	OnScroll func(scrollX, scrollY int)
+	OnScroll func(ScrollOffset)
 
 	// DOM-style Capture and Bubble event handlers.
 	OnClick            func(*MouseEvent)

@@ -161,6 +161,7 @@ const (
 	RadiusSM
 	RadiusLG
 	RadiusPill
+	RadiusXL
 )
 
 // String returns the radius preset name.
@@ -172,6 +173,8 @@ func (r Radius) String() string {
 		return "sm"
 	case RadiusLG:
 		return "lg"
+	case RadiusXL:
+		return "xl"
 	case RadiusPill:
 		return "pill"
 	default:

@@ -23,11 +23,20 @@ type focusManager struct {
 	mu        sync.Mutex
 	order     []string
 	activeID  string
+	pointer   bool
 	unchecked bool
 	onChange  func(prev, next string)
 	notified  string
 	subs      []focusSub
 	subSeq    uint64
+
+	// Only the commit loop changes the stack of modal return targets.
+	traps []focusReturn
+}
+
+type focusReturn struct {
+	trap   uint64
+	target string
 }
 
 type focusSub struct {
@@ -86,11 +95,18 @@ func (fm *focusManager) Register(id string, autoFocus bool) bool {
 	if !slices.Contains(fm.order, id) {
 		fm.order = append(fm.order, id)
 	}
-	if fm.activeID == "" || autoFocus {
-		if fm.activeID != id {
+	if autoFocus {
+		if fm.activeID != id || fm.pointer {
 			fm.activeID = id
+			fm.pointer = false
 			changed = true
 		}
+	} else if fm.activeID == "" {
+		// Assign initial default focus silently (matching browser :focus-visible):
+		// keyboard navigation or AutoFocus activates visible focus rings.
+		fm.activeID = id
+		fm.pointer = true
+		changed = true
 	}
 	focused := fm.activeID == id
 	fm.mu.Unlock()
@@ -131,13 +147,33 @@ func (fm *focusManager) Active() string {
 	return fm.activeID
 }
 
+func (fm *focusManager) FocusVisible() bool {
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	return fm.activeID != "" && !fm.pointer
+}
+
 func (fm *focusManager) SetFocus(id string) {
 	fm.mu.Lock()
-	if fm.activeID == id {
+	if fm.activeID == id && !fm.pointer {
 		fm.mu.Unlock()
 		return
 	}
 	fm.activeID = id
+	fm.pointer = false
+	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
+	fm.mu.Unlock()
+	fm.notify()
+}
+
+func (fm *focusManager) SetPointerFocus(id string) {
+	fm.mu.Lock()
+	if fm.activeID == id && fm.pointer {
+		fm.mu.Unlock()
+		return
+	}
+	fm.activeID = id
+	fm.pointer = true
 	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
 	fm.mu.Unlock()
 	fm.notify()
@@ -153,14 +189,48 @@ func (fm *focusManager) needsRepair() bool {
 	return fm.unchecked
 }
 
-func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs []string) {
-	candidates, trapped := collectFocusableIDs(root, portals)
+// Capture the opener before layout effects register the new controls. A
+// palette can hand off directly to a dialog, so keep its original opener
+// until focus returns to a scope where that control is still available.
+func (fm *focusManager) returnTarget(scope []*HostNode, trapped bool, before string) string {
+	if !trapped {
+		if len(fm.traps) == 0 {
+			return ""
+		}
+		target := fm.traps[0].target
+		fm.traps = nil
+		return target
+	}
+	id := scope[0].id
+	for i := len(fm.traps) - 1; i >= 0; i-- {
+		if fm.traps[i].trap == id {
+			if i+1 == len(fm.traps) {
+				return ""
+			}
+			target := fm.traps[i+1].target
+			fm.traps = fm.traps[:i+1]
+			return target
+		}
+	}
+	fm.traps = append(fm.traps, focusReturn{trap: id, target: before})
+	return ""
+}
+
+func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs []string, before string) {
+	scope, trapped := focusScope(root, portals)
+	candidates := focusableIDs(scope)
+	restore := fm.returnTarget(scope, trapped, before)
 	for i := len(autoFocusIDs) - 1; i >= 0; i-- {
 		cand := autoFocusIDs[i]
 		if slices.Contains(candidates, cand) {
 			fm.SetFocus(cand)
 			return
 		}
+	}
+
+	if restore != "" && slices.Contains(candidates, restore) {
+		fm.SetFocus(restore)
+		return
 	}
 
 	fm.mu.Lock()
@@ -202,7 +272,8 @@ func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs
 }
 
 func (fm *focusManager) Cycle(root *HostNode, portals []*HostNode, delta int) {
-	candidates, trapped := collectFocusableIDs(root, portals)
+	scope, trapped := focusScope(root, portals)
+	candidates := focusableIDs(scope)
 	fm.mu.Lock()
 	if len(candidates) == 0 && !trapped {
 		candidates = fm.order
@@ -221,8 +292,9 @@ func (fm *focusManager) Cycle(root *HostNode, portals []*HostNode, delta int) {
 	} else if delta < 0 {
 		nextIdx = len(candidates) - 1
 	}
-	changed := fm.activeID != candidates[nextIdx]
+	changed := fm.activeID != candidates[nextIdx] || fm.pointer
 	fm.activeID = candidates[nextIdx]
+	fm.pointer = false
 	fm.mu.Unlock()
 	if changed {
 		fm.notify()
@@ -429,14 +501,13 @@ func walkFocusableNodes(n *HostNode, out *[]*HostNode) {
 	}
 }
 
-func collectFocusableIDs(root *HostNode, portals []*HostNode) (ids []string, trapped bool) {
-	scope, trapped := focusScope(root, portals)
+func focusableIDs(scope []*HostNode) []string {
 	var stops []tabStop
 	for _, n := range scope {
 		walkTabStops(n, &stops)
 	}
 	if len(stops) == 0 {
-		return nil, trapped
+		return nil
 	}
 	slices.SortStableFunc(stops, func(a, b tabStop) int {
 		switch {
@@ -449,11 +520,11 @@ func collectFocusableIDs(root *HostNode, portals []*HostNode) (ids []string, tra
 		}
 		return 0
 	})
-	ids = make([]string, len(stops))
+	ids := make([]string, len(stops))
 	for i, st := range stops {
 		ids[i] = st.id
 	}
-	return ids, trapped
+	return ids
 }
 
 type tabStop struct {

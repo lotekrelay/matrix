@@ -54,6 +54,8 @@ type options struct {
 	StrictMode           bool
 	DebugHighlight       bool
 	OnFrameStats         func(FrameStats)
+	RenderMode           SurfaceRenderMode
+	HasRenderMode        bool
 }
 
 // FrameStats reports per-frame timing, layout, paint, and terminal flush telemetry.
@@ -204,6 +206,19 @@ func WithoutBracketedPaste() Option { return func(o *options) { o.DisableBracket
 // WithoutFocusReporting disables DEC mode 1004 terminal window focus reporting.
 func WithoutFocusReporting() Option { return func(o *options) { o.DisableFocusReport = true } }
 
+// WithRenderMode selects how Matrix renders surfaces and controls:
+//   - [RenderAuto] (default): uses pixel rendering automatically when supported by the
+//     host terminal and first-class text rendering otherwise.
+//   - [RenderPixels]: prefers pixel rendering wherever the host environment supports it,
+//     falling back cleanly to text rendering when unavailable.
+//   - [RenderText]: forces the first-class text renderer across every terminal.
+func WithRenderMode(mode SurfaceRenderMode) Option {
+	return func(o *options) {
+		o.RenderMode = mode
+		o.HasRenderMode = true
+	}
+}
+
 func buildOptions(opts []Option) options {
 	o := defaultOptions()
 	for _, fn := range opts {
@@ -274,13 +289,18 @@ type appliedWindowState struct {
 
 // Root coordinates terminal input, fiber reconciliation, layout, painting and VT output.
 type Root struct {
-	opts       options
-	term       Terminal
-	clock      Clock
-	renderer   *diffRenderer
-	host       *hostTree
-	reconciler *reconciler
-	focus      *focusManager
+	opts         options
+	term         Terminal
+	clock        Clock
+	renderer     *diffRenderer
+	compositor   *pixelCompositor
+	nativeSurf   nativeSurface
+	wasFullPixel bool
+	pixelSeq     uint32
+	pixelOut     []byte
+	host         *hostTree
+	reconciler   *reconciler
+	focus        *focusManager
 
 	rootEl Node
 
@@ -477,6 +497,11 @@ func newRoot(opts options) (*Root, error) {
 	}
 	if opts.ProbeTimeout <= 0 {
 		opts.ProbeTimeout = defaultProbeTimeout
+	}
+	if opts.HasRenderMode {
+		opts.Theme.Render = opts.RenderMode
+		opts.DarkTheme.Render = opts.RenderMode
+		opts.LightTheme.Render = opts.RenderMode
 	}
 
 	t, err := openConfiguredTerminal(opts)
@@ -747,6 +772,11 @@ func (e *Root) WindowFocused() bool {
 // ActiveFocusID returns the ID of the currently focused element, or "" when nothing is focused.
 func (e *Root) ActiveFocusID() string {
 	return e.focus.Active()
+}
+
+// FocusVisible reports whether active focus should display a keyboard focus ring (:focus-visible).
+func (e *Root) FocusVisible() bool {
+	return e.focus.FocusVisible()
 }
 
 // SetFocus moves keyboard focus to the element identified by id.

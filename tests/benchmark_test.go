@@ -86,7 +86,7 @@ func BenchmarkInput(b *testing.B) {
 			view := m.View(func(c *m.Ctx) m.Node {
 				value, set := m.UseState(c, "")
 				clear = set
-				return m.Input(m.InputProps{AutoFocus: true, Value: value, OnChange: set})
+				return m.Input(m.InputProps{AutoFocus: true, Value: &value, OnChange: set})
 			})
 			h := utils.Render(b, view(), utils.WithSize(80, 24))
 			b.ReportAllocs()

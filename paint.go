@@ -394,8 +394,29 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 		fg = n.style.FG
 	}
 
+	// Absolute text can overlap a native image earlier in the same tree.
+	// Expose the underlying cells before painting the label's background.
+	if n.kind == kindText && n.style.Position == PositionAbsolute && n.text != "" && len(buf.images) > 0 {
+		buf.occludeImagesInRect(n.rect.Intersect(buf.Clip()))
+	}
+
 	if n.style.Morph {
-		paintMorphSurface(buf, n.rect, n.style, n.theme)
+		asymRight := false
+		if n.rect.H == 1 && n.style.JustifyContent == JustifyCenter && len(n.children) > 0 {
+			minX, maxX := n.rect.X+n.rect.W, n.rect.X
+			for _, ch := range n.children {
+				if !ch.rect.Empty() {
+					minX = min(minX, ch.rect.X)
+					maxX = max(maxX, ch.rect.X+ch.rect.W)
+				}
+			}
+			if maxX > minX {
+				leftGap := minX - n.rect.X
+				rightGap := (n.rect.X + n.rect.W) - maxX
+				asymRight = rightGap == leftGap+1
+			}
+		}
+		paintMorphSurface(buf, n.rect, n.style, n.theme, asymRight)
 		if !n.style.FG.IsSet() {
 			fg = surfaceTextColor(morphVisualFromStyle(n.style, n.theme), &n.theme)
 		}
@@ -475,12 +496,52 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 	}
 }
 
+// Built-in graphics use the same host, clipping, damage and image cache as
+// Pixels. Their cell representation paints at the final layout size, without
+// feeding the measured size back into the component tree.
+type cellGraphic interface {
+	paintCells(*Buffer, Rect, *Theme)
+}
+
+type nativeGraphic interface {
+	paintNative(*Framebuffer, *Theme, Capabilities)
+}
+
+func graphic(data cellGraphic, props Props) *Element {
+	return &Element{kind: kindHostPixels, key: props.Key, typeID: "graphic", name: "Graphic",
+		props: hostPixelsPayload{props: props, data: data}}
+}
+
 func paintPixels(n *HostNode, buf *Buffer) {
 	cr := n.contentRect
-	if cr.Empty() || n.pixelsDraw == nil {
+	if cr.Empty() {
 		return
 	}
 	resolved := resolveGraphicsMode(n.pixelsMode, buf.Caps)
+	var native nativeGraphic
+	if n.pixelsDraw == nil {
+		art, ok := n.pixelsData.(cellGraphic)
+		if !ok {
+			return
+		}
+		var supported bool
+		resolved, supported = isNativePixelProto(n.theme.Render, buf.Caps)
+		native, _ = art.(nativeGraphic)
+		if !supported || native == nil {
+			art.paintCells(buf, cr, &n.theme)
+			return
+		}
+		// Native controls include their backing color in the raster. Repaint
+		// when an ancestor changes the surface under an otherwise static child.
+		bg := buf.At(cr.X, cr.Y).BG
+		if !bg.IsSet() || bg.IsDefault() {
+			bg = n.theme.BG
+		}
+		if bg != n.pixelsBG {
+			n.pixelsBG = bg
+			n.pixelsDirty = true
+		}
+	}
 	subW, subH := subcellDimensions(resolved, buf.Caps)
 	fbW, fbH := cr.W*subW, cr.H*subH
 	if fbW <= 0 || fbH <= 0 {
@@ -492,7 +553,13 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		} else {
 			n.pixelsFB.Resize(fbW, fbH)
 		}
-		n.pixelsDraw(n.pixelsFB, n.pixelsData)
+		if native != nil {
+			th := n.theme
+			th.BG = n.pixelsBG
+			native.paintNative(n.pixelsFB, &th, buf.Caps)
+		} else {
+			n.pixelsDraw(n.pixelsFB, n.pixelsData)
+		}
 		n.pixelsHash = n.pixelsFB.ContentHash()
 		n.pixelsDirty = false
 	}
@@ -514,7 +581,23 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 		fg = DefaultColor
 	}
 
+	lineX := func(width int) int {
+		free := max(0, cr.W-width)
+		switch n.style.TextAlign {
+		case TextCenter:
+			return cr.X + free/2
+		case TextRight:
+			return cr.X + free
+		default:
+			return cr.X
+		}
+	}
 	if len(n.spans) > 0 {
+		if n.singleLineSpans {
+			n.truncated = n.spanWidth > cr.W
+			buf.drawSpansLine(lineX(n.spanWidth), cr.Y, cr.W, n.spans, &n.style, fg, NoColor)
+			return
+		}
 		lines := wrapStyledSpans(n.spans, n.style, cr.W, n.style.TextWrap)
 		if len(lines) > cr.H {
 			n.truncated = true
@@ -527,18 +610,7 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 			if ln.width > cr.W {
 				n.truncated = true
 			}
-			x := cr.X
-			switch n.style.TextAlign {
-			case TextCenter:
-				if ln.width < cr.W {
-					x = cr.X + (cr.W-ln.width)/2
-				}
-			case TextRight:
-				if ln.width < cr.W {
-					x = cr.X + (cr.W - ln.width)
-				}
-			}
-			buf.DrawSpansLine(x, y, cr.W, ln.spans, fg, NoColor)
+			buf.DrawSpansLine(lineX(ln.width), y, cr.W, ln.spans, fg, NoColor)
 		}
 		return
 	}
@@ -550,17 +622,7 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 	hasGrad := n.style.GradientFrom.IsSet() && n.style.GradientTo.IsSet()
 
 	drawLine := func(y int, line string, lw int) {
-		x := cr.X
-		switch n.style.TextAlign {
-		case TextCenter:
-			if lw < cr.W {
-				x = cr.X + (cr.W-lw)/2
-			}
-		case TextRight:
-			if lw < cr.W {
-				x = cr.X + (cr.W - lw)
-			}
-		}
+		x := lineX(lw)
 		if hasGrad {
 			buf.DrawGradientText(x, y, cr.W, line, n.style.GradientFrom, n.style.GradientTo, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
 		} else {

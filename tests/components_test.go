@@ -22,16 +22,20 @@ func TestRowWindowNavigation(t *testing.T) {
 			selectRow := func(i int, _ string) { selected = i }
 			activate := func(i int, _ string) { activated = i }
 			render := func(rows []string, index int, controlled bool) matrix.Node {
+				var selected *int
+				if controlled {
+					selected = &index
+				}
 				if kind == "list" {
 					return matrix.VirtualList(matrix.VirtualListProps[string]{
-						Items: rows, ItemHeight: 2, AutoFocus: true, Selected: index,
-						Controlled: controlled, OnSelect: selectRow, OnActivate: activate,
+						Items: rows, ItemHeight: 2, AutoFocus: true, Selected: selected, DefaultSelected: index,
+						OnSelect: selectRow, OnActivate: activate,
 					})
 				}
 				return matrix.Table(matrix.TableProps[string]{
-					Rows: rows, AutoFocus: true, Selected: index,
-					Controlled: controlled, OnSelect: selectRow, OnActivate: activate,
-					Columns: []matrix.TableColumn[string]{{Title: "Name", Render: func(s string) string { return s }}},
+					Rows: rows, AutoFocus: true, Selected: selected, DefaultSelected: index,
+					OnSelect: selectRow, OnActivate: activate,
+					Columns: []matrix.TableColumn[string]{{Title: "Name", Cell: func(s string, _ bool) matrix.Node { return matrix.Text(s, matrix.NewStyle().Truncate()) }}},
 				})
 			}
 			h := utils.Render(t, render(items, 0, false), utils.WithSize(40, 12))
@@ -147,7 +151,7 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 			matrix.Input(matrix.InputProps{
 				ID:          "inp",
 				AutoFocus:   true,
-				Value:       txt,
+				Value:       &txt,
 				Placeholder: "Enter name",
 				OnChange:    setTxt,
 				OnSubmit:    func(v string) { submitted = v },
@@ -155,20 +159,20 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 			matrix.Switch(matrix.SwitchProps{
 				ID:       "sw",
 				Label:    "MorphSwitch",
-				Checked:  sw,
+				Checked:  &sw,
 				OnChange: setSw,
 			}),
 			matrix.Checkbox(matrix.CheckboxProps{
 				ID:       "cb",
 				Label:    "MorphCheck",
-				Checked:  cb,
+				Checked:  &cb,
 				OnChange: setCb,
 			}),
 			matrix.RadioGroup(matrix.RadioGroupProps[string]{
 				ID:         "rad",
 				Horizontal: true,
-				Value:      rad,
-				Options: []matrix.RadioOption[string]{
+				Value:      &rad,
+				Options: []matrix.Choice[string]{
 					{Label: "Go", Value: "go"},
 					{Label: "Rust", Value: "rust"},
 				},
@@ -177,7 +181,7 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 			matrix.Slider(matrix.SliderProps{
 				ID:        "sl",
 				Label:     "Gain",
-				Value:     sl,
+				Value:     &sl,
 				Min:       0,
 				Max:       100,
 				Step:      10,
@@ -187,8 +191,8 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 			matrix.Select(matrix.SelectProps[string]{
 				ID:      "sel",
 				Compact: true,
-				Value:   sel,
-				Options: []matrix.SelectOption[string]{
+				Value:   &sel,
+				Options: []matrix.Choice[string]{
 					{Label: "Kitty Graphics", Value: "kitty"},
 					{Label: "DEC Sixel", Value: "sixel"},
 				},
@@ -198,7 +202,7 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 				ID:              "ta",
 				Rows:            2,
 				ShowLineNumbers: true,
-				Value:           area,
+				Value:           &area,
 				OnChange:        setArea,
 			}),
 			matrix.Progress(matrix.ProgressProps{Value: 0.5, ShowPercent: true}),
@@ -314,11 +318,13 @@ func TestDataViewsTabsOverlaysToastsAndCommandPalette(t *testing.T) {
 					Content: matrix.Table(matrix.TableProps[procRow]{
 						ID: "proc-table",
 						Columns: []matrix.TableColumn[procRow]{
-							{Title: "Name", Width: 14, Render: func(r procRow) string { return r.Name }},
+							{Title: "Name", Width: 14, Cell: func(r procRow, _ bool) matrix.Node { return matrix.Text(r.Name, matrix.NewStyle().Truncate()) }},
 							{
-								Title:   "CPU%",
-								Width:   8,
-								Render:  func(r procRow) string { return fmt.Sprintf("%d%%", r.CPU) },
+								Title: "CPU%",
+								Width: 8,
+								Cell: func(r procRow, _ bool) matrix.Node {
+									return matrix.Text(fmt.Sprintf("%d%%", r.CPU), matrix.NewStyle().Truncate())
+								},
 								Compare: func(a, b procRow) int { return cmp.Compare(a.CPU, b.CPU) },
 							},
 						},
@@ -342,25 +348,25 @@ func TestDataViewsTabsOverlaysToastsAndCommandPalette(t *testing.T) {
 					Label: "Explorer",
 					Content: matrix.SplitPane(matrix.SplitPaneProps{
 						Style: matrix.NewStyle().H(10),
-						First: matrix.Tree(matrix.TreeProps{
-							ID: "fs-tree",
-							Roots: []matrix.TreeNode{
-								{
-									ID:       "src",
-									Label:    "src",
-									Expanded: true,
-									Children: []matrix.TreeNode{{ID: "main", Label: "main.go"}},
-								},
+					}, matrix.Tree(matrix.TreeProps{
+						ID: "fs-tree",
+						Roots: []matrix.TreeNode{
+							{
+								ID:       "src",
+								Label:    "src",
+								Expanded: true,
+								Children: []matrix.TreeNode{{ID: "main", Label: "main.go"}},
 							},
-						}),
-						Second: matrix.ScrollView(matrix.ScrollViewProps{},
+						},
+					}),
+						matrix.ScrollView(matrix.ScrollViewProps{},
 							matrix.Accordion(matrix.AccordionProps{
 								Items: []matrix.AccordionItem{
 									{ID: "a1", Title: "Details", Expanded: true, Content: matrix.Text("AccordionBody")},
 								},
 							}),
 						),
-					}),
+					),
 				},
 			},
 		})

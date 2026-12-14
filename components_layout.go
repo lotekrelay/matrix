@@ -142,13 +142,23 @@ var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 			h = 6
 		}
 		r := anchorPanel(win, anchor, w, h, p.Above, false)
-		popup = PortalWith(PortalProps{ZIndex: 400, FocusTrap: true},
+		surfSt := anchoredStyle(r).Clip()
+		if r.W >= 16 {
+			surfSt = surfSt.PadXY(1, 0)
+		}
+		popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, 400), FocusTrap: true},
 			Box(Props{Style: NewStyle().WPct(100).HPct(100), OnClick: func(ev *MouseEvent) {
 				ev.StopPropagation()
 				if p.OnClose != nil {
 					p.OnClose()
 				}
-			}}, Surface(SurfaceProps{Style: anchoredStyle(r).Clip(), Opaque: true, Elevation: 3, OnClick: func(ev *MouseEvent) { ev.StopPropagation() }}, p.Content)))
+			}}, Surface(SurfaceProps{
+				Style:     surfSt,
+				Opaque:    true,
+				Elevation: 3,
+				Rounded:   RadiusLG,
+				OnClick:   func(ev *MouseEvent) { ev.StopPropagation() },
+			}, p.Content)))
 	}
 	return Fragment(Box(Props{Style: p.Style, Ref: ref}, c.Children()...), popup)
 })
@@ -156,53 +166,38 @@ var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 // Popover displays Content beside its trigger and dismisses on Escape or an outside click.
 func Popover(props PopoverProps, trigger Node) *Element { return popoverComp(props, trigger) }
 
-// DockPane is either a leaf with Content or a split with two children.
-// Give each split a unique ID so its size can survive remounts.
-type DockPane struct {
-	ID                  string
-	Content             Node
-	First, Second       *DockPane
-	Vertical            bool
-	Ratio               float64
-	MinFirst, MinSecond int
-}
-
-// DockProps describes a workspace. Save the ratios delivered to OnChange
-// and pass them back as Ratios to restore the layout.
+// DockProps lets a parent persist the ratios of named [SplitPane] descendants.
 type DockProps struct {
-	Root     DockPane
 	Ratios   map[string]float64
 	OnChange func(map[string]float64)
 	Style    Style
 }
 
+type dockState struct {
+	ratios map[string]float64
+	resize func(string, float64)
+}
+
+var dockContext = NewContext(dockState{})
+
 var dockComp = Component(func(c *Ctx, p DockProps) Node {
-	ratios, set := UseStateInit(c, func() map[string]float64 { return make(map[string]float64) })
+	ratios, set := UseState(c, map[string]float64(nil))
 	if p.Ratios != nil {
 		ratios = p.Ratios
 	}
-	var pane func(DockPane) Node
-	pane = func(n DockPane) Node {
-		if n.First == nil || n.Second == nil {
-			return n.Content
+	resize := func(id string, ratio float64) {
+		next := make(map[string]float64, len(ratios)+1)
+		maps.Copy(next, ratios)
+		next[id] = ratio
+		if p.Ratios == nil {
+			set(next)
 		}
-		return SplitPane(SplitPaneProps{
-			ID: n.ID, First: pane(*n.First), Second: pane(*n.Second), Vertical: n.Vertical,
-			InitialRatio: n.Ratio, Ratio: ratios[n.ID], MinFirst: n.MinFirst, MinSecond: n.MinSecond,
-			OnRatioChange: func(r float64) {
-				next := maps.Clone(ratios)
-				next[n.ID] = r
-				if p.Ratios == nil {
-					set(next)
-				}
-				if p.OnChange != nil {
-					p.OnChange(next)
-				}
-			},
-		}).Key(n.ID)
+		if p.OnChange != nil {
+			p.OnChange(next)
+		}
 	}
-	return Box(Props{Style: fillStyle(p.Style)}, pane(p.Root))
+	return dockContext.Provider(dockState{ratios, resize}, Box(Props{Style: fillStyle(p.Style)}, c.Children()...))
 })
 
-// Dock composes resizable panes with keyboard and mouse dividers.
-func Dock(props DockProps) *Element { return dockComp(props) }
+// Dock shares saved split ratios by ID. Nest [SplitPane] elements to build the layout.
+func Dock(props DockProps, children ...Node) *Element { return dockComp(props, children...) }

@@ -26,29 +26,21 @@ func rowBody(rows []Node, click func(*MouseEvent)) Node {
 
 // ScrollViewProps configures a scrollable container [ScrollView] with an optional Neo scrollbar.
 type ScrollViewProps struct {
-	ScrollX       int
-	ScrollY       int
-	Controlled    bool
+	Scroll        *ScrollOffset
+	DefaultScroll ScrollOffset
 	HideScrollbar bool
 	ID            string
 	Focusable     bool
 	AutoFocus     bool
 	Style         Style
-	OnScroll      func(scrollX, scrollY int)
+	OnScroll      func(ScrollOffset)
 }
 
 var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
-	th := UseTheme(c)
 	nodeRef := UseRef(c, (*HostNode)(nil))
-	scrollYState, setScrollYState := UseState(c, p.ScrollY)
-	scrollXState, setScrollXState := UseState(c, p.ScrollX)
+	offset, setOffset := useControlValue(c, p.Scroll, p.DefaultScroll, p.OnScroll)
 	contentH, setContentH := UseState(c, 0)
 	viewH, setViewH := UseState(c, 0)
-
-	curX, curY := scrollXState, scrollYState
-	if p.Controlled {
-		curX, curY = p.ScrollX, p.ScrollY
-	}
 
 	syncMetrics := func() {
 		if n := nodeRef.Current; n != nil {
@@ -81,34 +73,24 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 
 	st := fillStyle(p.Style).Row()
 
-	var bar Node
-	if !p.HideScrollbar {
-		bar = scrollbar(&th, viewH, viewH, contentH, curY)
+	barH := viewH
+	if p.HideScrollbar {
+		barH = 0
 	}
+	bar := useScrollbar(c, barH, viewH, contentH, offset.Y, func(y int) { setOffset(ScrollOffset{X: offset.X, Y: y}) })
 
 	return Row(Props{Style: st},
 		Col(Props{
-			ID:               focusID,
-			Focusable:        p.Focusable,
-			AutoFocus:        p.AutoFocus,
-			Ref:              nodeRef,
-			ScrollX:          curX,
-			ScrollY:          curY,
-			ControlledScroll: p.Controlled,
-			Style:            NewStyle().Grow(1).HPct(100).Scroll(),
+			ID:        focusID,
+			Focusable: p.Focusable,
+			AutoFocus: p.AutoFocus,
+			Ref:       nodeRef,
+			Scroll:    &offset,
+			Style:     NewStyle().Grow(1).HPct(100).Scroll(),
 			OnLayout: func(Rect) {
 				syncMetrics()
 			},
-			OnScroll: func(sx, sy int) {
-				if !p.Controlled {
-					setScrollXState(sx)
-					setScrollYState(sy)
-				}
-				syncMetrics()
-				if p.OnScroll != nil {
-					p.OnScroll(sx, sy)
-				}
-			},
+			OnScroll: setOffset,
 		}, c.Children()...),
 		bar,
 	)
@@ -121,11 +103,9 @@ func ScrollView(props ScrollViewProps, children ...Node) *Element {
 
 // SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
 type SplitPaneProps struct {
-	First         Node
-	Second        Node
-	InitialRatio  float64 // Initial split fraction in (0, 1); default 0.5
-	Ratio         float64 // Controlled split fraction when > 0
-	Vertical      bool    // Stack Top / Bottom instead of Left / Right
+	DefaultRatio  float64  // Initial fraction, defaults to 0.5.
+	Ratio         *float64 // Overrides any saved Dock ratio.
+	Vertical      bool     // Stack Top / Bottom instead of Left / Right
 	MinFirst      int
 	MinSecond     int
 	ID            string
@@ -138,21 +118,26 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	focus := UseFocus(c, FocusOpts{ID: p.ID})
 	measureRef, boxRect := UseMeasure(c)
 
-	initR := p.InitialRatio
-	if initR <= 0 || initR >= 1 {
-		initR = 0.5
+	dock := UseContext(c, dockContext)
+	managed := p.Ratio == nil && dock.resize != nil && p.ID != ""
+	if managed {
+		ratio, ok := dock.ratios[p.ID]
+		if !ok {
+			ratio = p.DefaultRatio
+		}
+		p.Ratio = &ratio
 	}
-	ratio, setRatio := UseState(c, initR)
-	if p.Ratio > 0 && p.Ratio < 1 {
-		ratio = p.Ratio
+	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnRatioChange)
+	if !(ratio > 0 && ratio < 1) {
+		ratio = 0.5
 	}
 
-	total, cross := boxRect.W-1, boxRect.H
+	total := boxRect.W - 1
 	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
 	st := fillStyle(p.Style).Row()
 	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
 	if p.Vertical {
-		total, cross = boxRect.H-1, boxRect.W
+		total = boxRect.H - 1
 		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
 		st = st.Col()
 		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
@@ -167,11 +152,9 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 			return
 		}
 		r := float64(clamp(n)) / float64(total)
-		if p.Ratio <= 0 || p.Ratio >= 1 {
-			setRatio(r)
-		}
-		if p.OnRatioChange != nil {
-			p.OnRatioChange(r)
+		setRatio(r)
+		if managed {
+			dock.resize(p.ID, r)
 		}
 	}
 	cells := clamp(int(math.Round(ratio * float64(total))))
@@ -184,11 +167,16 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	if focus.Focused {
 		fg = th.Primary
 	}
-	glyph := strings.Repeat("│\n", max(0, cross-1)) + "│"
+	inner := boxRect.Inset(st.borderInsets()).Inset(st.Padding)
+	length, line, grip, gripSize := inner.H, "│", "┃", 3
 	if p.Vertical {
-		glyph = strings.Repeat("─", max(1, cross))
+		length, line, grip, gripSize = inner.W, "─", "━", 5
 	}
-	divider := Box(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor),
+	if length < gripSize+2 {
+		gripSize = 0
+	}
+	before := length/2 - gripSize/2
+	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
 		OnKeyDown: func(ev *KeyEvent) {
 			step := max(1, total/20)
 			switch ev.Key {
@@ -213,13 +201,14 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 				resize(ev.X - boxRect.X)
 			}
 		},
-	}, Text(glyph, NewStyle().FGColor(fg).NoWrapText()))
-	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, p.First), divider, Box(Props{Style: second.Grow(1).Clip()}, p.Second))
+	}, S(strings.Repeat(line, before)+strings.Repeat(grip, gripSize)+strings.Repeat(line, length-before-gripSize)))
+	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, c.Children()[0]), divider, Box(Props{Style: second.Grow(1).Clip()}, c.Children()[1]))
 })
 
 // SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
-func SplitPane(props SplitPaneProps) *Element {
-	return splitPaneComp(props)
+func SplitPane(props SplitPaneProps, first, second Node) *Element {
+	// Keep both slots even when one pane is conditionally empty.
+	return splitPaneComp(props, Fragment(first), Fragment(second))
 }
 
 // TabItem describes one tab trigger and content panel in [Tabs].
@@ -234,9 +223,8 @@ type TabItem struct {
 
 // TabsProps configures a morphonic Neo [Tabs] switcher.
 type TabsProps struct {
-	Controlled  bool
 	Items       []TabItem
-	ActiveID    string
+	ActiveID    *string
 	DefaultID   string
 	KeepMounted bool // Preserve state in inactive panels with Activity.
 	Glass       bool
@@ -248,44 +236,90 @@ type TabsProps struct {
 }
 
 var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
-	initID := p.ActiveID
-	if initID == "" {
-		initID = p.DefaultID
+	activeState, selectTab := useControlValue(c, p.ActiveID, p.DefaultID, p.OnChange)
+	disabled := func(i int) bool { return p.Items[i].Disabled }
+	if p.ActiveID == nil && !slices.ContainsFunc(p.Items, func(it TabItem) bool { return it.ID == activeState && !it.Disabled }) {
+		if i := enabledItem(len(p.Items), 0, 1, -1, disabled); i >= 0 {
+			activeState = p.Items[i].ID
+		}
 	}
-	if initID == "" && len(p.Items) > 0 {
-		initID = p.Items[0].ID
+	base := UseID(c)
+	if p.ID != "" {
+		base = p.ID
 	}
-	activeState, selectTab := useControlValue(c, p.ActiveID, initID, p.Controlled, p.OnChange)
+	triggerID := func(id string) string { return suffixID(base, "tab-"+id) }
+	app := UseApp(c)
+	keys := func(ev *KeyEvent) {
+		i := slices.IndexFunc(p.Items, func(it TabItem) bool { return triggerID(it.ID) == ev.Target.ID() })
+		if i < 0 {
+			return
+		}
+		start, step := i+1, 1
+		switch ev.Key {
+		case KeyHome:
+			start = 0
+		case KeyEnd:
+			start, step = len(p.Items)-1, -1
+		case KeyLeft:
+			start, step = i-1, -1
+		case KeyRight:
+		default:
+			return
+		}
+		ev.StopPropagation()
+		ev.PreventDefault()
+		next := enabledItem(len(p.Items), start, step, i, disabled)
+		if next != i {
+			id := p.Items[next].ID
+			app.SetFocus(triggerID(id))
+			selectTab(id)
+		}
+	}
 
+	th := UseTheme(c)
 	triggers := make([]Node, 0, len(p.Items))
 	var activeContent Node
 	var activityPanels []Node
 
+	activeRole := p.Role
+	if activeRole == RoleDefault {
+		activeRole = RolePrimary
+	}
+	activeAccent := th.RoleColor(activeRole)
+	activeBG := Mix(th.BGSecondary, th.ShadowLight, .72)
+	if th.Mode == ModeLight {
+		activeBG = th.ShadowLight
+	}
+	if p.Role != RoleDefault {
+		activeBG = Mix(activeBG, activeAccent, .18)
+	}
+
 	for _, item := range p.Items {
 		isActive := item.ID == activeState
-		lbl := item.Label
-		if item.Badge != "" {
-			lbl = lbl + " (" + item.Badge + ")"
+		btnStyle := NewStyle().PadXY(2, 0)
+		role := RoleDefault
+		if isActive {
+			role = activeRole
+			btnStyle = btnStyle.BGColor(activeBG).FGColor(th.FGHighlight).Bold()
+		} else if !item.Disabled {
+			btnStyle = btnStyle.FGColor(th.FGSecondary)
 		}
 		btnProps := ButtonProps{
-			ID:     suffixID(p.ID, "tab-"+item.ID),
-			Label:  lbl,
-			Icon:   item.Icon,
-			Toggle: true, Controlled: true,
-			Checked:  isActive,
+			ID: triggerID(item.ID), Label: item.Label, Icon: item.Icon,
+			Compact: true, Variant: ButtonText, Rounded: p.Rounded, Role: role,
 			Disabled: item.Disabled,
-			Rounded:  p.Rounded,
-			Role:     p.Role,
-			Compact:  false,
+			Style:    btnStyle,
 			OnClick:  func() { selectTab(item.ID) },
 		}
-		if isActive {
-			btnProps.Elevation = -2
-		} else {
-			btnProps.Variant = ButtonText
-			btnProps.Style = NewStyle().H(3).PadXY(2, 0)
+		var countNode Node
+		if item.Badge != "" {
+			countColor := Mix(th.BG, th.FGSecondary, .72)
+			if isActive {
+				countColor = activeAccent
+			}
+			countNode = Text(item.Badge, NewStyle().FGColor(countColor).NoWrapText().Fixed())
 		}
-		triggers = append(triggers, Button(btnProps).Key("trig-"+item.ID))
+		triggers = append(triggers, Button(btnProps, countNode).Key("trig-"+item.ID))
 
 		if p.KeepMounted {
 			activityPanels = append(activityPanels, Activity(isActive,
@@ -296,12 +330,9 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 		}
 	}
 
-	bar := ButtonGroup(ButtonGroupProps{
-		ID:        suffixID(p.ID, "bar"),
-		Elevation: 2,
-		Glass:     p.Glass,
-		Rounded:   p.Rounded,
-		Gap:       1,
+	bar := Surface(SurfaceProps{
+		ID: suffixID(p.ID, "bar"), Elevation: -1, Glass: p.Glass, Rounded: p.Rounded, OnKeyDown: keys,
+		Style: NewStyle().Row().WrapItems().Align(AlignCenter).GapXY(1, 1).PadXY(1, 0).Fixed(),
 	}, triggers...)
 
 	st := p.Style
@@ -327,27 +358,55 @@ func Tabs(props TabsProps) *Element {
 	return tabsComp(props)
 }
 
-// height is in terminal cells. page, total and top use the same scroll unit
-// (cells for ScrollView, items for VirtualList).
-func scrollbar(th *Theme, height, page, total, top int) Node {
-	if height <= 0 || page <= 0 || total <= page {
+// Keep the grab point in terminal cells across renders. The scroll offset
+// can be in cells or items, including lists with multi-row items.
+func useScrollbar(c *Ctx, height, page, total, top int, scroll func(int)) Node {
+	th := UseTheme(c)
+	grab := UseRef(c, 0)
+	hover, setHover := UseState(c, false)
+	if height < 2 || page <= 0 || total <= page {
 		return nil
 	}
-	size := max(1, int(math.Round(float64(height)*float64(page)/float64(total))))
-	limit := total - page
+	size := min(height-1, max(1, int(math.Round(float64(height)*float64(page)/float64(total)))))
+	limit, travel := total-page, height-size
 	top = max(0, min(top, limit))
-	start := int(math.Round(float64(top) * float64(height-size) / float64(limit)))
-	track := Text("│", NewStyle().FGColor(Mix(th.BG, th.Border.BlendOver(th.BG), 0.55)).NoWrapText())
-	thumb := Text("┃", NewStyle().FGColor(Mix(th.BG, th.Primary, 0.70)).NoWrapText())
-	cells := make([]Node, height)
-	for i := range cells {
-		if i >= start && i < start+size {
-			cells[i] = thumb
-		} else {
-			cells[i] = track
-		}
+	start := int(math.Round(float64(top) * float64(travel) / float64(limit)))
+	seek := func(y int) {
+		offset := max(0, min(travel, y-grab.Current))
+		scroll(int(math.Round(float64(offset) * float64(limit) / float64(travel))))
 	}
-	return Col(Props{Style: NewStyle().W(1).HPct(100).Fixed()}, cells...)
+	thumb := "▎"
+	if hover {
+		thumb = "▌"
+	}
+	return RichText(Props{
+		Style:        NewStyle().W(1).HPct(100).Fixed().CursorShape(MouseShapeGrab).FGColor(th.BorderDisabled).WrapMode(WrapChar),
+		OnMouseEnter: func(*MouseEvent) { setHover(true) },
+		OnMouseLeave: func(*MouseEvent) { setHover(false) },
+		OnMouseDown: func(ev *MouseEvent) {
+			if ev.Button != MouseLeft {
+				return
+			}
+			ev.StopPropagation()
+			grab.Current = ev.LocalY - start
+			if grab.Current < 0 || grab.Current >= size {
+				grab.Current = size / 2
+				seek(ev.LocalY)
+			}
+		},
+		OnClick: func(ev *MouseEvent) { ev.StopPropagation() },
+		OnMouseMove: func(ev *MouseEvent) {
+			if ev.Action == MouseDrag {
+				ev.StopPropagation()
+				seek(ev.LocalY)
+			}
+		},
+		OnWheel: wheelRows(func(delta int) { scroll(max(0, min(limit, top+delta))) }),
+	},
+		S(strings.Repeat("▎", start)),
+		S(strings.Repeat(thumb, size), NewStyle().FGColor(th.Primary)),
+		S(strings.Repeat("▎", travel-start)),
+	)
 }
 
 func wheelRows(move func(int)) func(*MouseEvent) {
@@ -368,7 +427,6 @@ func wheelRows(move func(int)) func(*MouseEvent) {
 
 type rowPosition struct {
 	selected, top int
-	prop          int
 	following     bool
 	manual        bool // Wheel scrolling may leave the selection outside the window.
 }
@@ -378,26 +436,25 @@ type rowWindow struct {
 	keyDown              func(*KeyEvent)
 	wheel                func(*MouseEvent)
 	click                func(*MouseEvent)
+	scroll               func(int)
 }
 
-func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight, selected int, controlled, followEnd bool, focus func(), onSelect, onActivate func(int, T)) rowWindow {
+func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, defaultSelected int, followEnd bool, focus func(), onSelect, onActivate func(int, T)) rowWindow {
 	last := len(rows) - 1
 	maxTop := max(0, len(rows)-page)
 	clamp := func(i int) int { return max(0, min(i, last)) }
 	reveal := func(top, i int) int { return max(i-page+1, min(top, i)) }
 
-	initial := clamp(selected)
-	if followEnd && !controlled {
-		initial = clamp(last)
-	}
-	prev, set := UseState(c, rowPosition{following: followEnd && !controlled, prop: selected, selected: initial, top: reveal(0, initial)})
+	followEnd = followEnd && selected == nil
+	prev, set := UseState(c, rowPosition{following: followEnd, selected: defaultSelected})
 	pos := prev
-	if pos.following && followEnd && !controlled {
-		pos.selected = initial
-		pos.top = maxTop
-	}
-	if selected != pos.prop || (controlled && pos.selected != initial) {
-		pos.prop, pos.selected, pos.manual = selected, initial, false
+	if selected != nil {
+		pos.following = false
+		if pos.selected != clamp(*selected) {
+			pos.selected, pos.manual = *selected, false
+		}
+	} else if followEnd && pos.following {
+		pos.selected, pos.top = last, maxTop
 	}
 	pos.selected = clamp(pos.selected)
 	pos.top = min(pos.top, maxTop)
@@ -413,8 +470,8 @@ func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight, selected int, contr
 			return
 		}
 		i = clamp(i)
-		if !controlled || i == pos.selected {
-			set(rowPosition{following: followEnd && i == last, prop: selected, selected: i, top: reveal(pos.top, i)})
+		if selected == nil || i == pos.selected {
+			set(rowPosition{following: followEnd && i == last, selected: i, top: reveal(pos.top, i)})
 		}
 		if onSelect != nil {
 			onSelect(i, rows[i])
@@ -447,13 +504,14 @@ func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight, selected int, contr
 		ev.PreventDefault()
 		move(i)
 	}
-	wheel := wheelRows(func(delta int) {
+	scroll := func(top int) {
 		next := pos
-		next.top = max(0, min(maxTop, pos.top+delta))
+		next.top = max(0, min(maxTop, top))
 		next.manual = true
 		next.following = followEnd && next.top == maxTop
 		set(next)
-	})
+	}
+	wheel := wheelRows(func(delta int) { scroll(pos.top + delta) })
 	// One delegated click listener per viewport. Each row occupies an exact
 	// number of cells, so scrolling never needs to rebind per-row closures.
 	end := min(len(rows), pos.top+page)
@@ -471,7 +529,7 @@ func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight, selected int, contr
 	}
 	return rowWindow{
 		start: pos.top, end: end, selected: pos.selected,
-		keyDown: keyDown, wheel: wheel, click: click,
+		keyDown: keyDown, wheel: wheel, click: click, scroll: scroll,
 	}
 }
 
@@ -484,18 +542,18 @@ func rowKey[T any](key func(T) string, row T, index int) string {
 
 // VirtualListProps configures a high-performance windowed [VirtualList].
 type VirtualListProps[T any] struct {
-	Items      []T
-	FollowEnd  bool           // Follow appended items until the user scrolls away.
-	ItemHeight int            // Fixed item height in rows (default 1)
-	Selected   int            // Initial index. Changing it also moves the selection.
-	Controlled bool           // Keep Selected authoritative until the parent accepts OnSelect.
-	ItemKey    func(T) string // Stable unique item key. Defaults to the index.
-	RenderItem func(item T, index int, selected, focused bool) Node
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnSelect   func(index int, item T)
-	OnActivate func(index int, item T)
+	Items           []T
+	FollowEnd       bool // Follow appended items until the user scrolls away.
+	ItemHeight      int  // Fixed item height in rows (default 1)
+	Selected        *int // Display index owned by the parent.
+	DefaultSelected int
+	ItemKey         func(T) string // Stable unique item key. Defaults to the index.
+	RenderItem      func(item T, index int, selected, focused bool) Node
+	ID              string
+	AutoFocus       bool
+	Style           Style
+	OnSelect        func(index int, item T)
+	OnActivate      func(index int, item T)
 }
 
 func toLabel[T any](v T) string {
@@ -525,14 +583,14 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 		if vpRect.H <= 0 {
 			page = 12
 		}
-		view := useRowWindow(c, p.Items, page, itemH, p.Selected, p.Controlled, p.FollowEnd, focus.Focus, p.OnSelect, p.OnActivate)
+		view := useRowWindow(c, p.Items, page, itemH, p.Selected, p.DefaultSelected, p.FollowEnd, focus.Focus, p.OnSelect, p.OnActivate)
 		count := view.end - view.start
 		cache := UseMemo(c, func() []listLabel {
 			if p.RenderItem != nil {
 				return nil
 			}
 			return make([]listLabel, count)
-		}, count, p.RenderItem != nil, itemH, th.FG, th.Primary, th.BGInset)
+		}, count, p.RenderItem != nil, itemH, th.FG, th.Primary, th.FGHighlightBG)
 		rows := make([]Node, count)
 		stRow := NewStyle().WPct(100).H(itemH).Fixed().Clip()
 		for i := range rows {
@@ -549,7 +607,7 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			if slot.node == nil || slot.key != key || slot.text != label || slot.selected != selected {
 				style := stRow.Truncate().FGColor(th.FG)
 				if selected {
-					style = style.FGColor(th.Primary).BGColor(th.BGInset).Bold()
+					style = style.FGColor(th.Primary).BGColor(th.FGHighlightBG).Bold()
 				}
 				*slot = listLabel{text: label, key: key, selected: selected, node: Text(label, style).Key(key)}
 			}
@@ -568,7 +626,7 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			OnKeyDown: view.keyDown,
 		},
 			rowBody(rows, view.click),
-			scrollbar(&th, vpRect.H, page, len(p.Items), view.start),
+			useScrollbar(c, vpRect.H, page, len(p.Items), view.start, view.scroll),
 		)
 	})
 }
@@ -579,29 +637,69 @@ type TableColumn[T any] struct {
 	Width   int     // Fixed column width in cells (0 uses Grow)
 	Grow    float64 // Flex grow weight when Width == 0 (default 1)
 	Align   TextAlign
-	Render  func(row T) string
 	Cell    func(row T, selected bool) Node
 	Compare func(a, b T) int // Enables interactive sorting on this column when non-nil
 }
 
 // TableProps configures a sortable Neo morphonic data [Table].
 type TableProps[T any] struct {
-	Columns    []TableColumn[T]
-	Rows       []T
-	Selected   int            // Initial index in display order. Changing it also moves the selection.
-	Controlled bool           // Keep Selected authoritative until the parent accepts OnSelect.
-	RowKey     func(T) string // Stable unique row key. Defaults to the display index.
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnSelect   func(index int, row T)
-	OnActivate func(index int, row T)
+	Columns         []TableColumn[T]
+	Rows            []T
+	Selected        *int // Display index owned by the parent.
+	DefaultSelected int
+	RowKey          func(T) string // Stable unique row key. Defaults to the display index.
+	ID              string
+	AutoFocus       bool
+	Style           Style
+	OnSelect        func(index int, row T)
+	OnActivate      func(index int, row T)
+}
+
+// Share one grid template across the header and visible rows. Shrink gaps
+// and padding before reducing fixed widths on narrow screens.
+func tableStyle[T any](cols []TableColumn[T], width int) Style {
+	n := len(cols)
+	fixed, flex := 0, 0
+	for _, col := range cols {
+		if col.Width > 0 {
+			fixed += col.Width
+		} else {
+			flex++
+		}
+	}
+	pad, gap := 1, 2
+	if width < fixed+12*flex+2*n {
+		gap = 1
+	}
+	if width < fixed+12*flex+n+1 {
+		pad = 0
+	}
+	if width < 2*n {
+		gap = 0
+	}
+	space := max(0, width-2*pad-max(0, n-1)*gap)
+	fixedSpace := min(fixed, space-min(10*flex, space*flex/max(1, n)))
+	tracks := make([]GridTrack, n)
+	for i, col := range cols {
+		if col.Width > 0 {
+			w := (fixedSpace*col.Width + fixed/2) / fixed
+			tracks[i] = TrackCells(w)
+			fixedSpace -= w
+			fixed -= col.Width
+		} else {
+			weight := col.Grow
+			if !(weight > 0) || math.IsInf(weight, 1) {
+				weight = 1
+			}
+			tracks[i] = Fr(weight)
+		}
+	}
+	return NewStyle().WPct(100).H(1).Fixed().Grid(tracks...).GridRows(TrackCells(1)).GapXY(gap, 0).PadXY(pad, 0).Clip()
 }
 
 // Table renders a Neo morphonic data table with sortable columns, keyboard navigation, and windowed rows.
 func Table[T any](props TableProps[T]) *Element {
 	return genericComponent("Table", props, func(c *Ctx, p TableProps[T]) Node {
-		th := UseTheme(c)
 		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 		measureRef, bodyRect := UseMeasure(c)
 
@@ -630,99 +728,80 @@ func Table[T any](props TableProps[T]) *Element {
 		if page <= 0 {
 			page = 10
 		}
-		view := useRowWindow(c, ordered, page, 1, p.Selected, p.Controlled, false, focus.Focus, p.OnSelect, p.OnActivate)
+		view := useRowWindow(c, ordered, page, 1, p.Selected, p.DefaultSelected, false, focus.Focus, p.OnSelect, p.OnActivate)
 
-		colStyle := func(col TableColumn[T]) Style {
-			s := NewStyle().H(1).AlignText(col.Align).Clip()
-			if col.Width > 0 {
-				s = s.W(col.Width).Fixed()
-			} else {
-				g := col.Grow
-				if g <= 0 {
-					g = 1
-				}
-				s = s.Grow(g)
-			}
-			return s
+		bar := useScrollbar(c, bodyRect.H, page, len(ordered), view.start, view.scroll)
+		width := bodyRect.W
+		if bar != nil {
+			width--
 		}
-
-		headerCells := make([]Node, 0, len(p.Columns))
-		for cIdx, column := range p.Columns {
-			title := column.Title
-			if sortCol == cIdx {
-				if sortDesc {
-					title += " ▼"
-				} else {
-					title += " ▲"
-				}
-			}
-			cs := colStyle(column)
-			if column.Compare != nil {
-				cs.MouseShape = MouseShapePointer
-			}
-			headerCells = append(headerCells, Box(Props{
-				Key:   strconv.Itoa(cIdx),
-				Style: cs,
-				OnClick: func(ev *MouseEvent) {
-					if column.Compare == nil {
-						return
+		th := UseTheme(c)
+		line := UseMemo(c, func() Style { return tableStyle(p.Columns, width) }, p.Columns, width)
+		hover, setHover := UseState(c, -1)
+		titles := make([]Node, len(p.Columns))
+		for i, col := range p.Columns {
+			title := col.Title
+			props := Props{Style: NewStyle().AlignText(col.Align).FGColor(th.FGSecondary).Bold().Truncate()}
+			if col.Compare != nil {
+				mark := " ↕"
+				if i == sortCol {
+					mark = " ↑"
+					if sortDesc {
+						mark = " ↓"
 					}
+				}
+				title += mark
+				props.Style.MouseShape = MouseShapePointer
+				props.OnClick = func(ev *MouseEvent) {
 					ev.StopPropagation()
-					if sortCol == cIdx {
-						setSortDesc(!sortDesc)
-					} else {
-						setSortCol(cIdx)
-						setSortDesc(false)
-					}
-				},
-			}, Text(title, NewStyle().FGColor(th.FGSecondary).Bold().AlignText(column.Align).Truncate())))
-		}
-
-		header := Row(Props{
-			Style: NewStyle().WPct(100).H(1).PadXY(1, 0).GapAll(2).Fixed(),
-		}, headerCells...)
-
-		bodyNodes := make([]Node, 0, view.end-view.start)
-		for rIdx := view.start; rIdx < view.end; rIdx++ {
-			rowVal := ordered[rIdx]
-			isSel := rIdx == view.selected
-			rowBG := NoColor
-			rowFG := th.FG
-			var rowAttrs TextAttr
-			if isSel {
-				rowBG = th.BGInset
-				if focus.Focused {
-					rowFG = th.Primary
-					rowAttrs |= AttrBold
+					setSortDesc(sortCol == i && !sortDesc)
+					setSortCol(i)
 				}
 			}
-			cells := make([]Node, 0, len(p.Columns))
-			for ci, col := range p.Columns {
+			titles[i] = RichText(props, S(title))
+		}
+		headerStyle := line
+		if bar != nil {
+			headerStyle.Padding.Right++
+		}
+		header := Grid(Props{Style: headerStyle}, titles...)
+		bodyNodes := make([]Node, 0, view.end-view.start)
+		for i := view.start; i < view.end; i++ {
+			item := ordered[i]
+			selected := i == view.selected
+			style := line
+			if selected {
+				style.BG = th.BGTinted
+				if focus.Focused {
+					style.BG = th.FGHighlightBG
+				}
+			} else if i == hover {
+				style.BG = th.BGSecondaryHover
+			}
+			cells := make([]Node, len(p.Columns))
+			for j, col := range p.Columns {
+				cellStyle := NewStyle().Clip()
+				switch col.Align {
+				case TextRight:
+					cellStyle.JustifyContent = JustifyEnd
+				case TextCenter:
+					cellStyle.JustifyContent = JustifyCenter
+				}
+				if selected && j == 0 {
+					cellStyle.FG = th.Primary
+				}
 				var content Node
 				if col.Cell != nil {
-					content = col.Cell(rowVal, isSel)
-				} else {
-					txt := ""
-					if col.Render != nil {
-						txt = col.Render(rowVal)
-					}
-					content = Text(txt, Style{FG: rowFG, BG: rowBG, Attrs: rowAttrs, TextAlign: col.Align, TextWrap: WrapTruncate})
+					content = col.Cell(item, selected)
 				}
-				cells = append(cells, Box(Props{Key: strconv.Itoa(ci), Style: colStyle(col).BGColor(rowBG)}, content))
+				cells[j] = Row(Props{Style: cellStyle}, content)
 			}
-			bodyNodes = append(bodyNodes, Row(Props{
-				Style: Style{
-					Width:    Pct(100),
-					Height:   Cells(1),
-					Padding:  PadXY(1, 0),
-					Gap:      2,
-					BG:       rowBG,
-					NoShrink: true,
-				},
-				Key: rowKey(p.RowKey, rowVal, rIdx),
+			bodyNodes = append(bodyNodes, Grid(Props{
+				Key: rowKey(p.RowKey, item, i), Style: style,
+				OnMouseEnter: func(*MouseEvent) { setHover(i) },
+				OnMouseLeave: func(*MouseEvent) { setHover(-1) },
 			}, cells...))
 		}
-
 		st := p.Style
 		if st.Width.IsAuto() {
 			st.Width = Pct(100)
@@ -740,18 +819,17 @@ func Table[T any](props TableProps[T]) *Element {
 			Focusable: true,
 			AutoFocus: p.AutoFocus,
 			Elevation: 2,
-			Focused:   focus.Focused,
+			Focused:   focus.Focused && len(ordered) == 0,
 			Style:     st,
 			OnKeyDown: view.keyDown,
 		},
 			header,
-			Divider(DividerProps{Elevation: -2}),
-			Col(Props{
-				Ref:     measureRef,
-				Style:   NewStyle().WPct(100).Grow(1).Clip(),
-				OnWheel: view.wheel,
-				OnClick: view.click,
-			}, bodyNodes...),
+			Divider(),
+			Row(Props{Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+				Col(Props{
+					Style:   NewStyle().Grow(1).HPct(100).Clip().CursorShape(MouseShapePointer),
+					OnClick: view.click,
+				}, bodyNodes...), bar),
 		)
 	})
 }
@@ -767,14 +845,14 @@ type TreeNode struct {
 
 // TreeProps configures an interactive hierarchical [Tree].
 type TreeProps struct {
-	Controlled bool
-	Roots      []TreeNode
-	SelectedID string
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnSelect   func(TreeNode)
-	OnActivate func(TreeNode)
+	Roots             []TreeNode
+	SelectedID        *string
+	DefaultSelectedID string
+	ID                string
+	AutoFocus         bool
+	Style             Style
+	OnSelect          func(TreeNode)
+	OnActivate        func(TreeNode)
 }
 
 type flatTreeRow struct {
@@ -813,7 +891,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		walk(p.Roots, 0, -1)
 		return t
 	}, p.Roots, overrides)
-	sel, setSel := useControlValue(c, p.SelectedID, p.SelectedID, p.Controlled, nil)
+	sel, setSel := useControlValue(c, p.SelectedID, p.DefaultSelectedID, nil)
 	selectRow := func(_ int, r flatTreeRow) {
 		setSel(r.node.ID)
 		if p.OnSelect != nil {
@@ -837,7 +915,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	}
 	flat := index.rows
 	page := max(1, bounds.H)
-	view := useRowWindow(c, flat, page, 1, index.byID[sel], true, false, focus.Focus, selectRow, activate)
+	view := useRowWindow(c, flat, page, 1, new(index.byID[sel]), 0, false, focus.Focus, selectRow, activate)
 	keys := func(ev *KeyEvent) {
 		if len(flat) == 0 {
 			return
@@ -886,7 +964,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		}
 		st := NewStyle().WPct(100).H(1).Fixed().Truncate().FGColor(th.FG)
 		if i == view.selected {
-			st = st.BGColor(th.BGInset)
+			st = st.BGColor(th.FGHighlightBG)
 			if focus.Focused {
 				st = st.FGColor(th.Primary).Bold()
 			}
@@ -894,7 +972,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		rows[j] = Text(strings.Repeat(" ", 1+2*r.depth)+caret+icon+r.node.Label, st).Key(r.node.ID)
 	}
 	return Row(Props{Style: fillStyle(p.Style), ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnWheel: view.wheel, OnKeyDown: keys},
-		rowBody(rows, view.click), scrollbar(&th, page, page, len(flat), view.start))
+		rowBody(rows, view.click), useScrollbar(c, page, page, len(flat), view.start, view.scroll))
 })
 
 // Tree renders an interactive collapsible hierarchical tree view.
@@ -942,10 +1020,8 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 		}
 		hdr := Button(ButtonProps{
 			ID:      suffixID(p.ID, "acc-"+item.ID),
-			Icon:    caret,
-			Label:   item.Title,
 			Variant: ButtonText,
-			Style:   NewStyle().WPct(100).Justify(JustifyStart),
+			Style:   NewStyle().WPct(100),
 			OnClick: func() {
 				setOpenMap(func(prev map[string]bool) map[string]bool {
 					next := make(map[string]bool)
@@ -956,7 +1032,9 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 					return next
 				})
 			},
-		})
+		}, Row(Props{Style: NewStyle().WPct(100).Align(AlignCenter).GapAll(1)},
+			Text(item.Title, NewStyle().Grow(1).Truncate().Bold()),
+			Text(caret, NewStyle().FGColor(th.Primary).Fixed())))
 		var body Node
 		if isOpen {
 			body = Box(Props{Style: NewStyle().WPct(100).PadTRBL(0, 1, 1, 2).FGColor(th.FGSecondary)}, item.Content)
@@ -994,37 +1072,166 @@ type helpBarBag struct {
 	props    HelpBarProps
 }
 
+type helpHint struct {
+	KeyBinding
+	width int
+}
+
+// Fit whole shortcuts before spending spare space on key padding and gaps.
+// On a narrow page keep at least one shortcut and reserve the last button
+// for paging forward or returning to the first page.
+func fitHelp(hints []helpHint, first, width int, separator string, compact bool) (start, end, pad, gap int, more string) {
+	gap = max(1, StringWidth(separator))
+	used := 0
+	for i, h := range hints {
+		if i > 0 {
+			used += gap
+		}
+		used += h.width
+	}
+	end = len(hints)
+	if used > width && len(hints) > 1 {
+		if first < len(hints) {
+			start = first
+		}
+		used = 0
+		for i := start; i < len(hints); i++ {
+			next := used + hints[i].width
+			if i > start {
+				next += gap
+			}
+			button := "←"
+			if left := len(hints) - i - 1; left > 0 {
+				button = "+" + strconv.Itoa(left)
+			}
+			if i > start && next+1+StringWidth(button) > width {
+				break
+			}
+			used, end, more = next, i+1, button
+		}
+		used += 1 + StringWidth(more)
+	}
+	if !compact {
+		keys := 0
+		for _, h := range hints[start:end] {
+			if h.HelpKey != "" {
+				keys++
+			}
+		}
+		if used+2*keys <= width {
+			pad = 1
+			used += 2 * keys
+		}
+	}
+	if separator == "" && used+end-start-1 <= width {
+		gap++
+	}
+	return
+}
+
 var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 	th := UseTheme(c)
-	sep := bag.props.Separator
-	if sep == "" {
-		sep = " • "
+	ref, bounds := UseMeasure(c)
+	first, setFirst := UseState(c, 0)
+	hover, setHover := UseState(c, -1)
+	st := bag.props.Style
+	if st.Width.IsAuto() {
+		st.Width = Pct(100)
 	}
-	var spans []Span
+	if st.Height.IsAuto() {
+		st.Height = Cells(1)
+	}
+
+	hints := make([]helpHint, 0, len(bag.bindings))
 	for _, b := range bag.bindings {
 		if !b.Enabled() || (b.HelpKey == "" && b.HelpDesc == "") {
 			continue
 		}
-		if len(spans) > 0 {
-			spans = append(spans, S(sep, NewStyle().FGColor(th.Border.BlendOver(th.BG))))
+		w := StringWidth(b.HelpKey) + StringWidth(b.HelpDesc)
+		if b.HelpKey != "" && b.HelpDesc != "" {
+			w++
 		}
-		if b.HelpKey != "" {
-			spans = append(spans, S(b.HelpKey, NewStyle().FGColor(th.Primary).Bold()))
-		}
-		if b.HelpDesc != "" {
-			prefix := " "
-			if b.HelpKey == "" {
-				prefix = ""
-			}
-			spans = append(spans, S(prefix+b.HelpDesc, NewStyle().FGColor(th.FGSecondary)))
-		}
+		hints = append(hints, helpHint{b, w})
 	}
-	st := bag.props.Style
-	st.TextWrap = WrapTruncate
-	return RichText(Props{Style: st}, spans...)
+	separator := bag.props.Separator
+	start, end, pad, gap, more := fitHelp(hints, first, bounds.W, separator, th.Density == DensityCompact)
+	hintProps := func(i int, style Style, click func(*MouseEvent)) Props {
+		p := Props{Style: style}
+		if click != nil {
+			p.Style = style.CursorShape(MouseShapePointer)
+			p.OnMouseEnter = func(*MouseEvent) { setHover(i) }
+			p.OnMouseLeave = func(*MouseEvent) { setHover(-1) }
+			p.OnClick = func(ev *MouseEvent) {
+				ev.StopPropagation()
+				click(ev)
+			}
+		}
+		return p
+	}
+
+	line := NewStyle().H(1).Fixed().NoWrapText()
+	var children []Node
+	for i := start; i < end; i++ {
+		h := hints[i]
+		if i > start {
+			children = append(children, Text(separator, line.W(gap).FGColor(th.Border)))
+		}
+		fg, key, bg := th.FGSecondary, th.Primary, th.BGTinted
+		if hover == i && h.Handler != nil {
+			fg, key, bg = th.FGHighlight, contrastInk(th.Primary), th.Primary
+		}
+		var cap, label Node
+		w := h.width
+		if h.HelpKey != "" {
+			keyStyle := line.W(StringWidth(h.HelpKey) + 2*pad).Bold().FGColor(key).BGColor(bg)
+			if pad > 0 {
+				keyStyle = keyStyle.Pill().Borderless().PadXY(pad, 0)
+			}
+			cap = Text(h.HelpKey, keyStyle)
+			w += 2 * pad
+		}
+		if h.HelpDesc != "" {
+			label = Text(h.HelpDesc, line.FGColor(fg))
+		}
+		var click func(*MouseEvent)
+		if h.Handler != nil {
+			click = func(ev *MouseEvent) {
+				h.Handler(&KeyEvent{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase})
+			}
+		}
+		children = append(children, Row(hintProps(i, line.W(w).GapAll(1), click), cap, label).Key(strconv.Itoa(i)))
+	}
+
+	var pager Node
+	if more != "" {
+		fg, bg := th.Primary, th.BGTinted
+		if hover == len(hints) {
+			fg, bg = contrastInk(th.Primary), th.Primary
+		}
+		style := line.W(StringWidth(more)).Bold().FGColor(fg).BGColor(bg)
+		pager = RichText(hintProps(len(hints), style, func(*MouseEvent) {
+			next := end
+			if next == len(hints) {
+				next = 0
+			}
+			setFirst(next)
+			setHover(-1)
+		}), S(more))
+	}
+	body := NewStyle().H(1).Grow(1).Basis(Cells(0)).Clip()
+	switch st.TextAlign {
+	case TextCenter:
+		body = body.Justify(JustifyCenter)
+	case TextRight:
+		body = body.Justify(JustifyEnd)
+	}
+	return Box(Props{Style: st},
+		Row(Props{Ref: ref, Style: NewStyle().WPct(100).H(1).GapAll(1).Clip()},
+			Row(Props{Style: body}, children...), pager))
 })
 
-// HelpBar renders enabled [KeyBinding] hints concisely on a single styled row.
+// HelpBar renders enabled shortcuts. Clicking a hint invokes its handler
+// with KeyUnknown, since there was no physical keystroke.
 func HelpBar(bindings []KeyBinding, props ...HelpBarProps) *Element {
 	var p HelpBarProps
 	if len(props) > 0 {
@@ -1033,9 +1240,9 @@ func HelpBar(bindings []KeyBinding, props ...HelpBarProps) *Element {
 	return helpBarComp(helpBarBag{bindings: bindings, props: p})
 }
 
-// CompareOrdered is a convenience comparator for sortable [TableColumn] definitions.
-func CompareOrdered[T cmp.Ordered](fn func(row any) T) func(a, b any) int {
-	return func(a, b any) int {
+// CompareOrdered compares table rows by an ordered field.
+func CompareOrdered[Row any, T cmp.Ordered](fn func(Row) T) func(a, b Row) int {
+	return func(a, b Row) int {
 		return cmp.Compare(fn(a), fn(b))
 	}
 }

@@ -259,6 +259,7 @@ type runtimeServices interface {
 	registerFocus(id string, autoFocus bool) (focused bool, focusFn func(), unregister Cleanup)
 	subscribeFocus(fn func(activeID string)) Cleanup
 	ActiveFocusID() string
+	FocusVisible() bool
 	SetFocus(id string)
 	Blur()
 	MoveFocus(dir FocusDirection) bool
@@ -1005,6 +1006,8 @@ type FocusOpts struct {
 type FocusHandle struct {
 	ID      string
 	Focused bool
+	// Visible reports whether the element currently has keyboard-visible focus (:focus-visible).
+	Visible bool
 	Focus   func()
 	Blur    func()
 	Move    func(dir FocusDirection) bool
@@ -1024,11 +1027,13 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 	}
 	services := c.services()
 	focused := false
+	visible := false
 	focusFn := func() {}
 	blurFn := func() {}
 	moveFn := func(FocusDirection) bool { return false }
 	if services != nil {
 		focused = services.ActiveFocusID() == id
+		visible = focused && services.FocusVisible()
 		focusFn = func() { services.SetFocus(id) }
 		blurFn = func() {
 			if services.ActiveFocusID() == id {
@@ -1037,8 +1042,11 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 		}
 		moveFn = services.MoveFocus
 	}
-	report := useLiveBool(c, focused, func() bool {
+	reportFocused := useLiveBool(c, focused, func() bool {
 		return services != nil && services.ActiveFocusID() == id
+	})
+	reportVisible := useLiveBool(c, visible, func() bool {
+		return services != nil && services.ActiveFocusID() == id && services.FocusVisible()
 	})
 	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
@@ -1046,9 +1054,13 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 		}
 		_, _, unreg := services.registerFocus(id, o.AutoFocus)
 		unsub := services.subscribeFocus(func(activeID string) {
-			report(activeID == id)
+			f := activeID == id
+			reportFocused(f)
+			reportVisible(f && services.FocusVisible())
 		})
-		report(services.ActiveFocusID() == id)
+		f := services.ActiveFocusID() == id
+		reportFocused(f)
+		reportVisible(f && services.FocusVisible())
 		return func() {
 			if unsub != nil {
 				unsub()
@@ -1056,7 +1068,7 @@ func UseFocus(c *Ctx, opts ...FocusOpts) FocusHandle {
 			unreg()
 		}
 	}, id, o.AutoFocus)
-	return FocusHandle{ID: id, Focused: focused, Focus: focusFn, Blur: blurFn, Move: moveFn}
+	return FocusHandle{ID: id, Focused: focused, Visible: visible, Focus: focusFn, Blur: blurFn, Move: moveFn}
 }
 
 // UseKey subscribes fn to every key event that reaches the root (newest subscriber first).

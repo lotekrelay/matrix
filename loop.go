@@ -91,7 +91,10 @@ func (e *Root) run() error {
 	}
 	e.probeDone.Store(true)
 
-	// 3. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
+	// 3. Optional terminal-anchored pixel overlay (X11 child, Win32 console, or macOS terminal).
+	e.openNativeSurfaceIfConfigured()
+
+	// 4. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
 	e.startFlusher()
 
 	// 4. Off-UI passive effect runner goroutine (UseEffect never blocks paint).
@@ -417,6 +420,10 @@ func (e *Root) abortStart() {
 	e.workerMu.Unlock()
 	waitBounded(e.workerGrace, e.workerWG.Wait)
 	waitBounded(e.unmountGrace, e.reconciler.Unmount)
+	if e.nativeSurf != nil {
+		_ = e.nativeSurf.Close()
+		e.nativeSurf = nil
+	}
 	_ = e.term.Close()
 	e.runDoneOnce.Do(func() { close(e.runDone) })
 }
@@ -492,6 +499,10 @@ func (e *Root) teardown(afterPanic bool) {
 		}
 	}
 	waitBounded(e.unmountGrace, unmount)
+	if e.nativeSurf != nil {
+		_ = e.nativeSurf.Close()
+		e.nativeSurf = nil
+	}
 	if afterPanic {
 		return
 	}
@@ -548,6 +559,7 @@ func (e *Root) reconcile() bool {
 	if e.flushing {
 		slice = 0
 	}
+	before := e.focus.Active()
 	committed, _ := e.reconciler.PerformWork(slice)
 	w := &e.work
 	if committed {
@@ -566,7 +578,7 @@ func (e *Root) reconcile() bool {
 	}
 	autoFocusIDs := e.host.takeAutoFocusIDs()
 	if committed && (len(autoFocusIDs) > 0 || e.host.takeFocusTargetsChanged() || e.focus.needsRepair()) {
-		e.focus.repair(e.host.Root, e.host.Portals, autoFocusIDs)
+		e.focus.repair(e.host.Root, e.host.Portals, autoFocusIDs, before)
 	}
 	return committed
 }
@@ -728,6 +740,121 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 	}
 
 	paintStart := time.Now()
+	caps := e.Capabilities()
+	activeRender := th.Render
+	if activeRender == RenderAuto && e.opts.HasRenderMode {
+		activeRender = e.opts.RenderMode
+	}
+
+	if e.nativeSurf != nil && activeRender == RenderText {
+		_ = e.nativeSurf.Close()
+		e.nativeSurf = nil
+		forceFull = true
+	}
+
+	if e.nativeSurf != nil {
+		e.mu.Lock()
+		w, h := e.width, e.height
+		e.mu.Unlock()
+		fb, paintRes := e.compositor.CompositeTree(container, portals, w, h, baseBG, baseFG, hl)
+		mirrorBufferCells(e.renderer.Front, e.compositor.workBG)
+		paintDur := time.Since(paintStart)
+		flushStart := time.Now()
+		wErr := e.nativeSurf.Present(fb)
+		presentDur := time.Since(flushStart)
+		nBytes := 0
+		if fb != nil {
+			nBytes = len(fb.Pix)
+		}
+		stats := FrameStats{
+			ReconcileDuration: recDur,
+			LayoutDuration:    layoutDur,
+			PaintDuration:     paintDur,
+			FlushDuration:     presentDur,
+			BytesWritten:      nBytes,
+			CellsPainted:      paintRes.CellsPainted,
+			LayoutVisited:     layoutVisited,
+			WriteError:        wErr,
+			SkippedFrames:     int(e.skippedFrames.Swap(0)),
+		}
+		e.publishFrame(stats)
+		if !e.loopActive.Load() {
+			e.reconciler.FlushPassiveEffects()
+		} else if committed {
+			select {
+			case e.effectCh <- struct{}{}:
+			default:
+			}
+		}
+		return true, presentDur
+	}
+
+	wantFullPixel := shouldUseFullPixelFrame(e.opts.Inline, activeRender, caps, container, portals)
+	if wantFullPixel {
+		e.mu.Lock()
+		w, h := e.width, e.height
+		e.mu.Unlock()
+		cw, ch := fullPixelCellSize(caps, w)
+		if e.compositor == nil {
+			e.compositor = newPixelCompositor(cw, ch)
+		} else {
+			e.compositor.SetCellSize(cw, ch)
+		}
+		fb, paintRes := e.compositor.CompositeTree(container, portals, w, h, baseBG, baseFG, hl)
+		mirrorBufferCells(e.renderer.Front, e.compositor.workBG)
+		paintDur := time.Since(paintStart)
+		diffStart := time.Now()
+		e.pixelSeq++
+		if e.pixelSeq == 0 {
+			e.pixelSeq = 1
+		}
+		encoded, ok := encodeFullPixelFrame(e.pixelOut[:0], fb, w, h, caps, e.pixelSeq)
+		diffDur := time.Since(diffStart)
+		if ok {
+			e.wasFullPixel = true
+			e.pixelOut = encoded
+			raw := slices.Clone(encoded)
+			stats := FrameStats{
+				ReconcileDuration: recDur,
+				LayoutDuration:    layoutDur,
+				PaintDuration:     paintDur,
+				DiffDuration:      diffDur,
+				CellsPainted:      paintRes.CellsPainted,
+				LayoutVisited:     layoutVisited,
+				SkippedFrames:     int(e.skippedFrames.Swap(0)),
+			}
+			frame := outputFrame{data: raw, stats: stats}
+			if e.flushCh == nil {
+				stats = e.writeFrame(frame)
+				flushDur = stats.FlushDuration
+				e.publishFrame(stats)
+			} else {
+				e.flushInFlight.Add(1)
+				select {
+				case e.flushCh <- frame:
+				case <-e.quitCh:
+					e.flushInFlight.Add(-1)
+				}
+				flushDur = time.Duration(e.lastWriteDur.Load())
+			}
+			if !e.loopActive.Load() {
+				e.reconciler.FlushPassiveEffects()
+			} else if committed {
+				select {
+				case e.effectCh <- struct{}{}:
+				default:
+				}
+			}
+			return true, flushDur
+		}
+	} else if e.wasFullPixel {
+		// Transitioning from full-frame pixel rendering to text rendering: clear any
+		// terminal image surface and repaint every text cell cleanly.
+		e.wasFullPixel = false
+		forceFull = true
+		e.renderer.Back.externalDirty = true
+	}
+
 	paintRes := paintTree(container, portals, e.renderer.Back, baseBG, baseFG, hl)
 	paintDur := time.Since(paintStart)
 	e.renderer.Cursor = paintRes.Cursor

@@ -3,46 +3,28 @@ package matrix
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/rivo/uniseg"
 )
 
-// useControlValue keeps local edits until the parent supplies a different value.
-// In controlled mode only the parent commits changes.
-func useControlValue[T comparable](c *Ctx, value, initial T, controlled bool, onChange func(T)) (T, func(T)) {
-	// Tie local edits to this version of the prop. A replacement discards
-	// those edits immediately, even if the parent later restores an old value.
-	source := UseMemo(c, func() *T { return &value }, value, controlled)
-	type edit struct {
-		source *T
-		local  T
+// A supplied value belongs to the parent, including zero values. Without
+// one, the default seeds local state once and changes still notify the parent.
+func useControlValue[T any](c *Ctx, value *T, initial T, onChange func(T)) (T, func(T)) {
+	local, set := UseState(c, initial)
+	if value != nil {
+		local = *value
 	}
-	state, set := UseState(c, edit{source, initial})
-	if controlled {
-		if onChange == nil {
-			onChange = func(T) {}
+	return local, func(next T) {
+		if value == nil {
+			set(next)
 		}
-		return value, onChange
-	}
-	if state.source != source {
-		state.local = value
-	}
-	return state.local, func(next T) {
-		set(edit{source, next})
 		if onChange != nil {
 			onChange(next)
 		}
 	}
-}
-
-func useTextValue(c *Ctx, value, fallback string, controlled bool, onChange func(string)) (string, func(string)) {
-	initial := value
-	if initial == "" {
-		initial = fallback
-	}
-	return useControlValue(c, value, initial, controlled, onChange)
 }
 
 // ButtonVariant selects one appearance for a button.
@@ -60,17 +42,9 @@ const (
 
 // ButtonProps configures a tactile Neo morphonic [Button].
 type ButtonProps struct {
-	Controlled bool          // Keep the supplied value authoritative until the parent accepts edits.
-	Variant    ButtonVariant // Takes precedence over the legacy appearance flags.
+	Variant    ButtonVariant
 	Label      string
 	Icon       string
-	Children   Node
-
-	Text       bool // Flat borderless text button
-	Flat       bool // Flat 1px rimmed button
-	Raised     bool // Borderless button rising on hover
-	Solid      bool // High-contrast inverted solid role fill
-	Filled     bool // Opaque page-colored panel fill
 	Glass      bool
 	Tinted     bool
 	Convex     bool
@@ -82,16 +56,17 @@ type ButtonProps struct {
 	Rounded    Radius
 	Role       ColorRole
 
-	Toggle    bool
-	Checked   bool
-	Loading   bool
-	Disabled  bool
-	Pulse     bool
-	Coalesce  bool
-	Compact   bool // 1-row capsule button (default is 3-row tactile Neo button unless Text is true)
-	ID        string
-	AutoFocus bool
-	Style     Style
+	Toggle         bool
+	Checked        *bool // When set, the parent owns the value.
+	DefaultChecked bool
+	Loading        bool
+	Disabled       bool
+	Pulse          bool
+	Coalesce       bool
+	Compact        bool // 1-row capsule button (default is 3-row tactile Neo button unless Variant is ButtonText)
+	ID             string
+	AutoFocus      bool
+	Style          Style
 
 	OnClick   func()
 	OnChecked func(bool)
@@ -120,32 +95,24 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		}
 	}, OnMount)
 
-	checkedState, setCheckedState := useControlValue(c, p.Checked, p.Checked, p.Controlled, p.OnChecked)
+	checkedState, setCheckedState := useControlValue(c, p.Checked, p.DefaultChecked, p.OnChecked)
 
 	wantWave := (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
 	waveStep := usePhase(c, wantWave, buttonWaveTick, buttonWaveSteps)
 	spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
 
 	variant := p.Variant
-	if variant == ButtonDefault {
-		switch {
-		case p.Text:
-			variant = ButtonText
-		case p.Flat:
-			variant = ButtonFlat
-		case p.Raised:
-			variant = ButtonRaised
-		}
-	} else {
-		p.Solid, p.Filled = variant == ButtonSolid, variant == ButtonFilled
-	}
+	solid := variant == ButtonSolid
+	filled := variant == ButtonFilled
 	baseElev, hoverDelta, activeElev := p.Elevation, p.Hover, p.Active
-	borderless := p.Borderless || variant == ButtonText || variant == ButtonRaised
+	borderless := p.Borderless || variant == ButtonText
 	switch variant {
 	case ButtonText, ButtonFlat:
 		baseElev = 0
 	case ButtonRaised:
-		baseElev = 0
+		if baseElev == 0 {
+			baseElev = 2
+		}
 		if hoverDelta == 0 {
 			hoverDelta = 1
 		}
@@ -156,9 +123,6 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		if baseElev == 0 {
 			baseElev = 2
 		}
-	}
-	if hoverDelta == 0 {
-		hoverDelta = -1
 	}
 	if activeElev == 0 {
 		activeElev = -2
@@ -196,31 +160,77 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		}
 	}
 
-	vis := morphVisual{
-		Elevation: ResolveElevation(baseElev, hoverDelta, activeElev, lifted, isPressed),
-		Pressed:   isPressed,
-		Glass:     p.Glass,
-		Filled:    p.Solid,
-		Opaque:    p.Filled && !p.Solid,
-		Tinted:    p.Tinted,
-		Role:      p.Role,
-		Hovered:   lifted,
-		Focused:   focus.Focused && !p.Disabled,
-		Active:    isPressed,
+	st := p.Style
+	if !p.Disabled && !p.Loading {
+		st.MouseShape = MouseShapePointer
 	}
-	fgCol := surfaceTextColor(vis, &th)
+	if variant == ButtonText && st.AlignSelf == AlignAuto {
+		st.AlignSelf = AlignCenter
+	}
+	if solid && p.Role == RoleDefault {
+		p.Role = RolePrimary
+	}
+	if variant == ButtonText && !st.BG.IsSet() {
+		accent := th.Primary
+		if p.Role != RoleDefault {
+			accent = th.RoleColor(p.Role)
+		}
+		if isPressed {
+			st.BG = Mix(th.BGSecondary, accent, .22)
+		} else if (hovered || focus.Focused) && !p.Disabled {
+			st.BG = Mix(th.BGSecondary, accent, .12)
+		}
+	}
 	if p.Disabled {
-		fgCol = th.FGDisabled.BlendOver(th.BG)
+		st.FG = th.FGDisabled.BlendOver(th.BGSecondary)
+		if !borderless {
+			st.BG = th.BGSecondary
+		}
 	} else if p.hoverRole != RoleDefault && (lifted || isPressed) {
-		fgCol = th.RoleColor(p.hoverRole)
+		st.FG = th.RoleColor(p.hoverRole)
+	} else if variant == ButtonText && focus.Focused && !isPressed {
+		if p.Role != RoleDefault {
+			st.FG = th.RoleColor(p.Role)
+		} else {
+			st.FG = th.FGHighlight
+		}
 	}
-
+	// Text and custom children inherit the same contrast and interaction
+	// colors from Surface. Keep the control silhouette visible inside a card.
+	if !st.BG.IsSet() && !solid && !p.Glass && !p.Tinted && !borderless {
+		if filled {
+			if th.Mode == ModeLight {
+				st.BG = th.ShadowLight
+			} else {
+				st.BG = Mix(th.BGSecondary, th.ShadowLight, .55)
+			}
+			if lifted {
+				st.BG = Mix(st.BG, th.Primary, .10)
+			}
+		} else {
+			accent := th.RoleColor(p.Role)
+			if p.Role == RoleDefault && (lifted || isPressed) {
+				accent = th.Primary
+			}
+			amount := .09
+			if variant == ButtonFlat {
+				amount = .045
+			}
+			if p.Role != RoleDefault {
+				amount = .14
+			}
+			if lifted {
+				amount += .065
+			}
+			if isPressed {
+				amount += .09
+			}
+			st.BG = Mix(th.BGSecondary, accent, amount)
+		}
+	}
 	var attrs TextAttr
-	if focus.Focused && !p.Disabled {
-		attrs |= AttrBold
-	}
-	if p.Disabled {
-		attrs |= AttrDim
+	if solid || isToggled || focus.Focused {
+		attrs = AttrBold
 	}
 
 	icon := p.Icon
@@ -229,24 +239,18 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 	}
 	var parts []Node
 	if icon != "" {
-		parts = append(parts, Text(icon, Style{FG: fgCol, Attrs: attrs, TextWrap: WrapNone, NoShrink: true}))
+		parts = append(parts, Text(icon, Style{Attrs: attrs, TextWrap: WrapNone, NoShrink: true}))
 	}
 	if p.Label != "" {
-		parts = append(parts, Text(p.Label, Style{FG: fgCol, Attrs: attrs, TextWrap: WrapNone, NoShrink: true}))
+		parts = append(parts, Text(p.Label, Style{Attrs: attrs, TextWrap: WrapTruncate}))
 	}
-	if p.Children != nil {
-		parts = append(parts, p.Children)
-	}
+	parts = append(parts, c.Children()...)
 
-	st := p.Style
 	st.FlexDirection = FlexRow
 	st.JustifyContent = JustifyCenter
 	st.AlignItems = AlignCenter
 	st.Gap = 1
-	st.NoShrink = true
-	if st.AlignSelf == AlignStretch {
-		st.AlignSelf = AlignStart
-	}
+	st.Overflow = OverflowHidden
 	compact := p.Compact || variant == ButtonText || th.Density == DensityCompact
 	if st.Height.IsAuto() {
 		if compact {
@@ -256,11 +260,17 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		}
 	}
 	if st.Padding == (Edges{}) {
-		if compact {
-			st.Padding = PadXY(1, 0)
-		} else {
-			st.Padding = PadXY(th.Density.padding(), 0)
+		// The painted edge already contributes one column on each side; single-glyph
+		// compact surfaced buttons need zero extra interior spaces so they stay tight.
+		singleGlyph := compact && !borderless && len(c.Children()) == 0 &&
+			len([]rune(icon))+len([]rune(p.Label)) == 1
+		pad := 1
+		if singleGlyph {
+			pad = 0
+		} else if !compact && st.FlexGrow == 0 {
+			pad = max(pad, th.Density.padding()-1)
 		}
+		st.Padding = PadXY(pad, 0)
 	}
 
 	wave := 0.0
@@ -278,8 +288,8 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 		Pressed:      isPressed,
 		Convex:       p.Convex,
 		Glass:        p.Glass,
-		Filled:       p.Solid,
-		Opaque:       p.Filled && !p.Solid,
+		Filled:       solid,
+		Opaque:       filled && !solid,
 		Tinted:       p.Tinted,
 		Borderless:   borderless,
 		Shadow:       p.Shadow,
@@ -314,8 +324,8 @@ var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
 })
 
 // Button renders an interactive Neo morphonic button.
-func Button(props ButtonProps) *Element {
-	return buttonComp(props)
+func Button(props ButtonProps, children ...Node) *Element {
+	return buttonComp(props, children...)
 }
 
 // CloseButtonProps configures a compact Neo [CloseButton].
@@ -367,7 +377,10 @@ func ButtonGroup(props ButtonGroupProps, children ...Node) *Element {
 		st.FlexDirection = FlexRow
 	}
 	st.AlignItems = AlignCenter
-	if st.AlignSelf == AlignStretch {
+	if props.Vertical {
+		st.AlignItems = AlignStretch
+	}
+	if st.AlignSelf == AlignAuto || st.AlignSelf == AlignStretch {
 		st.AlignSelf = AlignStart
 	}
 	if st.Padding == (Edges{}) {
@@ -409,9 +422,9 @@ func splitGraphemes(s string) []string {
 }
 
 // Scan backwards only as far as the visible prefix, leaving one cell for the cursor.
-func cursorWindow(line []string, cursor, offset, width int) (start, x int) {
+func cursorWindow(line []string, cursor, width int) (start, x int) {
 	start = cursor
-	for start > offset {
+	for start > 0 {
 		w := max(1, StringWidth(line[start-1]))
 		if x+w >= width {
 			break
@@ -435,8 +448,7 @@ func graphemesFitting(line []string, width int) int {
 
 // InputProps configures a grapheme-aware single-line Neo [Input].
 type InputProps struct {
-	Controlled   bool // Keep the supplied value authoritative until the parent accepts edits.
-	Value        string
+	Value        *string // When set, the parent owns the value.
 	DefaultValue string
 	Placeholder  string
 	Prefix       string
@@ -448,7 +460,6 @@ type InputProps struct {
 	Framed       bool // 3-row carved morphonic frame instead of compact 1-row capsule well
 	Role         ColorRole
 	Rounded      Radius
-	Width        Dimension
 	ID           string
 	AutoFocus    bool
 	Style        Style
@@ -462,10 +473,9 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	hovered, setHovered := UseState(c, false)
 	measureRef, fieldRect := UseMeasure(c)
 
-	internalVal, setInternalVal := useTextValue(c, p.Value, p.DefaultValue, p.Controlled, p.OnChange)
+	internalVal, setInternalVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 	clusters := UseMemo(c, func() []string { return splitGraphemes(internalVal) }, internalVal)
 	cursorIdx, setCursorIdx := UseState(c, len(clusters))
-	scrollOff, setScrollOff := UseState(c, 0)
 	if cursorIdx > len(clusters) {
 		cursorIdx = len(clusters)
 	}
@@ -495,10 +505,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 
 	availW := max(1, fieldRect.W)
-	curScroll, cursorCellX := cursorWindow(displayClusters, cursorIdx, scrollOff, availW)
-	if curScroll != scrollOff && fieldRect.W > 0 {
-		setScrollOff(curScroll)
-	}
+	curScroll, cursorCellX := cursorWindow(displayClusters, cursorIdx, availW)
 	visible := displayClusters[curScroll:]
 	fg := th.FG
 	shown := strings.Join(visible[:graphemesFitting(visible, availW)], "")
@@ -537,7 +544,11 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 
 	var children []Node
 	if p.Prefix != "" {
-		children = append(children, Text(p.Prefix, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()))
+		preFG := th.Primary
+		if p.Disabled {
+			preFG = th.FGDisabled.BlendOver(th.BG)
+		}
+		children = append(children, Text(p.Prefix, NewStyle().FGColor(preFG).NoWrapText().Fixed()))
 	}
 	children = append(children, textCell)
 	if p.Suffix != "" {
@@ -545,9 +556,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 
 	st := p.Style
-	if !p.Width.IsAuto() {
-		st.Width = p.Width
-	} else if st.Width.IsAuto() {
+	if st.Width.IsAuto() {
 		st.Width = Pct(100)
 	}
 	if st.Height.IsAuto() {
@@ -558,12 +567,24 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		}
 	}
 	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
+		if !p.Framed && p.Prefix != "" {
+			st.Padding = PadXY(2, 0)
+		} else {
+			st.Padding = PadXY(1, 0)
+		}
 	}
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
 	st.MouseShape = MouseShapeText
+	if !st.BG.IsSet() && !p.Framed {
+		st.BG = th.BGInset
+		if focus.Focused && !p.Disabled {
+			st.BG = th.FGHighlightBG
+		} else if hovered && !p.Disabled {
+			st.BG = Mix(th.BGInset, th.BGSecondary, .45)
+		}
+	}
 
 	rad := p.Rounded
 	if rad == RadiusMD && !p.Framed {
@@ -575,7 +596,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		Focusable:  !p.Disabled,
 		AutoFocus:  p.AutoFocus,
 		Elevation:  -2,
-		Borderless: !p.Framed && !focus.Focused,
+		Borderless: !p.Framed,
 		Rounded:    rad,
 		Role:       p.Role,
 		Hovered:    hovered && !p.Disabled,
@@ -695,8 +716,7 @@ func Input(props InputProps) *Element {
 
 // TextAreaProps configures a multi-line grapheme-aware Neo [TextArea].
 type TextAreaProps struct {
-	Controlled      bool // Keep the supplied value authoritative until the parent accepts edits.
-	Value           string
+	Value           *string // When set, the parent owns the value.
 	DefaultValue    string
 	Placeholder     string
 	Rows            int
@@ -716,7 +736,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	measureRef, vpRect := UseMeasure(c)
 
-	val, setVal := useTextValue(c, p.Value, p.DefaultValue, p.Controlled, p.OnChange)
+	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 	lines := UseMemo(c, func() [][]string {
 		raw := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
 		lines := make([][]string, len(raw))
@@ -734,12 +754,15 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	curRow = max(0, min(len(lines)-1, curRow))
 	curCol = max(0, min(len(lines[curRow]), curCol))
 
-	visRows := p.Rows
-	if visRows <= 0 {
-		visRows = max(3, vpRect.H)
+	// Keep the intrinsic height independent from the last constrained
+	// viewport, so shrinking a form cannot permanently collapse its editor.
+	rows := p.Rows
+	if rows <= 0 {
+		rows = 3
 	}
+	visRows := rows
 	if vpRect.H > 0 {
-		visRows = min(visRows, vpRect.H)
+		visRows = vpRect.H
 	}
 	topRow = max(0, min(len(lines)-visRows, topRow))
 	if !manual {
@@ -769,10 +792,13 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 
 	gutterW := 0
 	if p.ShowLineNumbers {
-		gutterW = len(fmt.Sprintf("%d", max(9, len(lines)))) + 2
+		gutterW = len(strconv.Itoa(len(lines))) + 2
+		if vpRect.W <= gutterW {
+			gutterW = 0
+		}
 	}
 	availW := max(1, vpRect.W-gutterW)
-	left, cursorX := cursorWindow(lines[curRow], curCol, 0, availW)
+	left, cursorX := cursorWindow(lines[curRow], curCol, availW)
 	visibleLine := func(r int) []string {
 		if r == curRow {
 			return lines[r][left:]
@@ -780,27 +806,31 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		return lines[r]
 	}
 
-	rowNodes := make([]Node, 0, visRows)
-	if val == "" && p.Placeholder != "" {
-		rowNodes = append(rowNodes, Text(Truncate(p.Placeholder, availW, "…"), NewStyle().FGColor(th.FGSecondary).NoWrapText()))
-	} else {
-		for r := topRow; r < min(len(lines), topRow+visRows); r++ {
-			line := visibleLine(r)
-			lineStr := strings.Join(line[:graphemesFitting(line, availW)], "")
-			if p.ShowLineNumbers {
-				num := fmt.Sprintf("%*d │", gutterW-2, r+1)
-				numFG := th.FGSecondary
-				if r == curRow && focus.Focused {
-					numFG = th.Primary
-				}
-				rowNodes = append(rowNodes, RichText(Props{Style: NewStyle().NoWrapText()},
-					S(num, NewStyle().FGColor(numFG)),
-					S(lineStr, NewStyle().FGColor(th.FG)),
-				).Key(fmt.Sprintf("ta-%d", r)))
-			} else {
-				rowNodes = append(rowNodes, Text(lineStr, NewStyle().FGColor(th.FG).NoWrapText()).Key(fmt.Sprintf("ta-%d", r)))
-			}
+	rowNodes := make([]Node, 0, min(visRows, len(lines)))
+	for r := topRow; r < min(len(lines), topRow+visRows); r++ {
+		line := visibleLine(r)
+		lineStr := strings.Join(line[:graphemesFitting(line, availW)], "")
+		fg, numFG := th.FG, th.FGSecondary
+		style := NewStyle().WPct(100).H(1).Fixed().NoWrapText()
+		if r == curRow && focus.Focused && !p.Disabled {
+			numFG = th.Primary
+			style.BG = th.Primary.Alpha(.08)
 		}
+		if val == "" {
+			lineStr, fg = Truncate(p.Placeholder, availW, "…"), th.FGSecondary
+		}
+		if p.Disabled {
+			fg = th.FGDisabled
+		}
+		var row *Element
+		if gutterW > 0 {
+			row = RichText(Props{Style: style},
+				S(fmt.Sprintf("%*d  ", gutterW-2, r+1), NewStyle().FGColor(numFG)),
+				S(lineStr, NewStyle().FGColor(fg)))
+		} else {
+			row = Text(lineStr, style.FGColor(fg))
+		}
+		rowNodes = append(rowNodes, row.Key(strconv.Itoa(r)))
 	}
 
 	var hwCursor Cursor
@@ -821,7 +851,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		st.Width = Pct(100)
 	}
 	if st.Height.IsAuto() {
-		st.Height = Cells(visRows + 2)
+		st.Height = Cells(rows + 2 + st.Padding.Vertical())
 	}
 	if st.Padding == (Edges{}) {
 		st.Padding = PadXY(1, 0)
@@ -1022,33 +1052,29 @@ func TextArea(props TextAreaProps) *Element {
 
 // SwitchProps configures a tactile Neo SDF pill toggle [Switch].
 type SwitchProps struct {
-	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
-	Checked    bool
-	Label      string
-	Disabled   bool
-	Tinted     bool
-	Elevation  int
-	Role       ColorRole
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnChange   func(bool)
+	Checked        *bool // When set, the parent owns the value.
+	DefaultChecked bool
+	Label          string
+	Disabled       bool
+	Tinted         bool
+	Elevation      int
+	Role           ColorRole
+	ID             string
+	AutoFocus      bool
+	Style          Style
+	OnChange       func(bool)
 }
 
-type switchPixelData struct {
+type switchGraphic struct {
 	Checked  bool
 	Focused  bool
 	Disabled bool
 	Tinted   bool
 	Depth    int
 	Role     ColorRole
-	Theme    Theme
-	PhysCW   int
-	PhysCH   int
 }
 
-func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
-	th := &d.Theme
+func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	accentOK := th.Primary
 	if d.Role != RoleDefault {
 		accentOK = th.RoleColor(d.Role)
@@ -1062,7 +1088,10 @@ func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
 	if d.Checked {
 		railOK = accentOK
 	}
-	knobOK := th.BG
+	knobOK := NeoWhite
+	if !d.Checked && th.Mode == ModeLight {
+		knobOK = NeoWhite
+	}
 	if d.Disabled {
 		railOK = material
 		if d.Checked {
@@ -1076,14 +1105,16 @@ func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
 	lit := okRGB(ml.lightPeak)
 	dark := okRGB(ml.darkPeak)
 	knob := okRGB(knobOK)
-	prim := okRGB(th.Primary)
+	focusRing := okRGB(th.Primary)
+	if d.Checked && (d.Role == RoleDefault || d.Role == RolePrimary) {
+		focusRing = okRGB(th.FGHighlight)
+	}
 	border := okRGB(th.Border.BlendOver(th.BG))
 
 	physW := float64(fb.Width)
 	physH := float64(fb.Height)
-	line := min(physH, float64(d.PhysCH))
 	cx, cy := physW*0.5, physH*0.5
-	hy := max(3.0, line*0.5*switchRailPx*controlScale)
+	hy := max(3.0, physH*0.5*switchRailPx*controlScale)
 	hx := min(physW*0.5-0.5, hy*switchRailAspc)
 	rad := hy
 	sigma := max(1.0, hy*0.36)
@@ -1110,10 +1141,10 @@ func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
 		} else {
 			in = insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, rad), sigma, rail, dark, lit, 0.70, 0.64)
 			if d.Focused && dist > -1.6 {
-				in = mixRGB(in, prim, clamp01(1.0-(-dist)/1.6)*0.85)
+				in = mixRGB(in, focusRing, clamp01(1.0-(-dist)/1.6)*0.88)
 			}
 			dShd := math.Hypot(fx-(knobCX-ml.lx*1.2), fy-(cy-ml.ly*1.2)) - knobR
-			in = mixRGB(in, dark, gaussianShadowWeight(dShd, max(1.0, knobR*0.40))*0.55)
+			in = mixRGB(in, dark, gaussianShadowWeight(dShd, max(1.0, knobR*0.40))*0.60)
 		}
 		dk := math.Hypot(fx-knobCX, fy-cy) - knobR
 		if kc := clamp01(0.5 - dk); kc > 0 {
@@ -1128,8 +1159,8 @@ func drawSwitchPixels(fb *Framebuffer, d switchPixelData) {
 	})
 }
 
-func useToggle(c *Ctx, value, disabled, controlled bool, onChange func(bool)) (bool, func()) {
-	checked, set := useControlValue(c, value, value, controlled, onChange)
+func useToggle(c *Ctx, value *bool, initial, disabled bool, onChange func(bool)) (bool, func()) {
+	checked, set := useControlValue(c, value, initial, onChange)
 	return checked, func() {
 		if !disabled {
 			set(!checked)
@@ -1143,6 +1174,7 @@ func toggleRow(th *Theme, focus FocusHandle, autoFocus, disabled bool, st Style,
 		lblFG := th.FG
 		var attrs TextAttr
 		if focus.Focused && !disabled {
+			lblFG = th.Primary
 			attrs |= AttrBold
 		}
 		if disabled {
@@ -1181,51 +1213,13 @@ func toggleRow(th *Theme, focus FocusHandle, autoFocus, disabled bool, st Style,
 
 var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-	checked, toggle := useToggle(c, p.Checked, p.Disabled, p.Controlled, p.OnChange)
+	checked, toggle := useToggle(c, p.Checked, p.DefaultChecked, p.Disabled, p.OnChange)
 
 	depth := controlDepth(p.Elevation, switchDefaultDepth)
-	var pillNode Node
-	if usePixels {
-		physCW, physCH := physicalCellPixels(caps)
-		pillNode = Pixels(switchPixelData{
-			Checked: checked, Focused: focus.Focused && !p.Disabled, Disabled: p.Disabled,
-			Tinted: p.Tinted, Depth: depth, Role: p.Role, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: NewStyle().W(5).H(1).Fixed()}, drawSwitchPixels)
-	} else {
-		accentOK := th.Primary
-		if p.Role != RoleDefault {
-			accentOK = th.RoleColor(p.Role)
-		}
-		ml := controlWell(th.BG, 0.25, -2, depth, switchDefaultDepth, &th, th.Light)
-		railCol := Mix(ml.bodyOK, th.FG, .17)
-		if checked {
-			railCol = accentOK
-		}
-		if focus.Focused && !p.Disabled {
-			railCol = Mix(railCol, th.Primary, 0.25)
-		}
-		knobCol := th.BG
-		if !p.Disabled && !checked {
-			knobCol = th.FG
-		}
-		if p.Disabled {
-			railCol = Mix(th.BG, th.FG, 0.12)
-			knobCol = th.FGDisabled.BlendOver(th.BG)
-		}
-		knob := S("●", NewStyle().FGColor(knobCol).BGColor(railCol).Bold())
-		space := S("  ", NewStyle().BGColor(railCol))
-		if checked {
-			knob, space = space, knob
-		}
-		pillNode = RichText(Props{Style: NewStyle().W(5).H(1).NoWrapText().Fixed()},
-			S("▐", NewStyle().FGColor(railCol).BGColor(th.BG)),
-			knob, space,
-			S("▌", NewStyle().FGColor(railCol).BGColor(th.BG)),
-		)
-	}
+	pillNode := graphic(switchGraphic{Checked: checked, Focused: focus.Focused && !p.Disabled, Disabled: p.Disabled,
+		Tinted: p.Tinted, Depth: depth, Role: p.Role}, Props{Style: NewStyle().W(4).H(1).Fixed()})
 
 	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, pillNode, toggle)
 })
@@ -1237,31 +1231,27 @@ func Switch(props SwitchProps) *Element {
 
 // CheckboxProps configures a tactile Neo SDF [Checkbox].
 type CheckboxProps struct {
-	Controlled    bool // Keep the supplied value authoritative until the parent accepts edits.
-	Checked       bool
-	Indeterminate bool
-	Label         string
-	Disabled      bool
-	Role          ColorRole
-	ID            string
-	AutoFocus     bool
-	Style         Style
-	OnChange      func(bool)
+	Checked        *bool // When set, the parent owns the value.
+	DefaultChecked bool
+	Indeterminate  bool
+	Label          string
+	Disabled       bool
+	Role           ColorRole
+	ID             string
+	AutoFocus      bool
+	Style          Style
+	OnChange       func(bool)
 }
 
-type checkboxPixelData struct {
+type checkboxGraphic struct {
 	Checked       bool
 	Indeterminate bool
 	Focused       bool
 	Disabled      bool
 	Role          ColorRole
-	Theme         Theme
-	PhysCW        int
-	PhysCH        int
 }
 
-func drawCheckboxPixels(fb *Framebuffer, d checkboxPixelData) {
-	th := &d.Theme
+func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	accentOK := controlAccent(d.Role, th)
 	if d.Role == RoleDefault && (d.Checked || d.Indeterminate) {
 		accentOK = th.Primary
@@ -1271,8 +1261,12 @@ func drawCheckboxPixels(fb *Framebuffer, d checkboxPixelData) {
 	}
 	ml := resolveMorphLighting(morphVisual{Elevation: -2}, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
 	tileOK := ml.bodyOK
+	selected := d.Checked || d.Indeterminate
 	if d.Disabled {
 		tileOK = th.BG
+	} else if selected {
+		tileOK = accentOK
+		accentOK = contrastInk(tileOK)
 	}
 
 	canvas := okRGB(th.BG)
@@ -1285,9 +1279,8 @@ func drawCheckboxPixels(fb *Framebuffer, d checkboxPixelData) {
 
 	physW := float64(fb.Width)
 	physH := float64(fb.Height)
-	line := min(physH, float64(d.PhysCH))
 	cx, cy := physW*0.5, physH*0.5
-	h := max(3.0, line*0.5*checkboxSidePx*controlScale)
+	h := max(3.0, physH*0.5*checkboxSidePx*controlScale)
 	rad := h * checkboxRadiusPx / (checkboxSidePx / 2)
 	sigma := max(1.0, h*0.28)
 	offX := ml.lx * h * 0.22
@@ -1308,25 +1301,26 @@ func drawCheckboxPixels(fb *Framebuffer, d checkboxPixelData) {
 		if cov <= 0 {
 			return canvas[0], canvas[1], canvas[2]
 		}
-		var in rgbF
-		if d.Disabled {
-			in = tile
-			if dist > -1.0 {
-				in = mixRGB(in, border, clamp01(dist+1.0))
+		in := tile
+		if !selected && !d.Disabled {
+			in = insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, h, h, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, h, h, rad), sigma, tile, dark, lit, .48, .42)
+		}
+		if d.Focused {
+			ring := prim
+			if selected && (d.Role == RoleDefault || d.Role == RolePrimary) {
+				ring = okRGB(th.FGHighlight)
 			}
-		} else {
-			in = insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, h, h, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, h, h, rad), sigma, tile, dark, lit, 0.78, 0.72)
-			if d.Focused && dist > -1.6 {
-				in = mixRGB(in, prim, clamp01(1.0-(-dist)/1.6)*0.85)
-			}
+			in = mixRGB(in, ring, clamp01(dist+2))
+		} else if !selected {
+			in = mixRGB(in, border, clamp01(dist+1.5))
 		}
 		switch {
 		case d.Indeterminate:
 			dm := sdSeg(fx, fy, cx-5*u, cy, cx+5*u, cy) - barHW
 			in = mixRGB(in, acc, clamp01(0.5-dm))
 		case d.Checked:
-			d1 := sdSeg(fx, fy, cx-4*u, cy, cx-1*u, cy+3*u)
-			d2 := sdSeg(fx, fy, cx-1*u, cy+3*u, cx+4*u, cy-2*u)
+			d1 := sdSeg(fx, fy, cx-4*u, cy-0.25*u, cx-1*u, cy+2.5*u)
+			d2 := sdSeg(fx, fy, cx-1*u, cy+2.5*u, cx+4*u, cy-2.5*u)
 			dc := min(d1, d2) - checkHW
 			in = mixRGB(in, acc, clamp01(0.5-dc))
 		}
@@ -1337,46 +1331,12 @@ func drawCheckboxPixels(fb *Framebuffer, d checkboxPixelData) {
 
 var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-	checked, toggle := useToggle(c, p.Checked, p.Disabled, p.Controlled, p.OnChange)
+	checked, toggle := useToggle(c, p.Checked, p.DefaultChecked, p.Disabled, p.OnChange)
 
-	var boxNode Node
-	if usePixels {
-		physCW, physCH := physicalCellPixels(caps)
-		boxNode = Pixels(checkboxPixelData{
-			Checked: checked, Indeterminate: p.Indeterminate, Focused: focus.Focused && !p.Disabled,
-			Disabled: p.Disabled, Role: p.Role, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: NewStyle().W(3).H(1).Fixed()}, drawCheckboxPixels)
-	} else {
-		ml := resolveMorphLighting(morphVisual{Elevation: -2}, Mix(th.BG, th.ShadowDark, 0.25), &th, th.Light)
-		tileCol := Mix(ml.bodyOK, th.FG, .16)
-		if focus.Focused && !p.Disabled {
-			tileCol = Mix(tileCol, th.Primary, 0.25)
-		}
-		accentOK := th.Primary
-		if p.Role != RoleDefault {
-			accentOK = th.RoleColor(p.Role)
-		}
-		if p.Disabled {
-			accentOK = th.FGDisabled.BlendOver(th.BG)
-		}
-		glyph := "□"
-		if !checked && !p.Indeterminate && !p.Disabled {
-			accentOK = th.FGSecondary
-		}
-		if p.Indeterminate {
-			glyph = "−"
-		} else if checked {
-			glyph = "✓"
-		}
-		boxNode = RichText(Props{Style: NewStyle().W(3).H(1).NoWrapText().Fixed()},
-			S("▐", NewStyle().FGColor(tileCol).BGColor(th.BG)),
-			S(glyph, NewStyle().FGColor(accentOK).BGColor(tileCol).Bold()),
-			S("▌", NewStyle().FGColor(tileCol).BGColor(th.BG)),
-		)
-	}
+	boxNode := graphic(checkboxGraphic{Checked: checked, Indeterminate: p.Indeterminate, Focused: focus.Focused && !p.Disabled,
+		Disabled: p.Disabled, Role: p.Role}, Props{Style: NewStyle().W(3).H(1).Fixed()})
 
 	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, boxNode, toggle)
 })
@@ -1386,8 +1346,8 @@ func Checkbox(props CheckboxProps) *Element {
 	return checkboxComp(props)
 }
 
-// RadioOption defines a selectable item in a [RadioGroup].
-type RadioOption[T comparable] struct {
+// Choice is an option in a [RadioGroup] or [Select].
+type Choice[T comparable] struct {
 	Label    string
 	Value    T
 	Disabled bool
@@ -1395,30 +1355,26 @@ type RadioOption[T comparable] struct {
 
 // RadioGroupProps configures a tactile Neo [RadioGroup].
 type RadioGroupProps[T comparable] struct {
-	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
-	Options    []RadioOption[T]
-	Value      T
-	Horizontal bool
-	Disabled   bool
-	Role       ColorRole
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnChange   func(T)
+	Options      []Choice[T]
+	Value        *T // When set, the parent owns the value.
+	DefaultValue T
+	Horizontal   bool
+	Disabled     bool
+	Role         ColorRole
+	ID           string
+	AutoFocus    bool
+	Style        Style
+	OnChange     func(T)
 }
 
-type radioPixelData struct {
+type radioGraphic struct {
 	Checked  bool
 	Focused  bool
 	Disabled bool
 	Role     ColorRole
-	Theme    Theme
-	PhysCW   int
-	PhysCH   int
 }
 
-func drawRadioPixels(fb *Framebuffer, d radioPixelData) {
-	th := &d.Theme
+func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	accentOK := th.Primary
 	if d.Role != RoleDefault {
 		accentOK = th.RoleColor(d.Role)
@@ -1438,9 +1394,8 @@ func drawRadioPixels(fb *Framebuffer, d radioPixelData) {
 
 	physW := float64(fb.Width)
 	physH := float64(fb.Height)
-	line := min(physH, float64(d.PhysCH))
 	cx, cy := physW*0.5, physH*0.5
-	outerR := max(3.0, line*0.5*radioSidePx*controlScale)
+	outerR := max(3.0, physH*0.5*radioSidePx*controlScale)
 	orbR := outerR * radioDotFrac
 	sigma := max(1.0, outerR*0.35)
 	offX := ml.lx * outerR * 0.25
@@ -1460,9 +1415,14 @@ func drawRadioPixels(fb *Framebuffer, d radioPixelData) {
 			}
 		} else {
 			in = insetWell(math.Hypot(fx-(cx-offX), fy-(cy-offY))-outerR, math.Hypot(fx-(cx+offX), fy-(cy+offY))-outerR, sigma, well, dark, lit, 0.78, 0.74)
-			if d.Focused && dOuter > -1.6 {
-				in = mixRGB(in, prim, clamp01(1.0-(-dOuter)/1.6)*0.85)
+			edge := border
+			if d.Checked {
+				edge = acc
 			}
+			if d.Focused {
+				edge = prim
+			}
+			in = mixRGB(in, edge, clamp01(dOuter+1.8))
 		}
 		if d.Checked {
 			if oc := clamp01(0.5 - (math.Hypot(fx-cx, fy-cy) - orbR)); oc > 0 {
@@ -1481,10 +1441,9 @@ func drawRadioPixels(fb *Framebuffer, d radioPixelData) {
 func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 	return genericComponent("RadioGroup", props, func(c *Ctx, p RadioGroupProps[T]) Node {
 		th := UseTheme(c)
-		caps, usePixels := useWidgetPixels(c, th)
 		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 
-		curVal, setCurVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
+		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 
 		selectVal := func(v T) {
 			if p.Disabled {
@@ -1497,7 +1456,10 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 			if p.Disabled || len(p.Options) == 0 {
 				return
 			}
-			curIdx := 0
+			curIdx := -1
+			if delta < 0 {
+				curIdx = 0
+			}
 			for i, o := range p.Options {
 				if o.Value == curVal {
 					curIdx = i
@@ -1513,61 +1475,67 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 			}
 		}
 
-		physCW, physCH := physicalCellPixels(caps)
+		hover, setHover := UseState(c, -1)
+		accent := th.Primary
+		if p.Role != RoleDefault {
+			accent = th.RoleColor(p.Role)
+		}
 		items := make([]Node, 0, len(p.Options))
-		for i, opt := range p.Options {
-			o := opt
-			isChecked := o.Value == curVal
-			isDisabled := p.Disabled || o.Disabled
-			var orb Node
-			if usePixels {
-				orb = Pixels(radioPixelData{
-					Checked: isChecked, Focused: focus.Focused && isChecked && !isDisabled,
-					Disabled: isDisabled, Role: p.Role, Theme: th, PhysCW: physCW, PhysCH: physCH,
-				}, Props{Style: NewStyle().W(2).H(1).Fixed()}, drawRadioPixels)
-			} else {
-				ch := "○"
-				fg := Mix(th.BG, th.FGSecondary, 0.65)
-				var attrs TextAttr
-				if isChecked {
-					ch = "●"
-					fg = th.Primary
-					if p.Role != RoleDefault {
-						fg = th.RoleColor(p.Role)
-					}
-					attrs |= AttrBold
-				} else if focus.Focused && !isDisabled {
-					fg = th.Primary
+		for i, o := range p.Options {
+			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
+			focused := selected && focus.Focused && !disabled
+			fg, bg := th.FGSecondary, th.BGInset
+			var attrs TextAttr
+			if hover == i && !disabled {
+				bg, fg = th.BGTinted, th.FG
+			}
+			if selected {
+				attrs = AttrBold
+				fg, bg = accent, Mix(th.BGSecondary, accent, .16)
+				if focused && p.Horizontal {
+					fg, bg = contrastInk(accent), accent
 				}
-				orb = Text(ch, Style{FG: fg, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
 			}
-
-			lblFG := th.FG
-			var lblAttrs TextAttr
-			if isChecked && focus.Focused && !isDisabled {
-				lblAttrs |= AttrBold
+			if disabled {
+				fg, bg = th.FGDisabled, th.BGInset
 			}
-			if isDisabled {
-				lblFG = th.FGDisabled.BlendOver(th.BG)
-				lblAttrs |= AttrDim
+			label := Text(o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})
+			st := NewStyle().Row().H(1).Align(AlignCenter).Clip()
+			if !disabled {
+				st.MouseShape = MouseShapePointer
 			}
-			items = append(items, Row(Props{
-				Style: NewStyle().Align(AlignCenter).GapAll(1).Fixed(),
+			item := SurfaceProps{Style: st, Borderless: true,
+				OnMouseEnter: func(*MouseEvent) {
+					if !disabled {
+						setHover(i)
+					}
+				},
+				OnMouseLeave: func(*MouseEvent) { setHover(-1) },
 				OnClick: func(ev *MouseEvent) {
 					ev.StopPropagation()
-					if !isDisabled {
+					if !disabled {
 						focus.Focus()
 						selectVal(o.Value)
 					}
 				},
-			}, orb, Text(o.Label, Style{FG: lblFG, Attrs: lblAttrs, TextWrap: WrapNone, NoShrink: true})).Key(fmt.Sprintf("rad-%d", i)))
+			}
+			var orb Node
+			if p.Horizontal {
+				item.Style = st.Grow(1).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
+				item.Rounded = RadiusPill
+			} else {
+				item.Style = st.GapAll(1)
+				orb = graphic(radioGraphic{Checked: selected, Focused: focused, Disabled: disabled, Role: p.Role}, Props{Style: NewStyle().W(1).H(1).Fixed()})
+			}
+			items = append(items, Surface(item, orb, label).Key(strconv.Itoa(i)))
 		}
 
 		st := p.Style
 		if p.Horizontal {
 			st.FlexDirection = FlexRow
-			if st.Gap == 0 {
-				st.Gap = 2
+			st.FlexWrap = Wrap
+			if st.Gap == 0 && st.ColGap == 0 {
+				st.ColGap = 1
 			}
 		} else {
 			st.FlexDirection = FlexColumn
@@ -1600,118 +1568,168 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 
 // SliderProps configures a tactile Neo SDF range [Slider].
 type SliderProps struct {
-	Controlled bool // Keep the supplied value authoritative until the parent accepts edits.
-	Value      float64
-	Min        float64
-	Max        float64
-	Step       float64
-	Ticks      int
-	Elevation  int
-	Label      string
-	ShowValue  bool
-	Disabled   bool
-	Role       ColorRole
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnChange   func(float64)
+	Value        *float64 // When set, the parent owns the value.
+	DefaultValue float64
+	Min          float64
+	Max          float64
+	Step         float64
+	Ticks        int
+	Elevation    int
+	Label        string
+	ShowValue    bool
+	Disabled     bool
+	Role         ColorRole
+	ID           string
+	AutoFocus    bool
+	Style        Style
+	OnChange     func(float64)
 }
 
-type sliderPixelData struct {
+type sliderGraphic struct {
 	Ratio   float64
+	Hovered bool
 	Focused bool
+	Active  bool
 	Depth   int
 	Ticks   int
 	Accent  Color
-	Theme   Theme
-	PhysCW  int
-	PhysCH  int
 }
 
-func drawSliderPixels(fb *Framebuffer, d sliderPixelData) {
-	th := &d.Theme
+func (d sliderGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	ratio := clamp01(d.Ratio)
 	steps := d.Ticks
 	if steps < 2 {
 		steps = 0
 	}
-	fillOK := Mix(th.BG, d.Accent, 0.30)
-	ml := controlWell(th.BG, 0.25, -2, d.Depth, rangeDefaultDepth, th, th.Light)
+	alphaOut := caps.KittyGraphics || caps.ITerm2Graphics
 	canvas := okRGB(th.BG)
-	body := okRGB(ml.bodyOK)
-	lit := okRGB(ml.lightPeak)
-	dark := okRGB(ml.darkPeak)
-	fill := okRGB(fillOK)
+	trackCol := Mix(th.BG, th.FG, 0.10)
+	if th.Mode == ModeLight {
+		trackCol = Mix(th.BG, th.FG, 0.11)
+	}
+	track := okRGB(trackCol)
 	acc := okRGB(d.Accent)
-	knob := okRGB(th.BG)
+	knob := okRGB(th.FG)
 	prim := okRGB(th.Primary)
+	shdCol := okRGB(NeoBlack)
+	shdAlpha := 0.45
+	if th.Mode == ModeLight {
+		shdAlpha = 0.22
+	}
 
 	physW := float64(fb.Width)
 	physH := float64(fb.Height)
-	line := min(physH, float64(d.PhysCH))
 	cy := physH * 0.5
-	hy := max(3.0, line*0.5*rangeSliderPx*controlScale)
-	cx := physW * 0.5
-	hx := max(hy, physW*0.5-0.5)
-	sigma := max(1.0, hy*0.32)
-	offX := ml.lx * max(0.8, hy*0.22)
-	offY := ml.ly * max(0.8, hy*0.22)
-	knobR := max(2.0, hy*rangeKnobFrac)
-	fillHY := hy * rangeFillFrac
-	knobCX := (cx - hx + hy) + ratio*(2*(hx-hy))
-	fillL := cx - hx + (hy - fillHY)
-	fillR := max(fillL+2*fillHY, knobCX)
-	fillHX := (fillR - fillL) * 0.5
-	tickX0, tickPitch := cx-hx+hy, 0.0
-	if steps > 0 {
-		tickPitch = 2 * (hx - hy) / float64(steps)
+	baseKnobR := min(physW*0.45, min(6.0, max(4.0, physH*0.30)))
+	knobR := baseKnobR
+	if d.Active {
+		knobR = baseKnobR * 1.15
+	} else if d.Hovered {
+		knobR = baseKnobR * 1.10
 	}
-	tickR := max(1.0, hy*rangeTickPx/rangeSliderPx)
+	hy := max(1.8, min(2.0, physH*0.10))
+	cx := physW * 0.5
+	padX := baseKnobR + 3.5
+	travel := max(0, physW-2*padX)
+	hx := max(hy, physW*0.5-0.5)
+	knobCX := padX + ratio*travel
+	tickX0, tickPitch := padX, 0.0
+	if steps > 0 {
+		tickPitch = travel / float64(steps)
+	}
+	tickR := max(1.3, hy*0.55)
 	reached := ratio + 1e-4
 
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
-		col := canvas
-		dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, hy)
-		if cov := clamp01(0.5 - dist); cov > 0 {
-			in := insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, hy), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, hy), sigma, body, dark, lit, 0.78, 0.72)
-			if fc := clamp01(0.5 - sdRoundedBox(fx, fy, fillL+fillHX, cy, fillHX, fillHY, fillHY)); fc > 0 {
-				in = mixRGB(in, fill, fc)
+	pix := fb.Pix
+	w, h := fb.Width, fb.Height
+	for y := range h {
+		fy := float64(y) + 0.5
+		rowOff := y * w * 4
+		for x := range w {
+			fx := float64(x) + 0.5
+			var pr, pg, pb float64
+			pt := 1.0 // transmittance (1 = transparent)
+			blend := func(c rgbF, a float64) {
+				if a <= 0 {
+					return
+				}
+				a = clamp01(a)
+				k := 1.0 - a
+				pr = pr*k + c[0]*a
+				pg = pg*k + c[1]*a
+				pb = pb*k + c[2]*a
+				pt *= k
 			}
-			if tickPitch > 0 {
-				j := int(math.Round((fx - tickX0) / tickPitch))
-				for i := max(0, j-1); i <= min(steps, j+1); i++ {
-					tc := clamp01(0.5 - (math.Hypot(fx-(tickX0+float64(i)*tickPitch), fy-cy) - tickR))
-					if tc <= 0 {
-						continue
-					}
-					if float64(i)/float64(steps) <= reached {
-						in = mixRGB(in, acc, tc)
-					} else {
-						in = mixRGB(in, acc, tc*0.15)
+
+			// Clean pill track + accent fill.
+			dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, hy)
+			if cov := clamp01(0.5 - dist); cov > 0 {
+				in := track
+				if fx <= knobCX {
+					fillCov := clamp01(knobCX - fx + 0.5)
+					in = mixRGB(in, acc, fillCov)
+				}
+				if tickPitch > 0 {
+					j := int(math.Round((fx - tickX0) / tickPitch))
+					for i := max(0, j-1); i <= min(steps, j+1); i++ {
+						tc := clamp01(0.5 - (math.Hypot(fx-(tickX0+float64(i)*tickPitch), fy-cy) - tickR))
+						if tc <= 0 {
+							continue
+						}
+						if float64(i)/float64(steps) <= reached {
+							in = mixRGB(in, knob, tc*0.45)
+						} else {
+							in = mixRGB(in, acc, tc*0.35)
+						}
 					}
 				}
+				blend(in, cov)
 			}
-			col = mixRGB(col, in, cov)
-		}
-		dShd := math.Hypot(fx-(knobCX-ml.lx*1.2), fy-(cy-ml.ly*1.2)) - knobR
-		col = mixRGB(col, dark, gaussianShadowWeight(dShd, max(1.0, knobR*0.40))*0.55)
-		dk := math.Hypot(fx-knobCX, fy-cy) - knobR
-		if kc := clamp01(0.5 - dk); kc > 0 {
-			k := raisedKnob((fx-knobCX)/max(1, knobR), (fy-cy)/max(1, knobR), ml, knob, dark, lit)
-			if d.Focused && dk > -1.4 {
-				k = mixRGB(k, prim, clamp01(1.0-(-dk)/1.4)*0.85)
+
+			// Soft drop shadow beneath knob.
+			dShd := math.Hypot(fx-knobCX, fy-(cy+1.4)) - knobR
+			if sw := gaussianShadowWeight(dShd, max(1.6, knobR*0.38)) * shdAlpha; sw > 0.004 {
+				blend(shdCol, sw)
 			}
-			col = mixRGB(col, k, kc)
+
+			// Hover halo or crisp keyboard focus ring.
+			dk := math.Hypot(fx-knobCX, fy-cy) - knobR
+			if d.Focused || d.Active {
+				ring := clamp01(0.5-(dk-2.6)) - clamp01(0.5-(dk-0.8))
+				if ring > 0 {
+					rc := prim
+					if d.Active {
+						rc = acc
+					}
+					blend(rc, ring*0.92)
+				}
+			} else if d.Hovered {
+				halo := clamp01(0.5 - (dk - 3.2))
+				if halo > 0 {
+					blend(acc, halo*0.20)
+				}
+			}
+
+			// Crisp solid circular knob.
+			if kc := clamp01(0.5 - dk); kc > 0 {
+				k := knob
+				if d.Active {
+					k = mixRGB(knob, acc, 0.22)
+				}
+				blend(k, kc)
+			}
+
+			off := rowOff + x*4
+			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(pr, pg, pb, pt, alphaOut, canvas)
 		}
-		return col[0], col[1], col[2]
-	})
+	}
 }
 
 var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
-	measureRef, trackRect := UseMeasure(c)
+	hovered, setHovered := UseState(c, false)
+	dragging, setDragging := UseState(c, false)
 
 	minV, maxV := p.Min, p.Max
 	if maxV <= minV {
@@ -1722,7 +1740,7 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		step = (maxV - minV) / 20.0
 	}
 
-	val, setVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
+	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 	val = min(maxV, max(minV, val))
 	ratio := clamp01((val - minV) / (maxV - minV))
 
@@ -1730,7 +1748,7 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		if p.Disabled {
 			return
 		}
-		if p.Step > 0 {
+		if p.Step > 0 && next > minV && next < maxV {
 			steps := math.Round((next - minV) / p.Step)
 			next = minV + steps*p.Step
 		}
@@ -1738,8 +1756,9 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		setVal(next)
 	}
 
-	scrubAt := func(localX int) {
-		w := max(2, trackRect.W)
+	scrubAt := func(ev *MouseEvent) {
+		localX := ev.LocalX
+		w := max(2, ev.CurrentTarget.ContentRect().W)
 		r := clamp01(float64(localX) / float64(w-1))
 		commitVal(minV + r*(maxV-minV))
 	}
@@ -1753,68 +1772,70 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 	}
 	depth := controlDepth(p.Elevation, rangeDefaultDepth)
 
-	var trackInner Node
-	if usePixels {
-		physCW, physCH := physicalCellPixels(caps)
-		snapped := math.Round(ratio*400.0) / 400.0
-		trackInner = Pixels(sliderPixelData{
-			Ratio: snapped, Focused: focus.Focused && !p.Disabled, Depth: depth,
-			Ticks: p.Ticks, Accent: accent, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: NewStyle().WPct(100).H(1)}, drawSliderPixels)
-	} else {
-		w := max(6, trackRect.W)
-		trackCol := Mix(th.BG, th.ShadowDark, depthTone(0.42, depth, rangeDefaultDepth))
-		fillCol := Mix(th.BG, accent, 0.55)
-		thumbIdx := int(math.Round(ratio * float64(w-1)))
-		spans := make([]Span, 0, w)
-		for i := range w {
-			if i == thumbIdx {
-				tFG := accent
-				if focus.Focused && !p.Disabled {
-					tFG = th.Primary
-				}
-				spans = append(spans, S("●", NewStyle().FGColor(tFG).Bold()))
-				continue
-			}
-			ch := "━"
-			if i == 0 && w > 2 {
-				ch = "╺"
-			} else if i == w-1 && w > 2 {
-				ch = "╸"
-			}
-			fg := trackCol
-			if i < thumbIdx {
-				fg = fillCol
-			}
-			spans = append(spans, S(ch, NewStyle().FGColor(fg)))
-		}
-		trackInner = RichText(Props{Style: NewStyle().NoWrapText()}, spans...)
+	trackStyle := NewStyle().Grow(1).H(1)
+	if !p.Style.Height.IsAuto() {
+		trackStyle = NewStyle().Grow(1).HPct(100)
 	}
-
-	trackBox := Box(Props{
-		Ref:   measureRef,
-		Style: NewStyle().Grow(1).H(1),
+	trackBox := graphic(sliderGraphic{
+		Ratio:   ratio,
+		Hovered: hovered && !p.Disabled,
+		Focused: focus.Visible && !p.Disabled,
+		Active:  dragging && !p.Disabled,
+		Depth:   depth,
+		Ticks:   p.Ticks,
+		Accent:  accent,
+	}, Props{
+		Style: trackStyle,
+		OnMouseEnter: func(*MouseEvent) {
+			if !p.Disabled {
+				setHovered(true)
+			}
+		},
+		OnMouseLeave: func(*MouseEvent) {
+			setHovered(false)
+			setDragging(false)
+		},
 		OnMouseDown: func(ev *MouseEvent) {
 			if ev.Button == MouseLeft && !p.Disabled {
 				ev.StopPropagation()
-				focus.Focus()
-				scrubAt(ev.LocalX)
+				setDragging(true)
+				scrubAt(ev)
+			}
+		},
+		OnMouseUp: func(ev *MouseEvent) {
+			if ev.Button == MouseLeft {
+				setDragging(false)
 			}
 		},
 		OnMouseMove: func(ev *MouseEvent) {
 			if ev.Action == MouseDrag && !p.Disabled {
 				ev.StopPropagation()
-				scrubAt(ev.LocalX)
+				scrubAt(ev)
 			}
 		},
-	}, trackInner)
+	})
 
 	var beforeNode, afterNode Node
 	if p.Label != "" {
-		beforeNode = Text(p.Label, NewStyle().FGColor(th.FG).NoWrapText().Fixed())
+		lblFG := th.FG
+		var lblAttrs TextAttr
+		if p.Disabled {
+			lblFG = th.FGDisabled.BlendOver(th.BG)
+			lblAttrs |= AttrDim
+		} else if focus.Focused {
+			lblFG = accent
+			lblAttrs |= AttrBold
+		}
+		beforeNode = Text(p.Label, Style{FG: lblFG, Attrs: lblAttrs, TextWrap: WrapTruncate})
 	}
 	if p.ShowValue {
-		afterNode = Text(fmt.Sprintf("%g", math.Round(val*100)/100), NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+		format := func(x float64) string { return fmt.Sprintf("%g", math.Round(x*100)/100) }
+		valStr := format(val)
+		width := max(len(valStr), len(format(minV)), len(format(maxV)))
+		if step != math.Trunc(step) && width < 4 {
+			width = min(4, max(width, len(valStr)))
+		}
+		afterNode = Text(valStr, NewStyle().W(width).AlignText(TextRight).FGColor(accent).Bold().NoWrapText().Fixed())
 	}
 
 	st := p.Style
@@ -1839,11 +1860,11 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 			case KeyLeft, KeyDown:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				commitVal(val - step)
+				commitVal(minV + (math.Ceil((val-minV)/step-1e-9)-1)*step)
 			case KeyRight, KeyUp:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				commitVal(val + step)
+				commitVal(minV + (math.Floor((val-minV)/step+1e-9)+1)*step)
 			case KeyHome:
 				ev.StopPropagation()
 				ev.PreventDefault()
@@ -1870,27 +1891,29 @@ func Slider(props SliderProps) *Element {
 	return sliderComp(props)
 }
 
-// SelectOption defines a selectable entry in a [Select] dropdown.
-type SelectOption[T comparable] struct {
-	Label    string
-	Value    T
-	Disabled bool
-}
-
 // SelectProps configures a tactile Neo dropdown [Select].
 type SelectProps[T comparable] struct {
-	Controlled  bool // Keep the supplied value authoritative until the parent accepts edits.
-	Options     []SelectOption[T]
-	Value       T
-	Placeholder string
-	Disabled    bool
-	Compact     bool
-	Role        ColorRole
-	Width       Dimension
-	ID          string
-	AutoFocus   bool
-	Style       Style
-	OnChange    func(T)
+	Options      []Choice[T]
+	Value        *T // When set, the parent owns the value.
+	DefaultValue T
+	Placeholder  string
+	Disabled     bool
+	Compact      bool
+	Role         ColorRole
+	ID           string
+	AutoFocus    bool
+	Style        Style
+	OnChange     func(T)
+}
+
+// Search in the requested direction, staying put at either end.
+func enabledItem(count, start, direction, fallback int, disabled func(int) bool) int {
+	for i := start; i >= 0 && i < count; i += direction {
+		if !disabled(i) {
+			return i
+		}
+	}
+	return fallback
 }
 
 // Select renders a tactile Neo dropdown trigger and floating Portal menu.
@@ -1902,8 +1925,14 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		measureRef, trigRect := UseMeasure(c)
 
 		open, setOpen := UseState(c, false)
+		hovered, setHovered := UseState(c, false)
 		hiIdx, setHiIdx := UseState(c, 0)
-		curVal, setCurVal := useControlValue(c, p.Value, p.Value, p.Controlled, p.OnChange)
+		top, setTop := UseState(c, 0)
+		if open && (!focus.Focused || p.Disabled || len(p.Options) == 0) {
+			open = false
+			setOpen(false)
+		}
+		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 
 		activeLabel := p.Placeholder
 		if activeLabel == "" {
@@ -1911,13 +1940,56 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		}
 		hasMatch := false
 		matchIdx := 0
+		maxOptW := 0
 		for i, o := range p.Options {
+			if w := StringWidth(o.Label); w > maxOptW {
+				maxOptW = w
+			}
 			if o.Value == curVal {
 				activeLabel = o.Label
 				hasMatch = true
 				matchIdx = i
-				break
 			}
+		}
+
+		count := len(p.Options)
+		disabled := func(i int) bool { return p.Options[i].Disabled }
+		next := func(i, delta int) int { return enabledItem(count, i, delta, hiIdx, disabled) }
+		menuW := min(max(16, win.W-2), max(16, trigRect.W, maxOptW+6))
+		menu := anchorPanel(win, trigRect, menuW, count+2, false, false)
+		// If neither side can fit a framed row, float across the trigger.
+		if menu.H < 3 {
+			menu.H = min(win.H, count+2)
+			menu.Y = min(menu.Y, win.H-menu.H)
+		}
+		page := max(1, menu.H-2)
+		reveal := func(i int) {
+			setHiIdx(i)
+			setTop(max(0, min(count-page, max(i-page+1, min(top, i)))))
+		}
+		show := func() {
+			if count == 0 {
+				return
+			}
+			i := enabledItem(count, matchIdx, 1, -1, disabled)
+			if i < 0 {
+				i = enabledItem(count, matchIdx, -1, -1, disabled)
+			}
+			if i < 0 {
+				return
+			}
+			reveal(i)
+			setOpen(true)
+		}
+		if open {
+			hiIdx = min(hiIdx, count-1)
+			if disabled(hiIdx) {
+				hiIdx = next(hiIdx, 1)
+				if disabled(hiIdx) {
+					hiIdx = next(hiIdx, -1)
+				}
+			}
+			top = max(0, min(count-page, max(hiIdx-page+1, min(top, hiIdx))))
 		}
 
 		commitIdx := func(idx int) {
@@ -1930,9 +2002,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		}
 
 		st := p.Style
-		if !p.Width.IsAuto() {
-			st.Width = p.Width
-		} else if st.Width.IsAuto() {
+		if st.Width.IsAuto() {
 			st.Width = Cells(24)
 		}
 		if st.Height.IsAuto() {
@@ -1943,17 +2013,39 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			}
 		}
 		if st.Padding == (Edges{}) {
-			st.Padding = PadXY(1, 0)
+			if p.Compact {
+				st.Padding = PadXY(2, 0)
+			} else {
+				st.Padding = PadXY(1, 0)
+			}
+		}
+		if p.Compact && !st.BG.IsSet() {
+			st.BG = Mix(th.BGInset, th.BGSecondary, .42)
+			if hovered && !p.Disabled {
+				st.BG = Mix(th.BGInset, th.BGSecondary, .72)
+			}
 		}
 		st.FlexDirection = FlexRow
 		st.JustifyContent = JustifySpaceBetween
 		st.AlignItems = AlignCenter
 		st.Gap = 1
-		st.NoShrink = true
+		st.Overflow = OverflowHidden
 
 		lblFG := th.FG
 		if !hasMatch {
 			lblFG = th.FGSecondary
+		}
+		if p.Disabled {
+			lblFG = th.FGDisabled
+		} else {
+			st.MouseShape = MouseShapePointer
+		}
+		arrowFG := th.Primary
+		if p.Role != RoleDefault {
+			arrowFG = th.RoleColor(p.Role)
+		}
+		if p.Disabled {
+			arrowFG = th.FGDisabled
 		}
 		arrow := "▾"
 		if open {
@@ -1962,11 +2054,10 @@ func Select[T comparable](props SelectProps[T]) *Element {
 
 		var popup Node
 		if open && len(p.Options) > 0 {
-			menu := anchorPanel(win, trigRect, max(16, trigRect.W), len(p.Options)+2, false, false)
-			optNodes := make([]Node, 0, len(p.Options))
-			for i, opt := range p.Options {
-				idx := i
-				o := opt
+			end := min(count, top+page)
+			optNodes := make([]Node, 0, end-top)
+			for idx := top; idx < end; idx++ {
+				o := p.Options[idx]
 				isHi := idx == hiIdx
 				isSel := hasMatch && o.Value == curVal
 				fg := th.FG
@@ -1977,7 +2068,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 					attrs |= AttrDim
 				} else if isHi {
 					fg = th.Primary
-					bg = th.BGInset
+					bg = th.FGHighlightBG
 					attrs |= AttrBold
 				} else if isSel {
 					attrs |= AttrBold
@@ -2007,9 +2098,17 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				}, Text(prefix+o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})).Key(fmt.Sprintf("sel-%d", idx)))
 			}
 
-			popup = PortalWith(PortalProps{ZIndex: 350},
+			popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, 350)},
 				Box(Props{
 					Style: NewStyle().WPct(100).HPct(100),
+					OnWheel: wheelRows(func(delta int) {
+						i := max(0, min(count-1, hiIdx+delta))
+						dir := 1
+						if delta < 0 {
+							dir = -1
+						}
+						reveal(next(i, dir))
+					}),
 					OnClick: func(ev *MouseEvent) {
 						ev.StopPropagation()
 						setOpen(false)
@@ -2019,7 +2118,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 						Elevation: 3,
 						Opaque:    true,
 						Rounded:   RadiusLG,
-						Style:     anchoredStyle(menu).Col().Scroll(),
+						Style:     anchoredStyle(menu).Col().Clip(),
 					}, optNodes...),
 				),
 			)
@@ -2030,23 +2129,31 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			Ref:       measureRef,
 			Focusable: !p.Disabled,
 			AutoFocus: p.AutoFocus,
-			Elevation: 2,
+			Elevation: -2,
 			Pressed:   open,
 			Active:    -2,
 			IsActive:  open,
+			Hovered:   hovered && !p.Disabled,
 			Focused:   focus.Focused && !p.Disabled,
 			Role:      p.Role,
 			Style:     st,
+			OnMouseEnter: func(*MouseEvent) {
+				setHovered(true)
+			},
+			OnMouseLeave: func(*MouseEvent) {
+				setHovered(false)
+			},
 			OnClick: func(ev *MouseEvent) {
 				if p.Disabled {
 					return
 				}
 				ev.StopPropagation()
 				focus.Focus()
-				if !open {
-					setHiIdx(matchIdx)
+				if open {
+					setOpen(false)
+				} else {
+					show()
 				}
-				setOpen(!open)
 			},
 			OnKeyDown: func(ev *KeyEvent) {
 				if p.Disabled {
@@ -2056,42 +2163,221 @@ func Select[T comparable](props SelectProps[T]) *Element {
 					if ev.Key == KeyEnter || ev.Key == KeySpace || ev.Key == KeyDown {
 						ev.StopPropagation()
 						ev.PreventDefault()
-						setHiIdx(matchIdx)
-						setOpen(true)
+						show()
 					}
 					return
 				}
 				switch ev.Key {
 				case KeyEscape:
-					ev.StopPropagation()
-					ev.PreventDefault()
 					setOpen(false)
+				case KeyTab, KeyBackTab:
+					setOpen(false)
+					return
 				case KeyUp:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setHiIdx(max(0, hiIdx-1))
+					reveal(next(hiIdx-1, -1))
 				case KeyDown:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setHiIdx(min(len(p.Options)-1, hiIdx+1))
+					reveal(next(hiIdx+1, 1))
 				case KeyHome:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setHiIdx(0)
+					reveal(next(0, 1))
 				case KeyEnd:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setHiIdx(max(0, len(p.Options)-1))
+					reveal(next(count-1, -1))
+				case KeyPageUp:
+					reveal(next(max(0, hiIdx-page), -1))
+				case KeyPageDown:
+					reveal(next(min(count-1, hiIdx+page), 1))
 				case KeyEnter, KeySpace:
-					ev.StopPropagation()
-					ev.PreventDefault()
 					commitIdx(hiIdx)
+				default:
+					return
 				}
+				ev.StopPropagation()
+				ev.PreventDefault()
 			},
 		},
 			Text(activeLabel, Style{FG: lblFG, TextWrap: WrapTruncate, FlexGrow: 1}),
-			Text(arrow, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
+			Text(arrow, NewStyle().FGColor(arrowFG).NoWrapText().Fixed()),
 			popup,
 		)
 	})
+}
+
+func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	accent := th.RoleColor(d.Role)
+	if d.Role == RoleDefault {
+		accent = th.Primary
+	}
+	rail := Mix(th.BGSecondary, th.FG, depthTone(.22, d.Depth, switchDefaultDepth))
+	if d.Tinted {
+		rail = Mix(rail, accent, .18)
+	}
+	if d.Focused && !d.Checked {
+		if th.Mode == ModeLight {
+			rail = Mix(rail, th.ShadowDark, .16)
+		} else {
+			rail = Mix(rail, th.FG, .14)
+		}
+	}
+	if d.Checked {
+		rail = accent
+	}
+	if d.Disabled {
+		rail = Mix(rail, th.BGSecondary, .62)
+	}
+
+	if buf.Caps.RoundedCaps && r.W >= 4 {
+		knob := 1
+		if d.Checked {
+			knob = r.W - 2
+		}
+		knobFG := NeoWhite
+		if d.Disabled {
+			knobFG = th.FGDisabled.BlendOver(th.BG)
+		}
+		buf.SetCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: rail})
+		buf.FillRect(Rect{r.X + 1, r.Y, r.W - 2, 1}, rail, ' ')
+		buf.SetCell(r.X+r.W-1, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: rail})
+		buf.SetCell(r.X+knob, r.Y, Cell{Rune: '●', Width: 1, FG: knobFG, BG: rail, Attrs: AttrBold})
+		return
+	}
+
+	// Universal Unicode 1.1 sleek track + circular thumb (zero ANSI block bricks).
+	if d.Checked {
+		track := accent
+		knobFG := accent
+		if th.Mode == ModeDark {
+			knobFG = Mix(accent, NeoWhite, .35)
+		}
+		if d.Disabled {
+			track = th.FGDisabled.BlendOver(th.BG)
+			knobFG = track
+		}
+		buf.rail(r.X, r.Y, max(1, r.W-2), track)
+		buf.setRune(r.X+max(1, r.W-2), r.Y, '●', knobFG, NoColor)
+		return
+	}
+	knobFG := th.FGSecondary
+	trackFG := th.Border
+	if d.Focused && !d.Disabled {
+		knobFG = accent
+		trackFG = Mix(th.Border, accent, .45)
+	}
+	if d.Disabled {
+		knobFG = th.FGDisabled.BlendOver(th.BG)
+		trackFG = knobFG
+	}
+	buf.setRune(r.X, r.Y, '○', knobFG, NoColor)
+	for x := r.X + 1; x < r.X+r.W-1; x++ {
+		buf.setRune(x, r.Y, '─', trackFG, NoColor)
+	}
+}
+
+func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	accent := th.Primary
+	if d.Role != RoleDefault {
+		accent = th.RoleColor(d.Role)
+	}
+	selected := d.Checked || d.Indeterminate
+	if !selected {
+		fg := th.FGSecondary
+		if d.Focused {
+			fg = accent
+		}
+		if d.Disabled {
+			fg = th.FGDisabled.BlendOver(th.BG)
+		}
+		cx := r.X + r.W/2
+		buf.setRune(cx, r.Y, '□', fg, NoColor)
+		return
+	}
+
+	tile := accent
+	if d.Disabled {
+		tile = Mix(tile, th.BGSecondary, .55)
+	}
+	glyph := '✓'
+	if d.Indeterminate {
+		glyph = '−'
+	}
+	ink := contrastInk(tile)
+	if d.Disabled {
+		ink = th.FGDisabled.BlendOver(th.BG)
+	}
+	if d.Focused && !d.Disabled {
+		tile = Mix(tile, th.ShadowLight, .18)
+	}
+	attrs := AttrBold
+	if buf.Caps.RoundedCaps && r.W >= 3 {
+		buf.SetCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: tile})
+		buf.SetCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
+		buf.SetCell(r.X+2, r.Y, Cell{Rune: '\uE0B4', Width: 1, FG: tile})
+		return
+	}
+	buf.SetCell(r.X, r.Y, Cell{Rune: '▐', Width: 1, FG: tile})
+	buf.SetCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
+	buf.SetCell(r.X+2, r.Y, Cell{Rune: '▌', Width: 1, FG: tile})
+}
+
+func (d radioGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	ch, fg := '○', th.FGSecondary
+	var attrs TextAttr
+	if d.Checked {
+		ch, fg = '●', th.Primary
+		if d.Role != RoleDefault {
+			fg = th.RoleColor(d.Role)
+		}
+		if d.Focused {
+			attrs = AttrBold
+		}
+	} else if d.Focused {
+		fg = th.Primary
+	}
+	if d.Disabled {
+		fg = th.FGDisabled
+	}
+	buf.SetCell(r.X, r.Y, Cell{Rune: ch, Width: 1, FG: fg, Attrs: attrs})
+}
+
+func (d sliderGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	py := r.Y + r.H/2
+	thumb := int(math.Round(d.Ratio * float64(r.W-1)))
+	track := Mix(th.BGSecondary, th.FG, depthTone(.16, d.Depth, rangeDefaultDepth))
+	if th.Mode == ModeLight {
+		track = Mix(th.BGInset, th.ShadowDark, .16)
+	}
+	buf.rail(r.X, py, thumb, d.Accent)
+	buf.rail(r.X+thumb+1, py, r.W-thumb-1, track)
+	if ticks := min(d.Ticks, r.W-1); ticks >= 2 {
+		for j := 0; j <= ticks; j++ {
+			i := (j*(r.W-1) + ticks/2) / ticks
+			if i == thumb {
+				continue
+			}
+			if i < thumb {
+				buf.setRune(r.X+i, py, '•', d.Accent, NoColor)
+			} else {
+				buf.setRune(r.X+i, py, '·', track, NoColor)
+			}
+		}
+	}
+	outerBG := buf.At(r.X+thumb, py).BG
+	if !outerBG.IsSet() || outerBG.IsDefault() {
+		outerBG = th.BG
+	}
+	knobFG := th.FG
+	knobBG := outerBG
+	var attrs TextAttr
+	switch {
+	case d.Active:
+		knobFG = contrastInk(d.Accent)
+		knobBG = d.Accent
+		attrs = AttrBold
+	case d.Focused:
+		knobFG = d.Accent
+		knobBG = Mix(outerBG, d.Accent, 0.22)
+		attrs = AttrBold
+	case d.Hovered:
+		knobFG = th.FGHighlight
+		attrs = AttrBold
+	}
+	buf.SetCell(r.X+thumb, py, Cell{Rune: '●', Width: 1, FG: knobFG, BG: knobBG, Attrs: attrs})
 }

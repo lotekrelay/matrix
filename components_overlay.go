@@ -11,6 +11,20 @@ import (
 	"unicode"
 )
 
+// Keep a child panel above its owner for both painting and hit testing.
+// Top-level panels retain their normal order relative to unrelated overlays.
+func overlayLevel(c *Ctx, level int) int {
+	for parent := c.workInProgress.Return; parent != nil; parent = parent.Return {
+		if parent.Tag == tagPortal {
+			p, _ := parent.PendingProps.(PortalProps)
+			if p.ZIndex >= level && p.ZIndex < math.MaxInt {
+				level = p.ZIndex + 1
+			}
+		}
+	}
+	return level
+}
+
 func useDismiss(c *Ctx, open bool, closeFn func()) {
 	UseKey(c, func(ev *KeyEvent) {
 		if open && ev.Key == KeyEscape && closeFn != nil {
@@ -62,8 +76,12 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	}
 
 	st := p.Style
-	st.Width = Cells(w)
-	st.MaxHeight = max(6, win.H-2)
+	st.Width = Cells(min(w, win.W))
+	st.MaxHeight = max(1, win.H)
+	if win.H < 16 && st.Padding == (Edges{}) {
+		st.Padding = PadXY(1, 0)
+	}
+	st.Overflow = OverflowHidden
 
 	card := Box(Props{
 		OnClick: func(ev *MouseEvent) {
@@ -73,19 +91,19 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 		ID:        p.ID,
 		Title:     p.Title,
 		Subtitle:  p.Subtitle,
-		Footer:    p.Footer,
+		Action:    p.Footer,
 		Closable:  !p.HideClose && p.OnClose != nil,
 		OnClose:   p.OnClose,
 		Elevation: 4,
 		Opaque:    !p.Glass,
 		Glass:     p.Glass,
-		Shadow:    true,
+		Shadow:    win.H >= 16,
 		Rounded:   rad,
 		Role:      p.Role,
 		Style:     st,
 	}, c.Children()...))
 
-	return PortalWith(PortalProps{ZIndex: 500, FocusTrap: true},
+	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 500), FocusTrap: true},
 		Box(Props{
 			Style: Style{
 				Width:          Pct(100),
@@ -156,29 +174,21 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 			fullSize = min(max(8, win.H/2), 16)
 		}
 	}
-	curSize := max(3, int(math.Round(float64(fullSize)*clamp01(prog))))
-
-	jc := JustifyEnd
-	ai := AlignStretch
-	cardStyle := NewStyle()
-	switch p.Side {
-	case DrawerLeft:
-		jc = JustifyStart
-		cardStyle = cardStyle.W(curSize).HPct(100)
-	case DrawerRight:
-		jc = JustifyEnd
-		cardStyle = cardStyle.W(curSize).HPct(100)
-	case DrawerTop:
-		jc = JustifyStart
-		cardStyle = cardStyle.WPct(100).H(curSize)
-	case DrawerBottom:
-		jc = JustifyEnd
-		cardStyle = cardStyle.WPct(100).H(curSize)
+	// Translate a fixed-size sheet so its children never reflow or lose
+	// their scroll position during the spring.
+	dir, jc := FlexColumn, JustifyEnd
+	available := win.H
+	if horiz {
+		dir, available = FlexRow, win.W
 	}
-
-	dir := FlexRow
-	if !horiz {
-		dir = FlexColumn
+	fullSize = min(fullSize, available)
+	offset := int(math.Round(float64(fullSize) * (1 - clamp01(prog))))
+	if p.Side == DrawerLeft || p.Side == DrawerTop {
+		jc, offset = JustifyStart, -offset
+	}
+	cardStyle := NewStyle().WPct(100).H(fullSize).Translate(0, offset)
+	if horiz {
+		cardStyle = NewStyle().W(fullSize).HPct(100).Translate(offset, 0)
 	}
 
 	sheet := Box(Props{
@@ -195,14 +205,15 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 		Style:     cardStyle,
 	}, c.Children()...))
 
-	return PortalWith(PortalProps{ZIndex: 450, FocusTrap: p.Open},
+	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 450), FocusTrap: p.Open},
 		Box(Props{
 			Style: Style{
 				Width:          Pct(100),
 				Height:         Pct(100),
 				FlexDirection:  dir,
 				JustifyContent: jc,
-				AlignItems:     ai,
+				AlignItems:     AlignStretch,
+				Overflow:       OverflowHidden,
 				BG:             th.Backdrop.Alpha(th.Backdrop.FloatAlpha() * clamp01(prog)),
 			},
 			OnClick: func(ev *MouseEvent) {
@@ -260,7 +271,7 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 	var bubble Node
 	if visible && !anchor.Empty() {
 		tip := anchorPanel(win, anchor, StringWidth(p.Text)+4, 3, true, true)
-		bubble = PortalWith(PortalProps{ZIndex: 650},
+		bubble = PortalWith(PortalProps{ZIndex: overlayLevel(c, 650)},
 			Surface(SurfaceProps{
 				Elevation: 3,
 				Opaque:    !p.Glass,
@@ -368,6 +379,7 @@ var nextToastSeq atomic.Uint64
 var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
 	th := UseTheme(c)
 	app := UseApp(c)
+	win := UseWindowSize(c)
 	entries, setEntries := UseUpdater(c, ([]toastEntry)(nil))
 	hovering, setHovering := UseState(c, false)
 
@@ -471,20 +483,21 @@ var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
 		if cardW <= 0 {
 			cardW = 38
 		}
+		cardW = min(cardW, max(1, win.W-2))
 		start := max(0, len(entries)-maxVis)
 		visible := entries[start:]
 		cards := make([]Node, 0, len(visible))
 		for _, e := range visible {
 			item := e.item
 			role := RolePrimary
-			icon := "ℹ"
+			icon := "●"
 			switch item.Level {
 			case ToastSuccess:
 				role = RoleSuccess
 				icon = "✓"
 			case ToastWarning:
 				role = RoleWarning
-				icon = "⚠"
+				icon = "▲"
 			case ToastError:
 				role = RoleDanger
 				icon = "✕"
@@ -514,7 +527,7 @@ var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
 		if p.Top {
 			jc = JustifyStart
 		}
-		viewport = PortalWith(PortalProps{ZIndex: 700},
+		viewport = PortalWith(PortalProps{ZIndex: overlayLevel(c, 700)},
 			Box(Props{
 				Style: NewStyle().WPct(100).HPct(100).PadAll(1).Justify(jc).Align(AlignEnd).IgnorePointer(),
 			},
@@ -680,10 +693,13 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		return out
 	}, p.Open, p.Commands, query)
 
-	if len(matches) > 0 {
-		selIdx = max(0, min(len(matches)-1, selIdx))
-	} else {
-		selIdx = 0
+	disabled := func(i int) bool { return matches[i].cmd.Disabled }
+	selIdx = max(0, min(len(matches)-1, selIdx))
+	if len(matches) > 0 && disabled(selIdx) {
+		selIdx = enabledItem(len(matches), selIdx, 1, -1, disabled)
+		if selIdx < 0 {
+			selIdx = enabledItem(len(matches), len(matches)-1, -1, 0, disabled)
+		}
 	}
 
 	runCmd := func(idx int) {
@@ -699,6 +715,46 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		}
 	}
 
+	// Reserve the frame and input before sizing the result window. Space
+	// short lists out only if the full window will remain visible.
+	top, gap, padY := max(1, win.H/7), 1, 0
+	shadow := win.H >= 18
+	frame := 2
+	if shadow {
+		frame = 4
+		padY = 1
+	}
+	if win.H < 10 {
+		top, gap = 0, 0
+	}
+	available := max(1, win.H-top-frame-2*padY-1-gap)
+	maxList := min(10, available)
+	rowGap := 0
+	if len(p.Commands)*2-1 <= available && th.Density != DensityCompact {
+		rowGap = 1
+	}
+	first, setFirst := UseState(c, 0)
+	start := max(0, min(len(matches)-maxList, max(selIdx-maxList+1, min(first, selIdx))))
+	if start != first {
+		setFirst(start)
+	}
+	end := min(len(matches), start+maxList)
+	move := func(delta int) {
+		if len(matches) == 0 || selIdx < 0 {
+			return
+		}
+		target := min(len(matches)-1, max(0, selIdx+delta))
+		dir := 1
+		if delta < 0 {
+			dir = -1
+		}
+		i := enabledItem(len(matches), target, dir, -1, disabled)
+		if i < 0 {
+			i = enabledItem(len(matches), target, -dir, selIdx, disabled)
+		}
+		setSelIdx(i)
+	}
+
 	UseKey(c, func(ev *KeyEvent) {
 		if !p.Open {
 			return
@@ -710,14 +766,17 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 				ev.PreventDefault()
 				p.OnClose()
 			}
-		case KeyUp:
+		case KeyUp, KeyDown, KeyPageUp, KeyPageDown:
 			ev.StopPropagation()
 			ev.PreventDefault()
-			setSelIdx(max(0, selIdx-1))
-		case KeyDown:
-			ev.StopPropagation()
-			ev.PreventDefault()
-			setSelIdx(min(max(0, len(matches)-1), selIdx+1))
+			delta := 1
+			if ev.Key == KeyPageUp || ev.Key == KeyPageDown {
+				delta = maxList
+			}
+			if ev.Key == KeyUp || ev.Key == KeyPageUp {
+				delta = -delta
+			}
+			move(delta)
 		}
 	})
 	if !p.Open {
@@ -731,10 +790,10 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 	searchInput := Input(InputProps{
 		ID:          suffixID(p.ID, "search"),
 		AutoFocus:   true,
-		Value:       query,
-		Prefix:      "⌘",
+		Value:       &query,
+		Prefix:      "/",
 		Placeholder: placeholder,
-		Controlled:  true, OnChange: func(v string) {
+		OnChange: func(v string) {
 			setQuery(v)
 			setSelIdx(0)
 		},
@@ -742,13 +801,6 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			runCmd(selIdx)
 		},
 	})
-
-	maxList := min(10, max(3, win.H-10))
-	start := 0
-	if selIdx >= maxList {
-		start = selIdx - maxList + 1
-	}
-	end := min(len(matches), start+maxList)
 
 	listNodes := make([]Node, 0, max(1, end-start))
 	if len(matches) == 0 {
@@ -763,7 +815,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			if m.cmd.Disabled {
 				fg = th.FGDisabled.BlendOver(th.BG)
 			} else if isSel {
-				bg = th.BGInset
+				bg = th.FGHighlightBG
 				fg = th.FGHighlight
 			}
 			var spans []Span
@@ -774,28 +826,44 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 
 			var right Node
 			if m.cmd.Shortcut != "" {
-				right = Text(m.cmd.Shortcut, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+				capBG, ink := th.BGInset, th.FGSecondary
+				if isSel {
+					capBG, ink = th.Primary, contrastInk(th.Primary)
+				}
+				right = Text(" "+m.cmd.Shortcut+" ", NewStyle().FGColor(ink).BGColor(capBG).Bold().NoWrapText().Fixed())
+			}
+			mark := " "
+			if isSel {
+				mark = "▎"
+			}
+			cursor := MouseShapePointer
+			if m.cmd.Disabled {
+				cursor = MouseShapeAuto
 			}
 			listNodes = append(listNodes, Row(Props{
 				Style: Style{
 					Width:          Pct(100),
 					Height:         Cells(1),
-					Padding:        PadXY(1, 0),
-					Gap:            2,
+					Padding:        PadTRBL(0, 1, 0, 0),
+					MouseShape:     cursor,
+					Gap:            1,
 					BG:             bg,
 					JustifyContent: JustifySpaceBetween,
 					AlignItems:     AlignCenter,
 					NoShrink:       true,
 				},
 				OnMouseEnter: func(*MouseEvent) {
-					setSelIdx(idx)
+					if !m.cmd.Disabled {
+						setSelIdx(idx)
+					}
 				},
 				OnClick: func(ev *MouseEvent) {
 					ev.StopPropagation()
 					runCmd(idx)
 				},
 			},
-				RichText(Props{Style: NewStyle().Grow(1).Truncate().BGColor(bg)}, spans...),
+				Text(mark, NewStyle().FGColor(th.Primary).Fixed()),
+				RichText(Props{Style: NewStyle().Grow(1).Truncate()}, spans...),
 				right,
 			).Key("cmd-"+m.cmd.ID))
 		}
@@ -803,7 +871,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 
 	w := p.Width
 	if w <= 0 {
-		w = min(max(32, win.W-6), 68)
+		w = min(max(32, win.W-6), 56)
 	}
 
 	paletteCard := Box(Props{
@@ -813,21 +881,20 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Elevation: 4,
 		Opaque:    !p.Glass,
 		Glass:     p.Glass,
-		Shadow:    true,
+		Shadow:    shadow,
 		Rounded:   RadiusLG,
-		Style:     NewStyle().W(w).Col().PadXY(2, 1).GapAll(1),
+		Style:     NewStyle().W(min(w, win.W)).Col().PadXY(2, padY).GapAll(gap).Clip(),
 	},
 		searchInput,
-		Divider(DividerProps{Elevation: -2}),
-		Col(Props{Style: NewStyle().WPct(100)}, listNodes...),
+		Col(Props{Style: NewStyle().WPct(100).GapAll(rowGap), OnWheel: wheelRows(move)}, listNodes...),
 	))
 
-	return PortalWith(PortalProps{ZIndex: 600, FocusTrap: true},
+	return PortalWith(PortalProps{ZIndex: overlayLevel(c, 600), FocusTrap: true},
 		Box(Props{
 			Style: Style{
 				Width:          Pct(100),
 				Height:         Pct(100),
-				Padding:        PadTRBL(max(1, win.H/7), 0, 0, 0),
+				Padding:        PadTRBL(top, 0, 0, 0),
 				BG:             th.Backdrop,
 				JustifyContent: JustifyStart,
 				AlignItems:     AlignCenter,

@@ -136,7 +136,7 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 		}
 		return Col(Props{Style: fillStyle(p.Style), ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnKeyDown: keys,
 			OnWheel: wheelRows(func(delta int) { move(top + delta) })}, heading,
-			Row(Props{Style: NewStyle().WPct(100).Grow(1).Clip()}, rowBody(rows, nil), scrollbar(&th, page, page, total, top)))
+			Row(Props{Style: NewStyle().WPct(100).Grow(1).Clip()}, rowBody(rows, nil), useScrollbar(c, page, page, total, top, move)))
 	})
 }
 
@@ -189,12 +189,20 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 				}
 			},
 			RenderItem: func(line string, i int, selected, focused bool) Node {
-				st := NewStyle().WPct(100).Truncate().FGColor(th.FG)
-				if valid && i >= lo && i <= hi {
-					st = st.BGColor(th.BGInset).FGColor(th.Primary)
+				st := NewStyle().WPct(100).H(1).Truncate().CursorShape(MouseShapeText).FGColor(th.FG)
+				meta := th.FGSecondary
+				switch {
+				case valid && i >= lo && i <= hi:
+					st, meta = st.BGColor(th.FGHighlightBG).FGColor(th.FGHighlight), th.Primary
+				case i == len(p.Lines)-1:
+					st, meta = st.BGColor(th.BGTinted), th.Primary
 				}
 				if selected && focused {
 					st = st.Bold()
+				}
+				// Keep the original spacing between the leading field and message.
+				if first, rest, ok := strings.Cut(line, "  "); ok && first != "" {
+					return RichText(Props{Style: st}, S(first, NewStyle().FGColor(meta)), S("  "+rest))
 				}
 				return Text(line, st)
 			}}))

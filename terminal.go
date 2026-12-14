@@ -29,7 +29,9 @@ type Capabilities struct {
 	UnicodeCore       bool // DEC Mode 2027 Unicode grapheme clustering
 	KittyKeyboard     bool // Kitty keyboard enhancement protocol (CSI > flags u)
 	KittyGraphics     bool // Kitty graphics protocol (APC G)
+	ITerm2Graphics    bool // iTerm2 Inline Image Protocol (OSC 1337;File=...)
 	Sixel             bool // DEC Sixel graphics (DA1 attribute 4)
+	RoundedCaps       bool // Native GPU/vector rounded pill end-caps (U+E0B6/U+E0B4)
 	MouseSGR          bool // SGR 1006 extended mouse coordinates
 	MouseShapes       bool // Mouse pointer shapes via OSC 22 (kitty, Ghostty, foot, xterm)
 	OSC52             bool // Clipboard read/write via OSC 52
@@ -54,6 +56,11 @@ type Capabilities struct {
 	InTmux   bool
 	InScreen bool
 	InSSH    bool
+}
+
+// SupportsPixels reports whether the host terminal supports native in-terminal pixel rendering.
+func (c Capabilities) SupportsPixels() bool {
+	return c.KittyGraphics || c.ITerm2Graphics || c.Sixel
 }
 
 // Terminal abstracts raw terminal I/O so local TTYs, SSH/WebSocket transports, and headless
@@ -252,21 +259,24 @@ func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		!isKitty && !isGhostty && !isWezTerm && !isAlacritty && !isFoot && !isWT
 
 	caps := Capabilities{
-		ColorProfile:  DetectColorProfileFromEnv(getenv),
-		SyncOutput:    !isLegacy,
-		UnicodeCore:   !inTmux && !inScreen && (isKitty || isGhostty || isWezTerm || isFoot),
-		SyncHold:      isKonsole && !isLegacy,
-		MouseSGR:      t != "dumb",
-		MouseShapes:   !inTmux && !inScreen && (isKitty || isGhostty || isFoot),
-		OSC52:         !isLegacy,
-		OSC8:          !isLegacy,
-		KittyKeyboard: !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
-		KittyGraphics: !inTmux && !inScreen && !inVSCode && (isKitty || isGhostty || isWezTerm),
-		Sixel:         !inTmux && !inScreen && isFoot,
-		InVSCode:      inVSCode,
-		InTmux:        inTmux,
-		InScreen:      inScreen,
-		InSSH:         inSSH,
+		ColorProfile:   DetectColorProfileFromEnv(getenv),
+		SyncOutput:     !isLegacy,
+		UnicodeCore:    !inTmux && !inScreen && (isKitty || isGhostty || isWezTerm || isFoot),
+		SyncHold:       isKonsole && !isLegacy,
+		MouseSGR:       t != "dumb",
+		MouseShapes:    !inTmux && !inScreen && (isKitty || isGhostty || isFoot),
+		OSC52:          !isLegacy,
+		OSC8:           !isLegacy,
+		KittyKeyboard:  !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
+		KittyGraphics:  !inTmux && !inScreen && !inVSCode && (isKitty || isGhostty || isWezTerm),
+		ITerm2Graphics: !inTmux && !inScreen && (isITerm || inVSCode || isWezTerm || tp == "tabby" || tp == "warpterminal" || tp == "rio" || tp == "mintty"),
+		Sixel:          !inTmux && !inScreen && isFoot,
+		RoundedCaps: !isLegacy && (isKitty || isGhostty || isWezTerm || inVSCode || isWT || isITerm ||
+			tp == "warpterminal" || tp == "zed" || tp == "rio" || tp == "tabby"),
+		InVSCode: inVSCode,
+		InTmux:   inTmux,
+		InScreen: inScreen,
+		InSSH:    inSSH,
 	}
 	if dark, ok := detectColorFGBGDark(getenv("COLORFGBG")); ok {
 		caps.HasBackground = true
@@ -279,11 +289,13 @@ func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 func pinGraphics(caps *Capabilities, value string) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "off":
-		caps.KittyGraphics, caps.Sixel = false, false
+		caps.KittyGraphics, caps.ITerm2Graphics, caps.Sixel = false, false, false
 	case "kitty":
-		caps.KittyGraphics, caps.Sixel = true, false
+		caps.KittyGraphics, caps.ITerm2Graphics, caps.Sixel = true, false, false
+	case "iterm2":
+		caps.KittyGraphics, caps.ITerm2Graphics, caps.Sixel = false, true, false
 	case "sixel":
-		caps.KittyGraphics, caps.Sixel = false, true
+		caps.KittyGraphics, caps.ITerm2Graphics, caps.Sixel = false, false, true
 	default:
 		return
 	}

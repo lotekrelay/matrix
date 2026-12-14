@@ -3,7 +3,6 @@ package matrix
 import (
 	"fmt"
 	"math"
-	"strings"
 	"time"
 )
 
@@ -20,8 +19,6 @@ const (
 	radioSidePx          = 18.0
 	radioDotFrac         = 0.5
 	rangeSliderPx        = 20.0
-	rangeFillFrac        = 14.0 / 20.0
-	rangeKnobFrac        = 18.0 * 0.9 / 20.0
 	rangeTickPx          = 4.0
 	progressBarPx        = 8.0
 	progressFillPx       = 6.0
@@ -103,6 +100,7 @@ type ThemeProviderProps struct {
 	ShadowIntensity   float64
 	Background        Color
 	Text              Color
+	Primary           Color
 	DisableMotion     bool
 	OnModeChange      func(ThemeMode)
 	OnLightChange     func(LightSource)
@@ -120,14 +118,6 @@ func themeSlot(mode ThemeMode) int {
 		return 1
 	}
 	return 0
-}
-
-func useThemeSetting[T comparable](c *Ctx, initial T, controlled *T, onChange func(T)) (T, func(T)) {
-	var value T
-	if controlled != nil {
-		value = *controlled
-	}
-	return useControlValue(c, value, initial, controlled != nil, onChange)
 }
 
 // A root provider can sit inside wrapper components, but must wrap the
@@ -148,9 +138,14 @@ func isRootThemeProvider(f *fiber) bool {
 }
 
 var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
-	curMode, changeMode := useThemeSetting(c, p.InitialMode, p.Mode, p.OnModeChange)
-	curLight, changeLight := useThemeSetting(c, p.InitialLight, p.Light, p.OnLightChange)
-	curRender, changeRender := useThemeSetting(c, p.InitialRenderMode, p.RenderMode, p.OnRenderChange)
+	parentTh := UseTheme(c)
+	initRender := p.InitialRenderMode
+	if p.RenderMode == nil && initRender == RenderAuto && parentTh.initialized && parentTh.Render != RenderAuto {
+		initRender = parentTh.Render
+	}
+	curMode, changeMode := useControlValue(c, p.Mode, p.InitialMode, p.OnModeChange)
+	curLight, changeLight := useControlValue(c, p.Light, p.InitialLight, p.OnLightChange)
+	curRender, changeRender := useControlValue(c, p.RenderMode, initRender, p.OnRenderChange)
 	overrides, setOverrides := UseUpdater(c, themeModeOverrides{})
 	slot := themeSlot(curMode)
 	liveSlot := UseRef(c, slot)
@@ -170,13 +165,14 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 			Mode:            curMode,
 			Background:      bgSeed,
 			Text:            fgSeed,
+			Primary:         p.Primary,
 			Light:           curLight,
 			Render:          curRender,
 			ShadowIntensity: p.ShadowIntensity,
 			DisableMotion:   p.DisableMotion,
 			Density:         p.Density,
 		})
-	}, curMode, bgSeed, fgSeed, curLight, curRender, p.ShadowIntensity, p.DisableMotion, p.Density)
+	}, curMode, bgSeed, fgSeed, p.Primary, curLight, curRender, p.ShadowIntensity, p.DisableMotion, p.Density)
 
 	app := UseApp(c)
 	atRoot := isRootThemeProvider(c.workInProgress)
@@ -276,12 +272,6 @@ func useSkeletonPulse(c *Ctx, enabled bool) float64 {
 	return float64(tick) / float64(skeletonPhases)
 }
 
-func useWidgetPixels(c *Ctx, th Theme) (Capabilities, bool) {
-	caps := UseApp(c).Capabilities()
-	_, ok := isNativePixelProto(th.Render, caps)
-	return caps, ok
-}
-
 func controlDepth(elev, def int) int {
 	if elev == 0 {
 		return def
@@ -350,7 +340,7 @@ type SurfaceProps struct {
 
 var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	th := UseTheme(c)
-	_, usePixels := useWidgetPixels(c, th)
+	_, usePixels := isNativePixelProto(th.Render, UseApp(c).Capabilities())
 	pulsePhase := useSkeletonPulse(c, p.Skeleton && th.Animations)
 
 	effElev := ResolveElevation(p.Elevation, p.Hover, p.Active, p.Hovered, p.IsActive)
@@ -457,7 +447,7 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 
 	elev := p.Elevation
 	if elev == 0 && !p.Flat {
-		elev = 2
+		elev = DefaultElevation
 	}
 
 	var headerRow Node
@@ -466,13 +456,13 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 		if p.Header != nil {
 			left = p.Header
 		} else {
-			titleFG := th.FG
+			titleFG := th.FGHighlight
 			if p.Role != RoleDefault {
 				titleFG = th.RoleColor(p.Role)
 			}
 			tNode := Text(p.Title, NewStyle().FGColor(titleFG).Bold().Truncate())
 			if p.Subtitle != "" {
-				left = Col(Props{Style: NewStyle().Fixed()},
+				left = Col(Props{Style: NewStyle().Clip()},
 					tNode,
 					Text(p.Subtitle, NewStyle().FGColor(th.FGSecondary).Truncate()),
 				)
@@ -496,12 +486,23 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 
 	var footerRow Node
 	if p.Footer != nil || p.Action != nil {
+		justify := JustifySpaceBetween
+		if p.Footer == nil {
+			justify = JustifyEnd
+		}
 		footerRow = Row(Props{
-			Style: NewStyle().WPct(100).Justify(JustifySpaceBetween).Align(AlignCenter).GapAll(1).Fixed(),
+			Style: NewStyle().WPct(100).Justify(justify).Align(AlignCenter).GapAll(1).Fixed(),
 		}, p.Footer, p.Action)
 	}
 
+	_, usePixels := isNativePixelProto(th.Render, UseApp(c).Capabilities())
 	st := p.Style
+	if !st.BG.IsSet() && !p.Glass && !p.Skeleton && elev >= 0 && usePixels {
+		st.BG = th.BG
+		if p.Tinted {
+			st.BG = th.BGTinted
+		}
+	}
 	st.FlexDirection = FlexColumn
 	if st.Padding == (Edges{}) {
 		st.Padding = PadXY(th.Density.padding(), th.Density.padding()-1)
@@ -510,7 +511,10 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 		st.Gap = 1
 	}
 
-	body := Col(Props{Style: NewStyle().Grow(1).GapAll(max(0, p.Style.Gap))}, c.Children()...)
+	var body Node
+	if len(c.Children()) > 0 {
+		body = Col(Props{Style: NewStyle().Grow(1).GapAll(max(0, p.Style.Gap)).Clip()}, c.Children()...)
+	}
 	return Surface(SurfaceProps{
 		ID:         p.ID,
 		Elevation:  elev,
@@ -540,176 +544,87 @@ type DividerProps struct {
 	Style     Style
 }
 
-type dividerPixelData struct {
+type dividerGraphic struct {
 	Elev     int
 	Vertical bool
 	Glass    bool
-	Theme    Theme
-	PhysCW   int
-	PhysCH   int
 }
 
-func drawDividerPixels(fb *Framebuffer, d dividerPixelData) {
-	th := &d.Theme
-	ml := resolveMorphLighting(morphVisual{Elevation: d.Elev, Glass: d.Glass}, th.BG, th, th.Light)
-	depth := float64(absInt(d.Elev)) / float64(MaxElevation)
-	darkOK := Mix(th.BG, ml.darkPeak, 0.55+0.40*depth)
-	litOK := Mix(th.BG, ml.lightPeak, 0.55+0.40*depth)
-	if d.Elev == 0 {
-		darkOK = th.Border.BlendOver(th.BG)
-		litOK = th.BG
-	} else if d.Elev > 0 {
-		darkOK, litOK = litOK, darkOK
-	}
+func (d dividerGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
+	fb.Clear(th.BG)
+	ink := th.Border
 	if d.Glass {
-		darkOK = th.GlassBorder.BlendOver(th.BG)
-		litOK = th.BG
+		ink = th.GlassBorderFlat
 	}
-
-	canvas := okRGB(th.BG)
-	physW := float64(fb.Width)
-	physH := float64(fb.Height)
-
-	if d.Vertical {
-		leftOK, rightOK := darkOK, litOK
-		if ml.lx > 0 {
-			leftOK, rightOK = rightOK, leftOK
+	line := func(offset int, color Color) {
+		if d.Vertical {
+			fb.FillRect(fb.Width/2+offset, 0, 1, fb.Height, color)
+		} else {
+			fb.FillRect(0, fb.Height/2+offset, fb.Width, 1, color)
 		}
-		lC, rC := okRGB(leftOK), okRGB(rightOK)
-		cx := physW * 0.5
-		halfW := max(1.2, float64(d.PhysCW)*0.16)
-		shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
-			ey := min(fy, physH-fy)
-			taper := clamp01(ey / max(2.0, float64(d.PhysCH)*0.3))
-			dx := fx - cx
-			wL := math.Exp(-((dx + halfW*0.55) * (dx + halfW*0.55)) / (halfW * halfW * 0.7))
-			wR := math.Exp(-((dx - halfW*0.65) * (dx - halfW*0.65)) / (halfW * halfW * 0.8))
-			out := mixRGB(mixRGB(canvas, lC, wL*taper), rC, wR*taper*0.85)
-			return out[0], out[1], out[2]
-		})
+	}
+	if d.Elev == 0 || d.Glass {
+		line(0, ink)
 		return
 	}
-
-	topOK, botOK := darkOK, litOK
-	if ml.ly > 0 {
-		topOK, botOK = botOK, topOK
+	// A raised or inset rule uses two adjacent edges facing the light.
+	lx, ly := lightDirVec(th.Light)
+	offset := 1
+	if (d.Vertical && lx > 0) || (!d.Vertical && ly > 0) {
+		offset = -1
 	}
-	tC, bC := okRGB(topOK), okRGB(botOK)
-	cy := physH * 0.5
-	halfH := max(1.5, float64(d.PhysCH)*0.12)
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
-		ex := min(fx, physW-fx)
-		taper := clamp01(ex / max(2.0, float64(d.PhysCW)*0.4))
-		dy := fy - cy
-		wTop := math.Exp(-((dy + halfH*0.55) * (dy + halfH*0.55)) / (halfH * halfH * 0.7))
-		wBot := math.Exp(-((dy - halfH*0.65) * (dy - halfH*0.65)) / (halfH * halfH * 0.8))
-		out := mixRGB(mixRGB(canvas, tC, wTop*taper), bC, wBot*taper*0.85)
-		return out[0], out[1], out[2]
-	})
+	if d.Elev < 0 {
+		offset = -offset
+	}
+	strength := .2 + .07*float64(absInt(d.Elev))
+	line(0, th.ShadowLight.Alpha(strength))
+	line(offset, th.ShadowDark.Alpha(strength))
+}
+
+func (d dividerGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	ink := th.Border
+	if d.Elev > 0 {
+		ink = th.ShadowLight
+	} else if d.Elev < 0 {
+		ink = th.ShadowDark
+	}
+	if d.Glass {
+		ink = th.GlassBorderFlat
+	}
+	vis := r.Intersect(buf.Clip())
+	ch := '─'
+	if d.Vertical {
+		ch = '│'
+	}
+	for y := vis.Y; y < vis.Y+vis.H; y++ {
+		for x := vis.X; x < vis.X+vis.W; x++ {
+			buf.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: ink})
+		}
+	}
 }
 
 var dividerComp = Component(func(c *Ctx, p DividerProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
-	elev := p.Elevation
-	if elev == 0 {
-		elev = -2
-	}
-
-	measureRef, rect := UseMeasure(c)
-	ml := resolveMorphLighting(morphVisual{Elevation: elev, Glass: p.Glass}, th.BG, &th, th.Light)
-	depth := float64(absInt(elev)) / float64(MaxElevation)
-	grooveFG := Mix(th.BG, ml.darkPeak, 0.68+0.32*depth)
-	if elev > 0 {
-		grooveFG = Mix(th.BG, ml.lightPeak, 0.55+0.40*depth)
-	} else if p.Glass {
-		grooveFG = th.GlassBorder.BlendOver(th.BG)
-	}
-
+	data := dividerGraphic{Elev: p.Elevation, Vertical: p.Vertical, Glass: p.Glass}
+	st := p.Style.Fixed()
 	if p.Vertical {
-		st := p.Style
-		st.Width = Cells(1)
 		if st.Height.IsAuto() {
 			st.Height = Pct(100)
 		}
-		st.NoShrink = true
-		if usePixels {
-			physCW, physCH := physicalCellPixels(caps)
-			return Pixels(dividerPixelData{
-				Elev: elev, Vertical: true, Glass: p.Glass, Theme: th, PhysCW: physCW, PhysCH: physCH,
-			}, Props{Style: st}, drawDividerPixels)
-		}
-		h := max(1, rect.H)
-		lines := make([]Node, h)
-		for i := range h {
-			ch := "│"
-			if h >= 3 {
-				if i == 0 {
-					ch = "╷"
-				} else if i == h-1 {
-					ch = "╵"
-				}
-			}
-			lines[i] = Text(ch, NewStyle().FGColor(grooveFG).NoWrapText()).Key(fmt.Sprintf("v-%d", i))
-		}
-		return Col(Props{Ref: measureRef, Style: st}, lines...)
+		return graphic(data, Props{Style: st.W(1)})
 	}
-
-	st := p.Style
 	if st.Width.IsAuto() {
 		st.Width = Pct(100)
 	}
 	st.Height = Cells(1)
-	st.NoShrink = true
-
-	if usePixels && p.Label == "" {
-		physCW, physCH := physicalCellPixels(caps)
-		return Pixels(dividerPixelData{
-			Elev: elev, Vertical: false, Glass: p.Glass, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: st}, drawDividerPixels)
-	}
-	if usePixels && p.Label != "" {
-		physCW, physCH := physicalCellPixels(caps)
-		segData := dividerPixelData{Elev: elev, Glass: p.Glass, Theme: th, PhysCW: physCW, PhysCH: physCH}
-		st.FlexDirection = FlexRow
-		st.AlignItems = AlignCenter
-		st.Gap = 1
-		return Row(Props{Style: st},
-			Pixels(segData, Props{Style: NewStyle().Grow(1).H(1)}, drawDividerPixels),
-			Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
-			Pixels(segData, Props{Style: NewStyle().Grow(1).H(1)}, drawDividerPixels),
-		)
-	}
-
-	w := max(4, rect.W)
-	makeSeg := func(n int) string {
-		if n <= 0 {
-			return ""
-		}
-		if n == 1 {
-			return "─"
-		}
-		if n == 2 {
-			return "╶╴"
-		}
-		return "╶" + strings.Repeat("─", n-2) + "╴"
-	}
 	if p.Label == "" {
-		return Box(Props{Ref: measureRef, Style: st},
-			Text(makeSeg(w), NewStyle().FGColor(grooveFG).NoWrapText()),
-		)
+		return graphic(data, Props{Style: st})
 	}
-	lbl := " " + p.Label + " "
-	lw := StringWidth(lbl)
-	leftW := max(1, (w-lw)/2)
-	rightW := max(1, w-lw-leftW)
-	return Box(Props{Ref: measureRef, Style: st},
-		RichText(Props{Style: NewStyle().NoWrapText()},
-			S(makeSeg(leftW), NewStyle().FGColor(grooveFG)),
-			S(lbl, NewStyle().FGColor(th.FGSecondary)),
-			S(makeSeg(rightW), NewStyle().FGColor(grooveFG)),
-		),
-	)
+	part := Props{Style: NewStyle().Grow(1).H(1)}
+	return Row(Props{Style: st.Align(AlignCenter).GapAll(1)},
+		graphic(data, part),
+		Text(p.Label, NewStyle().FGColor(th.FGSecondary).Truncate()),
+		graphic(data, part))
 })
 
 // Divider renders a horizontal or vertical Neo morphonic groove separator.
@@ -748,6 +663,7 @@ func Pill(props PillProps) *Element {
 	}
 	st.NoShrink = true
 	st.FlexDirection = FlexRow
+	st.JustifyContent = JustifyCenter
 	st.AlignItems = AlignCenter
 	return Surface(SurfaceProps{
 		Elevation: props.Elevation,
@@ -857,7 +773,7 @@ func progressSegments(frac, bufFrac float64, indet bool, t float64) []progressSe
 	return clip(0, frac, false, out)
 }
 
-type progressPixelData struct {
+type progressGraphic struct {
 	Frac    float64
 	BufFrac float64
 	Indet   bool
@@ -865,17 +781,10 @@ type progressPixelData struct {
 	Elev    int
 	Fill    Color
 	BufCol  Color
-	Theme   Theme
-	PhysCW  int
-	PhysCH  int
 }
 
-func drawProgressPixels(fb *Framebuffer, d progressPixelData) {
-	th := &d.Theme
+func (d progressGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	elev := d.Elev
-	if elev == 0 {
-		elev = -progressDefaultDepth
-	}
 	raised := elev > 0
 	phase := float64(d.Phase) / float64(progressIndetPhases)
 	segs := progressSegments(d.Frac, d.BufFrac, d.Indet, phase)
@@ -884,32 +793,46 @@ func drawProgressPixels(fb *Framebuffer, d progressPixelData) {
 	if raised {
 		ml = resolveMorphLighting(morphVisual{Elevation: elev}, th.BG, th, th.Light)
 	} else {
-		ml = controlWell(th.BG, 0.28, -3, -elev, progressDefaultDepth, th, th.Light)
+		wellDepth := 0.28
+		if th.Mode == ModeLight {
+			wellDepth = 0.42
+		}
+		ml = controlWell(th.BG, wellDepth, -3, -elev, progressDefaultDepth, th, th.Light)
 	}
 	canvas := okRGB(th.BG)
 	body := okRGB(ml.bodyOK)
 	lit := okRGB(ml.lightPeak)
 	dark := okRGB(ml.darkPeak)
+	trackCol := Mix(th.BG, th.FG, 0.085)
+	if th.Mode == ModeLight {
+		trackCol = Mix(th.BG, th.FG, 0.095)
+	}
+	track := okRGB(trackCol)
 	fill := okRGB(d.Fill)
 	fillLit := okRGB(d.Fill.DeltaL(0.10))
 	bufC := okRGB(d.BufCol)
 
 	physW := float64(fb.Width)
 	physH := float64(fb.Height)
-	thick := max(4.0, physH*progressBarPx/refLinePx)
-	inner := max(2.0, thick*progressFillPx/progressBarPx)
+	thick := max(4.5, min(5.0, physH*0.25))
+	inner := thick
+	if raised {
+		thick = max(4.0, physH*progressBarPx/refLinePx)
+		inner = max(2.0, thick*progressFillPx/progressBarPx)
+	}
 	cx, cy := physW*0.5, physH*0.5
 	var raiseOff, raiseSigma float64
 	if raised {
 		raiseOff = max(0.6, thick*0.5*0.12*float64(elev))
 		raiseSigma = max(0.8, thick*0.5*0.16*float64(elev))
 	}
-	hx := max(thick*0.5, physW*0.5-0.5-raiseOff-2*raiseSigma)
+	padX := 3.0
+	if raised {
+		padX = 0.5 + raiseOff + 2*raiseSigma
+	}
+	hx := max(thick*0.5, physW*0.5-padX)
 	hy := thick * 0.5
 	rad := thick * 0.5
-	sigma := max(0.8, thick*0.30)
-	offX := ml.lx * max(0.6, thick*0.16)
-	offY := ml.ly * max(0.6, thick*0.16)
 	ir := inner * 0.5
 	axisLo, axisLen := (cx-hx)+(thick-inner)*0.5, 2*hx-(thick-inner)
 
@@ -931,18 +854,22 @@ func drawProgressPixels(fb *Framebuffer, d progressPixelData) {
 			}
 			c := bufC
 			if !s.buffer {
-				v := clamp01((fy - (cy - ir)) / max(1, 2*ir))
-				c = mixRGB(fillLit, fill, 0.35+0.65*v)
+				if raised {
+					v := clamp01((fy - (cy - ir)) / max(1, 2*ir))
+					c = mixRGB(fillLit, fill, 0.35+0.65*v)
+				} else {
+					c = fill
+				}
 			}
 			in = mixRGB(in, c, sc)
 		}
 		return in
 	}
 
-	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
-		dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
-		cov := clamp01(0.5 - dist)
-		if raised {
+	if raised {
+		shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
+			dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
+			cov := clamp01(0.5 - dist)
 			out := canvas
 			if cov < 1 {
 				wL := gaussianShadowWeight(sdRoundedBox(fx-ml.lx*raiseOff, fy-ml.ly*raiseOff, cx, cy, hx, hy, rad), raiseSigma) * 0.55
@@ -953,20 +880,32 @@ func drawProgressPixels(fb *Framebuffer, d progressPixelData) {
 				out = mixRGB(out, drawBars(body, fx, fy), cov)
 			}
 			return out[0], out[1], out[2]
+		})
+		return
+	}
+
+	pix := fb.Pix
+	w, h := fb.Width, fb.Height
+	for y := range h {
+		fy := float64(y) + 0.5
+		rowOff := y * w * 4
+		for x := range w {
+			fx := float64(x) + 0.5
+			dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
+			cov := clamp01(0.5 - dist)
+			off := rowOff + x*4
+			if cov <= 0 {
+				pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(0, 0, 0, 1, false, canvas)
+				continue
+			}
+			in := drawBars(track, fx, fy)
+			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = resolveMorphRGBA(in[0]*cov, in[1]*cov, in[2]*cov, 1-cov, false, canvas)
 		}
-		if cov <= 0 {
-			return canvas[0], canvas[1], canvas[2]
-		}
-		in := insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, rad), sigma, body, dark, lit, 0.72, 0.68)
-		out := mixRGB(canvas, drawBars(in, fx, fy), cov)
-		return out[0], out[1], out[2]
-	})
+	}
 }
 
 var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
-	measureRef, rect := UseMeasure(c)
 
 	minV, maxV := p.Min, p.Max
 	if maxV <= minV {
@@ -981,91 +920,21 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	if p.Role != RoleDefault {
 		fillCol = th.RoleColor(p.Role)
 	}
-	bufCol := Mix(th.BG, fillCol, 0.30)
-	elev := p.Elevation
+	bufCol := Mix(th.BGSecondary, fillCol, 0.42)
+	elev := CoerceElevation(p.Elevation, MinElevation, MaxElevation)
 	if elev == 0 {
 		elev = -progressDefaultDepth
 	}
 
-	var trackNode Node
-	if usePixels {
-		physCW, physCH := physicalCellPixels(caps)
-		q := 400.0
-		snapped := math.Round(frac*q) / q
-		snappedBuf := math.Round(bufFrac*q) / q
-		trackNode = Pixels(progressPixelData{
-			Frac: snapped, BufFrac: snappedBuf, Indet: p.Indeterminate,
-			Phase: tick, Elev: elev,
-			Fill: fillCol, BufCol: bufCol, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: NewStyle().Grow(1).H(1)}, drawProgressPixels)
-	} else {
-		w := max(4, rect.W)
-		var trackOK Color
-		if elev > 0 {
-			trackOK = Mix(th.BG, th.ShadowLight, depthTone(0.30, elev, progressDefaultDepth))
-		} else {
-			trackOK = Mix(th.BG, th.ShadowDark, depthTone(0.30, -elev, progressDefaultDepth))
-		}
-		phase := float64(tick) / float64(progressIndetPhases)
-		segs := progressSegments(frac, bufFrac, p.Indeterminate, phase)
-		cellColor := func(u0, u1 float64) Color {
-			col := trackOK
-			span := max(1e-6, u1-u0)
-			for _, s := range segs {
-				ov := min(u1, s.hi) - max(u0, s.lo)
-				if ov <= 0 {
-					continue
-				}
-				sc := fillCol
-				if s.buffer {
-					sc = bufCol
-				}
-				col = Mix(col, sc, clamp01(ov/span))
-			}
-			return col
-		}
-		eighths := [7]string{"▏", "▎", "▍", "▌", "▋", "▊", "▉"}
-		spans := make([]Span, 0, w)
-		for i := range w {
-			u0 := float64(i) / float64(w)
-			u1 := float64(i+1) / float64(w)
-			if w >= 3 && i == 0 {
-				spans = append(spans, S("▐", NewStyle().FGColor(cellColor(u0, u1)).BGColor(th.BG)))
-				continue
-			}
-			if w >= 3 && i == w-1 {
-				spans = append(spans, S("▌", NewStyle().FGColor(cellColor(u0, u1)).BGColor(th.BG)))
-				continue
-			}
-			edge, hasEdge := 0.0, false
-			for _, s := range segs {
-				for _, e := range [2]float64{s.lo, s.hi} {
-					if e > u0+1e-6 && e < u1-1e-6 && e > 0 && e < 1 {
-						edge, hasEdge = e, true
-					}
-				}
-			}
-			if !hasEdge {
-				cc := cellColor(u0, u1)
-				spans = append(spans, S(" ", NewStyle().FGColor(cc).BGColor(cc)))
-				continue
-			}
-			leftC := cellColor(u0, edge)
-			rightC := cellColor(edge, u1)
-			e := int(math.Round(((edge - u0) / max(1e-6, u1-u0)) * 8))
-			switch {
-			case e <= 0:
-				spans = append(spans, S(" ", NewStyle().FGColor(rightC).BGColor(rightC)))
-			case e >= 8:
-				spans = append(spans, S(" ", NewStyle().FGColor(leftC).BGColor(leftC)))
-			default:
-				spans = append(spans, S(eighths[e-1], NewStyle().FGColor(leftC).BGColor(rightC)))
-			}
-		}
-		trackNode = Box(Props{Ref: measureRef, Style: NewStyle().Grow(1).H(1)},
-			RichText(Props{Style: NewStyle().NoWrapText()}, spans...),
-		)
+	if p.Indeterminate && !th.Animations {
+		tick = progressIndetPhases / 4
 	}
+	trackStyle := NewStyle().Grow(1).H(1)
+	if !p.Style.Height.IsAuto() {
+		trackStyle = NewStyle().Grow(1).HPct(100)
+	}
+	trackNode := graphic(progressGraphic{Frac: frac, BufFrac: bufFrac, Indet: p.Indeterminate, Phase: tick,
+		Elev: elev, Fill: fillCol, BufCol: bufCol}, Props{Style: trackStyle})
 
 	var winNode Node
 	if p.SyncWindow {
@@ -1085,14 +954,14 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 
 	var beforeNode, afterNode Node
 	if p.Label != "" {
-		beforeNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+		beforeNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).Truncate())
 	}
 	if p.ShowPercent && !p.Indeterminate {
-		afterNode = Text(fmt.Sprintf("%3d%%", int(math.Round(frac*100))), NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+		afterNode = Text(fmt.Sprintf("%3d%%", int(math.Round(frac*100))), NewStyle().FGColor(fillCol).Bold().NoWrapText().Fixed())
 	}
 
 	st := p.Style
-	if st.Width.IsAuto() {
+	if st.Width.IsAuto() && st.FlexGrow == 0 {
 		st.Width = Pct(100)
 	}
 	st.FlexDirection = FlexRow
@@ -1102,7 +971,7 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	return Row(Props{ID: p.ID, Style: st}, winNode, beforeNode, trackNode, afterNode)
 })
 
-// Progress renders a Neo morphonic progress bar with sub-pixel/eighth-block precision and optional OSC 9;4 sync.
+// Progress renders a Neo morphonic progress bar with fractional coverage and optional OSC 9;4 sync.
 func Progress(props ProgressProps) *Element {
 	return progressComp(props)
 }
@@ -1172,17 +1041,13 @@ func loadingMatrixScale(phase, r, c int) float64 {
 	return 1 - (1-minS)*tri
 }
 
-type loadingMatrixPixelData struct {
+type loadingMatrixGraphic struct {
 	Dim    int
 	Phase  int
 	Accent Color
-	Theme  Theme
-	PhysCW int
-	PhysCH int
 }
 
-func drawLoadingMatrixPixels(fb *Framebuffer, d loadingMatrixPixelData) {
-	th := &d.Theme
+func (d loadingMatrixGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	ml := resolveMorphLighting(morphVisual{Elevation: 1}, th.BG, th, th.Light)
 	canvas := okRGB(th.BG)
 	lit := okRGB(ml.lightPeak)
@@ -1211,12 +1076,14 @@ func drawLoadingMatrixPixels(fb *Framebuffer, d loadingMatrixPixelData) {
 
 	shadeFramebuffer(fb, physW, physH, func(fx, fy float64) (float64, float64, float64) {
 		col := canvas
-		for tr := range dim {
+		// Only adjacent tiles can contribute a shadow at this sample.
+		row, column := int(fy/tileH), int(fx/tileW)
+		for tr := max(0, row-1); tr <= min(dim-1, row+1); tr++ {
 			tcy := (float64(tr) + 0.5) * tileH
 			if math.Abs(fy-tcy) > tileH*0.75 {
 				continue
 			}
-			for tc := range dim {
+			for tc := max(0, column-1); tc <= min(dim-1, column+1); tc++ {
 				tcx := (float64(tc) + 0.5) * tileW
 				if math.Abs(fx-tcx) > tileW*0.75 {
 					continue
@@ -1246,7 +1113,7 @@ func drawLoadingMatrixPixels(fb *Framebuffer, d loadingMatrixPixelData) {
 
 var loadingMatrixComp = Component(func(c *Ctx, p LoadingMatrixProps) Node {
 	th := UseTheme(c)
-	caps, usePixels := useWidgetPixels(c, th)
+
 	dim := p.Size
 	if dim <= 0 {
 		dim = 3
@@ -1258,41 +1125,7 @@ var loadingMatrixComp = Component(func(c *Ctx, p LoadingMatrixProps) Node {
 	phase := usePhase(c, th.Animations, iv, loadingMatrixPhases)
 
 	accent := controlAccent(p.Role, &th)
-	var gridNode Node
-	if usePixels {
-		physCW, physCH := physicalCellPixels(caps)
-		gridNode = Pixels(loadingMatrixPixelData{
-			Dim: dim, Phase: phase, Accent: accent, Theme: th, PhysCW: physCW, PhysCH: physCH,
-		}, Props{Style: NewStyle().W(dim * 2).H(dim).Fixed()}, drawLoadingMatrixPixels)
-	} else {
-		diag := func(r, col int) (int, int) {
-			if dim <= 3 {
-				return r, col
-			}
-			return r * 2 / (dim - 1), col * 2 / (dim - 1)
-		}
-		rows := make([]Node, dim)
-		for r := range dim {
-			var sb strings.Builder
-			for col := range dim {
-				if col > 0 {
-					sb.WriteByte(' ')
-				}
-				dr, dc := diag(r, col)
-				s := loadingMatrixScale(phase, dr, dc)
-				switch {
-				case s < 0.45:
-					sb.WriteRune('·')
-				case s < 0.75:
-					sb.WriteRune('▪')
-				default:
-					sb.WriteRune('■')
-				}
-			}
-			rows[r] = Text(sb.String(), NewStyle().FGColor(accent).NoWrapText()).Key(fmt.Sprintf("lm-%d", r))
-		}
-		gridNode = Col(Props{Style: NewStyle().W(dim*2 - 1).H(dim).Fixed()}, rows...)
-	}
+	gridNode := graphic(loadingMatrixGraphic{Dim: dim, Phase: phase, Accent: accent}, Props{Style: NewStyle().W(dim * 2).H(dim).Fixed()})
 
 	var lblNode Node
 	if p.Label != "" {
@@ -1323,4 +1156,55 @@ func suffixID(base, suffix string) string {
 		return ""
 	}
 	return base + "-" + suffix
+}
+
+// One continuous constant-thickness rail spans the content width with sub-cell
+// anti-aliased blending at segment boundaries so text mode matches pixel bars.
+func (d progressGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	track := Mix(th.BGSecondary, th.FG, depthTone(.14, absInt(d.Elev), progressDefaultDepth))
+	if th.Mode == ModeLight {
+		track = Mix(th.BGInset, th.ShadowDark, .16)
+	}
+	if d.Elev > 0 {
+		track = Mix(track, th.ShadowLight, .30)
+	}
+	segments := progressSegments(d.Frac, d.BufFrac, d.Indet, float64(d.Phase)/progressIndetPhases)
+	vis := r.Intersect(buf.Clip())
+	py := r.Y + r.H/2
+	if py < vis.Y || py >= vis.Y+vis.H {
+		return
+	}
+	for x := vis.X; x < vis.X+vis.W; x++ {
+		buf.setRune(x, py, '━', track, NoColor)
+	}
+	for _, seg := range segments {
+		fill := d.Fill
+		if seg.buffer {
+			fill = d.BufCol
+		}
+		lo := max(0, min(r.W, int(math.Round(seg.lo*float64(r.W)))))
+		hi := max(lo, min(r.W, int(math.Round(seg.hi*float64(r.W)))))
+		if hi == lo && seg.hi-seg.lo > 0.01 && lo < r.W {
+			hi = lo + 1
+		}
+		buf.rail(r.X+lo, py, hi-lo, fill)
+	}
+}
+
+func (d loadingMatrixGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+	vis := r.Intersect(buf.Clip())
+	for y := vis.Y; y < vis.Y+vis.H; y++ {
+		for x := vis.X; x < vis.X+vis.W; x++ {
+			row, col := y-r.Y, (x-r.X)/2
+			if d.Dim > 3 {
+				row, col = row*2/(d.Dim-1), col*2/(d.Dim-1)
+			}
+			scale := loadingMatrixScale(d.Phase, row, col)
+			ch := '▐'
+			if (x-r.X)%2 == 1 {
+				ch = '▌'
+			}
+			buf.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: d.Accent.Alpha(scale)})
+		}
+	}
 }

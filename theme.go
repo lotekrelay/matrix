@@ -57,18 +57,19 @@ func (s LightSource) Next() LightSource { return LightSource((uint8(s) + 1) % 4)
 // Angle returns the clockwise rotation angle in degrees (0, 90, 180, 270).
 func (s LightSource) Angle() int { return int(s) * 90 }
 
-// SurfaceRenderMode selects how morphonic surfaces and tactile controls rasterize directional
-// soft shadows, rounded corners, and specular bevels.
+// SurfaceRenderMode selects how Matrix renders surfaces and controls.
 type SurfaceRenderMode uint8
 
-// SurfaceRenderMode constants enumerate morphonic rendering backends.
+// SurfaceRenderMode constants select between automatic negotiation, pixel rendering,
+// and first-class text rendering.
 const (
-	// RenderAuto uses native pixel-shader frames when the terminal supports Kitty Graphics or
-	// cell-aligned DEC Sixel, and the curved directional OKLCH text renderer otherwise.
+	// RenderAuto automatically uses pixel rendering whenever supported by the host
+	// terminal and seamlessly falls back to first-class text rendering otherwise.
 	RenderAuto SurfaceRenderMode = iota
-	// RenderPixels explicitly requests native pixel-shader frames (falling back to RenderText if unsupported).
+	// RenderPixels prefers pixel rendering wherever supported by the host environment,
+	// falling back cleanly to text rendering when unavailable.
 	RenderPixels
-	// RenderText forces the unified curve-first directional OKLCH text renderer across every terminal.
+	// RenderText forces the first-class text renderer across every terminal.
 	RenderText
 )
 
@@ -122,8 +123,8 @@ func (r ColorRole) String() string {
 const DefaultShadowIntensity = 0.06
 
 const (
-	backdropFogLight = 0.70
-	backdropFogDark  = 0.69
+	backdropFogLight = 0.46
+	backdropFogDark  = 0.76
 )
 
 // Density controls the default spacing of cards and buttons.
@@ -152,8 +153,9 @@ type ThemeOpts struct {
 	Density         Density
 	Name            string
 	Mode            ThemeMode
-	Background      Color // Optional custom seed background (defaults to NeoGrey in dark, NeoWhiteSoft in light)
-	Text            Color // Optional custom seed text (defaults to NeoWhiteSoft in dark, NeoGreyDark in light)
+	Background      Color // Optional custom seed background
+	Text            Color // Optional custom seed text
+	Primary         Color // Optional custom seed primary accent
 	Light           LightSource
 	Render          SurfaceRenderMode
 	ShadowIntensity float64
@@ -247,12 +249,12 @@ type Theme struct {
 	Scrollbar     Color
 }
 
-// DefaultDarkTheme returns the canonical perceptual Neo dark [Theme] seeded from [NeoGrey] and [NeoWhiteSoft].
+// DefaultDarkTheme returns the canonical perceptual Neo dark [Theme].
 func DefaultDarkTheme() Theme {
 	return defaultDarkThemeVal
 }
 
-// DefaultLightTheme returns the canonical perceptual Neo light [Theme] seeded from [NeoWhiteSoft] and [NeoGreyDark].
+// DefaultLightTheme returns the canonical perceptual Neo light [Theme].
 func DefaultLightTheme() Theme {
 	return defaultLightThemeVal
 }
@@ -298,94 +300,80 @@ func BuildTheme(opts ThemeOpts) Theme {
 		FG:              fg,
 	}
 
-	if !isDark {
-		t.Primary = NeoBlue
-		t.Secondary = NeoPurple
-		t.Error = NeoRed
-		t.Warning = NeoOrange
-		t.Success = NeoGreen
-		t.Default = NeoGreyDark
-
-		t.FGInverse = NeoWhiteSoft
-		t.FGHighlight = fg.DeltaL(-0.15)
-		t.FGSecondary = Mix(fg, NeoWhite, 0.20)
-		t.FGHover = fg.DeltaL(0.075)
-		t.FGDisabled = fg.Alpha(0.60)
-		t.FGHighlightBG = fg.DeltaL(0.30).Alpha(0.20)
-
-		t.BGHover = bg.DeltaL(-0.01)
-		t.BGTinted = Mix(bg, fg, 0.02)
-		t.BGTintedHover = Mix(bg, fg, 0.03)
-		t.BGSecondary = Mix(bg, NeoBlack, 0.05)
-		t.BGSecondaryHover = Mix(bg, NeoBlack, 0.08)
-
-		t.ShadowLight = bg.DeltaL(intensity)
-		t.ShadowDark = bg.DeltaL(-intensity - 0.03)
-		t.BGInset = Mix(bg, t.ShadowDark, 0.28)
-		t.Backdrop = bg.Alpha(backdropFogLight)
-		t.BackdropFilled = Mix(bg, fg, 0.01)
-
-		t.Border = fg.Alpha(0.20)
-		t.BorderFocused = Mix(t.Border, t.Primary, 0.50)
-		t.BorderHighlight = fg.Alpha(0.40)
-		t.BorderDisabled = fg.Alpha(0.10)
-
-		t.GlassShadowLight = t.ShadowLight.Alpha(0.60)
-		t.GlassShadowDark = NeoBlack.Alpha(0.08)
-		t.GlassBorder = Mix(t.ShadowLight.Alpha(0.10), fg, 0.05)
-		t.GlassBorderFlat = Mix(t.GlassShadowDark, fg, 0.10)
-		t.GlassBorderFlatHighlight = Mix(t.GlassShadowDark, fg, 0.30)
-
-		t.Skeleton = fg.Alpha(0.60)
-		t.GlassSkeleton = fg.Alpha(0.40)
-		t.Scrollbar = fg.Alpha(0.30)
-	} else {
-		t.Primary = NeoBlueDark
-		t.Secondary = NeoPurpleLight
-		t.Error = NeoRedLight
-		t.Warning = NeoOrangeLight
-		t.Success = NeoGreenLight
-		t.Default = NeoWhiteSoft
-
-		t.FGInverse = NeoGrey
-		t.FGHighlight = fg.DeltaL(0.15)
-		t.FGSecondary = Mix(fg, NeoBlack, 0.20)
-		t.FGHover = fg.DeltaL(-0.075)
-		t.FGDisabled = fg.Alpha(0.40)
-		t.FGHighlightBG = fg.DeltaL(0.30).Alpha(0.20)
-
-		t.BGHover = bg.DeltaL(-0.005)
-		t.BGTinted = Mix(bg, fg, 0.02)
-		t.BGTintedHover = Mix(bg, fg, 0.03)
-		t.BGSecondary = Mix(bg, NeoWhite, 0.05)
-		t.BGSecondaryHover = Mix(bg, NeoWhite, 0.08)
-
-		t.ShadowLight = bg.DeltaL(intensity + 0.03)
-		t.ShadowDark = bg.DeltaL(-intensity - 0.015)
-		t.BGInset = Mix(bg, t.ShadowDark, 0.42)
+	// Derive surface and shadow colors from the same base as Neo's
+	// styles/common/colors.scss so custom background seeds work too.
+	toward := NeoWhite
+	if isDark {
+		toward = NeoBlack
+		t.Primary, t.Secondary = NeoBlueDark, NeoPurpleLight
+		if opts.Primary.IsSet() {
+			l, c, h, _ := opts.Primary.ToOKLCH()
+			t.Primary = OKLCH(l, c, h)
+		}
+		t.Success, t.Warning, t.Error = NeoGreenLight, NeoOrangeLight, NeoRedLight
+		t.FGHighlight, t.FGHover = fg.DeltaL(.15), fg.DeltaL(-.075)
+		t.FGDisabled = fg.Alpha(.40)
+		t.ShadowLight = bg.DeltaL(intensity + .03)
+		t.ShadowDark = bg.DeltaL(-intensity - .015)
+		t.BGHover = bg.DeltaL(-.005)
+		t.BGSecondary = Mix(bg, NeoWhite, .05)
+		t.BGSecondaryHover = Mix(bg, NeoWhite, .08)
+		t.BGInset = Mix(bg, NeoBlack, .23)
+		t.FGHighlightBG = Mix(bg, t.Primary, .20)
 		t.Backdrop = bg.Alpha(backdropFogDark)
-		t.BackdropFilled = Mix(bg, fg, 0.01)
-
-		t.Border = fg.Alpha(0.20)
-		t.BorderFocused = Mix(t.Border, t.Primary, 0.40)
-		t.BorderHighlight = fg.Alpha(0.30)
-		t.BorderDisabled = fg.Alpha(0.10)
-
-		t.GlassShadowLight = t.ShadowLight.Alpha(0.60)
-		t.GlassShadowDark = NeoBlack.Alpha(0.18)
-		t.GlassBorder = Mix(t.ShadowLight.Alpha(0.10), fg, 0.05)
-		t.GlassBorderFlat = Mix(t.GlassShadowLight, fg, 0.10)
-		t.GlassBorderFlatHighlight = Mix(t.GlassShadowLight, fg, 0.30)
-
-		t.Skeleton = fg.Alpha(0.30)
-		t.GlassSkeleton = fg.Alpha(0.20)
-		t.Scrollbar = fg.Alpha(0.40)
+		t.GlassShadowDark = NeoBlack.Alpha(.18)
+		t.Skeleton = fg.Alpha(.30)
+		t.BorderHighlight = fg.Alpha(.30)
+		t.Scrollbar = fg.Alpha(.40)
+	} else {
+		t.Primary, t.Secondary = NeoBlue, NeoPurple
+		if opts.Primary.IsSet() {
+			l, c, h, _ := opts.Primary.ToOKLCH()
+			t.Primary = OKLCH(l, c, h)
+		}
+		t.Success, t.Warning, t.Error = NeoGreen, NeoOrange, NeoRed
+		t.FGHighlight, t.FGHover = fg.DeltaL(-.15), fg.DeltaL(.075)
+		t.FGDisabled = fg.Alpha(.60)
+		t.ShadowLight = bg.DeltaL(intensity)
+		t.ShadowDark = bg.DeltaL(-intensity - .03)
+		t.BGHover = bg.DeltaL(-.01)
+		t.BGSecondary = Mix(bg, NeoBlack, .05)
+		t.BGSecondaryHover = Mix(bg, NeoBlack, .08)
+		t.BGInset = Mix(bg, NeoBlack, .08)
+		t.FGHighlightBG = Mix(bg, t.Primary, .115)
+		t.Backdrop = fg.Alpha(backdropFogLight)
+		t.GlassShadowDark = NeoBlack.Alpha(.08)
+		t.Skeleton = fg.Alpha(.60)
+		t.BorderHighlight = fg.Alpha(.40)
+		t.Scrollbar = fg.Alpha(.30)
 	}
-
-	t.GlassBG = fg.Alpha(0.01)
-	t.GlassBGHover = fg.Alpha(0.02)
-	t.GlassBGTinted = fg.Alpha(0.05)
-	t.GlassBGTintedHover = fg.Alpha(0.04)
+	t.Default, t.FGInverse = fg, bg
+	t.FGSecondary = Mix(fg, toward, .20)
+	t.BGTinted = Mix(bg, fg, .02)
+	t.BGTintedHover = Mix(bg, fg, .03)
+	t.BackdropFilled = Mix(bg, fg, .01)
+	t.Border = fg.Alpha(.20)
+	t.BorderFocused = Mix(t.Border, t.Primary, .5)
+	t.BorderDisabled = fg.Alpha(.10)
+	t.GlassBG = Mix(bg, NeoWhite, .38).Alpha(.78)
+	t.GlassBGHover = Mix(bg, NeoWhite, .48).Alpha(.84)
+	t.GlassBGTinted = Mix(bg, t.Primary, .10).Alpha(.78)
+	t.GlassBGTintedHover = Mix(bg, t.Primary, .16).Alpha(.84)
+	t.GlassShadowLight = t.ShadowLight.Alpha(.60)
+	t.GlassBorder = Mix(t.ShadowLight.Alpha(.10), fg, .05)
+	t.GlassBorderFlat = Mix(t.GlassShadowDark, fg, .10)
+	t.GlassBorderFlatHighlight = Mix(t.GlassShadowDark, fg, .30)
+	t.GlassSkeleton = fg.Alpha(.40)
+	if isDark {
+		t.BorderFocused = Mix(t.Border, t.Primary, .40)
+		t.GlassBG = Mix(bg, fg, .04).Alpha(.78)
+		t.GlassBGHover = Mix(bg, fg, .07).Alpha(.84)
+		t.GlassBGTinted = Mix(bg, t.Primary, .12).Alpha(.78)
+		t.GlassBGTintedHover = Mix(bg, t.Primary, .18).Alpha(.84)
+		t.GlassBorderFlat = Mix(t.GlassShadowLight, fg, .10)
+		t.GlassBorderFlatHighlight = Mix(t.GlassShadowLight, fg, .30)
+		t.GlassSkeleton = fg.Alpha(.20)
+	}
 	t.FilledBorder = t.ShadowLight
 
 	t.Primary50 = t.Primary.Alpha(0.50)
@@ -395,9 +383,9 @@ func BuildTheme(opts ThemeOpts) Theme {
 	t.ErrorHighlight = t.Error.DeltaL(-0.15)
 	t.SuccessHighlight = t.Success.DeltaL(-0.15)
 
-	toward, hl := NeoWhite, 0.10
+	hl := 0.10
 	if isDark {
-		toward, hl = NeoBlack, 0.20
+		hl = 0.20
 		t.FGHighlightStrong = fg.DeltaL(1)
 	} else {
 		t.FGHighlightStrong = fg.DeltaL(-1)

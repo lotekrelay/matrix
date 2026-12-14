@@ -131,6 +131,8 @@ func isNarrowRune(r rune) bool {
 		return false
 	case r < 0xf900:
 		return true
+	case r >= 0xff61 && r < 0xffa0:
+		return true
 	}
 	return false
 }
@@ -138,7 +140,7 @@ func isNarrowRune(r rune) bool {
 func neverBinds(r rune) bool {
 	return r < 0x300 || (r >= 0x370 && r < 0x483) || (r >= 0x2100 && r < 0x2c00) ||
 		(r >= 0x3400 && r < 0xa000) || (r >= 0xac00 && r < 0xd7a4) || (r >= 0xe000 && r < 0xf900) ||
-		(r >= 0x1fb00 && r < 0x1fc00)
+		(r >= 0xff61 && r < 0xffa0) || (r >= 0x1fb00 && r < 0x1fc00)
 }
 
 func bindsToNeighbor(r rune, memo *[1024]uint32) bool {
@@ -408,7 +410,7 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 		w     int
 		space bool
 		nl    bool
-		st    Style
+		st    *Style
 	}
 	var toks []graphemeTok
 	for _, sp := range spans {
@@ -416,7 +418,7 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 		expanded := ExpandTabs(sp.Text, 4)
 		for idx, part := range strings.Split(expanded, "\n") {
 			if idx > 0 {
-				toks = append(toks, graphemeTok{nl: true, st: merged})
+				toks = append(toks, graphemeTok{nl: true, st: &merged})
 			}
 			gr := uniseg.NewGraphemes(part)
 			for gr.Next() {
@@ -430,21 +432,27 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 					str:   s,
 					w:     w,
 					space: len(s) == 1 && isBreakingSpace(r),
-					st:    merged,
+					st:    &merged,
 				})
 			}
 		}
 	}
 
-	appendTok := func(line *styledLine, str string, w int, st Style) {
+	// Share the merged style across graphemes in a run. Build the text once
+	// instead of copying a growing prefix on every character.
+	var run strings.Builder
+	var current *Style
+	appendTok := func(line *styledLine, str string, w int, st *Style) {
 		if str == "" {
 			return
 		}
-		if n := len(line.spans); n > 0 && line.spans[n-1].Style.Equal(st) {
-			line.spans[n-1].Text += str
-		} else {
-			line.spans = append(line.spans, Span{Text: str, Style: st})
+		if len(line.spans) == 0 || current != st {
+			run.Reset()
+			current = st
+			line.spans = append(line.spans, Span{Style: *st})
 		}
+		run.WriteString(str)
+		line.spans[len(line.spans)-1].Text = run.String()
 		line.width += w
 	}
 
@@ -484,7 +492,7 @@ func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styled
 				}
 			} else {
 				budget := max(0, maxW-1)
-				lastSt := base
+				lastSt := &base
 				for _, tk := range para {
 					if ln.width+tk.w > budget {
 						break
@@ -1098,6 +1106,30 @@ func (b *Buffer) setRune(x, y int, ch rune, fg, bg Color) {
 	b.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: fg, BG: bg})
 }
 
+// A rail can cross multiple backing surfaces. Normalize its ink and clip
+// once per run, keeping each cell's background and repairing wide boundaries.
+func (b *Buffer) rail(x, y, width int, ink Color) {
+	r := Rect{x, y, width, 1}.Intersect(b.clip)
+	if r.Empty() {
+		return
+	}
+	if !ink.IsOpaque() {
+		for i := r.X; i < r.X+r.W; i++ {
+			b.setRune(i, y, '━', ink, NoColor)
+		}
+		return
+	}
+	base := y * b.Width
+	b.splitWideAtEdges(base, r.X, r.X+r.W)
+	b.dirtyRows[y] = true
+	cell := Cell{Rune: '━', Width: 1, FG: ink.toCellColor()}
+	row := b.Cells[base+r.X : base+r.X+r.W]
+	for i := range row {
+		cell.BG = row[i].BG
+		row[i] = cell
+	}
+}
+
 // FillRect fills r with a background color (alpha-blending if translucent) and optional rune.
 // When ch == 0 and bg is translucent, existing glyphs and native images are preserved and tinted.
 func (b *Buffer) FillRect(r Rect, bg Color, ch rune) {
@@ -1348,24 +1380,61 @@ func (b *Buffer) DrawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 
 // DrawSpansLine renders an already-wrapped sequence of inline [Span] runs consecutively on row y.
 func (b *Buffer) DrawSpansLine(x, y, maxW int, spans []Span, fallbackFG, fallbackBG Color) int {
+	return b.drawSpansLine(x, y, maxW, spans, nil, fallbackFG, fallbackBG)
+}
+
+func (b *Buffer) drawSpansLine(x, y, maxW int, spans []Span, base *Style, fallbackFG, fallbackBG Color) int {
 	col := 0
-	for _, sp := range spans {
+	var baseFG, baseBG, baseGradFrom, baseGradTo, baseUL Color
+	var baseAttrs TextAttr
+	var baseLink string
+	if base != nil {
+		baseFG, baseBG = base.FG, base.BG
+		baseGradFrom, baseGradTo = base.GradientFrom, base.GradientTo
+		baseUL, baseAttrs, baseLink = base.UnderlineColor, base.Attrs, base.LinkURL
+	}
+	for i := range spans {
 		rem := maxW - col
 		if rem <= 0 {
 			break
 		}
-		fg := sp.Style.FG
+		sp := &spans[i]
+		st := &sp.Style
+		fg := st.FG
+		if !fg.IsSet() {
+			fg = baseFG
+		}
 		if !fg.IsSet() {
 			fg = fallbackFG
 		}
-		bg := sp.Style.BG
+		bg := st.BG
+		if !bg.IsSet() {
+			bg = baseBG
+		}
 		if !bg.IsSet() {
 			bg = fallbackBG
 		}
-		if sp.Style.GradientFrom.IsSet() && sp.Style.GradientTo.IsSet() {
-			col += b.DrawGradientText(x+col, y, rem, sp.Text, sp.Style.GradientFrom, sp.Style.GradientTo, bg, sp.Style.UnderlineColor, sp.Style.Attrs, sp.Style.LinkURL)
+		gradFrom := st.GradientFrom
+		if !gradFrom.IsSet() {
+			gradFrom = baseGradFrom
+		}
+		gradTo := st.GradientTo
+		if !gradTo.IsSet() {
+			gradTo = baseGradTo
+		}
+		ul := st.UnderlineColor
+		if !ul.IsSet() {
+			ul = baseUL
+		}
+		attrs := baseAttrs | st.Attrs
+		link := st.LinkURL
+		if link == "" {
+			link = baseLink
+		}
+		if gradFrom.IsSet() && gradTo.IsSet() {
+			col += b.DrawGradientText(x+col, y, rem, sp.Text, gradFrom, gradTo, bg, ul, attrs, link)
 		} else {
-			col += b.DrawText(x+col, y, rem, sp.Text, fg, bg, sp.Style.UnderlineColor, sp.Style.Attrs, sp.Style.LinkURL)
+			col += b.DrawText(x+col, y, rem, sp.Text, fg, bg, ul, attrs, link)
 		}
 	}
 	return col

@@ -41,7 +41,7 @@ type eventHandlers struct {
 	OnBlurCapture      func(*FocusEvent)
 	OnPaste            func(*PasteEvent)
 	OnPasteCapture     func(*PasteEvent)
-	OnScroll           func(scrollX, scrollY int)
+	OnScroll           func(ScrollOffset)
 }
 
 type layoutObserver struct {
@@ -60,6 +60,8 @@ type HostNode struct {
 	theme            Theme
 	text             string
 	spans            []Span
+	spanWidth        int
+	singleLineSpans  bool
 	tooltip          string
 	scrollX          int
 	scrollY          int
@@ -73,6 +75,7 @@ type HostNode struct {
 	pixelsDraw  func(fb *Framebuffer, data any)
 	pixelsFB    *Framebuffer
 	pixelsHash  uint64
+	pixelsBG    Color
 	pixelsDirty bool
 
 	focusID       string
@@ -296,6 +299,19 @@ func (n *HostNode) displayText() string {
 	return n.tabExpanded
 }
 
+// An unwrapped row can be measured and painted directly from its spans.
+// Measure each span separately since graphemes cannot span style boundaries.
+func (p *hostTextPayload) unwrappedSpanWidth() (int, bool) {
+	if len(p.spans) == 0 || p.props.Style.TextWrap != WrapNone || strings.ContainsAny(p.text, "\t\r\n") {
+		return 0, false
+	}
+	width := 0
+	for i := range p.spans {
+		width += StringWidth(p.spans[i].Text)
+	}
+	return width, true
+}
+
 func newHostNode(kind nodeKind, tag string) *HostNode {
 	return &HostNode{
 		id:           nextNodeID.Add(1),
@@ -459,11 +475,12 @@ func newHostTree() *hostTree {
 func applyCommonProps(n *HostNode, prev *Props, p *Props, th Theme) {
 	n.style = p.Style
 	n.theme = th
-	if prev == nil || p.ControlledScroll || prev.ScrollX != p.ScrollX || prev.ScrollY != p.ScrollY {
-		n.scrollX = p.ScrollX
-		n.scrollY = p.ScrollY
+	n.controlledScroll = p.Scroll != nil
+	if p.Scroll != nil {
+		n.scrollX, n.scrollY = p.Scroll.X, p.Scroll.Y
+	} else if prev == nil {
+		n.scrollX, n.scrollY = p.DefaultScroll.X, p.DefaultScroll.Y
 	}
-	n.controlledScroll = p.ControlledScroll
 	n.handlers = p.eventHandlers()
 	n.cursor = p.Cursor
 	n.tooltip = p.Tooltip
@@ -499,6 +516,7 @@ func (h *hostTree) createText(tag string, payload hostTextPayload, th Theme) *Ho
 	n.tree = h
 	n.text = payload.text
 	n.spans = payload.spans
+	n.spanWidth, n.singleLineSpans = payload.unwrappedSpanWidth()
 	applyCommonProps(n, nil, &payload.props, th)
 	if n.focusable || n.focusID != "" {
 		h.focusTargetsChanged = true
@@ -554,8 +572,7 @@ func (h *hostTree) commitProps(n *HostNode, prev, next *Props, th Theme, flags f
 	}
 	h.focusTargetsChanged = h.focusTargetsChanged || n.focusID != next.ID || n.focusable != next.Focusable ||
 		n.focusTrap != next.FocusTrap || n.focusTabIndex != next.TabIndex
-	layout := contentResized || prev == nil || prev.ScrollX != next.ScrollX || prev.ScrollY != next.ScrollY ||
-		prev.ControlledScroll != next.ControlledScroll || !n.style.sameGeometry(&next.Style) ||
+	layout := contentResized || prev == nil || !sameScroll(prev.Scroll, next.Scroll) || !n.style.sameGeometry(&next.Style) ||
 		n.style.borderInsets() != next.Style.borderInsets() || n.style.Shadow != next.Style.Shadow ||
 		n.style.Layer != next.Style.Layer || n.style.Morph != next.Style.Morph
 	move := layout && prev != nil && n.theme == th && n.style.Layer && next.Style.Layer &&
@@ -588,7 +605,10 @@ func (h *hostTree) commitTextUpdate(n *HostNode, prev, next *hostTextPayload, th
 			resized = !simple || width != old
 		}
 	}
-	if !resized && flags&flagUpdate != 0 {
+	width, singleLine := next.unwrappedSpanWidth()
+	if singleLine && n.singleLineSpans {
+		resized = width != n.spanWidth
+	} else if !resized && flags&flagUpdate != 0 {
 		for i, span := range next.spans {
 			if span.Text != n.spans[i].Text {
 				resized = true
@@ -597,6 +617,7 @@ func (h *hostTree) commitTextUpdate(n *HostNode, prev, next *hostTextPayload, th
 		}
 	}
 	n.text, n.spans = next.text, next.spans
+	n.spanWidth, n.singleLineSpans = width, singleLine
 	h.commitProps(n, before, &next.props, th, flags, notify, resized)
 }
 
@@ -606,7 +627,7 @@ func (h *hostTree) commitPixelsUpdate(n *HostNode, prev, next *hostPixelsPayload
 		before = &prev.props
 	}
 	n.pixelsDraw, n.pixelsMode, n.pixelsData = next.draw, next.mode, next.data
-	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0
+	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0 || (next.draw == nil && n.theme != th)
 	h.commitProps(n, before, &next.props, th, flags, notify, false)
 }
 

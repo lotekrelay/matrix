@@ -1,8 +1,12 @@
 package matrix
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -970,11 +974,26 @@ func Progress(props ProgressProps) *Element {
 	return progressComp(props)
 }
 
-var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+// Built-in frame presets for [SpinnerProps.Frames].
+var (
+	SpinnerDot      = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	SpinnerLine     = []string{"|", "/", "-", "\\"}
+	SpinnerMiniDot  = []string{"⠋", "⠙", "⠚", "⠞", "⠖", "⠦", "⠴", "⠲", "⠳", "⠓"}
+	SpinnerPulse    = []string{"█", "▓", "▒", "░", "▒", "▓"}
+	SpinnerPoints   = []string{"∙∙∙", "●∙∙", "∙●∙", "∙∙●"}
+	SpinnerMeter    = []string{"▱▱▱", "▰▱▱", "▰▰▱", "▰▰▰", "▰▰▱", "▰▱▱"}
+	SpinnerEllipsis = []string{"   ", ".  ", ".. ", "..."}
+	SpinnerGlobe    = []string{"🌍", "🌎", "🌏"}
+	SpinnerMoon     = []string{"🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"}
+	SpinnerJump     = []string{"⢄", "⢂", "⢁", "⡁", "⡈", "⡐", "⡠"}
+
+	spinnerFrames = SpinnerDot
+)
 
 // SpinnerProps configures an animated [Spinner].
 type SpinnerProps struct {
 	Label    string
+	Frames   []string // Custom frame sequence (defaults to [SpinnerDot] when empty).
 	Role     ColorRole
 	Interval time.Duration
 	Style    Style
@@ -986,10 +1005,14 @@ var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 	if iv <= 0 {
 		iv = 80 * time.Millisecond
 	}
-	tick := usePhase(c, th.Animations, iv, len(spinnerFrames))
+	frames := p.Frames
+	if len(frames) == 0 {
+		frames = SpinnerDot
+	}
+	tick := usePhase(c, th.Animations, iv, len(frames))
 
 	fg := th.accentOr(p.Role, th.Primary)
-	glyph := spinnerFrames[tick]
+	glyph := frames[tick%len(frames)]
 	st := p.Style
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
@@ -1004,13 +1027,301 @@ var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 	)
 })
 
-// Spinner renders an animated Braille spinner with optional status label.
+// Spinner renders an animated spinner with optional frame preset and status label.
 func Spinner(props ...SpinnerProps) *Element {
 	var p SpinnerProps
 	if len(props) > 0 {
 		p = props[0]
 	}
 	return spinnerComp(p)
+}
+
+// Spin runs fn in a background goroutine while showing an inline [Spinner] with label,
+// quitting cleanly as soon as fn returns or ctx is canceled, and returning fn's error.
+func Spin(ctx context.Context, label string, fn func(context.Context) error, opts ...Option) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx.Err()
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		fnErr    error
+		fnExited atomic.Bool
+		fnDone   = make(chan struct{})
+	)
+	go func() {
+		defer func() {
+			fnExited.Store(true)
+			close(fnDone)
+			cancel()
+		}()
+		fnErr = fn(runCtx)
+	}()
+
+	allOpts := make([]Option, 0, len(opts)+1)
+	allOpts = append(allOpts, WithInline())
+	allOpts = append(allOpts, opts...)
+	runErr := RunContext(runCtx, Spinner(SpinnerProps{Label: label}), allOpts...)
+	cancel()
+	<-fnDone
+
+	if fnErr != nil {
+		if errors.Is(runErr, ErrInterrupted) && ctx.Err() == nil && errors.Is(fnErr, context.Canceled) {
+			return runErr
+		}
+		return fnErr
+	}
+	if fnExited.Load() && errors.Is(runErr, context.Canceled) && ctx.Err() == nil {
+		return nil
+	}
+	if runErr != nil {
+		return runErr
+	}
+	return ctx.Err()
+}
+
+type clockAnchor struct {
+	mu   sync.Mutex
+	last time.Time
+	dur  time.Duration
+}
+
+func (a *clockAnchor) mark(now time.Time) {
+	a.mu.Lock()
+	a.last = now
+	a.mu.Unlock()
+}
+
+func (a *clockAnchor) delta(now time.Time, fallback time.Duration) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.last.IsZero() {
+		a.last = now
+		return fallback
+	}
+	dt := now.Sub(a.last)
+	a.last = now
+	if dt <= 0 {
+		return fallback
+	}
+	return dt
+}
+
+func (a *clockAnchor) setDur(d time.Duration) {
+	a.mu.Lock()
+	a.dur = d
+	a.mu.Unlock()
+}
+
+func (a *clockAnchor) getDur() time.Duration {
+	a.mu.Lock()
+	d := a.dur
+	a.mu.Unlock()
+	return d
+}
+
+func clockNow(clk Clock) time.Time {
+	if clk != nil {
+		return clk.Now()
+	}
+	return time.Now()
+}
+
+func formatClockDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int(d / time.Second)
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+// UseCountdown counts down from duration while running, ticking on the active [Clock] at
+// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
+// countdown has reached zero, and a reset callback restoring remaining to duration.
+func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
+	dur := max(0, duration)
+	iv := 100 * time.Millisecond
+	if len(interval) > 0 && interval[0] > 0 {
+		iv = interval[0]
+	}
+	clk := c.clock()
+	rem, setRem := UseUpdater(c, dur)
+	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{dur: dur} })
+	anchor.setDur(dur)
+
+	active := running && rem > 0
+	UseEffect(c, func() Cleanup {
+		if active {
+			anchor.mark(clockNow(clk))
+		}
+		return nil
+	}, active)
+
+	tickIv := time.Duration(0)
+	if active {
+		tickIv = iv
+	}
+	UseInterval(c, tickIv, func() {
+		dt := anchor.delta(clockNow(clk), iv)
+		setRem(func(prev time.Duration) time.Duration {
+			if prev <= dt {
+				return 0
+			}
+			return prev - dt
+		})
+	})
+
+	resetFn := useOnce(c, func() func() {
+		return func() {
+			anchor.mark(clockNow(clk))
+			setRem(func(time.Duration) time.Duration { return anchor.getDur() })
+		}
+	})
+	return rem, rem <= 0, resetFn
+}
+
+// TimerProps configures a countdown [Timer] component.
+type TimerProps struct {
+	Duration  time.Duration
+	Running   bool
+	Interval  time.Duration
+	Label     string
+	Format    func(time.Duration) string // Optional duration formatter (defaults to mm:ss or h:mm:ss).
+	Role      ColorRole
+	OnTimeout func()
+	Style     Style
+	ID        string
+}
+
+var timerComp = Component(func(c *Ctx, p TimerProps) Node {
+	th := UseTheme(c)
+	rem, timedOut, _ := UseCountdown(c, p.Duration, p.Running, p.Interval)
+	firedRef := UseRef(c, false)
+	onTimeout := UseEffectEvent(c, func() {
+		if p.OnTimeout != nil {
+			p.OnTimeout()
+		}
+	})
+	UseEffect(c, func() Cleanup {
+		if timedOut && !firedRef.Current {
+			firedRef.Current = true
+			onTimeout()
+		} else if !timedOut {
+			firedRef.Current = false
+		}
+		return nil
+	}, timedOut)
+
+	text := formatClockDuration(rem)
+	if p.Format != nil {
+		text = p.Format(rem)
+	}
+	fg := th.accentOr(p.Role, th.Primary)
+	if timedOut && p.Role == RoleDefault {
+		fg = th.RoleColor(RoleDanger)
+	}
+	st := p.Style
+	st.FlexDirection = FlexRow
+	st.AlignItems = AlignCenter
+	st.Gap = 1
+	st.NoShrink = true
+	if p.Label == "" {
+		return Text(text, st.FGColor(fg).Bold().NoWrapText())
+	}
+	return Row(Props{ID: p.ID, Style: st},
+		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
+		Text(text, NewStyle().FGColor(fg).Bold().NoWrapText().Fixed()),
+	)
+})
+
+// Timer renders a formatted countdown display backed by [UseCountdown].
+func Timer(props TimerProps) *Element {
+	return timerComp(props)
+}
+
+// UseStopwatch tracks elapsed time while running, ticking on the active [Clock] at interval
+// (default 100ms). It returns the elapsed duration and a reset callback zeroing the stopwatch.
+func UseStopwatch(c *Ctx, running bool, interval ...time.Duration) (elapsed time.Duration, reset func()) {
+	iv := 100 * time.Millisecond
+	if len(interval) > 0 && interval[0] > 0 {
+		iv = interval[0]
+	}
+	clk := c.clock()
+	el, setEl := UseUpdater(c, time.Duration(0))
+	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{} })
+
+	UseEffect(c, func() Cleanup {
+		if running {
+			anchor.mark(clockNow(clk))
+		}
+		return nil
+	}, running)
+
+	tickIv := time.Duration(0)
+	if running {
+		tickIv = iv
+	}
+	UseInterval(c, tickIv, func() {
+		dt := anchor.delta(clockNow(clk), iv)
+		setEl(func(prev time.Duration) time.Duration { return prev + dt })
+	})
+
+	resetFn := useOnce(c, func() func() {
+		return func() {
+			anchor.mark(clockNow(clk))
+			setEl(func(time.Duration) time.Duration { return 0 })
+		}
+	})
+	return el, resetFn
+}
+
+// StopwatchProps configures an elapsed-time [Stopwatch] component.
+type StopwatchProps struct {
+	Running  bool
+	Interval time.Duration
+	Label    string
+	Format   func(time.Duration) string // Optional duration formatter (defaults to mm:ss or h:mm:ss).
+	Role     ColorRole
+	Style    Style
+	ID       string
+}
+
+var stopwatchComp = Component(func(c *Ctx, p StopwatchProps) Node {
+	th := UseTheme(c)
+	elapsed, _ := UseStopwatch(c, p.Running, p.Interval)
+	text := formatClockDuration(elapsed)
+	if p.Format != nil {
+		text = p.Format(elapsed)
+	}
+	fg := th.accentOr(p.Role, th.Primary)
+	st := p.Style
+	st.FlexDirection = FlexRow
+	st.AlignItems = AlignCenter
+	st.Gap = 1
+	st.NoShrink = true
+	if p.Label == "" {
+		return Text(text, st.FGColor(fg).Bold().NoWrapText())
+	}
+	return Row(Props{ID: p.ID, Style: st},
+		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
+		Text(text, NewStyle().FGColor(fg).Bold().NoWrapText().Fixed()),
+	)
+})
+
+// Stopwatch renders a formatted elapsed-time display backed by [UseStopwatch].
+func Stopwatch(props StopwatchProps) *Element {
+	return stopwatchComp(props)
 }
 
 // LoadingMatrixProps configures Neo's signature 3x3 block-wave [LoadingMatrix].

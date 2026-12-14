@@ -326,7 +326,7 @@ func (cw *colorWriter) Write(p []byte) (int, error) {
 				break
 			}
 			if in[j] >= 0x40 && in[j] <= 0x7e {
-				if in[j] == 'm' && paramEnd == j && isSafeSGRParams(string(in[i+2:paramEnd])) {
+				if in[j] == 'm' && paramEnd == j && isSafeSGRParams(in[i+2:paramEnd]) {
 					out = cw.appendDownsampledSGR(out, in[i+2:paramEnd])
 				} else {
 					out = append(out, in[i:j+1]...)
@@ -458,16 +458,16 @@ func (cw *colorWriter) appendDownsampledSGR(out, params []byte) []byte {
 				if i+2 >= len(parts) {
 					continue
 				}
-				idx := parseSGRByte(parts[i+2])
+				idx, _ := parseSGRByte(parts[i+2])
 				i += 2
 				out = cw.emitColorParam(out, start, tok, ANSI256(idx))
 			case "2":
 				if i+4 >= len(parts) {
 					continue
 				}
-				r := parseSGRByte(parts[i+2])
-				g := parseSGRByte(parts[i+3])
-				b := parseSGRByte(parts[i+4])
+				r, _ := parseSGRByte(parts[i+2])
+				g, _ := parseSGRByte(parts[i+3])
+				b, _ := parseSGRByte(parts[i+4])
 				i += 4
 				out = cw.emitColorParam(out, start, tok, RGB(r, g, b))
 			}
@@ -522,27 +522,23 @@ func parseSGRColonColor(args []string) (Color, bool) {
 		if len(args) < 2 {
 			return NoColor, false
 		}
-		return ANSI256(parseSGRByte(args[1])), true
+		idx, _ := parseSGRByte(args[1])
+		return ANSI256(idx), true
 	case "2":
 		if len(args) >= 5 {
 			// 2:<colorspace>:r:g:b
-			return RGB(parseSGRByte(args[2]), parseSGRByte(args[3]), parseSGRByte(args[4])), true
+			r, _ := parseSGRByte(args[2])
+			g, _ := parseSGRByte(args[3])
+			b, _ := parseSGRByte(args[4])
+			return RGB(r, g, b), true
 		}
 		if len(args) >= 4 {
 			// 2:r:g:b
-			return RGB(parseSGRByte(args[1]), parseSGRByte(args[2]), parseSGRByte(args[3])), true
+			r, _ := parseSGRByte(args[1])
+			g, _ := parseSGRByte(args[2])
+			b, _ := parseSGRByte(args[3])
+			return RGB(r, g, b), true
 		}
 	}
 	return NoColor, false
-}
-
-func parseSGRByte(s string) uint8 {
-	v, err := strconv.Atoi(s)
-	if err != nil || v < 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return uint8(v)
 }

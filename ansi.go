@@ -889,6 +889,15 @@ func appendSGRColorToken(buf []byte, start int, c Color, targetKind int) []byte 
 	}
 }
 
+func isSafeSGRParams(params []byte) bool {
+	for _, c := range params {
+		if !((c >= '0' && c <= '9') || c == ';' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
 func isSafeOSC8Payload(s string) bool {
 	for i := 0; i < len(s); {
 		b := s[i]
@@ -913,6 +922,10 @@ func isSafeOSC8Payload(s string) bool {
 // non-styling escape sequences, and raw C0/C1 controls. Any unclosed OSC 8 hyperlink is closed
 // and no dangling ESC remains.
 func SanitizeANSI(s string) string {
+	return sanitizeANSI(s, true)
+}
+
+func sanitizeANSI(s string, keepSafe bool) string {
 	if isCleanPlainText(s, false) {
 		return s
 	}
@@ -923,15 +936,17 @@ func SanitizeANSI(s string) string {
 
 	for i := 0; i < len(s); {
 		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			switch seq.kind {
-			case ansiSeqSGR:
-				if seq.sevenBit {
-					sb.WriteString(s[i:seq.end])
-				}
-			case ansiSeqOSC8:
-				if seq.sevenBit && isSafeOSC8Payload(s[seq.pStart:seq.pEnd]) {
-					sb.WriteString(s[i:seq.end])
-					osc8Open = seq.uriEnd > seq.uriStart
+			if keepSafe {
+				switch seq.kind {
+				case ansiSeqSGR:
+					if seq.sevenBit {
+						sb.WriteString(s[i:seq.end])
+					}
+				case ansiSeqOSC8:
+					if seq.sevenBit && isSafeOSC8Payload(s[seq.pStart:seq.pEnd]) {
+						sb.WriteString(s[i:seq.end])
+						osc8Open = seq.uriEnd > seq.uriStart
+					}
 				}
 			}
 			i = seq.end

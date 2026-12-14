@@ -20,7 +20,7 @@ import (
 	"unicode/utf8"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestColorProfileEnvDetectionAndDowngrade(t *testing.T) {
@@ -271,9 +271,9 @@ func TestStyledPrintAboveAndPrintAboveNode(t *testing.T) {
 		return m.Box(m.Props{Style: m.NewStyle().H(1)}, m.Text("LivePrompt"))
 	})
 
-	vt := matrixtest.NewVT(60, 10)
-	term := matrixtest.NewTerminal(60, 10)
-	h := matrixtest.Render(t, app(), matrixtest.WithTerminal(term), matrixtest.WithRootOptions(m.WithInline()))
+	vt := utils.NewVT(60, 10)
+	term := utils.NewTerminal(60, 10)
+	h := utils.Render(t, app(), utils.WithTerminal(term), utils.WithRootOptions(m.WithInline()))
 	vt.Feed(term.TakeOutput())
 
 	// 1. Styled PrintAbove preserves SGR + OSC 8, auto-closes unclosed link, and strips hijacks & bad UTF-8!
@@ -324,7 +324,7 @@ func TestStyledPrintAboveAndPrintAboveNode(t *testing.T) {
 
 func TestRuntimeOptionsProfileSizeFilterLogAndPlainDiff(t *testing.T) {
 	// 1. WithColorProfile(ProfilePlain) strips ALL SGR & OSC 8 in live diffRenderer AND survives startup probe!
-	term := matrixtest.NewTerminal(80, 24)
+	term := utils.NewTerminal(80, 24)
 	term.Respond(func(written []byte) []byte {
 		s := string(written)
 		var r strings.Builder
@@ -337,15 +337,15 @@ func TestRuntimeOptionsProfileSizeFilterLogAndPlainDiff(t *testing.T) {
 		return []byte(r.String())
 	})
 
-	live := matrixtest.Run(t,
+	live := utils.Run(t,
 		m.Box(m.Props{Style: m.NewStyle().BGColor(m.Hex("#112233"))},
 			m.RichText(m.Props{},
 				m.S("PlainOnly", m.NewStyle().Bold().FGColor(m.Hex("#ff0000")).Link("https://example.com")),
 			),
 		),
-		matrixtest.WithTerminal(term),
-		matrixtest.WithProbe(),
-		matrixtest.WithRootOptions(
+		utils.WithTerminal(term),
+		utils.WithProbe(),
+		utils.WithRootOptions(
 			m.WithColorProfile(m.ProfilePlain),
 			m.WithWindowSize(44, 9),
 		),
@@ -370,7 +370,7 @@ func TestRuntimeOptionsProfileSizeFilterLogAndPlainDiff(t *testing.T) {
 		})
 		return m.Text("filter-test")
 	})
-	h := matrixtest.Render(t, filterApp(), matrixtest.WithRootOptions(
+	h := utils.Render(t, filterApp(), utils.WithRootOptions(
 		m.WithWindowSize(32, 6),
 		m.WithEventFilter(func(ev m.Event) m.Event {
 			ke, ok := ev.(m.KeyEvent)
@@ -435,7 +435,7 @@ func TestPanicRecoveryRestoresTerminal(t *testing.T) {
 	})
 
 	// 1. Default mode: catches panic, restores terminal, returns wrapped ErrPanic.
-	term1 := matrixtest.NewTerminal(40, 8)
+	term1 := utils.NewTerminal(40, 8)
 	root1, err := m.CreateRoot(m.WithTerminal(term1), m.WithoutProbe(), m.WithoutSignals())
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +461,7 @@ func TestPanicRecoveryRestoresTerminal(t *testing.T) {
 	}
 
 	// 2. WithoutCatchPanics: restores terminal FIRST, then re-panics cleanly.
-	term2 := matrixtest.NewTerminal(40, 8)
+	term2 := utils.NewTerminal(40, 8)
 	root2, err := m.CreateRoot(m.WithTerminal(term2), m.WithoutProbe(), m.WithoutSignals(), m.WithoutCatchPanics())
 	if err != nil {
 		t.Fatal(err)
@@ -537,13 +537,13 @@ func TestOSC7577ProgramResumeAndTokenStripping(t *testing.T) {
 	const token = "super-secret-7577-token"
 
 	// 1. Without OSC7577_TOKEN, no OSC 7577 sequence is emitted.
-	noTokTerm := matrixtest.NewTerminal(60, 10)
-	hNoTok := matrixtest.Render(t,
+	noTokTerm := utils.NewTerminal(60, 10)
+	hNoTok := utils.Render(t,
 		m.Window(m.WindowProps{
 			Resume: &m.ProgramResume{Command: "myapp", Args: []string{"--resume", "s1"}},
 		}),
-		matrixtest.WithTerminal(noTokTerm),
-		matrixtest.WithRootOptions(m.WithEnv([]string{"TERM=xterm-256color"})),
+		utils.WithTerminal(noTokTerm),
+		utils.WithRootOptions(m.WithEnv([]string{"TERM=xterm-256color"})),
 	)
 	_ = hNoTok
 	if payloads := extractOSC7577Payloads(noTokTerm.TakeOutput()); len(payloads) != 0 {
@@ -570,10 +570,10 @@ func TestOSC7577ProgramResumeAndTokenStripping(t *testing.T) {
 		return m.Box(m.Props{}, win, m.Text("resume-test"))
 	})
 
-	term := matrixtest.NewTerminal(60, 10)
-	h := matrixtest.Render(t, app(),
-		matrixtest.WithTerminal(term),
-		matrixtest.WithRootOptions(m.WithEnv([]string{"TERM=xterm-256color", "OSC7577_TOKEN=" + token})),
+	term := utils.NewTerminal(60, 10)
+	h := utils.Render(t, app(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(m.WithEnv([]string{"TERM=xterm-256color", "OSC7577_TOKEN=" + token})),
 	)
 	payloads := extractOSC7577Payloads(term.TakeOutput())
 	if len(payloads) != 1 {
@@ -648,7 +648,7 @@ func TestOSC7577ProgramResumeAndTokenStripping(t *testing.T) {
 }
 
 type suspendableTerminal struct {
-	*matrixtest.Terminal
+	*utils.Terminal
 	suspended atomic.Bool
 }
 
@@ -659,7 +659,7 @@ func (s *suspendableTerminal) SuspendProcess() error {
 
 func TestOSC7577SuspendAndResumeReEmits(t *testing.T) {
 	const token = "suspend-7577-token"
-	term := &suspendableTerminal{Terminal: matrixtest.NewTerminal(60, 10)}
+	term := &suspendableTerminal{Terminal: utils.NewTerminal(60, 10)}
 	root, err := m.CreateRoot(
 		m.WithTerminal(term),
 		m.WithoutProbe(),
@@ -706,8 +706,8 @@ func TestOSC7577SuspendAndResumeReEmits(t *testing.T) {
 }
 
 func TestDiffWireOptimizationsMatchVT(t *testing.T) {
-	vt := matrixtest.NewVT(80, 16)
-	st := matrixtest.NewStage(t, vt)
+	vt := utils.NewVT(80, 16)
+	st := utils.NewStage(t, vt)
 	bg := m.RGB(24, 30, 42)
 	st.Element = m.Box(m.Props{Style: m.NewStyle().W(80).H(16).BGColor(bg).Col()},
 		m.Text("Short header", m.NewStyle().Bold().FGColor(m.RGB(230, 235, 245))),
@@ -776,7 +776,7 @@ func TestExecCommandAndOpenEditor(t *testing.T) {
 		m.UseResume(c, func() { resumed.Add(1) })
 		return m.Text("exec-cmd")
 	})
-	h := matrixtest.Render(t, app())
+	h := utils.Render(t, app())
 
 	fc := &fakeExecCommand{}
 	var cbCalled bool
@@ -832,7 +832,7 @@ func TestExecCommandAndOpenEditor(t *testing.T) {
 }
 
 func TestQueryCursorPositionAndCursorColor(t *testing.T) {
-	term := matrixtest.NewTerminal(80, 24)
+	term := utils.NewTerminal(80, 24)
 	var cprReply atomic.Value
 	cprReply.Store("\x1b[7;15R")
 	term.Respond(func(written []byte) []byte {
@@ -858,7 +858,7 @@ func TestQueryCursorPositionAndCursorColor(t *testing.T) {
 		return m.Text("query-ready")
 	})
 
-	live := matrixtest.Run(t, app(), matrixtest.WithTerminal(term))
+	live := utils.Run(t, app(), utils.WithTerminal(term))
 	live.WaitText("query-ready")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

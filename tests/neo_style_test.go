@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestOKLCHPerceptualColorMath(t *testing.T) {
@@ -68,12 +68,12 @@ func TestBuildThemeDirectionalLightingAndScopedIslands(t *testing.T) {
 			Light:      src,
 			RenderMode: matrix.RenderText,
 		})
-		h := matrixtest.Render(t,
+		h := utils.Render(t,
 			matrix.Box(matrix.Props{
 				Style: matrix.NewStyle().W(14).H(5).Raised(3).Rounded(matrix.RadiusLG),
 			}, matrix.Text("Relief")),
-			matrixtest.WithSize(20, 8),
-			matrixtest.WithRootOptions(matrix.WithTheme(th)),
+			utils.WithSize(20, 8),
+			utils.WithRootOptions(matrix.WithTheme(th)),
 		)
 		return h.Screen()
 	}
@@ -100,16 +100,16 @@ func TestBuildThemeDirectionalLightingAndScopedIslands(t *testing.T) {
 		OSC8:          true,
 		MouseSGR:      true,
 	}
-	sim := matrixtest.NewKittySim(matrixtest.KittyDialectKitty)
+	sim := utils.NewKittySim(utils.KittyDialectKitty)
 	sim.CellWidthPx, sim.CellHeightPx = 10, 20
-	term := matrixtest.NewTerminal(24, 10)
+	term := utils.NewTerminal(24, 10)
 	term.SetCapabilities(kittyCaps)
 
-	hKitty := matrixtest.Render(t,
+	hKitty := utils.Render(t,
 		matrix.Box(matrix.Props{
 			Style: matrix.NewStyle().W(16).H(5).Raised(3).ShadowHalo().Rounded(matrix.RadiusLG),
 		}, matrix.Text("PixelMorph")),
-		matrixtest.WithTerminal(term),
+		utils.WithTerminal(term),
 	)
 	hKitty.ExpectText("PixelMorph")
 	sim.Feed(term.TakeOutput())
@@ -126,13 +126,13 @@ func TestBuildThemeDirectionalLightingAndScopedIslands(t *testing.T) {
 			Style: matrix.NewStyle().W(12).H(3).Raised(2),
 		}, matrix.Text("LightIsland"))
 	})
-	hScoped := matrixtest.Render(t,
+	hScoped := utils.Render(t,
 		matrix.Row(matrix.Props{Style: matrix.NewStyle().WPct(100).HPct(100)},
 			matrix.Box(matrix.Props{Style: matrix.NewStyle().W(12).H(3).Raised(2)}, matrix.Text("DarkSide")),
 			matrix.ThemeContext.Provider(light, memoIsland(struct{}{})),
 		),
-		matrixtest.WithSize(30, 6),
-		matrixtest.WithRootOptions(matrix.WithTheme(dark)),
+		utils.WithSize(30, 6),
+		utils.WithRootOptions(matrix.WithTheme(dark)),
 	)
 	darkInteriorBG := hScoped.Screen().At(2, 1).BG
 	lightInteriorBG := hScoped.Screen().At(14, 1).BG
@@ -231,7 +231,7 @@ func TestToggleModeWithPinnedSeeds(t *testing.T) {
 				toggle = matrix.UseThemeControls(c).ToggleMode
 				return matrix.VStack(matrix.Text("Readable"), matrix.Text("Muted", matrix.NewStyle().FGColor(matrix.UseTheme(c).FGSecondary)))
 			})
-			h := matrixtest.Render(t, matrix.ThemeProvider(tc.props, body()), matrixtest.WithSize(20, 4))
+			h := utils.Render(t, matrix.ThemeProvider(tc.props, body()), utils.WithSize(20, 4))
 			check := func(when string) matrix.Cell {
 				t.Helper()
 				cell := h.Screen().At(0, 0)

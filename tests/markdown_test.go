@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func joinLineSpans(spans []matrix.Span) string {
@@ -27,7 +27,7 @@ func findSpan(lines [][]matrix.Span, substr string) (matrix.Span, bool) {
 	return matrix.Span{}, false
 }
 
-func findVTCell(vt *matrixtest.VT, substr string) (x, y int, ok bool) {
+func findVTCell(vt *utils.VT, substr string) (x, y int, ok bool) {
 	for row := 0; row < vt.H; row++ {
 		text := vt.RowText(row)
 		if idx := strings.Index(text, substr); idx >= 0 {
@@ -508,12 +508,12 @@ func TestMarkdownHeadingsInlineAndOSC8Links(t *testing.T) {
 		"Links: [**Matrix** Docs](docs/guide.md) and <https://go.dev> and https://example.com/wiki/Go_(lang). Also www.example.org/docs.",
 	}, "\n")
 
-	h := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{
+	h := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{
 		Content: md,
 		BaseURL: "https://matrix.dev/v1/",
-	}), matrixtest.WithSize(90, 38))
+	}), utils.WithSize(90, 38))
 
-	vt := matrixtest.NewVT(90, 38)
+	vt := utils.NewVT(90, 38)
 	vt.Feed(h.Terminal().TakeOutput())
 
 	// Headings + accent rules below H1/H2.
@@ -622,8 +622,8 @@ func TestMarkdownBlockquotesListsTaskListsAndDividers(t *testing.T) {
 		"2. Second ordered with https://example.com/very-long-segment-that-wraps-cleanly",
 	}, "\n")
 
-	h := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), matrixtest.WithSize(50, 26))
-	vt := matrixtest.NewVT(50, 26)
+	h := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), utils.WithSize(50, 26))
+	vt := utils.NewVT(50, 26)
 	vt.Feed(h.Terminal().TakeOutput())
 
 	// Blockquotes render left heavy bars; nested quote renders two bars.
@@ -683,8 +683,8 @@ func TestMarkdownGFMTableWithAlignment(t *testing.T) {
 		"| [Docs](https://go.dev) \\| beta | long wrapping text inside a table cell | 100 |",
 	}, "\n")
 
-	h := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), matrixtest.WithSize(64, 16))
-	vt := matrixtest.NewVT(64, 16)
+	h := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), utils.WithSize(64, 16))
+	vt := utils.NewVT(64, 16)
 	vt.Feed(h.Terminal().TakeOutput())
 
 	screen := vt.Text()
@@ -754,11 +754,11 @@ func TestMarkdownFencedCodeAndLineNumbers(t *testing.T) {
 		"~~~",
 	}, "\n")
 
-	h := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{
+	h := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{
 		Content:         md,
 		ShowLineNumbers: true,
-	}), matrixtest.WithSize(64, 18))
-	vt := matrixtest.NewVT(64, 18)
+	}), utils.WithSize(64, 18))
+	vt := utils.NewVT(64, 18)
 	vt.Feed(h.Terminal().TakeOutput())
 
 	for _, want := range []string{"go", "1 │ package demo", "2 │ func add", "json", `1 │ {"ok": true}`} {
@@ -779,27 +779,27 @@ func TestMarkdownImageLoaderAndFallback(t *testing.T) {
 	md := "Before\n\n![Architecture Diagram](arch.png)\n\nAfter"
 
 	// 1. Nil ImageLoader -> styled fallback alt text.
-	hNil := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), matrixtest.WithSize(50, 12))
+	hNil := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{Content: md}), utils.WithSize(50, 12))
 	hNil.ExpectText("[image: Architecture Diagram]")
 
 	// 2. ImageLoader returning nil -> styled fallback alt text.
-	hMiss := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{
+	hMiss := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{
 		Content:     md,
 		ImageLoader: func(string) *matrix.Framebuffer { return nil },
-	}), matrixtest.WithSize(50, 12))
+	}), utils.WithSize(50, 12))
 	hMiss.ExpectText("[image: Architecture Diagram]")
 
 	// 3. ImageLoader returning populated Framebuffer -> renders native Image, no fallback text.
 	fb := matrix.NewFramebuffer(8, 4)
 	fb.Clear(matrix.RGB(40, 200, 120))
 	var loadedSrc string
-	hImg := matrixtest.Render(t, matrix.Markdown(matrix.MarkdownProps{
+	hImg := utils.Render(t, matrix.Markdown(matrix.MarkdownProps{
 		Content: md,
 		ImageLoader: func(src string) *matrix.Framebuffer {
 			loadedSrc = src
 			return fb
 		},
-	}), matrixtest.WithSize(50, 12))
+	}), utils.WithSize(50, 12))
 
 	if loadedSrc != "arch.png" {
 		t.Fatalf("ImageLoader received %q, want %q", loadedSrc, "arch.png")
@@ -808,7 +808,7 @@ func TestMarkdownImageLoaderAndFallback(t *testing.T) {
 		t.Fatalf("expected native Image instead of fallback text:\n%s", hImg.PlainText())
 	}
 
-	vt := matrixtest.NewVT(50, 12)
+	vt := utils.NewVT(50, 12)
 	vt.Feed(hImg.Terminal().TakeOutput())
 	// Verify half-block rendered cells carry the framebuffer RGB color between "Before" and "After".
 	_, beforeY, ok1 := findVTCell(vt, "Before")
@@ -840,11 +840,11 @@ func TestMarkdownLiveThemeSwitch(t *testing.T) {
 		return matrix.Markdown(matrix.MarkdownProps{Content: md})
 	})
 
-	h := matrixtest.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
+	h := utils.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
 		DefaultMode: matrix.ModeDark,
-	}, app()), matrixtest.WithSize(60, 14))
+	}, app()), utils.WithSize(60, 14))
 
-	vt := matrixtest.NewVT(60, 14)
+	vt := utils.NewVT(60, 14)
 	vt.Feed(h.Terminal().TakeOutput())
 
 	hx, hy, ok := findVTCell(vt, "Live Heading")

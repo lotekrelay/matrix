@@ -6,13 +6,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestPixels3D(t *testing.T) {
-	h := matrixtest.Render(t, appRoot(),
-		matrixtest.WithSize(120, 34),
-		matrixtest.WithRootOptions(m.WithFrameStats(telemetry.Record)),
+	h := utils.Render(t, appRoot(),
+		utils.WithSize(120, 34),
+		utils.WithRootOptions(m.WithFrameStats(telemetry.Record)),
 	)
 	h.ExpectText("3D Studio")
 	h.ExpectText("Phong Torus")
@@ -63,12 +63,12 @@ func TestPixels3DKittyOcclusion(t *testing.T) {
 		CellHeightPx:  20,
 		MouseSGR:      true,
 	}
-	sim := matrixtest.NewKittySim(matrixtest.KittyDialectKitty)
+	sim := utils.NewKittySim(utils.KittyDialectKitty)
 	sim.CellWidthPx, sim.CellHeightPx = 10, 20
-	term := matrixtest.NewTerminal(100, 30)
+	term := utils.NewTerminal(100, 30)
 	term.SetCapabilities(caps)
 
-	h := matrixtest.Render(t, appRoot(), matrixtest.WithTerminal(term))
+	h := utils.Render(t, appRoot(), utils.WithTerminal(term))
 	sim.Consume(t, "initial 3D + glass HUD", term.TakeOutput())
 	if len(sim.Placements()) < 2 {
 		t.Fatalf("expected occluded Kitty placements around floating HUD, got %d", len(sim.Placements()))

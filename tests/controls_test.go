@@ -8,7 +8,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func BenchmarkRangeControls(b *testing.B) {
@@ -20,7 +20,7 @@ func BenchmarkRangeControls(b *testing.B) {
 					m.Slider(m.SliderProps{Value: &value, Max: 1, Step: .01, AutoFocus: true, OnChange: set}),
 					m.Progress(m.ProgressProps{Value: value, ShowPercent: true}))
 			})
-			h := matrixtest.Render(b, view(), matrixtest.WithSize(width, 12))
+			h := utils.Render(b, view(), utils.WithSize(width, 12))
 			keys := [2]m.Key{m.KeyRight, m.KeyLeft}
 			i := 0
 			b.ReportAllocs()
@@ -39,13 +39,13 @@ func TestSurfaceComposition(t *testing.T) {
 			th := m.BuildTheme(m.ThemeOpts{Mode: mode, RenderMode: m.RenderText})
 			base := m.Hex("#34576b")
 			card := m.Hex("#6a4299")
-			h := matrixtest.Render(t, m.Col(m.Props{Style: m.NewStyle().BGColor(base)},
+			h := utils.Render(t, m.Col(m.Props{Style: m.NewStyle().BGColor(base)},
 				m.Surface(m.SurfaceProps{Elevation: 2, Style: m.NewStyle().H(5).BGColor(card)},
 					m.Surface(m.SurfaceProps{Glass: true, Style: m.NewStyle().H(3)}, m.Text("glass"))),
 				m.HStack(m.Surface(m.SurfaceProps{Elevation: -2, Style: m.NewStyle().W(8).H(3)}),
 					m.Surface(m.SurfaceProps{Style: m.NewStyle().W(8).H(3)}),
 					m.Surface(m.SurfaceProps{Elevation: 2, Style: m.NewStyle().W(8).H(3)}))),
-				matrixtest.WithSize(24, 8), matrixtest.WithRootOptions(m.WithTheme(th)))
+				utils.WithSize(24, 8), utils.WithRootOptions(m.WithTheme(th)))
 			b := h.Screen()
 			if b.At(3, 0).BG.HexString() != base.HexString() || b.At(3, 1).BG.HexString() != card.HexString() {
 				t.Fatal("surface edges must retain their local backdrop")
@@ -64,8 +64,8 @@ func TestSurfaceComposition(t *testing.T) {
 func TestSemanticButtonInk(t *testing.T) {
 	for _, mode := range []m.ThemeMode{m.ModeLight, m.ModeDark} {
 		for role := m.RoleDefault; role <= m.RoleDanger; role++ {
-			h := matrixtest.Render(t, m.Button(m.ButtonProps{Variant: m.ButtonSolid, Compact: true, Label: "Act", Role: role}),
-				matrixtest.WithRootOptions(m.WithTheme(m.BuildTheme(m.ThemeOpts{Mode: mode}))), matrixtest.WithSize(11, 1))
+			h := utils.Render(t, m.Button(m.ButtonProps{Variant: m.ButtonSolid, Compact: true, Label: "Act", Role: role}),
+				utils.WithRootOptions(m.WithTheme(m.BuildTheme(m.ThemeOpts{Mode: mode}))), utils.WithSize(11, 1))
 			for _, state := range []string{"idle", "hover", "press"} {
 				switch state {
 				case "hover":
@@ -91,7 +91,7 @@ func TestRangeLayoutAndEvents(t *testing.T) {
 			m.Slider(m.SliderProps{Label: "Load", Max: 1, Step: .3, Ticks: 4, Value: &v, AutoFocus: true, OnChange: func(next float64) { last = next; set(next) }}),
 			m.Progress(m.ProgressProps{Value: v, ShowPercent: true}))
 	})
-	h := matrixtest.Render(t, view(), matrixtest.WithSize(25, 3))
+	h := utils.Render(t, view(), utils.WithSize(25, 3))
 	h.ExpectText("50%")
 	h.Click(24, 0)
 	if last != 1 {
@@ -113,7 +113,7 @@ func TestRangeLayoutAndEvents(t *testing.T) {
 }
 
 func TestNarrowControls(t *testing.T) {
-	h := matrixtest.Render(t, m.RadioGroup(m.RadioGroupProps[int]{Horizontal: true, Options: []m.Choice[int]{{Label: "One", Value: 1}, {Label: "Two", Value: 2}, {Label: "Three", Value: 3}}}), matrixtest.WithSize(14, 3))
+	h := utils.Render(t, m.RadioGroup(m.RadioGroupProps[int]{Horizontal: true, Options: []m.Choice[int]{{Label: "One", Value: 1}, {Label: "Two", Value: 2}, {Label: "Three", Value: 3}}}), utils.WithSize(14, 3))
 	for _, label := range []string{"One", "Two", "Three"} {
 		h.ExpectText(label)
 	}
@@ -137,7 +137,7 @@ func TestSelectWindow(t *testing.T) {
 		options[i] = m.Choice[int]{Value: i, Label: fmt.Sprintf("Entry %03d", i), Disabled: i%2 == 1}
 	}
 	var selected int
-	h := matrixtest.Render(t, m.Select(m.SelectProps[int]{AutoFocus: true, Compact: true, Options: options, OnChange: func(i int) { selected = i }}), matrixtest.WithSize(24, 7))
+	h := utils.Render(t, m.Select(m.SelectProps[int]{AutoFocus: true, Compact: true, Options: options, OnChange: func(i int) { selected = i }}), utils.WithSize(24, 7))
 	h.Press("enter")
 	h.Press("end")
 	h.ExpectText("Entry 998")
@@ -164,7 +164,7 @@ func TestCompactPalette(t *testing.T) {
 		commands[i] = m.Command(fmt.Sprint(i), fmt.Sprintf("Action %02d", i), func() { selected = i })
 		commands[i].Disabled = i%2 == 0
 	}
-	h := matrixtest.Render(t, m.CommandPalette(m.CommandPaletteProps{Open: true, Commands: commands}), matrixtest.WithSize(44, 15))
+	h := utils.Render(t, m.CommandPalette(m.CommandPaletteProps{Open: true, Commands: commands}), utils.WithSize(44, 15))
 	for range 8 {
 		h.Press("down")
 	}
@@ -187,9 +187,9 @@ func TestNativeControlBackdrop(t *testing.T) {
 	view := func(bg m.Color) m.Node {
 		return m.Box(m.Props{Style: m.NewStyle().W(20).H(1).BGColor(bg)}, m.Progress(m.ProgressProps{Value: .5}))
 	}
-	sim := matrixtest.NewKittySim(matrixtest.KittyDialectKitty)
+	sim := utils.NewKittySim(utils.KittyDialectKitty)
 	sim.CellWidthPx, sim.CellHeightPx = caps.CellWidthPx, caps.CellHeightPx
-	h := matrixtest.Render(t, view(m.Hex("#382654")), matrixtest.WithSize(20, 2), matrixtest.WithCapabilities(caps))
+	h := utils.Render(t, view(m.Hex("#382654")), utils.WithSize(20, 2), utils.WithCapabilities(caps))
 	for _, hex := range []string{"#382654", "#beddfa"} {
 		h.ReRender(view(m.Hex(hex)))
 		sim.Consume(t, "progress", h.Terminal().TakeOutput())
@@ -206,7 +206,7 @@ func TestNativeControlBackdrop(t *testing.T) {
 func TestPlotStrokeAndGaps(t *testing.T) {
 	bg := m.Hex("#171717")
 	data := []float64{-math.MaxFloat64, 0, math.NaN(), 0, math.MaxFloat64}
-	h := matrixtest.Render(t, m.Plot(m.PlotProps{Values: data, Fill: m.NeoWhite.Alpha(.18), Style: m.NewStyle().BGColor(bg)}), matrixtest.WithSize(25, 6))
+	h := utils.Render(t, m.Plot(m.PlotProps{Values: data, Fill: m.NeoWhite.Alpha(.18), Style: m.NewStyle().BGColor(bg)}), utils.WithSize(25, 6))
 	stroke, fill := false, false
 	for y := range 6 {
 		if cell := h.Screen().At(12, y); cell.Rune != ' ' || cell.BG.HexString() != bg.HexString() {
@@ -233,8 +233,8 @@ func TestPlotStrokeAndGaps(t *testing.T) {
 
 func TestIncrementalControlsVT(t *testing.T) {
 	for _, mode := range []m.ThemeMode{m.ModeLight, m.ModeDark} {
-		vt := matrixtest.NewVT(68, 20)
-		stage := matrixtest.NewStage(t, vt)
+		vt := utils.NewVT(68, 20)
+		stage := utils.NewStage(t, vt)
 		panel := m.View(func(c *m.Ctx) m.Node {
 			v, set := m.UseState(c, .5)
 			return m.Card(m.CardProps{Title: "Levels", Glass: true, Style: m.NewStyle().WPct(100).GapAll(1)},
@@ -263,7 +263,7 @@ func TestTabNavigation(t *testing.T) {
 		{ID: "two", Label: "Second", Disabled: true, Content: m.Text("Panel Two")},
 		{ID: "three", Label: "Third", Content: m.Text("Panel Three")},
 	}})
-	h := matrixtest.Render(t, view, matrixtest.WithSize(54, 9))
+	h := utils.Render(t, view, utils.WithSize(54, 9))
 	h.Root().SetFocus("nav-tab-one")
 	h.Flush()
 	h.ExpectText("Panel One")
@@ -290,7 +290,7 @@ func TestStyledRowBoundsAndRepaint(t *testing.T) {
 				m.S(strings.Repeat(glyph, 3)),
 				m.S(strings.Repeat(glyph, 12), m.NewStyle().BGColor(bg))))
 	}
-	h := matrixtest.Render(t, view("a"), matrixtest.WithSize(10, 4), matrixtest.WithCapabilities(graphicsCaps(m.GraphicsKitty)))
+	h := utils.Render(t, view("a"), utils.WithSize(10, 4), utils.WithCapabilities(graphicsCaps(m.GraphicsKitty)))
 	h.ExpectText("  aaaaaa  ")
 	h.ReRender(view("b"))
 	h.ExpectText("  bbbbbb  ")
@@ -316,7 +316,7 @@ func TestRestoreModalFocus(t *testing.T) {
 			m.Dialog(m.DialogProps{Open: inner, Title: "Inner"}, m.Button(m.ButtonProps{ID: "inner", Label: "Finish", AutoFocus: true})),
 		)
 	}
-	h := matrixtest.Render(t, view(false, false, false))
+	h := utils.Render(t, view(false, false, false))
 	h.Press("tab")
 	check := func(want string) {
 		t.Helper()
@@ -363,8 +363,8 @@ func TestDisplayTextAlignment(t *testing.T) {
 	text := func(p m.DisplayTextProps) (first, last int) {
 		p.Scale = 3
 		p.Style = p.Style.W(width)
-		h := matrixtest.Render(t, m.DisplayText("50", p), matrixtest.WithSize(width, 3),
-			matrixtest.WithRootOptions(m.WithRenderMode(m.RenderText)))
+		h := utils.Render(t, m.DisplayText("50", p), utils.WithSize(width, 3),
+			utils.WithRootOptions(m.WithRenderMode(m.RenderText)))
 		return inkColumns(h.Screen())
 	}
 	cFirst, cLast := text(m.DisplayTextProps{})
@@ -391,8 +391,8 @@ func TestDisplayTextAlignment(t *testing.T) {
 		if strings.HasPrefix(tc.name, "fallback") {
 			p := tc.props
 			p.Scale, p.Style = 3, m.NewStyle().W(width)
-			h := matrixtest.Render(t, m.DisplayText("ok", p), matrixtest.WithSize(width, 3),
-				matrixtest.WithRootOptions(m.WithRenderMode(m.RenderText)))
+			h := utils.Render(t, m.DisplayText("ok", p), utils.WithSize(width, 3),
+				utils.WithRootOptions(m.WithRenderMode(m.RenderText)))
 			first, last = inkColumns(h.Screen())
 		} else {
 			first, last = text(tc.props)
@@ -404,8 +404,8 @@ func TestDisplayTextAlignment(t *testing.T) {
 
 	// The pixel renderer places the same text the same way.
 	pixels := func(align m.TextAlign) (first, last int) {
-		h := matrixtest.Render(t, m.DisplayText("50", m.DisplayTextProps{Scale: 3, Align: align, Style: m.NewStyle().W(width)}),
-			matrixtest.WithSize(width, 3), matrixtest.WithRootOptions(m.WithRenderMode(m.RenderText)))
+		h := utils.Render(t, m.DisplayText("50", m.DisplayTextProps{Scale: 3, Align: align, Style: m.NewStyle().W(width)}),
+			utils.WithSize(width, 3), utils.WithRootOptions(m.WithRenderMode(m.RenderText)))
 		fb := h.Root().RenderFramebuffer(10, 20)
 		bg := fb.Pix[:3]
 		first, last = -1, -1
@@ -446,14 +446,14 @@ func TestExplicitLeftAlignmentOverrides(t *testing.T) {
 	if got := centered.Merge(m.NewStyle()).TextAlign; got != m.TextCenter {
 		t.Fatalf("an unset alignment replaced the base one: %v", got)
 	}
-	h := matrixtest.Render(t, m.Text("hi", centered.Merge(m.NewStyle().AlignText(m.TextLeft)).W(10)), matrixtest.WithSize(10, 1))
+	h := utils.Render(t, m.Text("hi", centered.Merge(m.NewStyle().AlignText(m.TextLeft)).W(10)), utils.WithSize(10, 1))
 	if first, _ := inkColumns(h.Screen()); first != 0 {
 		t.Fatalf("left-aligned text starts at column %d", first)
 	}
 }
 
 // locate returns the cell of the first rune of label on screen.
-func locate(t *testing.T, h *matrixtest.Harness, label string) (x, y int) {
+func locate(t *testing.T, h *utils.Harness, label string) (x, y int) {
 	t.Helper()
 	for y, line := range strings.Split(h.PlainText(), "\n") {
 		if i := strings.Index(line, label); i >= 0 {
@@ -481,7 +481,7 @@ func focusProbe(id string, seen map[string]m.FocusHandle) m.Node {
 // Focus is indicated unless a pointer press put it there, and comes back with the keyboard.
 func TestFocusIndication(t *testing.T) {
 	seen := map[string]m.FocusHandle{}
-	h := matrixtest.Render(t, m.VStack(focusProbe("a", seen), focusProbe("b", seen), focusProbe("c", seen)), matrixtest.WithSize(20, 4))
+	h := utils.Render(t, m.VStack(focusProbe("a", seen), focusProbe("b", seen), focusProbe("c", seen)), utils.WithSize(20, 4))
 	expect := func(when, id string, visible bool) {
 		t.Helper()
 		h.Flush()
@@ -543,7 +543,7 @@ func TestFocusIndicationSurvivesAutomaticMoves(t *testing.T) {
 				m.Button(m.ButtonProps{ID: "ok", Label: "Okay", Compact: true, AutoFocus: true, OnClick: func() { setState(state{}) }})),
 		)
 	})
-	h := matrixtest.Render(t, view(), matrixtest.WithSize(40, 12))
+	h := utils.Render(t, view(), utils.WithSize(40, 12))
 	expect := func(when, id string, visible bool) {
 		t.Helper()
 		h.Flush()
@@ -608,12 +608,12 @@ func TestControlsShareFocusIndication(t *testing.T) {
 		{"input", m.Input(m.InputProps{ID: "ctl", DefaultValue: "Target"}), "Target", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := matrixtest.Render(t, m.VStack(
+			h := utils.Render(t, m.VStack(
 				m.Button(m.ButtonProps{ID: "other", Label: "Other", Compact: true}),
 				m.Box(m.Props{Style: m.NewStyle().H(1)}),
 				tc.control,
 				m.Box(m.Props{Style: m.NewStyle().H(3)}, m.Text("rest")),
-			).Style(m.NewStyle().PadAll(1)), matrixtest.WithSize(40, 12), matrixtest.WithRootOptions(m.WithTheme(th)))
+			).Style(m.NewStyle().PadAll(1)), utils.WithSize(40, 12), utils.WithRootOptions(m.WithTheme(th)))
 			restX, restY := locate(t, h, "rest")
 			snap := func() string {
 				h.MoveMouse(restX+8, restY+1) // off every control, so hover does not count

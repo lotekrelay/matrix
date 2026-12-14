@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package matrixtest
+package utils
 
 import (
 	"os"
@@ -66,7 +66,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 	p.tb.Helper()
 	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows), Xpixel: uint16(widthPx), Ypixel: uint16(heightPx)}
 	if err := unix.IoctlSetWinsize(int(p.master.Fd()), unix.TIOCSWINSZ, ws); err != nil {
-		p.tb.Fatalf("matrixtest: setting the PTY window size: %v", err)
+		p.tb.Fatalf("utils: setting the PTY window size: %v", err)
 	}
 }
 
@@ -74,7 +74,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 func (p *PTY) Type(input string) {
 	p.tb.Helper()
 	if _, err := p.master.WriteString(input); err != nil {
-		p.tb.Fatalf("matrixtest: typing into the PTY: %v", err)
+		p.tb.Fatalf("utils: typing into the PTY: %v", err)
 	}
 }
 
@@ -91,7 +91,7 @@ func (p *PTY) WaitOutput(substr string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(p.Output(), substr) {
 		if time.Now().After(deadline) {
-			p.tb.Fatalf("matrixtest: the terminal was never sent %q; it was sent %q", substr, p.Output())
+			p.tb.Fatalf("utils: the terminal was never sent %q; it was sent %q", substr, p.Output())
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -104,7 +104,7 @@ func (p *PTY) Raw() bool {
 	p.tb.Helper()
 	tio, err := unix.IoctlGetTermios(int(p.Slave.Fd()), ptyReadTermiosReq)
 	if err != nil {
-		p.tb.Fatalf("matrixtest: reading the PTY's terminal modes: %v", err)
+		p.tb.Fatalf("utils: reading the PTY's terminal modes: %v", err)
 		return false
 	}
 	return tio.Lflag&(unix.ECHO|unix.ICANON|unix.ISIG) == 0 && tio.Oflag&unix.OPOST == 0

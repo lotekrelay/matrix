@@ -1,4 +1,4 @@
-package matrixtest
+package utils
 
 import (
 	"container/heap"

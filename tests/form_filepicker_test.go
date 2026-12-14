@@ -12,7 +12,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func setupFilePickerDir(t *testing.T) string {
@@ -51,7 +51,7 @@ func TestFilePickerNavigationHiddenAndSelection(t *testing.T) {
 	root := setupFilePickerDir(t)
 	var selected, highlighted string
 
-	h := matrixtest.Render(t, m.FilePicker(m.FilePickerProps{
+	h := utils.Render(t, m.FilePicker(m.FilePickerProps{
 		Dir:             root,
 		ShowSize:        true,
 		ShowPermissions: true,
@@ -59,7 +59,7 @@ func TestFilePickerNavigationHiddenAndSelection(t *testing.T) {
 		AutoFocus:       true,
 		OnSelect:        func(p string) { selected = p },
 		OnHighlight:     func(p string) { highlighted = p },
-	}), matrixtest.WithSize(72, 16))
+	}), utils.WithSize(72, 16))
 
 	// Directories sorted before files, hidden files excluded initially.
 	screen := h.PlainText()
@@ -132,13 +132,13 @@ func TestFilePickerExtensionFilterAndDimmedFiles(t *testing.T) {
 	root := setupFilePickerDir(t)
 	var selected string
 
-	h := matrixtest.Render(t, m.FilePicker(m.FilePickerProps{
+	h := utils.Render(t, m.FilePicker(m.FilePickerProps{
 		Dir:               root,
 		AllowedExtensions: []string{"GO", ".md"}, // mixed case + optional leading dot
 		Height:            12,
 		AutoFocus:         true,
 		OnSelect:          func(p string) { selected = p },
-	}), matrixtest.WithSize(72, 16))
+	}), utils.WithSize(72, 16))
 
 	// Non-matching notes.txt is still shown (dimmed) and non-selectable.
 	h.ExpectText("notes.txt")
@@ -192,14 +192,14 @@ func TestFilePickerDirAllowedAndSymlink(t *testing.T) {
 	symlinkOK := os.Symlink(filepath.Join(root, "alpha"), linkPath) == nil
 
 	var selected string
-	h := matrixtest.Render(t, m.FilePicker(m.FilePickerProps{
+	h := utils.Render(t, m.FilePicker(m.FilePickerProps{
 		Dir:         root,
 		DirAllowed:  true,
 		FileAllowed: false,
 		Height:      12,
 		AutoFocus:   true,
 		OnSelect:    func(p string) { selected = p },
-	}), matrixtest.WithSize(72, 16))
+	}), utils.WithSize(72, 16))
 
 	if symlinkOK {
 		h.ExpectText("link_alpha/")
@@ -232,12 +232,12 @@ func TestFilePickerFuzzyFilter(t *testing.T) {
 	root := setupFilePickerDir(t)
 	var selected string
 
-	h := matrixtest.Render(t, m.FilePicker(m.FilePickerProps{
+	h := utils.Render(t, m.FilePicker(m.FilePickerProps{
 		Dir:       root,
 		Height:    12,
 		AutoFocus: true,
 		OnSelect:  func(p string) { selected = p },
-	}), matrixtest.WithSize(64, 14))
+	}), utils.WithSize(64, 14))
 
 	h.Type("/")
 	h.Type("mgo")
@@ -376,10 +376,10 @@ func TestFormInteractiveWizardTUI(t *testing.T) {
 		).Title("Deploy"),
 	).WithTitle("Setup Wizard").WithSubmitLabel("Launch")
 
-	h := matrixtest.Render(t, form.View(
+	h := utils.Render(t, form.View(
 		func() { completed = true },
 		func() { canceled = true },
-	), matrixtest.WithSize(72, 24))
+	), utils.WithSize(72, 24))
 
 	// Initially useCustom=false so Server group is hidden -> Step 1 of 2.
 	h.ExpectText("Setup Wizard")
@@ -485,10 +485,10 @@ func TestFormHideWhenSkipsHiddenGroupAndCancel(t *testing.T) {
 		).HideWhen(func() bool { return skipExtra }),
 	)
 
-	h := matrixtest.Render(t, form.View(
+	h := utils.Render(t, form.View(
 		func() { done = true },
 		func() { canceled = true },
-	), matrixtest.WithSize(64, 18))
+	), utils.WithSize(64, 18))
 
 	// Step 1 is FieldNote-only: Next button uses NextLabel("Begin") and auto-focuses.
 	h.ExpectText("Welcome")
@@ -719,7 +719,7 @@ func TestFormAccessibleContextCanceled(t *testing.T) {
 }
 
 func TestFormRunLiveInlineMode(t *testing.T) {
-	term := matrixtest.NewTerminal(60, 14)
+	term := utils.NewTerminal(60, 14)
 	var name string
 	f := m.NewForm(
 		m.NewFormGroup(
@@ -764,7 +764,7 @@ func TestFormRunLiveInlineMode(t *testing.T) {
 }
 
 func TestFormRunLiveAbortReturnsErrFormAborted(t *testing.T) {
-	term := matrixtest.NewTerminal(60, 14)
+	term := utils.NewTerminal(60, 14)
 	var name string
 	f := m.NewForm(
 		m.NewFormGroup(
@@ -830,7 +830,7 @@ func TestFormTextAndFilePickerTUI(t *testing.T) {
 		).Title("Attachment"),
 	)
 
-	h := matrixtest.Render(t, form.View(func() { done = true }, nil), matrixtest.WithSize(72, 22))
+	h := utils.Render(t, form.View(func() { done = true }, nil), utils.WithSize(72, 22))
 	h.ExpectText("Release Notes")
 	h.Type("v1.0")
 	h.Press("enter")
@@ -882,10 +882,10 @@ func TestFormBackNavigationStrictModeAndSelectEscape(t *testing.T) {
 		).Title("Step Two"),
 	)
 
-	h := matrixtest.Render(t, form.View(
+	h := utils.Render(t, form.View(
 		func() { done = true },
 		func() { canceled = true },
-	), matrixtest.WithSize(64, 18), matrixtest.WithRootOptions(m.WithStrictMode()))
+	), utils.WithSize(64, 18), utils.WithRootOptions(m.WithStrictMode()))
 
 	// FieldNote is skipped for focus so password FieldInput receives typing directly and masks it.
 	h.Type("secret")
@@ -934,11 +934,11 @@ func TestFilePickerDirPropUpdateAndStrictMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := matrixtest.Render(t, m.FilePicker(m.FilePickerProps{
+	h := utils.Render(t, m.FilePicker(m.FilePickerProps{
 		Dir:       dirA,
 		Height:    10,
 		AutoFocus: true,
-	}), matrixtest.WithSize(60, 12), matrixtest.WithRootOptions(m.WithStrictMode()))
+	}), utils.WithSize(60, 12), utils.WithRootOptions(m.WithStrictMode()))
 	h.ExpectText("main.go")
 
 	// Updating Dir prop navigates to dirB cleanly.
@@ -1066,7 +1066,7 @@ func TestFormUnifiedConfirmMultiSelectMarkdownAndBuilders(t *testing.T) {
 		).Title("Confirm"),
 	).WithTitle("Unified Form")
 
-	h := matrixtest.Render(t, form.View(func() { done = true }, nil), matrixtest.WithSize(72, 24))
+	h := utils.Render(t, form.View(func() { done = true }, nil), utils.WithSize(72, 24))
 
 	// 1. FieldNote with .Markdown(true) renders via native Markdown (heading, bold, inline code, list, OSC 8 link).
 	h.ExpectText("Deployment Guide")

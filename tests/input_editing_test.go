@@ -11,16 +11,16 @@ import (
 	"testing"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestInputCharLimit(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.Input(m.InputProps{
+	h := utils.Render(t, m.Input(m.InputProps{
 		AutoFocus: true,
 		CharLimit: 5,
 		OnChange:  func(s string) { val = s },
-	}), matrixtest.WithSize(30, 3))
+	}), utils.WithSize(30, 3))
 
 	// Typing stops at 5 grapheme clusters (emoji counts as 1 cluster).
 	h.Type("ab🚀cdXYZ")
@@ -50,12 +50,12 @@ func TestInputCharLimit(t *testing.T) {
 
 	// Suggestion acceptance also respects CharLimit.
 	var sugVal string
-	h2 := matrixtest.Render(t, m.Input(m.InputProps{
+	h2 := utils.Render(t, m.Input(m.InputProps{
 		AutoFocus:   true,
 		CharLimit:   5,
 		Suggestions: []string{"kubernetes"},
 		OnChange:    func(s string) { sugVal = s },
-	}), matrixtest.WithSize(30, 3))
+	}), utils.WithSize(30, 3))
 	h2.Type("ku")
 	h2.Press("tab")
 	if sugVal != "kuber" {
@@ -65,13 +65,13 @@ func TestInputCharLimit(t *testing.T) {
 
 func TestInputEchoNone(t *testing.T) {
 	var submitted, current string
-	h := matrixtest.Render(t, m.Input(m.InputProps{
+	h := utils.Render(t, m.Input(m.InputProps{
 		AutoFocus:   true,
 		EchoNone:    true,
 		Placeholder: "Passphrase",
 		OnChange:    func(s string) { current = s },
 		OnSubmit:    func(s string) { submitted = s },
-	}), matrixtest.WithSize(30, 3))
+	}), utils.WithSize(30, 3))
 
 	h.ExpectText("Passphrase")
 	h.Type("top-secret")
@@ -95,7 +95,7 @@ func TestInputEchoNone(t *testing.T) {
 
 func TestInputSuggestions(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.VStack(
+	h := utils.Render(t, m.VStack(
 		m.Input(m.InputProps{
 			ID:          "cmd",
 			AutoFocus:   true,
@@ -103,7 +103,7 @@ func TestInputSuggestions(t *testing.T) {
 			OnChange:    func(s string) { val = s },
 		}),
 		m.Button(m.ButtonProps{ID: "after", Label: "Next", Compact: true}),
-	), matrixtest.WithSize(36, 5))
+	), utils.WithSize(36, 5))
 
 	// Case-insensitive prefix match shows inline dimmed ghost suffix.
 	h.Type("de")
@@ -153,12 +153,12 @@ func TestInputSuggestions(t *testing.T) {
 
 	// Suggestions are suppressed in Password and EchoNone modes.
 	var pwVal string
-	hPW := matrixtest.Render(t, m.Input(m.InputProps{
+	hPW := utils.Render(t, m.Input(m.InputProps{
 		AutoFocus:   true,
 		Password:    true,
 		Suggestions: []string{"secret-pass"},
 		OnChange:    func(s string) { pwVal = s },
-	}), matrixtest.WithSize(30, 3))
+	}), utils.WithSize(30, 3))
 	hPW.Type("sec")
 	hPW.Press("right")
 	if pwVal != "sec" || hPW.Contains("ret") {
@@ -189,7 +189,7 @@ func TestInputValidation(t *testing.T) {
 		})
 	})
 
-	h := matrixtest.Render(t, view(), matrixtest.WithSize(32, 6), matrixtest.WithRootOptions(m.WithTheme(th)))
+	h := utils.Render(t, view(), utils.WithSize(32, 6), utils.WithRootOptions(m.WithTheme(th)))
 	h.ExpectText("min 3 chars")
 	if lastErr == nil || lastErr.Error() != "min 3 chars" {
 		t.Fatalf("OnValidate initial = %v, want 'min 3 chars'", lastErr)
@@ -225,10 +225,10 @@ func TestInputValidation(t *testing.T) {
 	}
 
 	// Unframed Input also tints BG toward th.Error when invalid.
-	hUnframedValid := matrixtest.Render(t, m.Input(m.InputProps{DefaultValue: "ok"}),
-		matrixtest.WithSize(20, 3), matrixtest.WithRootOptions(m.WithTheme(th)))
-	hUnframedErr := matrixtest.Render(t, m.Input(m.InputProps{DefaultValue: "bad", Error: "invalid"}),
-		matrixtest.WithSize(20, 3), matrixtest.WithRootOptions(m.WithTheme(th)))
+	hUnframedValid := utils.Render(t, m.Input(m.InputProps{DefaultValue: "ok"}),
+		utils.WithSize(20, 3), utils.WithRootOptions(m.WithTheme(th)))
+	hUnframedErr := utils.Render(t, m.Input(m.InputProps{DefaultValue: "bad", Error: "invalid"}),
+		utils.WithSize(20, 3), utils.WithRootOptions(m.WithTheme(th)))
 	hUnframedErr.ExpectText("invalid")
 	if hUnframedErr.Screen().At(2, 0).BG.HexString() == hUnframedValid.Screen().At(2, 0).BG.HexString() {
 		t.Fatalf("unframed invalid Input did not tint background")
@@ -237,11 +237,11 @@ func TestInputValidation(t *testing.T) {
 
 func TestInputWordNavAndEditing(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.Input(m.InputProps{
+	h := utils.Render(t, m.Input(m.InputProps{
 		AutoFocus:    true,
 		DefaultValue: "alpha/beta gamma",
 		OnChange:     func(s string) { val = s },
-	}), matrixtest.WithSize(40, 3))
+	}), utils.WithSize(40, 3))
 
 	// Alt+Left and Alt+B step by PrevWordBoundary.
 	h.Press("alt+left") // before "gamma"
@@ -314,7 +314,7 @@ func TestTextAreaSoftWrap(t *testing.T) {
 	//   vis 1: "   world "
 	//   vis 2: "   again"
 	//   vis 3: "2  second"
-	h := matrixtest.Render(t, view(), matrixtest.WithSize(16, 6))
+	h := utils.Render(t, view(), utils.WithSize(16, 6))
 	h.ExpectText("hello")
 	h.ExpectText("world")
 	h.ExpectText("again")
@@ -370,12 +370,12 @@ func TestTextAreaSoftWrap(t *testing.T) {
 func TestTextAreaSelectionAndClipboard(t *testing.T) {
 	th := m.BuildTheme(m.ThemeOpts{Mode: m.ModeDark, RenderMode: m.RenderText, DisableMotion: true})
 	var val string
-	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
 		AutoFocus:    true,
 		Rows:         4,
 		DefaultValue: "alpha beta\ngamma delta",
 		OnChange:     func(s string) { val = s },
-	}), matrixtest.WithSize(30, 6), matrixtest.WithRootOptions(m.WithTheme(th)))
+	}), utils.WithSize(30, 6), utils.WithRootOptions(m.WithTheme(th)))
 
 	// Caret starts at end of line 1 ("delta"). Select "delta" backwards via Shift+Left x5.
 	for range 5 {
@@ -430,7 +430,7 @@ func TestTextAreaSelectionAndClipboard(t *testing.T) {
 
 	// Ctrl+C with NO active selection must propagate (not be swallowed).
 	var propagatedCtrlC bool
-	hProp := matrixtest.Render(t, m.View(func(c *m.Ctx) m.Node {
+	hProp := utils.Render(t, m.View(func(c *m.Ctx) m.Node {
 		m.UseKey(c, func(ev *m.KeyEvent) {
 			if ev.Matches("ctrl+c") {
 				propagatedCtrlC = true
@@ -438,7 +438,7 @@ func TestTextAreaSelectionAndClipboard(t *testing.T) {
 			}
 		})
 		return m.TextArea(m.TextAreaProps{AutoFocus: true, Rows: 2, DefaultValue: "hi"})
-	})(), matrixtest.WithSize(24, 5))
+	})(), utils.WithSize(24, 5))
 	hProp.Press("ctrl+c")
 	if !propagatedCtrlC {
 		t.Fatalf("Ctrl+C without selection was swallowed by TextArea")
@@ -477,12 +477,12 @@ func TestTextAreaSelectionAndClipboard(t *testing.T) {
 
 func TestTextAreaWordNavAndKill(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
 		AutoFocus:    true,
 		Rows:         4,
 		DefaultValue: "one two three\nfour five",
 		OnChange:     func(s string) { val = s },
-	}), matrixtest.WithSize(40, 6))
+	}), utils.WithSize(40, 6))
 
 	// Alt+Left across words and across line break.
 	h.Press("alt+left") // before "five"
@@ -523,11 +523,11 @@ func TestTextAreaWordNavAndKill(t *testing.T) {
 
 func TestTextAreaUndoRedo(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
 		AutoFocus: true,
 		Rows:      4,
 		OnChange:  func(s string) { val = s },
-	}), matrixtest.WithSize(30, 6))
+	}), utils.WithSize(30, 6))
 
 	h.Type("abc")
 	if val != "abc" {
@@ -581,13 +581,13 @@ func TestTextAreaUndoRedo(t *testing.T) {
 
 func TestTextAreaCharLimitAndMaxLines(t *testing.T) {
 	var val string
-	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
 		AutoFocus: true,
 		Rows:      4,
 		CharLimit: 8,
 		MaxLines:  2,
 		OnChange:  func(s string) { val = s },
-	}), matrixtest.WithSize(30, 6))
+	}), utils.WithSize(30, 6))
 
 	h.Type("abc")
 	h.Press("enter")
@@ -625,13 +625,13 @@ func TestTextAreaExternalEditor(t *testing.T) {
 	t.Setenv("VISUAL", script)
 
 	var val string
-	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{
+	h := utils.Render(t, m.TextArea(m.TextAreaProps{
 		AutoFocus:      true,
 		Rows:           4,
 		ExternalEditor: true,
 		DefaultValue:   "initial",
 		OnChange:       func(s string) { val = s },
-	}), matrixtest.WithSize(32, 6))
+	}), utils.WithSize(32, 6))
 
 	// Ctrl+G opens external editor and applies edited file contents.
 	h.Press("ctrl+g")
@@ -670,14 +670,14 @@ func TestSelectFilterable(t *testing.T) {
 		{Label: "Gamma Gateway", Value: "gamma"},
 		{Label: "Disabled Node", Value: "disabled", Disabled: true},
 	}
-	h := matrixtest.Render(t, m.Select(m.SelectProps[string]{
+	h := utils.Render(t, m.Select(m.SelectProps[string]{
 		AutoFocus:         true,
 		Compact:           true,
 		Filterable:        true,
 		FilterPlaceholder: "Search services…",
 		Options:           opts,
 		OnChange:          func(v string) { chosen = v },
-	}), matrixtest.WithSize(34, 12), matrixtest.WithRootOptions(m.WithTheme(th)))
+	}), utils.WithSize(34, 12), utils.WithRootOptions(m.WithTheme(th)))
 
 	// Open popup -> filter placeholder appears.
 	h.Press("enter")
@@ -744,7 +744,7 @@ func TestMultiSelect(t *testing.T) {
 	}
 
 	// 1. Limit, MinSelect, keyboard nav, filtering (/ and direct typing), and mouse click.
-	h := matrixtest.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
+	h := utils.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
 		AutoFocus:  true,
 		Options:    opts,
 		Limit:      2,
@@ -753,7 +753,7 @@ func TestMultiSelect(t *testing.T) {
 		Filterable: true,
 		OnChange:   func(v []string) { changed = v },
 		OnSubmit:   func(v []string) { submitted = v },
-	}), matrixtest.WithSize(36, 8))
+	}), utils.WithSize(36, 8))
 
 	h.ExpectText("Go")
 	h.ExpectText("Rust")
@@ -818,12 +818,12 @@ func TestMultiSelect(t *testing.T) {
 		many[i] = m.Choice[int]{Label: fmt.Sprintf("Item %02d", i), Value: i, Disabled: i == 5}
 	}
 	var allSel []int
-	h2 := matrixtest.Render(t, m.MultiSelect(m.MultiSelectProps[int]{
+	h2 := utils.Render(t, m.MultiSelect(m.MultiSelectProps[int]{
 		AutoFocus: true,
 		Options:   many,
 		Height:    4,
 		OnChange:  func(v []int) { allSel = v },
-	}), matrixtest.WithSize(30, 8))
+	}), utils.WithSize(30, 8))
 
 	h2.Press("ctrl+a")
 	if len(allSel) != 19 || slices.Contains(allSel, 5) {
@@ -844,22 +844,22 @@ func TestMultiSelect(t *testing.T) {
 	// 3. Controlled mode and Disabled mode.
 	ctrlSel := []string{"rust"}
 	var ctrlProposed []string
-	h3 := matrixtest.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
+	h3 := utils.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
 		AutoFocus: true,
 		Options:   opts,
 		Value:     &ctrlSel,
 		OnChange:  func(v []string) { ctrlProposed = v },
-	}), matrixtest.WithSize(30, 8))
+	}), utils.WithSize(30, 8))
 	h3.Press("space") // proposes adding "go"
 	if !slices.Equal(ctrlProposed, []string{"rust", "go"}) {
 		t.Fatalf("controlled MultiSelect proposed %v", ctrlProposed)
 	}
 	var disChanged bool
-	h4 := matrixtest.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
+	h4 := utils.Render(t, m.MultiSelect(m.MultiSelectProps[string]{
 		Options:  opts,
 		Disabled: true,
 		OnChange: func([]string) { disChanged = true },
-	}), matrixtest.WithSize(30, 8))
+	}), utils.WithSize(30, 8))
 	gx, gy := locate(t, h4, "Go")
 	h4.Click(gx, gy)
 	if disChanged {
@@ -870,7 +870,7 @@ func TestMultiSelect(t *testing.T) {
 func TestConfirm(t *testing.T) {
 	var cur, submitted bool
 	var submitCount int
-	h := matrixtest.Render(t, m.Confirm(m.ConfirmProps{
+	h := utils.Render(t, m.Confirm(m.ConfirmProps{
 		AutoFocus:    true,
 		Title:        "Ship release to production?",
 		Description:  "This updates live traffic.",
@@ -880,7 +880,7 @@ func TestConfirm(t *testing.T) {
 		Role:         m.RoleDanger,
 		OnChange:     func(v bool) { cur = v },
 		OnSubmit:     func(v bool) { submitted = v; submitCount++ },
-	}), matrixtest.WithSize(44, 8))
+	}), utils.WithSize(44, 8))
 
 	h.ExpectText("Ship release to production?")
 	h.ExpectText("This updates live traffic.")
@@ -938,13 +938,13 @@ func TestConfirm(t *testing.T) {
 	// Controlled mode delegates ownership to parent.
 	ctrlVal := false
 	var ctrlChanged, ctrlSubmitted bool
-	hCtrl := matrixtest.Render(t, m.Confirm(m.ConfirmProps{
+	hCtrl := utils.Render(t, m.Confirm(m.ConfirmProps{
 		AutoFocus: true,
 		Title:     "Controlled?",
 		Value:     &ctrlVal,
 		OnChange:  func(v bool) { ctrlChanged = v },
 		OnSubmit:  func(v bool) { ctrlSubmitted = v },
-	}), matrixtest.WithSize(36, 6))
+	}), utils.WithSize(36, 6))
 	hCtrl.Press("y")
 	if !ctrlChanged || !ctrlSubmitted {
 		t.Fatalf("controlled Confirm: changed=%v submitted=%v", ctrlChanged, ctrlSubmitted)
@@ -952,12 +952,12 @@ func TestConfirm(t *testing.T) {
 
 	// Inline layout with default Yes/No labels & Disabled state.
 	var inlineSub bool
-	hInline := matrixtest.Render(t, m.Confirm(m.ConfirmProps{
+	hInline := utils.Render(t, m.Confirm(m.ConfirmProps{
 		AutoFocus: true,
 		Inline:    true,
 		Title:     "Continue?",
 		OnSubmit:  func(v bool) { inlineSub = v },
-	}), matrixtest.WithSize(40, 2))
+	}), utils.WithSize(40, 2))
 	hInline.ExpectText("Continue?")
 	hInline.ExpectText("Yes")
 	hInline.ExpectText("No")
@@ -968,11 +968,11 @@ func TestConfirm(t *testing.T) {
 
 	// Disabled ignores keys and clicks.
 	var disHit bool
-	hDis := matrixtest.Render(t, m.Confirm(m.ConfirmProps{
+	hDis := utils.Render(t, m.Confirm(m.ConfirmProps{
 		Title:    "Locked",
 		Disabled: true,
 		OnSubmit: func(bool) { disHit = true },
-	}), matrixtest.WithSize(30, 6))
+	}), utils.WithSize(30, 6))
 	yx, yy := locate(t, hDis, "Yes")
 	hDis.Click(yx, yy)
 	hDis.Press("y")

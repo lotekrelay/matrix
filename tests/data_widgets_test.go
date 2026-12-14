@@ -10,7 +10,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
@@ -19,7 +19,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 	var selectedItem, activatedItem string
 	var lastFilter string
 
-	h := matrixtest.Render(t, m.VirtualList(m.VirtualListProps[string]{
+	h := utils.Render(t, m.VirtualList(m.VirtualListProps[string]{
 		Items:      items,
 		Filterable: true,
 		AutoFocus:  true,
@@ -32,7 +32,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 		OnActivate: func(i int, it string) {
 			activatedIdx, activatedItem = i, it
 		},
-	}), matrixtest.WithSize(40, 8))
+	}), utils.WithSize(40, 8))
 
 	h.ExpectText("banana")
 	h.ExpectText("cherry")
@@ -117,7 +117,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 	query := "bill"
 	var renderedIndices []int
 	gotOrig := -1
-	h2 := matrixtest.Render(t, m.VirtualList(m.VirtualListProps[entry]{
+	h2 := utils.Render(t, m.VirtualList(m.VirtualListProps[entry]{
 		Items:      entries,
 		Filterable: true,
 		FilterText: &query,
@@ -128,7 +128,7 @@ func TestVirtualListFilterAndGlobalIndices(t *testing.T) {
 			return m.Text(fmt.Sprintf("%d:%s", idx, e.ID))
 		},
 		OnActivate: func(idx int, _ entry) { gotOrig = idx },
-	}), matrixtest.WithSize(30, 6))
+	}), utils.WithSize(30, 6))
 	h2.ExpectText("1:svc-1")
 	if h2.Contains("svc-0") || h2.Contains("svc-2") {
 		t.Fatalf("unexpected entries in filtered VirtualList:\n%s", h2.PlainText())
@@ -156,7 +156,7 @@ func TestTableFilterSortAndGlobalIndices(t *testing.T) {
 	selIdx, actIdx := -1, -1
 	var actName string
 
-	h := matrixtest.Render(t, m.Table(m.TableProps[item]{
+	h := utils.Render(t, m.Table(m.TableProps[item]{
 		Rows:       rows,
 		Filterable: true,
 		FilterKey:  func(r item) string { return r.Name },
@@ -172,7 +172,7 @@ func TestTableFilterSortAndGlobalIndices(t *testing.T) {
 		},
 		OnSelect:   func(i int, _ item) { selIdx = i },
 		OnActivate: func(i int, r item) { actIdx, actName = i, r.Name },
-	}), matrixtest.WithSize(40, 10))
+	}), utils.WithSize(40, 10))
 
 	// Sort by Score ascending via header click.
 	for y, ln := range strings.Split(h.PlainText(), "\n") {
@@ -265,7 +265,7 @@ func TestTableBorderedInteractiveAndStatic(t *testing.T) {
 
 	// 2. Interactive navigation + filtering on bordered Table.
 	activated := -1
-	h := matrixtest.Render(t, makeTable(func(i int, _ svc) { activated = i }), matrixtest.WithSize(36, 10))
+	h := utils.Render(t, makeTable(func(i int, _ svc) { activated = i }), utils.WithSize(36, 10))
 	h.ExpectText("┌")
 	h.ExpectText("└")
 	h.Press("down")
@@ -301,13 +301,13 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 	}
 
 	// Default connectors (├── / └── / │) + custom OpenIcon / ClosedIcon.
-	hDef := matrixtest.Render(t, m.Tree(m.TreeProps{
+	hDef := utils.Render(t, m.Tree(m.TreeProps{
 		Roots:          roots,
 		TreeConnectors: m.TreeConnectorsDefault,
 		OpenIcon:       "[-]",
 		ClosedIcon:     "[+]",
 		AutoFocus:      true,
-	}), matrixtest.WithSize(32, 8))
+	}), utils.WithSize(32, 8))
 	hDef.ExpectText("[-] src")
 	hDef.ExpectText("├── [-] pkg")
 	hDef.ExpectText("│   ├── a.go")
@@ -318,7 +318,7 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 	hDef.ExpectText("[+] src")
 
 	// Rounded connectors (├── / ╰── / │) + custom RenderNode.
-	hRnd := matrixtest.Render(t, m.Tree(m.TreeProps{
+	hRnd := utils.Render(t, m.Tree(m.TreeProps{
 		Roots:          roots,
 		TreeConnectors: m.TreeConnectorsRounded,
 		AutoFocus:      true,
@@ -329,7 +329,7 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 			}
 			return m.Text(n.Label + tag)
 		},
-	}), matrixtest.WithSize(32, 8))
+	}), utils.WithSize(32, 8))
 	hRnd.ExpectText("src *")
 	hRnd.ExpectText("├── ▾ pkg")
 	hRnd.ExpectText("│   ╰── b.go")
@@ -340,11 +340,11 @@ func TestTreeConnectorsIconsScrollOffAndRenderNode(t *testing.T) {
 	for i := range many {
 		many[i] = m.TreeNode{ID: fmt.Sprintf("n%02d", i), Label: fmt.Sprintf("node-%02d", i)}
 	}
-	hOff := matrixtest.Render(t, m.Tree(m.TreeProps{
+	hOff := utils.Render(t, m.Tree(m.TreeProps{
 		Roots:     many,
 		ScrollOff: 2,
 		AutoFocus: true,
-	}), matrixtest.WithSize(24, 7))
+	}), utils.WithSize(24, 7))
 	// Viewport height is 7 (initially nodes 00..06). Move down 5 times to node-05:
 	// with ScrollOff=2, node-07 MUST already be revealed below node-05!
 	for range 5 {
@@ -375,14 +375,14 @@ func TestHelpBarExpandable(t *testing.T) {
 	}
 
 	var expandedStates []bool
-	h := matrixtest.Render(t, m.Col(m.Props{Style: m.NewStyle().WPct(100)},
+	h := utils.Render(t, m.Col(m.Props{Style: m.NewStyle().WPct(100)},
 		m.HelpBar(cmds, m.HelpBarProps{
 			Expandable: true,
 			OnExpandedChange: func(open bool) {
 				expandedStates = append(expandedStates, open)
 			},
 		}),
-	), matrixtest.WithSize(72, 10))
+	), utils.WithSize(72, 10))
 
 	// Initially collapsed: '?' toggle chip visible, category headings NOT visible.
 	h.ExpectText("?")
@@ -435,14 +435,14 @@ func TestScrollViewHorizontalScroll(t *testing.T) {
 	wideLine := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	var lastOff m.ScrollOffset
 
-	h := matrixtest.Render(t, m.ScrollView(m.ScrollViewProps{
+	h := utils.Render(t, m.ScrollView(m.ScrollViewProps{
 		ID:             "hscroll",
 		Focusable:      true,
 		AutoFocus:      true,
 		HorizontalStep: 5,
 		HideScrollbar:  true,
 		OnScroll:       func(off m.ScrollOffset) { lastOff = off },
-	}, m.Text(wideLine, m.NewStyle().W(len(wideLine)).NoWrapText().Fixed())), matrixtest.WithSize(16, 4))
+	}, m.Text(wideLine, m.NewStyle().W(len(wideLine)).NoWrapText().Fixed())), utils.WithSize(16, 4))
 
 	h.ExpectText("0123456789abcdef")
 
@@ -475,12 +475,12 @@ func TestScrollViewHorizontalScroll(t *testing.T) {
 
 	// Default HorizontalStep (0 -> 4).
 	var defOff m.ScrollOffset
-	hDef := matrixtest.Render(t, m.ScrollView(m.ScrollViewProps{
+	hDef := utils.Render(t, m.ScrollView(m.ScrollViewProps{
 		Focusable:     true,
 		AutoFocus:     true,
 		HideScrollbar: true,
 		OnScroll:      func(off m.ScrollOffset) { defOff = off },
-	}, m.Text(wideLine, m.NewStyle().W(len(wideLine)).NoWrapText().Fixed())), matrixtest.WithSize(16, 4))
+	}, m.Text(wideLine, m.NewStyle().W(len(wideLine)).NoWrapText().Fixed())), utils.WithSize(16, 4))
 	hDef.Press("right")
 	if defOff.X != 4 {
 		t.Fatalf("expected default HorizontalStep=4, got %+v", defOff)
@@ -488,12 +488,12 @@ func TestScrollViewHorizontalScroll(t *testing.T) {
 
 	// Content fitting within width does not scroll horizontally.
 	var fitOff m.ScrollOffset
-	hFit := matrixtest.Render(t, m.ScrollView(m.ScrollViewProps{
+	hFit := utils.Render(t, m.ScrollView(m.ScrollViewProps{
 		Focusable:     true,
 		AutoFocus:     true,
 		HideScrollbar: true,
 		OnScroll:      func(off m.ScrollOffset) { fitOff = off },
-	}, m.Text("short")), matrixtest.WithSize(16, 4))
+	}, m.Text("short")), utils.WithSize(16, 4))
 	hFit.Press("right")
 	if fitOff.X != 0 {
 		t.Fatalf("expected no horizontal scroll when content fits, got %+v", fitOff)
@@ -507,7 +507,7 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 		"\x1b[38;2;40;200;120mINFO\x1b[0m  service healthy",
 		"WARN  retry attempt 3",
 	}
-	hANSI := matrixtest.Render(t, m.Stream(m.StreamProps{
+	hANSI := utils.Render(t, m.Stream(m.StreamProps{
 		Lines:     ansiLines,
 		ANSI:      true,
 		AutoFocus: true,
@@ -520,7 +520,7 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 			}
 			return nil
 		},
-	}), matrixtest.WithSize(40, 5))
+	}), utils.WithSize(40, 5))
 
 	if strings.Contains(hANSI.PlainText(), "\x1b") || strings.Contains(hANSI.PlainText(), "38;2") {
 		t.Fatalf("ANSI escapes leaked literally:\n%s", hANSI.PlainText())
@@ -542,13 +542,13 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 	}
 
 	// 2. SoftWrap wraps long lines across multiple visual rows with clean gutter continuation.
-	hWrap := matrixtest.Render(t, m.Stream(m.StreamProps{
+	hWrap := utils.Render(t, m.Stream(m.StreamProps{
 		Lines:    []string{"alpha bravo charlie delta echo foxtrot"},
 		SoftWrap: true,
 		LeftGutter: func(line int) m.Node {
 			return m.Text(fmt.Sprintf("%d ", line+1), m.NewStyle().Fixed())
 		},
-	}), matrixtest.WithSize(18, 5))
+	}), utils.WithSize(18, 5))
 	hWrap.ExpectText("1 alpha")
 	hWrap.ExpectText("foxtrot")
 	wrapLines := strings.Split(hWrap.PlainText(), "\n")
@@ -573,12 +573,12 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 		"09 done",
 	}
 	var selFirst, selLast int
-	hSearch := matrixtest.Render(t, m.Stream(m.StreamProps{
+	hSearch := utils.Render(t, m.Stream(m.StreamProps{
 		Lines:      logLines,
 		Searchable: true,
 		AutoFocus:  true,
 		OnSelect:   func(first, last int) { selFirst, selLast = first, last },
-	}), matrixtest.WithSize(32, 5))
+	}), utils.WithSize(32, 5))
 
 	// FollowEnd initially shows bottom lines ("09 done").
 	hSearch.ExpectText("09 done")
@@ -644,11 +644,11 @@ func TestStreamANSISoftWrapGutterSearchAndHighlights(t *testing.T) {
 	}
 
 	// 4. DefaultSearchQuery + ANSI combined.
-	hCombo := matrixtest.Render(t, m.Stream(m.StreamProps{
+	hCombo := utils.Render(t, m.Stream(m.StreamProps{
 		Lines:              []string{"\x1b[32mREADY\x1b[0m port 8080", "idle"},
 		ANSI:               true,
 		DefaultSearchQuery: "8080",
-	}), matrixtest.WithSize(30, 4))
+	}), utils.WithSize(30, 4))
 	hCombo.ExpectText("READY port 8080")
 	hCombo.ExpectText("1 matches")
 }
@@ -674,11 +674,11 @@ func TestSpinnerPresetsAndSpin(t *testing.T) {
 			if len(p.frames) < 2 {
 				t.Fatalf("preset %s has too few frames: %v", p.name, p.frames)
 			}
-			h := matrixtest.Render(t, m.Spinner(m.SpinnerProps{
+			h := utils.Render(t, m.Spinner(m.SpinnerProps{
 				Label:    p.name,
 				Frames:   p.frames,
 				Interval: 50 * time.Millisecond,
-			}), matrixtest.WithSize(24, 2))
+			}), utils.WithSize(24, 2))
 			h.ExpectText(p.name)
 			h.ExpectText(strings.TrimSpace(p.frames[0]))
 			h.Advance(50 * time.Millisecond)
@@ -687,7 +687,7 @@ func TestSpinnerPresetsAndSpin(t *testing.T) {
 	}
 
 	// Spin success case.
-	term := matrixtest.NewTerminal(40, 4)
+	term := utils.NewTerminal(40, 4)
 	var ran atomic.Bool
 	err := m.Spin(context.Background(), "Building", func(ctx context.Context) error {
 		ran.Store(true)
@@ -703,7 +703,7 @@ func TestSpinnerPresetsAndSpin(t *testing.T) {
 
 	// Spin error propagation.
 	wantErr := errors.New("compile failed")
-	termErr := matrixtest.NewTerminal(40, 4)
+	termErr := utils.NewTerminal(40, 4)
 	err = m.Spin(context.Background(), "Checking", func(ctx context.Context) error {
 		return wantErr
 	}, m.WithTerminal(termErr), m.WithoutProbe(), m.WithoutSignals())
@@ -717,7 +717,7 @@ func TestSpinnerPresetsAndSpin(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		cancel()
 	}()
-	termCancel := matrixtest.NewTerminal(40, 4)
+	termCancel := utils.NewTerminal(40, 4)
 	err = m.Spin(ctx, "Waiting", func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -750,11 +750,11 @@ func TestPaginatorAndPageBounds(t *testing.T) {
 
 	// Arabic mode: keyboard + click navigation.
 	cur := -1
-	h := matrixtest.Render(t, m.Paginator(m.PaginatorProps{
+	h := utils.Render(t, m.Paginator(m.PaginatorProps{
 		TotalPages: 5,
 		AutoFocus:  true,
 		OnChange:   func(p int) { cur = p },
-	}), matrixtest.WithSize(20, 2))
+	}), utils.WithSize(20, 2))
 	h.ExpectText("1/5")
 	h.Press("right")
 	h.ExpectText("2/5")
@@ -779,13 +779,13 @@ func TestPaginatorAndPageBounds(t *testing.T) {
 
 	// Dots mode: renders ● / ○ and supports clicking a specific dot.
 	dotPage := -1
-	hDots := matrixtest.Render(t, m.Paginator(m.PaginatorProps{
+	hDots := utils.Render(t, m.Paginator(m.PaginatorProps{
 		TotalPages:  4,
 		DefaultPage: 1,
 		Dots:        true,
 		AutoFocus:   true,
 		OnChange:    func(p int) { dotPage = p },
-	}), matrixtest.WithSize(20, 2))
+	}), utils.WithSize(20, 2))
 	hDots.ExpectText("○ ● ○ ○")
 	dotLine := strings.Split(hDots.PlainText(), "\n")[0]
 	// Dots sit at x = 0, 2, 4, 6 -> click dot 3 at x = 6.
@@ -860,12 +860,12 @@ func TestBulletListInteractiveAndStatic(t *testing.T) {
 	}
 
 	// Live TUI rendering with default bullet enumerator.
-	h := matrixtest.Render(t, m.BulletList(m.BulletListProps{
+	h := utils.Render(t, m.BulletList(m.BulletListProps{
 		Items: []m.BulletItem{
 			{Text: "Alpha", Children: []m.BulletItem{{Text: "Nested"}}},
 			{Text: "Beta"},
 		},
-	}), matrixtest.WithSize(30, 5))
+	}), utils.WithSize(30, 5))
 	h.ExpectText("• Alpha")
 	h.ExpectText("  • Nested")
 	h.ExpectText("• Beta")
@@ -886,7 +886,7 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 		gotRem, gotTimeout, resetCD = rem, timedOut, reset
 		return m.Text(fmt.Sprintf("%v:%v", rem, timedOut))
 	})
-	hCD := matrixtest.Render(t, cdView(), matrixtest.WithSize(30, 2))
+	hCD := utils.Render(t, cdView(), utils.WithSize(30, 2))
 	if gotRem != 500*time.Millisecond || gotTimeout {
 		t.Fatalf("initial countdown = (%v, %v)", gotRem, gotTimeout)
 	}
@@ -917,13 +917,13 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 
 	// 2. Timer component + OnTimeout firing once.
 	timeouts := 0
-	hTimer := matrixtest.Render(t, m.Timer(m.TimerProps{
+	hTimer := utils.Render(t, m.Timer(m.TimerProps{
 		Label:     "ETA",
 		Duration:  3 * time.Second,
 		Running:   true,
 		Interval:  500 * time.Millisecond,
 		OnTimeout: func() { timeouts++ },
-	}), matrixtest.WithSize(24, 2))
+	}), utils.WithSize(24, 2))
 	hTimer.ExpectText("ETA 00:03")
 	hTimer.Advance(time.Second)
 	hTimer.ExpectText("ETA 00:02")
@@ -950,7 +950,7 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 		gotElapsed, resetSW = el, reset
 		return m.Text(el.String())
 	})
-	hSW := matrixtest.Render(t, swView(), matrixtest.WithSize(24, 2))
+	hSW := utils.Render(t, swView(), utils.WithSize(24, 2))
 	hSW.Advance(300 * time.Millisecond)
 	if gotElapsed != 300*time.Millisecond {
 		t.Fatalf("expected elapsed 300ms, got %v", gotElapsed)
@@ -974,11 +974,11 @@ func TestCountdownTimerAndStopwatch(t *testing.T) {
 	}
 
 	// 4. Stopwatch component (live + static RenderString).
-	hStop := matrixtest.Render(t, m.Stopwatch(m.StopwatchProps{
+	hStop := utils.Render(t, m.Stopwatch(m.StopwatchProps{
 		Label:    "Run",
 		Running:  true,
 		Interval: 500 * time.Millisecond,
-	}), matrixtest.WithSize(24, 2))
+	}), utils.WithSize(24, 2))
 	hStop.ExpectText("Run 00:00")
 	hStop.Advance(2 * time.Second)
 	hStop.ExpectText("Run 00:02")

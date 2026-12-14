@@ -5,13 +5,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestInlineAgentFlow(t *testing.T) {
-	h := matrixtest.Render(t, agentRoot(),
-		matrixtest.WithSize(100, 26),
-		matrixtest.WithRootOptions(m.WithInline()),
+	h := utils.Render(t, agentRoot(),
+		utils.WithSize(100, 26),
+		utils.WithRootOptions(m.WithInline()),
 	)
 	h.ExpectText("agent")
 	h.ExpectText("Ready")

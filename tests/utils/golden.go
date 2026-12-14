@@ -1,4 +1,4 @@
-package matrixtest
+package utils
 
 import (
 	"bytes"
@@ -23,20 +23,20 @@ func AssertGoldenText(tb TB, path string, got string) {
 	got = strings.ReplaceAll(got, "\r\n", "\n")
 	if *updateGolden {
 		if err := writeGoldenFile(path, []byte(got)); err != nil {
-			tb.Fatalf("matrixtest.AssertGoldenText: write %s: %v", path, err)
+			tb.Fatalf("utils.AssertGoldenText: write %s: %v", path, err)
 		}
 		return
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		tb.Fatalf("matrixtest.AssertGoldenText: read %s: %v (run with -update to create)", path, err)
+		tb.Fatalf("utils.AssertGoldenText: read %s: %v (run with -update to create)", path, err)
 		return
 	}
 	want := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	if got == want {
 		return
 	}
-	tb.Fatalf("matrixtest.AssertGoldenText: %s mismatch (run with -update to refresh):\n%s", path, diffLines(want, got))
+	tb.Fatalf("utils.AssertGoldenText: %s mismatch (run with -update to refresh):\n%s", path, diffLines(want, got))
 }
 
 // AssertGoldenPNG compares fb against the golden PNG file at path. When the -update
@@ -45,33 +45,33 @@ func AssertGoldenText(tb TB, path string, got string) {
 func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 	tb.Helper()
 	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || len(fb.Pix) < fb.Width*fb.Height*4 {
-		tb.Fatalf("matrixtest.AssertGoldenPNG: invalid framebuffer")
+		tb.Fatalf("utils.AssertGoldenPNG: invalid framebuffer")
 		return
 	}
 	if *updateGolden {
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, framebufferToNRGBA(fb)); err != nil {
-			tb.Fatalf("matrixtest.AssertGoldenPNG: encode %s: %v", path, err)
+			tb.Fatalf("utils.AssertGoldenPNG: encode %s: %v", path, err)
 			return
 		}
 		if err := writeGoldenFile(path, buf.Bytes()); err != nil {
-			tb.Fatalf("matrixtest.AssertGoldenPNG: write %s: %v", path, err)
+			tb.Fatalf("utils.AssertGoldenPNG: write %s: %v", path, err)
 		}
 		return
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		tb.Fatalf("matrixtest.AssertGoldenPNG: read %s: %v (run with -update to create)", path, err)
+		tb.Fatalf("utils.AssertGoldenPNG: read %s: %v (run with -update to create)", path, err)
 		return
 	}
 	decoded, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
-		tb.Fatalf("matrixtest.AssertGoldenPNG: decode %s: %v", path, err)
+		tb.Fatalf("utils.AssertGoldenPNG: decode %s: %v", path, err)
 		return
 	}
 	want := matrix.FramebufferFromImage(decoded)
 	if fb.Width != want.Width || fb.Height != want.Height {
-		tb.Fatalf("matrixtest.AssertGoldenPNG: %s size mismatch: got %dx%d, want %dx%d (run with -update to refresh)",
+		tb.Fatalf("utils.AssertGoldenPNG: %s size mismatch: got %dx%d, want %dx%d (run with -update to refresh)",
 			path, fb.Width, fb.Height, want.Width, want.Height)
 		return
 	}
@@ -100,7 +100,7 @@ func AssertGoldenPNG(tb TB, path string, fb *matrix.Framebuffer) {
 			}
 		}
 	}
-	tb.Fatalf("matrixtest.AssertGoldenPNG: %s pixel mismatch: %d/%d pixels differ; first diff at (%d,%d): got rgba(%d,%d,%d,%d), want rgba(%d,%d,%d,%d) (run with -update to refresh)",
+	tb.Fatalf("utils.AssertGoldenPNG: %s pixel mismatch: %d/%d pixels differ; first diff at (%d,%d): got rgba(%d,%d,%d,%d), want rgba(%d,%d,%d,%d) (run with -update to refresh)",
 		path, mismatches, fb.Width*fb.Height, firstX, firstY,
 		gotPx[0], gotPx[1], gotPx[2], gotPx[3],
 		wantPx[0], wantPx[1], wantPx[2], wantPx[3])

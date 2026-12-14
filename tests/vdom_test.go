@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestVDOMKeyedReconciliationAndMemoBailout(t *testing.T) {
@@ -47,7 +47,7 @@ func TestVDOMKeyedReconciliationAndMemoBailout(t *testing.T) {
 		return matrix.Col(matrix.Props{}, rows...)
 	})
 
-	h := matrixtest.Render(t, app(appProps{Order: []string{"alpha", "beta", "gamma"}, Tag: "stable"}))
+	h := utils.Render(t, app(appProps{Order: []string{"alpha", "beta", "gamma"}, Tag: "stable"}))
 	h.ExpectText("alpha=0")
 	h.ExpectText("beta=0")
 	h.ExpectText("Memo:stable")
@@ -108,7 +108,7 @@ func TestHooksLifecycleEffectsStoreAndSpring(t *testing.T) {
 	})
 
 	var profileCalls int
-	h := matrixtest.Render(t, matrix.Profiler("root", func(id, phase string, _, _ time.Duration) {
+	h := utils.Render(t, matrix.Profiler("root", func(id, phase string, _, _ time.Duration) {
 		if id == "root" && (phase == "mount" || phase == "update") {
 			profileCalls++
 		}
@@ -152,7 +152,7 @@ func TestSuspenseActivityErrorBoundaryAndStrictMode(t *testing.T) {
 		return matrix.Text("Loaded:" + msg)
 	})
 
-	h := matrixtest.Render(t, matrix.Suspense(matrix.Text("Waiting..."), asyncView()))
+	h := utils.Render(t, matrix.Suspense(matrix.Text("Waiting..."), asyncView()))
 	h.ExpectText("Waiting...")
 
 	readyCh <- "MatrixReady"
@@ -175,7 +175,7 @@ func TestSuspenseActivityErrorBoundaryAndStrictMode(t *testing.T) {
 		)
 	})
 
-	h2 := matrixtest.Render(t, toggleApp(true))
+	h2 := utils.Render(t, toggleApp(true))
 	h2.Press("space")
 	h2.ExpectText("Count=1")
 
@@ -199,7 +199,7 @@ func TestSuspenseActivityErrorBoundaryAndStrictMode(t *testing.T) {
 		doReset = reset
 		return matrix.Text("Caught:" + err.Error())
 	}, boom())
-	h3 := matrixtest.Render(t, matrix.StrictMode(boundary))
+	h3 := utils.Render(t, matrix.StrictMode(boundary))
 	h3.ExpectText("Caught:kaboom")
 	shouldFail = false
 	if doReset == nil {
@@ -230,7 +230,7 @@ func TestPixelsDeclarativeMemoizationAndTransitions(t *testing.T) {
 		)
 	})
 
-	h := matrixtest.Render(t, pixelView(1))
+	h := utils.Render(t, pixelView(1))
 	h.ExpectText("frame=1")
 	firstDraws := draws.Load()
 	if firstDraws != 1 {

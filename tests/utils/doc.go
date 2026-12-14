@@ -1,4 +1,4 @@
-// Package matrixtest provides headless testing utilities for Matrix terminal
+// Package utils provides headless testing utilities for Matrix terminal
 // applications without requiring a physical TTY.
 //
 // Use [Render] to mount a [matrix.Node] into a synchronous [Harness] backed by
@@ -12,4 +12,4 @@
 // [AssertGoldenPNG], and the corresponding [Harness] methods support golden
 // snapshot testing updated via the -update test flag. [OpenPTY] provides a
 // platform pseudo-terminal on Linux, macOS, and Windows for real TTY tests.
-package matrixtest
+package utils

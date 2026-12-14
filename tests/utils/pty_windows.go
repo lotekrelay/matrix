@@ -1,6 +1,6 @@
 //go:build windows
 
-package matrixtest
+package utils
 
 import (
 	"os"
@@ -103,7 +103,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 		Y: int16(max(1, min(rows, 32767))),
 	}
 	if err := windows.ResizePseudoConsole(p.hpc, size); err != nil {
-		p.tb.Fatalf("matrixtest: resizing the PTY: %v", err)
+		p.tb.Fatalf("utils: resizing the PTY: %v", err)
 	}
 }
 
@@ -111,7 +111,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 func (p *PTY) Type(input string) {
 	p.tb.Helper()
 	if _, err := p.inWrite.WriteString(input); err != nil {
-		p.tb.Fatalf("matrixtest: typing into the PTY: %v", err)
+		p.tb.Fatalf("utils: typing into the PTY: %v", err)
 	}
 }
 
@@ -128,7 +128,7 @@ func (p *PTY) WaitOutput(substr string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(p.Output(), substr) {
 		if time.Now().After(deadline) {
-			p.tb.Fatalf("matrixtest: the terminal was never sent %q; it was sent %q", substr, p.Output())
+			p.tb.Fatalf("utils: the terminal was never sent %q; it was sent %q", substr, p.Output())
 			return
 		}
 		time.Sleep(time.Millisecond)

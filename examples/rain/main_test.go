@@ -6,13 +6,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestRain(t *testing.T) {
-	h := matrixtest.Render(t, app(),
-		matrixtest.WithSize(112, 32),
-		matrixtest.WithRootOptions(m.WithFrameStats(perf.Record)),
+	h := utils.Render(t, app(),
+		utils.WithSize(112, 32),
+		utils.WithRootOptions(m.WithFrameStats(perf.Record)),
 	)
 	for _, size := range [][2]int{{112, 32}, {80, 24}, {44, 20}, {120, 36}} {
 		h.Resize(size[0], size[1])

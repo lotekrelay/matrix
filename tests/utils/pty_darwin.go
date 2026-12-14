@@ -1,6 +1,6 @@
 //go:build darwin
 
-package matrixtest
+package utils
 
 import (
 	"os"

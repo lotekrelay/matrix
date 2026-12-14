@@ -10,7 +10,7 @@ import (
 	"github.com/rivo/uniseg"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func splitClusters(s string) []string {
@@ -474,7 +474,7 @@ func TestBorderKindsSideColorsAndGradient(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := matrixtest.Render(t, m.Box(m.Props{Style: tc.style}), matrixtest.WithSize(5, 3))
+			h := utils.Render(t, m.Box(m.Props{Style: tc.style}), utils.WithSize(5, 3))
 			lines := strings.Split(h.PlainText(), "\n")
 			if len(lines) != 3 || lines[0] != tc.wantTop || lines[1] != tc.wantMid || lines[2] != tc.wantBot {
 				t.Fatalf("%s border mismatch:\n%s", tc.name, h.PlainText())
@@ -487,9 +487,9 @@ func TestBorderKindsSideColorsAndGradient(t *testing.T) {
 	rightC := m.RGB(0, 255, 0)
 	botC := m.RGB(0, 0, 255)
 	leftC := m.RGB(255, 255, 0)
-	hSides := matrixtest.Render(t, m.Box(m.Props{
+	hSides := utils.Render(t, m.Box(m.Props{
 		Style: m.NewStyle().W(5).H(3).WithBorder(m.BorderSingle).BorderSideColors(topC, rightC, botC, leftC),
-	}), matrixtest.WithSize(5, 3))
+	}), utils.WithSize(5, 3))
 	buf := hSides.Screen()
 	if buf.At(2, 0).FG != topC || buf.At(4, 1).FG != rightC || buf.At(2, 2).FG != botC || buf.At(0, 1).FG != leftC {
 		t.Fatalf("side colors mismatch: top=%v right=%v bot=%v left=%v",
@@ -501,9 +501,9 @@ func TestBorderKindsSideColorsAndGradient(t *testing.T) {
 	c2 := m.RGB(0, 0, 255)
 	perim := 2*(6+4) - 4
 	expectedGrad := m.Blend1D(perim, c1, c2)
-	hGrad := matrixtest.Render(t, m.Box(m.Props{
+	hGrad := utils.Render(t, m.Box(m.Props{
 		Style: m.NewStyle().W(6).H(4).WithBorder(m.BorderRounded).BorderBlend(c1, c2),
-	}), matrixtest.WithSize(6, 4))
+	}), utils.WithSize(6, 4))
 	gbuf := hGrad.Screen()
 	// Check clockwise perimeter cells: (0,0)=0, (5,0)=5, (5,3)=8, (0,3)=13, (0,1)=15.
 	wantCell := func(c m.Color) [3]uint8 { r, g, b := c.ResolveRGB(); return [3]uint8{r, g, b} }
@@ -519,16 +519,16 @@ func TestBorderKindsSideColorsAndGradient(t *testing.T) {
 		t.Fatalf("perimeter gradient colors mismatch")
 	}
 
-	hShift := matrixtest.Render(t, m.Box(m.Props{
+	hShift := utils.Render(t, m.Box(m.Props{
 		Style: m.NewStyle().W(6).H(4).WithBorder(m.BorderRounded).BorderBlend(c1, c2).BorderBlendOffset(3),
-	}), matrixtest.WithSize(6, 4))
+	}), utils.WithSize(6, 4))
 	if gotCell(hShift.Screen(), 0, 0) != wantCell(expectedGrad[3]) {
 		t.Fatalf("BorderBlendOffset(3) mismatch at (0,0): got %v want %v",
 			gotCell(hShift.Screen(), 0, 0), wantCell(expectedGrad[3]))
 	}
-	hNegShift := matrixtest.Render(t, m.Box(m.Props{
+	hNegShift := utils.Render(t, m.Box(m.Props{
 		Style: m.NewStyle().W(6).H(4).WithBorder(m.BorderRounded).BorderBlend(c1, c2).BorderBlendOffset(-1),
-	}), matrixtest.WithSize(6, 4))
+	}), utils.WithSize(6, 4))
 	if gotCell(hNegShift.Screen(), 0, 0) != wantCell(expectedGrad[perim-1]) {
 		t.Fatalf("BorderBlendOffset(-1) mismatch at (0,0): got %v want %v",
 			gotCell(hNegShift.Screen(), 0, 0), wantCell(expectedGrad[perim-1]))

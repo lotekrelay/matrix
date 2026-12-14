@@ -5,13 +5,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestWorkbench(t *testing.T) {
-	h := matrixtest.Render(t, workbench(),
-		matrixtest.WithSize(132, 38),
-		matrixtest.WithRootOptions(m.WithFrameStats(perf.Record)),
+	h := utils.Render(t, workbench(),
+		utils.WithSize(132, 38),
+		utils.WithRootOptions(m.WithFrameStats(perf.Record)),
 	)
 	for _, size := range [][2]int{{80, 24}, {110, 32}, {132, 38}, {160, 46}} {
 		h.Resize(size[0], size[1])
@@ -47,7 +47,7 @@ func TestWorkbench(t *testing.T) {
 }
 
 func TestLocalRollout(t *testing.T) {
-	h := matrixtest.Render(t, workbench(), matrixtest.WithSize(132, 38))
+	h := utils.Render(t, workbench(), utils.WithSize(132, 38))
 	start := func() {
 		h.Press("d")
 		h.ExpectText("Deploy checkout-api v25?")

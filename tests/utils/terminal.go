@@ -1,4 +1,4 @@
-package matrixtest
+package utils
 
 import (
 	"bytes"
@@ -274,7 +274,7 @@ func (m *Terminal) ReadClipboard() (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.clipboard == "" {
-		return "", errors.New("matrixtest: clipboard empty")
+		return "", errors.New("utils: clipboard empty")
 	}
 	return m.clipboard, nil
 }

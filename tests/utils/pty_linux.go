@@ -1,6 +1,6 @@
 //go:build linux
 
-package matrixtest
+package utils
 
 import (
 	"fmt"

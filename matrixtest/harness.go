@@ -1,4 +1,4 @@
-package utils
+package matrixtest
 
 import (
 	"context"
@@ -120,7 +120,7 @@ func Render(tb TB, el matrix.Node, opts ...Option) *Harness {
 
 	root, err := matrix.CreateRoot(allOpts...)
 	if err != nil {
-		tb.Fatalf("utils.Render: CreateRoot failed: %v", err)
+		tb.Fatalf("matrixtest.Render: CreateRoot failed: %v", err)
 		return nil
 	}
 	root.FlushSync(func() {
@@ -200,7 +200,7 @@ func (h *Harness) Press(shortcut string) {
 	h.tb.Helper()
 	ev, ok := parseShortcut(shortcut)
 	if !ok {
-		h.tb.Fatalf("utils: unrecognized key shortcut %q", shortcut)
+		h.tb.Fatalf("matrixtest: unrecognized key shortcut %q", shortcut)
 		return
 	}
 	h.Dispatch(ev)
@@ -301,7 +301,7 @@ func (h *Harness) WaitFor(pred func() bool, timeout time.Duration) {
 			return
 		}
 		if time.Now().After(deadline) {
-			h.tb.Fatalf("utils: WaitFor timed out after %v; screen:\n%s", timeout, h.PlainText())
+			h.tb.Fatalf("matrixtest: WaitFor timed out after %v; screen:\n%s", timeout, h.PlainText())
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -449,7 +449,7 @@ func Run(tb TB, el matrix.Node, opts ...Option) *Live {
 
 	root, err := matrix.CreateRoot(allOpts...)
 	if err != nil {
-		tb.Fatalf("utils.Run: CreateRoot failed: %v", err)
+		tb.Fatalf("matrixtest.Run: CreateRoot failed: %v", err)
 		return nil
 	}
 	root.Render(el)
@@ -502,7 +502,7 @@ func (l *Live) WaitFor(pred func() bool, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for !pred() {
 		if time.Now().After(deadline) {
-			l.tb.Fatalf("utils: WaitFor timed out after %v; screen:\n%s", timeout, l.Screen().Text())
+			l.tb.Fatalf("matrixtest: WaitFor timed out after %v; screen:\n%s", timeout, l.Screen().Text())
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -522,7 +522,7 @@ func (l *Live) Wait(timeout time.Duration) error {
 	select {
 	case <-l.done:
 	case <-time.After(timeout):
-		l.tb.Fatalf("utils: the event loop was still running after %v; screen:\n%s", timeout, l.Screen().Text())
+		l.tb.Fatalf("matrixtest: the event loop was still running after %v; screen:\n%s", timeout, l.Screen().Text())
 	}
 	return l.err
 }

@@ -6,7 +6,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestComposition(t *testing.T) {
@@ -22,7 +22,7 @@ func TestComposition(t *testing.T) {
 				return m.Text("wide")
 			}))
 	})
-	h := utils.Render(t, render(), utils.WithSize(36, 10))
+	h := matrixtest.Render(t, render(), matrixtest.WithSize(36, 10))
 	h.ExpectText("A  B")
 	h.ExpectText("compact")
 	h.Press("s")
@@ -37,7 +37,7 @@ func TestComposition(t *testing.T) {
 func TestAnchoredPanel(t *testing.T) {
 	closed := 0
 	el := m.Popover(m.PopoverProps{Open: true, Width: 10, Height: 3, Content: m.Text("panel"), Style: m.NewStyle().Absolute().LeftOffset(17).TopOffset(7).W(3).H(1), OnClose: func() { closed++ }}, m.Text("go"))
-	h := utils.Render(t, m.Box(m.Props{Style: m.NewStyle().HPct(100).WPct(100)}, el), utils.WithSize(20, 8))
+	h := matrixtest.Render(t, m.Box(m.Props{Style: m.NewStyle().HPct(100).WPct(100)}, el), matrixtest.WithSize(20, 8))
 	h.ExpectText("panel")
 	if !strings.Contains(strings.Split(h.PlainText(), "\n")[5], "panel") {
 		t.Fatal(h.PlainText())
@@ -57,7 +57,7 @@ func TestKeyedMotion(t *testing.T) {
 	item := func(s string) m.Node {
 		return m.Motion(m.MotionProps{Style: m.NewStyle().W(10).H(1)}, m.Text(s)).Key(s)
 	}
-	h := utils.Render(t, m.HStack(item("x"), item("y")), utils.WithSize(30, 5))
+	h := matrixtest.Render(t, m.HStack(item("x"), item("y")), matrixtest.WithSize(30, 5))
 	h.ExpectText("x         y")
 	h.ReRender(m.HStack(item("y"), item("x")))
 	h.ExpectText("x         y")
@@ -69,7 +69,7 @@ func TestDelegatedClicks(t *testing.T) {
 	selected := -1
 	pick := func(i int, _ string) { selected = i }
 	data := []string{"a", "b", "c", "d", "e", "f", "g"}
-	h := utils.Render(t, m.VirtualList(m.VirtualListProps[string]{Items: data, ItemHeight: 2, OnSelect: pick}), utils.WithSize(20, 6))
+	h := matrixtest.Render(t, m.VirtualList(m.VirtualListProps[string]{Items: data, ItemHeight: 2, OnSelect: pick}), matrixtest.WithSize(20, 6))
 	h.Wheel(1, 1, m.MouseWheelDown)
 	h.Click(1, 3)
 	if selected != 4 {
@@ -88,7 +88,7 @@ func TestVariableRows(t *testing.T) {
 			Group:      func(s string) string { return "Group " + s },
 			RenderItem: func(s string, i int) m.Node { return m.Text(strings.Join(strings.Split(s, ""), "\n")) }})
 	}
-	h := utils.Render(t, render("abc", "de", "fgh"), utils.WithSize(18, 4))
+	h := matrixtest.Render(t, render("abc", "de", "fgh"), matrixtest.WithSize(18, 4))
 	h.ExpectText("Group abc")
 	h.Press("down")
 	visible := h.PlainText()
@@ -112,7 +112,7 @@ func TestStream(t *testing.T) {
 	render := func(lines string) m.Node {
 		return m.Stream(m.StreamProps{Lines: strings.Fields(lines), AutoFocus: true, OnCopy: func(s string) { copied = s }})
 	}
-	h := utils.Render(t, render("a b c d e f g"), utils.WithSize(14, 3))
+	h := matrixtest.Render(t, render("a b c d e f g"), matrixtest.WithSize(14, 3))
 	h.ExpectText("g")
 	h.Wheel(0, 1, m.MouseWheelUp)
 	h.ReRender(render("a b c d e f g h"))
@@ -136,7 +136,7 @@ func TestWorkspace(t *testing.T) {
 				m.Inspector(m.InspectorProps{AutoFocus: true, Value: map[string]any{"a": []int{23, 42}, "b": true}}),
 				m.Text("side")))
 	}
-	h := utils.Render(t, render(nil), utils.WithSize(41, 4))
+	h := matrixtest.Render(t, render(nil), matrixtest.WithSize(41, 4))
 	h.Press("down")
 	h.Press("right")
 	h.Press("end")
@@ -160,13 +160,13 @@ func TestGraphicsControls(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			var sampled time.Duration
 			var index int
-			h := utils.Render(t, m.VStack(
+			h := matrixtest.Render(t, m.VStack(
 				m.Plot(m.PlotProps{AutoFocus: true, Values: []float64{4, 3, 4, 10, 2}, OnChange: func(i int) { index = i }, Style: m.NewStyle().H(4)}),
 				m.Shader(m.ShaderProps{Style: m.NewStyle().H(2), Interval: 40 * time.Millisecond, Sample: func(x, y float64, elapsed time.Duration) m.Color {
 					sampled = elapsed
 					return m.RGB(uint8(x*200), uint8(y*200), 99)
 				}})),
-				utils.WithSize(21, 6), utils.WithCapabilities(graphicsCaps(mode)))
+				matrixtest.WithSize(21, 6), matrixtest.WithCapabilities(graphicsCaps(mode)))
 			h.Press("right")
 			if index != 1 {
 				t.Fatalf("keyboard cursor %d", index)
@@ -190,13 +190,13 @@ func TestControlOwnership(t *testing.T) {
 		if controlled {
 			props.Value = new("initial")
 		}
-		h := utils.Render(t, m.Input(props))
+		h := matrixtest.Render(t, m.Input(props))
 		h.Type("!")
 		if h.Contains("initial!") == controlled || change != "initial!" {
 			t.Fatalf("controlled %v received %q\n%s", controlled, change, h.PlainText())
 		}
 	}
-	h := utils.Render(t, m.TextArea(m.TextAreaProps{Rows: 3, AutoFocus: true, DefaultValue: "first\n2\n3\n4\n5\nlast"}))
+	h := matrixtest.Render(t, m.TextArea(m.TextAreaProps{Rows: 3, AutoFocus: true, DefaultValue: "first\n2\n3\n4\n5\nlast"}))
 	h.Wheel(2, 2, m.MouseWheelUp)
 	h.ExpectText("first")
 	h.Press("left")
@@ -215,7 +215,7 @@ func TestParentCanRejectEditsAtZero(t *testing.T) {
 				OnChange: func(next bool) { toggles = append(toggles, next) }}),
 		)
 	}
-	h := utils.Render(t, view())
+	h := matrixtest.Render(t, view())
 	h.Type("a")
 	h.ExpectText("Empty")
 	if proposed != "a" {
@@ -238,7 +238,7 @@ func TestTabStateFollowsID(t *testing.T) {
 	show := func(id string, items ...m.TabItem) m.Node {
 		return m.Tabs(m.TabsProps{KeepMounted: true, ActiveID: &id, Items: items})
 	}
-	h := utils.Render(t, show("A", tab("A"), tab("B")))
+	h := matrixtest.Render(t, show("A", tab("A"), tab("B")))
 	h.ExpectText("Panel A")
 	h.ReRender(show("A", tab("B"), tab("A")))
 	h.ExpectText("Panel A")
@@ -250,7 +250,7 @@ func TestTableReplacesComparator(t *testing.T) {
 	render := func(dir int) m.Node {
 		return m.Table(m.TableProps[int]{Rows: []int{2, 1}, Columns: []m.TableColumn[int]{{Title: "Rank", Compare: func(a, b int) int { return dir * (a - b) }, Cell: func(n int, _ bool) m.Node { return m.Text([]string{"", "one", "two"}[n], m.NewStyle().Truncate()) }}}})
 	}
-	h := utils.Render(t, render(1), utils.WithSize(20, 9))
+	h := matrixtest.Render(t, render(1), matrixtest.WithSize(20, 9))
 	h.Click(4, 1)
 	check := func(expected string) {
 		t.Helper()
@@ -267,7 +267,7 @@ func TestInputDefaultAndIdentity(t *testing.T) {
 	input := func(value string) m.Node {
 		return m.Input(m.InputProps{DefaultValue: value, AutoFocus: true}).Key(value)
 	}
-	h := utils.Render(t, input("old"))
+	h := matrixtest.Render(t, input("old"))
 	h.Type("!")
 	h.ExpectText("old!")
 	h.ReRender(m.Input(m.InputProps{DefaultValue: "changed", AutoFocus: true}).Key("old"))
@@ -288,7 +288,7 @@ func TestReducedMotion(t *testing.T) {
 		return m.VStack(m.Textf("value %.0f", v), m.Shader(m.ShaderProps{Style: m.NewStyle().H(1), Interval: time.Millisecond, Sample: func(x, y float64, _ time.Duration) m.Color { samples++; return m.RGB(30, 60, 90) }}))
 	})
 	show := func(value int) m.Node { return m.ThemeProvider(m.ThemeProviderProps{DisableMotion: true}, view(value)) }
-	h := utils.Render(t, show(5))
+	h := matrixtest.Render(t, show(5))
 	h.ReRender(show(99))
 	h.ExpectText("value 99")
 	before := samples

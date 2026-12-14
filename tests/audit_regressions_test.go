@@ -9,7 +9,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestBoxRowLayoutSwitchPreservesChildState(t *testing.T) {
@@ -26,7 +26,7 @@ func TestBoxRowLayoutSwitchPreservesChildState(t *testing.T) {
 		return m.Box(m.Props{}, counter())
 	}
 
-	h := utils.Render(t, render(false))
+	h := matrixtest.Render(t, render(false))
 	h.ExpectText("count=0")
 	h.Root().FlushSync(bump)
 	h.ExpectText("count=1")
@@ -71,7 +71,7 @@ func TestUseSpringStrictMode(t *testing.T) {
 		return m.Text(fmt.Sprintf("v=%.1f", val))
 	})
 
-	h := utils.Render(t, m.StrictMode(app()))
+	h := matrixtest.Render(t, m.StrictMode(app()))
 	h.ExpectText("v=0.0")
 	h.Root().FlushSync(func() { setTarget(10.0) })
 	for range 40 {
@@ -89,7 +89,7 @@ func TestUseStoreNilToNonNilTransition(t *testing.T) {
 		return m.Text(fmt.Sprintf("val=%d", v))
 	})
 
-	h := utils.Render(t, app(nil))
+	h := matrixtest.Render(t, app(nil))
 	h.ExpectText("val=0")
 	h.ReRender(app(store))
 	h.ExpectText("val=42")
@@ -109,7 +109,7 @@ func TestUseThemeControlsFallbackRespectsThemeContext(t *testing.T) {
 		return m.Text(tc.Mode.String())
 	})
 
-	h := utils.Render(t, m.ThemeContext.Provider(light, reader()))
+	h := matrixtest.Render(t, m.ThemeContext.Provider(light, reader()))
 	h.ExpectText("light")
 	if gotMode != m.ModeLight {
 		t.Fatalf("expected UseThemeControls fallback to read ThemeContext light mode, got %v", gotMode)
@@ -118,7 +118,7 @@ func TestUseThemeControlsFallbackRespectsThemeContext(t *testing.T) {
 
 func TestSelectClickInsideDoesNotDismissBackdrop(t *testing.T) {
 	val := "a"
-	h := utils.Render(t, m.Select(m.SelectProps[string]{
+	h := matrixtest.Render(t, m.Select(m.SelectProps[string]{
 		ID:        "sel",
 		AutoFocus: true,
 		Value:     &val,
@@ -128,7 +128,7 @@ func TestSelectClickInsideDoesNotDismissBackdrop(t *testing.T) {
 			{Label: "Gamma", Value: "c"},
 		},
 		OnChange: func(v string) { val = v },
-	}), utils.WithSize(40, 12))
+	}), matrixtest.WithSize(40, 12))
 
 	h.Press("enter")
 	h.ExpectText("DisabledOpt")
@@ -170,14 +170,14 @@ func TestPageDownScrollsByAncestorHeight(t *testing.T) {
 		rows = append(rows, m.Text(fmt.Sprintf("row-%02d", i), m.NewStyle().H(1).Fixed()))
 	}
 	var scrolled m.ScrollOffset
-	h := utils.Render(t, m.Box(m.Props{
+	h := matrixtest.Render(t, m.Box(m.Props{
 		Style:    m.NewStyle().W(20).H(6).Col().Scroll(),
 		OnScroll: func(off m.ScrollOffset) { scrolled = off },
 	},
 		// Focusable 1-row child inside a 6-row scroll container.
 		m.Button(m.ButtonProps{ID: "child", Label: "Top", Compact: true, AutoFocus: true}),
 		m.Col(m.Props{}, rows...),
-	), utils.WithSize(24, 12))
+	), matrixtest.WithSize(24, 12))
 
 	h.Press("pgdown")
 	// Ancestor viewport height is 6 -> page step is max(1, 6-1) = 5, not child height 1.
@@ -195,7 +195,7 @@ func TestToastHandleStableAcrossToastUpdates(t *testing.T) {
 		return m.Text("consumer")
 	}, func(_, _ struct{}) bool { return true })
 
-	h := utils.Render(t, m.ToastProvider(m.ToastProviderProps{}, consumer(struct{}{})))
+	h := matrixtest.Render(t, m.ToastProvider(m.ToastProviderProps{}, consumer(struct{}{})))
 	h.ExpectText("consumer")
 	if got := consumerRenders.Load(); got != 1 {
 		t.Fatalf("expected 1 initial render, got %d", got)
@@ -210,10 +210,10 @@ func TestToastHandleStableAcrossToastUpdates(t *testing.T) {
 
 func TestUnifiedVectorButtonAndCommandPaletteTopGuard(t *testing.T) {
 	clicked := 0
-	h := utils.Render(t, m.HStack(
+	h := matrixtest.Render(t, m.HStack(
 		m.Button(m.ButtonProps{ID: "vec", VectorIcon: m.IconPlus, OnClick: func() { clicked++ }}),
 		m.Button(m.ButtonProps{ID: "inline", VectorIcon: m.IconCheck, Label: "Apply", HoverRole: m.RoleSuccess}),
-	).Gap(1), utils.WithSize(40, 6))
+	).Gap(1), matrixtest.WithSize(40, 6))
 	h.ExpectText("Apply")
 	h.Root().SetFocus("vec")
 	h.Flush()
@@ -243,7 +243,7 @@ func TestUnifiedVectorButtonAndCommandPaletteTopGuard(t *testing.T) {
 			}),
 		)
 	}
-	h2 := utils.Render(t, renderPalettes(true), utils.WithSize(60, 20))
+	h2 := matrixtest.Render(t, renderPalettes(true), matrixtest.WithSize(60, 20))
 	h2.ExpectText("TopOne")
 	h2.Press("down")
 	h2.ReRender(renderPalettes(false))

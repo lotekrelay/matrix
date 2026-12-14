@@ -9,7 +9,7 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func graphicsCaps(mode m.GraphicsMode) m.Capabilities {
@@ -28,8 +28,8 @@ func TestPaintIsolation(t *testing.T) {
 					}),
 					m.Text("hello", m.NewStyle().W(width).H(1).FGColor(fg)))
 			}
-			h := utils.Render(t, render(80, m.Hex("#ff0000"), 6), utils.WithSize(40, 12), utils.WithCapabilities(graphicsCaps(mode)))
-			sim := utils.NewKittySim(utils.KittyDialectKitty)
+			h := matrixtest.Render(t, render(80, m.Hex("#ff0000"), 6), matrixtest.WithSize(40, 12), matrixtest.WithCapabilities(graphicsCaps(mode)))
+			sim := matrixtest.NewKittySim(matrixtest.KittyDialectKitty)
 			sim.CellWidthPx, sim.CellHeightPx = 8, 16
 			consume := func() string {
 				out := h.Terminal().TakeOutput()
@@ -69,7 +69,7 @@ func TestPaintIsolation(t *testing.T) {
 	}
 }
 
-type shortTerminal struct{ *utils.Terminal }
+type shortTerminal struct{ *matrixtest.Terminal }
 
 func (s shortTerminal) Write(p []byte) (int, error) {
 	if strings.Contains(string(p), "short-write") {
@@ -80,7 +80,7 @@ func (s shortTerminal) Write(p []byte) (int, error) {
 
 func TestFrameWriteError(t *testing.T) {
 	var stats m.FrameStats
-	term := shortTerminal{utils.NewTerminal(40, 8)}
+	term := shortTerminal{matrixtest.NewTerminal(40, 8)}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	err := m.RunContext(ctx, m.Text("short-write"), m.WithoutProbe(), m.WithoutSignals(), m.WithTerminal(term), m.WithFrameStats(func(s m.FrameStats) { stats = s }))
@@ -99,7 +99,7 @@ func TestPriorityIsolation(t *testing.T) {
 		renders = append(renders, a+10*b)
 		return m.Textf("%d %d", a, b)
 	})
-	h := utils.Render(t, app())
+	h := matrixtest.Render(t, app())
 	h.Root().StartTransition(func() {
 		slow(1)
 		done := make(chan struct{})
@@ -121,7 +121,7 @@ func TestAnimatedControlsShareFrameClock(t *testing.T) {
 	for i := range children {
 		children[i] = m.Spinner()
 	}
-	h := utils.Render(t, m.Row(m.Props{}, children...), utils.WithSize(120, 4))
+	h := matrixtest.Render(t, m.Row(m.Props{}, children...), matrixtest.WithSize(120, 4))
 	if got := h.Clock().PendingCount(); got != 0 {
 		t.Fatalf("100 controls scheduled %d timers", got)
 	}
@@ -146,7 +146,7 @@ func TestCommandsFirstMatch(t *testing.T) {
 			m.Command("x2", "", nil, "x").WithHandler(func(*m.KeyEvent) { calls = append(calls, 2) }))
 		return m.Text("press x")
 	})
-	h := utils.Render(t, app())
+	h := matrixtest.Render(t, app())
 	h.Press("x")
 	if len(calls) != 1 || calls[0] != 1 {
 		t.Fatalf("calls %v", calls)
@@ -165,7 +165,7 @@ func TestGraphicsScrollBand(t *testing.T) {
 				}
 				return m.Col(m.Props{}, rows...)
 			}
-			h := utils.Render(t, app(0), utils.WithSize(40, 24), utils.WithCapabilities(graphicsCaps(mode)))
+			h := matrixtest.Render(t, app(0), matrixtest.WithSize(40, 24), matrixtest.WithCapabilities(graphicsCaps(mode)))
 			h.Terminal().ResetOutput()
 			h.ReRender(app(1))
 			if s := h.Root().LastFrameStats(); s.RowsScrolled == 0 {
@@ -182,7 +182,7 @@ func TestGraphicsScrollBand(t *testing.T) {
 
 func TestLabelPaintPreservesLayout(t *testing.T) {
 	label := func(s string) m.Node { return m.HStack(m.Text(s, m.NewStyle().NoWrapText()), m.Text("!")) }
-	h := utils.Render(t, label("120"), utils.WithSize(18, 4))
+	h := matrixtest.Render(t, label("120"), matrixtest.WithSize(18, 4))
 	h.ReRender(label("999"))
 	h.ExpectText("999!")
 	if stats := h.Root().LastFrameStats(); stats.LayoutVisited != 0 {

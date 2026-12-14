@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestTerminalProtocolsProbeClipboardFocusAndKittyKeys(t *testing.T) {
-	term := utils.NewTerminal(100, 24)
+	term := matrixtest.NewTerminal(100, 24)
 	term.Respond(func(written []byte) []byte {
 		s := string(written)
 		var reply strings.Builder
@@ -73,7 +73,7 @@ func TestTerminalProtocolsProbeClipboardFocusAndKittyKeys(t *testing.T) {
 			th.Mode, winFocus, clip.Text, clip.Primary, keyEv.String())
 	})
 
-	live := utils.Run(t, app(), utils.WithTerminal(term), utils.WithProbe(), utils.WithRootOptions(matrix.WithAutoTheme()))
+	live := matrixtest.Run(t, app(), matrixtest.WithTerminal(term), matrixtest.WithProbe(), matrixtest.WithRootOptions(matrix.WithAutoTheme()))
 	live.WaitText("mode=light")
 
 	caps := live.Root().Capabilities()
@@ -127,7 +127,7 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 		)
 	})
 
-	h := utils.Render(t, winApp())
+	h := matrixtest.Render(t, winApp())
 	if got := h.Terminal().Title(); got != "Base-App" {
 		t.Fatalf("expected initial title 'Base-App', got %q", got)
 	}
@@ -186,11 +186,11 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 		)
 	})
 
-	vt := utils.NewVT(60, 12)
-	termInline := utils.NewTerminal(60, 12)
-	hInline := utils.Render(t, inlineApp(),
-		utils.WithTerminal(termInline),
-		utils.WithRootOptions(matrix.WithInline(), matrix.WithMouse(matrix.MouseModeAll)),
+	vt := matrixtest.NewVT(60, 12)
+	termInline := matrixtest.NewTerminal(60, 12)
+	hInline := matrixtest.Render(t, inlineApp(),
+		matrixtest.WithTerminal(termInline),
+		matrixtest.WithRootOptions(matrix.WithInline(), matrix.WithMouse(matrix.MouseModeAll)),
 	)
 	vt.Feed(termInline.TakeOutput())
 	if vt.UsedAlt {
@@ -225,7 +225,7 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 		return matrix.Text("GuardConfirmQuit")
 	})
 
-	liveGuard := utils.Run(t, guardApp())
+	liveGuard := matrixtest.Run(t, guardApp())
 	liveGuard.WaitText("GuardArmed")
 	liveGuard.Input("\x03") // First Ctrl+C vetoed by UseBeforeQuit!
 	liveGuard.WaitText("GuardConfirmQuit")
@@ -255,8 +255,8 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 }
 
 func TestLinuxPTYRawModeRoundTrip(t *testing.T) {
-	pty, ok := utils.OpenPTY(t)
-	if !ok {
+	pty, ok := matrixtest.OpenPTY(t)
+	if !ok || pty.Slave == nil {
 		t.Skip("PTY unavailable in sandbox")
 	}
 	pty.SetSize(80, 24, 800, 480)
@@ -300,7 +300,7 @@ func FuzzInputParser(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		term := utils.NewTerminal(40, 12)
+		term := matrixtest.NewTerminal(40, 12)
 		root, err := matrix.CreateRoot(matrix.WithTerminal(term), matrix.WithoutProbe(), matrix.WithoutSignals())
 		if err != nil {
 			t.Fatal(err)
@@ -315,8 +315,8 @@ func FuzzInputParser(f *testing.F) {
 func FuzzDiffRenderer(f *testing.F) {
 	f.Add("Hello Matrix 🌍", "Updated 🚀", uint8(120), uint8(200))
 	f.Fuzz(func(t *testing.T, a, b string, r, g uint8) {
-		vt := utils.NewVT(32, 8)
-		st := utils.NewStage(t, vt)
+		vt := matrixtest.NewVT(32, 8)
+		st := matrixtest.NewStage(t, vt)
 		st.Element = matrix.Box(matrix.Props{
 			Style: matrix.NewStyle().W(32).H(8).BGColor(matrix.RGB(r, g, 90)),
 		}, matrix.Text(a, matrix.NewStyle().FGColor(matrix.RGB(255-r, 255-g, 180))))

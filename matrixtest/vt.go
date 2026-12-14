@@ -1,7 +1,8 @@
-package utils
+package matrixtest
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -42,7 +43,7 @@ type VT struct {
 	CursorShape   int
 	MarginTop     int
 	MarginBottom  int
-	Controls      []rune   // C0/C1 control characters the stream executed besides CR and LF
+	Controls      []rune   // C0/C1 control characters the stream executed besides BS, CR, and LF
 	OSCs          []string // payload of every OSC sequence received
 	Title         string
 
@@ -51,6 +52,10 @@ type VT struct {
 	UsedCUP    bool     // absolute cursor addressing was used
 	UsedAlt    bool     // the alternate screen was entered
 	KeepBottom bool     // Resize keeps the bottom rows in view (xterm) instead of the top (VTE)
+
+	damage      matrix.Rect
+	lastCluster string
+	lastWidth   int
 
 	saved struct {
 		x, y    int
@@ -70,6 +75,24 @@ func NewVT(w, h int) *VT {
 
 // At returns the cell at column x, row y.
 func (vt *VT) At(x, y int) VTCell { return vt.Cells[y*vt.W+x] }
+
+// DamageRect returns the bounding rectangle of cells modified since the VT was created
+// or [VT.ResetDamage] was last called. It is empty when no cells have changed.
+func (vt *VT) DamageRect() matrix.Rect { return vt.damage }
+
+// ResetDamage clears the accumulated damage rectangle.
+func (vt *VT) ResetDamage() { vt.damage = matrix.Rect{} }
+
+// Scrollback returns the lines that have scrolled off the top of the screen, oldest first.
+func (vt *VT) Scrollback() []string { return slices.Clone(vt.History) }
+
+func (vt *VT) markDamage(r matrix.Rect) {
+	r = r.Intersect(matrix.Rect{W: vt.W, H: vt.H})
+	if r.Empty() {
+		return
+	}
+	vt.damage = vt.damage.Union(r)
+}
 
 func (vt *VT) blank(i int) {
 	vt.Cells[i] = VTCell{Str: " ", W: 1}
@@ -133,6 +156,9 @@ func (vt *VT) Feed(raw string) {
 		case c < 0x20 || c == 0x7f:
 			flush()
 			switch c {
+			case '\b':
+				vt.X = max(0, vt.X-1)
+				vt.WrapPending = false
 			case '\r':
 				vt.X, vt.WrapPending = 0, false
 			case '\n':
@@ -174,6 +200,7 @@ func (vt *VT) lineFeed() {
 		for x := 0; x < vt.W; x++ {
 			vt.blank(bottom*vt.W + x)
 		}
+		vt.markDamage(matrix.Rect{X: 0, Y: vt.MarginTop, W: vt.W, H: bottom - vt.MarginTop + 1})
 		return
 	}
 	vt.scrollUp()
@@ -186,6 +213,7 @@ func (vt *VT) scrollUp() {
 	for i := len(vt.Cells) - vt.W; i < len(vt.Cells); i++ {
 		vt.blank(i)
 	}
+	vt.markDamage(matrix.Rect{X: 0, Y: 0, W: vt.W, H: vt.H})
 }
 
 func (vt *VT) eraseOverlap(x int) {
@@ -195,9 +223,11 @@ func (vt *VT) eraseOverlap(x int) {
 	case c.W == 0 && x > 0:
 		vt.blank(row + x - 1)
 		vt.blank(row + x)
+		vt.markDamage(matrix.Rect{X: x - 1, Y: vt.Y, W: 2, H: 1})
 	case c.W == 2 && x+1 < vt.W:
 		vt.blank(row + x)
 		vt.blank(row + x + 1)
+		vt.markDamage(matrix.Rect{X: x, Y: vt.Y, W: 2, H: 1})
 	}
 }
 
@@ -226,6 +256,8 @@ func (vt *VT) printCluster(cluster string, width int) {
 		cont.Str, cont.W = "", 0
 		vt.Cells[row+vt.X+1] = cont
 	}
+	vt.markDamage(matrix.Rect{X: vt.X, Y: vt.Y, W: width, H: 1})
+	vt.lastCluster, vt.lastWidth = cluster, width
 	vt.X += width
 	if vt.X >= vt.W {
 		vt.X = vt.W - 1
@@ -262,6 +294,7 @@ func (vt *VT) Resize(w, h int) {
 	}
 	vt.Cells, vt.W, vt.H = cells, w, h
 	vt.X, vt.WrapPending = min(vt.X, w-1), false
+	vt.damage = matrix.Rect{W: w, H: h}
 }
 
 func (vt *VT) resizeKeepBottom(w, h int) {
@@ -315,6 +348,7 @@ func (vt *VT) resizeKeepBottom(w, h int) {
 		vt.Y = h - 1
 	}
 	vt.X, vt.WrapPending = min(vt.X, w-1), false
+	vt.damage = matrix.Rect{W: w, H: h}
 }
 
 func (vt *VT) escape(p []byte, i int) int {
@@ -379,15 +413,19 @@ func (vt *VT) eraseCells(y, from, to int) {
 		return
 	}
 	row := y * vt.W
+	dmgFrom, dmgTo := from, to
 	if from > 0 && vt.Cells[row+from].W == 0 {
 		vt.blank(row + from - 1)
+		dmgFrom = from - 1
 	}
 	if to < vt.W && vt.Cells[row+to].W == 0 {
 		vt.blank(row + to)
+		dmgTo = to + 1
 	}
 	for x := from; x < to; x++ {
 		vt.Cells[row+x] = VTCell{Str: " ", W: 1, BG: vt.Pen.BG}
 	}
+	vt.markDamage(matrix.Rect{X: dmgFrom, Y: y, W: dmgTo - dmgFrom, H: 1})
 }
 
 func (vt *VT) csi(params string, final byte) {
@@ -435,6 +473,15 @@ func (vt *VT) csi(params string, final byte) {
 			from = 0
 		}
 		vt.eraseCells(vt.Y, from, to)
+	case 'X':
+		vt.eraseCells(vt.Y, vt.X, vt.X+num(1))
+		vt.WrapPending = false
+	case 'b':
+		if vt.lastCluster != "" && vt.lastWidth > 0 {
+			for range min(num(1), 65535) {
+				vt.printCluster(vt.lastCluster, vt.lastWidth)
+			}
+		}
 	case 'J':
 		switch params {
 		case "", "0":
@@ -499,6 +546,7 @@ func (vt *VT) csi(params string, final byte) {
 				erase(y)
 			}
 		}
+		vt.markDamage(matrix.Rect{X: 0, Y: vt.Y, W: vt.W, H: bottom - vt.Y + 1})
 		vt.X, vt.WrapPending = 0, false
 	case 'm':
 		vt.sgr(params)

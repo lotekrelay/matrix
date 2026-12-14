@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // Alternate two positions in the same visible window, including the terminal diff.
@@ -24,7 +24,7 @@ func BenchmarkComponentNavigation(b *testing.B) {
 		values[i] = math.Sin(float64(i) / 400)
 	}
 	run := func(b *testing.B, node m.Node, forward, back m.Key) {
-		h := utils.Render(b, node, utils.WithSize(100, 24))
+		h := matrixtest.Render(b, node, matrixtest.WithSize(100, 24))
 		h.PressKey(forward)
 		keys := [2]m.Key{back, forward}
 		b.ReportAllocs()

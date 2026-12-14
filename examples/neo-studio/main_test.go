@@ -4,11 +4,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestNeoStudio(t *testing.T) {
-	h := utils.Render(t, studio(), utils.WithSize(120, 36))
+	h := matrixtest.Render(t, studio(), matrixtest.WithSize(120, 36))
 	for _, size := range [][2]int{{80, 26}, {100, 30}, {120, 36}, {160, 46}} {
 		h.Resize(size[0], size[1])
 		h.Advance(600 * time.Millisecond)

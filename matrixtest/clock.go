@@ -1,9 +1,4 @@
-// Package utils provides what Matrix applications need to be tested without a physical TTY: a
-// deterministic virtual [Clock], an in-memory [Terminal], a React-Testing-Library-style [Harness]
-// that drives a mounted root synchronously, a [Stage] for drawing straight onto the screen, a
-// [Live] runner for the real event loop, and the terminal emulators [VT] and [KittySim] that
-// interpret what the application writes.
-package utils
+package matrixtest
 
 import (
 	"container/heap"

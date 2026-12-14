@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestFlexboxCSSGridStickyAndMeasure(t *testing.T) {
@@ -22,7 +22,7 @@ func TestFlexboxCSSGridStickyAndMeasure(t *testing.T) {
 		)
 	})
 
-	h := utils.Render(t, app(), utils.WithSize(40, 10))
+	h := matrixtest.Render(t, app(), matrixtest.WithSize(40, 10))
 	h.ExpectText("Left")
 	h.ExpectText("Mid")
 	h.ExpectText("Right")
@@ -39,9 +39,9 @@ func TestFlexboxCSSGridStickyAndMeasure(t *testing.T) {
 	for i := range 18 {
 		rows = append(rows, matrix.Text(fmt.Sprintf("Item-%02d", i)))
 	}
-	hScroll := utils.Render(t, matrix.Col(matrix.Props{
+	hScroll := matrixtest.Render(t, matrix.Col(matrix.Props{
 		Style: matrix.NewStyle().W(24).H(6).Scroll(),
-	}, rows...), utils.WithSize(24, 6))
+	}, rows...), matrixtest.WithSize(24, 6))
 
 	hScroll.ExpectText("STICKY-HEADER")
 	hScroll.ExpectText("Item-00")
@@ -56,8 +56,8 @@ func TestFlexboxCSSGridStickyAndMeasure(t *testing.T) {
 
 func TestRichTextSpansLosslessBlittersAndPortalOcclusion(t *testing.T) {
 	// RichText inline multi-span styling, word-wrapping, and OSC 8 hyperlinks.
-	vt := utils.NewVT(26, 6)
-	st := utils.NewStage(t, vt)
+	vt := matrixtest.NewVT(26, 6)
+	st := matrixtest.NewStage(t, vt)
 	st.Element = matrix.Col(matrix.Props{Style: matrix.NewStyle().W(26).H(6)},
 		matrix.RichText(matrix.Props{Style: matrix.NewStyle().W(20)},
 			matrix.S("Matrix ", matrix.NewStyle().FGColor(matrix.Hex("#66ccff")).Bold()),
@@ -85,8 +85,8 @@ func TestRichTextSpansLosslessBlittersAndPortalOcclusion(t *testing.T) {
 		fb := matrix.NewFramebuffer(16, 12)
 		fb.Clear(matrix.RGB(20, 30, 50))
 		fb.FillCircle(8, 6, 4, matrix.RGB(240, 120, 60))
-		vtSub := utils.NewVT(16, 6)
-		stSub := utils.NewStage(t, vtSub)
+		vtSub := matrixtest.NewVT(16, 6)
+		stSub := matrixtest.NewStage(t, vtSub)
 		stSub.Framebuffer = fb
 		stSub.Mode = m
 		stSub.Frame()
@@ -106,15 +106,15 @@ func TestRichTextSpansLosslessBlittersAndPortalOcclusion(t *testing.T) {
 		OSC8:          true,
 		MouseSGR:      true,
 	}
-	sim := utils.NewKittySim(utils.KittyDialectKitty)
+	sim := matrixtest.NewKittySim(matrixtest.KittyDialectKitty)
 	sim.CellWidthPx, sim.CellHeightPx = 8, 16
-	term := utils.NewTerminal(30, 12)
+	term := matrixtest.NewTerminal(30, 12)
 	term.SetCapabilities(kittyCaps)
 
 	bgImg := matrix.NewFramebuffer(160, 160)
 	bgImg.Clear(matrix.RGB(40, 90, 180))
 
-	hOcc := utils.Render(t,
+	hOcc := matrixtest.Render(t,
 		matrix.Box(matrix.Props{Style: matrix.NewStyle().W(30).H(12)},
 			matrix.Image(bgImg, matrix.GraphicsKitty, matrix.Props{Style: matrix.NewStyle().W(20).H(10)}),
 			matrix.Portal(100,
@@ -123,7 +123,7 @@ func TestRichTextSpansLosslessBlittersAndPortalOcclusion(t *testing.T) {
 				}, matrix.Text("ModalTop")),
 			),
 		),
-		utils.WithTerminal(term),
+		matrixtest.WithTerminal(term),
 	)
 	hOcc.ExpectText("ModalTop")
 	sim.Feed(term.TakeOutput())

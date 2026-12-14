@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // The 16 colors as VGA, xterm and the Linux console draw them. A terminal picks its own shades,
@@ -77,10 +77,10 @@ var ansi16Panel = m.View(func(c *m.Ctx) m.Node {
 	).Style(m.NewStyle().WPct(100).HPct(100).PadAll(1))
 })
 
-func ansi16Stage(t *testing.T, mode m.ThemeMode) *utils.Stage {
+func ansi16Stage(t *testing.T, mode m.ThemeMode) *matrixtest.Stage {
 	t.Helper()
-	vt := utils.NewVT(84, 22)
-	stage := utils.NewStage(t, vt, utils.WithCapabilities(m.Capabilities{ColorProfile: m.ProfileANSI16, MouseSGR: true}))
+	vt := matrixtest.NewVT(84, 22)
+	stage := matrixtest.NewStage(t, vt, matrixtest.WithCapabilities(m.Capabilities{ColorProfile: m.ProfileANSI16, MouseSGR: true}))
 	stage.Element = m.ThemeProvider(m.ThemeProviderProps{DefaultMode: mode, DisableMotion: true}, ansi16Panel())
 	stage.Frame()
 	return stage
@@ -134,7 +134,7 @@ func TestANSI16KeepsTextReadable(t *testing.T) {
 // What a frame leaves on screen must not depend on the frames before it: an update draws the
 // same palette entries a full repaint would.
 func TestANSI16IncrementalMatchesFullRepaint(t *testing.T) {
-	look := func(c utils.VTCell) [3]any {
+	look := func(c matrixtest.VTCell) [3]any {
 		switch c.Str {
 		case " ", "":
 			return [3]any{c.BG, c.BG, ""}
@@ -150,7 +150,7 @@ func TestANSI16IncrementalMatchesFullRepaint(t *testing.T) {
 		for _, key := range []string{"tab", "tab", "enter", "tab", "tab", "tab", "x", "y", "tab", "space", "tab", "down", "down", "shift+tab", "space"} {
 			stage.Harness.Press(key)
 			stage.Sync()
-			fresh := utils.NewVT(stage.VT.W, stage.VT.H)
+			fresh := matrixtest.NewVT(stage.VT.W, stage.VT.H)
 			stage.Harness.Terminal().ResetOutput()
 			stage.Harness.Resize(stage.VT.W, stage.VT.H)
 			fresh.Feed(stage.Harness.Terminal().TakeOutput())
@@ -226,7 +226,7 @@ func TestANSI16Mapping(t *testing.T) {
 // draw its edge, or the edge would show as a seam. Text over the same pair may differ.
 func TestANSI16SurfaceEdgesMatchTheirFill(t *testing.T) {
 	ink, fill := m.Hex("#414141"), m.Hex("#d5dae1")
-	stage := utils.NewStage(t, utils.NewVT(6, 1), utils.WithCapabilities(m.Capabilities{ColorProfile: m.ProfileANSI16}))
+	stage := matrixtest.NewStage(t, matrixtest.NewVT(6, 1), matrixtest.WithCapabilities(m.Capabilities{ColorProfile: m.ProfileANSI16}))
 	stage.Element = m.HStack(
 		m.Text("▀", m.NewStyle().FGColor(ink).BGColor(fill)),
 		m.Text("█", m.NewStyle().FGColor(ink).BGColor(fill)),

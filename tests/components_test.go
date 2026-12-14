@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestRowWindowNavigation(t *testing.T) {
@@ -38,7 +38,7 @@ func TestRowWindowNavigation(t *testing.T) {
 					Columns: []matrix.TableColumn[string]{{Title: "Name", Cell: func(s string, _ bool) matrix.Node { return matrix.Text(s, matrix.NewStyle().Truncate()) }}},
 				})
 			}
-			h := utils.Render(t, render(items, 0, false), utils.WithSize(40, 12))
+			h := matrixtest.Render(t, render(items, 0, false), matrixtest.WithSize(40, 12))
 			h.ExpectText(items[0])
 			for y, line := range strings.Split(h.PlainText(), "\n") {
 				if x := strings.Index(line, items[0]); x >= 0 {
@@ -80,7 +80,7 @@ func TestScrollViewFocusChanges(t *testing.T) {
 	view := func(p matrix.ScrollViewProps) matrix.Node {
 		return matrix.ScrollView(p, matrix.Text("content"))
 	}
-	h := utils.Render(t, view(matrix.ScrollViewProps{}))
+	h := matrixtest.Render(t, view(matrix.ScrollViewProps{}))
 	h.ReRender(view(matrix.ScrollViewProps{ID: "scroller", Focusable: true, AutoFocus: true}))
 	if id := h.Root().ActiveFocusID(); id != "scroller" {
 		t.Fatalf("expected scroller to receive focus, got %q", id)
@@ -98,7 +98,7 @@ func TestLongLineEditing(t *testing.T) {
 			} else {
 				field = matrix.TextArea(matrix.TextAreaProps{AutoFocus: true, Rows: 3})
 			}
-			h := utils.Render(t, field, utils.WithSize(28, 8))
+			h := matrixtest.Render(t, field, matrixtest.WithSize(28, 8))
 			h.Paste("start" + strings.Repeat("界", 5000) + "end")
 			h.ExpectText("end")
 			h.Press("home")
@@ -214,9 +214,9 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 		)
 	})
 
-	h := utils.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
+	h := matrixtest.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
 		DefaultMode: matrix.ModeDark,
-	}, app()), utils.WithSize(90, 34))
+	}, app()), matrixtest.WithSize(90, 34))
 
 	h.ExpectText("Studio-dark-top-left-kitty")
 	h.ExpectText("99+")
@@ -398,7 +398,7 @@ func TestDataViewsTabsOverlaysToastsAndCommandPalette(t *testing.T) {
 		)
 	})
 
-	h := utils.Render(t, matrix.ToastProvider(matrix.ToastProviderProps{}, inner()), utils.WithSize(90, 28))
+	h := matrixtest.Render(t, matrix.ToastProvider(matrix.ToastProviderProps{}, inner()), matrixtest.WithSize(90, 28))
 	h.ExpectText("Processes")
 	h.ExpectText("worker")
 

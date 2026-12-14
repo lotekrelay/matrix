@@ -1,9 +1,8 @@
-//go:build linux
+//go:build linux || darwin
 
-package utils
+package matrixtest
 
 import (
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -29,7 +28,7 @@ type PTY struct {
 // system has none to give, such as a sandbox without /dev/ptmx.
 func OpenPTY(tb TB) (*PTY, bool) {
 	tb.Helper()
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		return nil, false
 	}
@@ -47,25 +46,15 @@ func OpenPTY(tb TB) (*PTY, bool) {
 	return p, true
 }
 
-func openPTYSlave(master *os.File) (*os.File, error) {
-	fd := int(master.Fd())
-	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
-		return nil, err
-	}
-	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
-	if err != nil {
-		return nil, err
-	}
-	return os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
-}
-
 func (p *PTY) record() {
 	buf := make([]byte, 4096)
 	for {
 		n, err := p.master.Read(buf)
-		p.mu.Lock()
-		p.out.Write(buf[:n])
-		p.mu.Unlock()
+		if n > 0 {
+			p.mu.Lock()
+			p.out.Write(buf[:n])
+			p.mu.Unlock()
+		}
 		if err != nil {
 			return
 		}
@@ -77,7 +66,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 	p.tb.Helper()
 	ws := &unix.Winsize{Col: uint16(cols), Row: uint16(rows), Xpixel: uint16(widthPx), Ypixel: uint16(heightPx)}
 	if err := unix.IoctlSetWinsize(int(p.master.Fd()), unix.TIOCSWINSZ, ws); err != nil {
-		p.tb.Fatalf("utils: setting the PTY window size: %v", err)
+		p.tb.Fatalf("matrixtest: setting the PTY window size: %v", err)
 	}
 }
 
@@ -85,7 +74,7 @@ func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
 func (p *PTY) Type(input string) {
 	p.tb.Helper()
 	if _, err := p.master.WriteString(input); err != nil {
-		p.tb.Fatalf("utils: typing into the PTY: %v", err)
+		p.tb.Fatalf("matrixtest: typing into the PTY: %v", err)
 	}
 }
 
@@ -102,7 +91,7 @@ func (p *PTY) WaitOutput(substr string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(p.Output(), substr) {
 		if time.Now().After(deadline) {
-			p.tb.Fatalf("utils: the terminal was never sent %q; it was sent %q", substr, p.Output())
+			p.tb.Fatalf("matrixtest: the terminal was never sent %q; it was sent %q", substr, p.Output())
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -113,9 +102,9 @@ func (p *PTY) WaitOutput(substr string) {
 // not turn control characters into signals, and passes output through untouched.
 func (p *PTY) Raw() bool {
 	p.tb.Helper()
-	tio, err := unix.IoctlGetTermios(int(p.Slave.Fd()), unix.TCGETS)
+	tio, err := unix.IoctlGetTermios(int(p.Slave.Fd()), ptyReadTermiosReq)
 	if err != nil {
-		p.tb.Fatalf("utils: reading the PTY's terminal modes: %v", err)
+		p.tb.Fatalf("matrixtest: reading the PTY's terminal modes: %v", err)
 		return false
 	}
 	return tio.Lflag&(unix.ECHO|unix.ICANON|unix.ISIG) == 0 && tio.Oflag&unix.OPOST == 0

@@ -1,17 +1,17 @@
-//go:build !linux
+//go:build !linux && !darwin && !windows
 
-package utils
+package matrixtest
 
 import "os"
 
-// PTY is a pseudo-terminal for tests of the platform TTY backend. Tests only open one on Linux;
-// elsewhere [OpenPTY] reports false and the test skips.
+// PTY is a pseudo-terminal for tests of the platform TTY backend. Tests open one on Linux,
+// macOS, and Windows; elsewhere [OpenPTY] reports false and the test skips.
 type PTY struct {
 	// Slave is the terminal side, for [matrix.OpenTTY] or for a child process's stdin and stdout.
 	Slave *os.File
 }
 
-// OpenPTY reports false: pseudo-terminals for tests are only opened on Linux.
+// OpenPTY reports false on platforms without a built-in pseudo-terminal backend.
 func OpenPTY(tb TB) (*PTY, bool) {
 	tb.Helper()
 	return nil, false

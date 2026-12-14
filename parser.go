@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -15,6 +16,14 @@ type inputParser struct {
 	pasteBuf   bytes.Buffer
 	pasteSplit bool
 	discard    stringDiscard
+
+	// pasteAt is when the open bracketed paste last received bytes.
+	pasteAt time.Time
+	// resume holds an escape prefix the escape timeout just delivered as a key, and resumeLen
+	// how many bytes at the start of buf are that prefix put back in front of the next chunk,
+	// so a terminal reply split right after it is still read as the reply.
+	resume    []byte
+	resumeLen int
 }
 
 type stringDiscard uint8
@@ -61,6 +70,10 @@ func skipString(b []byte, kind stringDiscard) (consumed int, done bool) {
 				return i + 2, true
 			}
 			return i, true
+		case c < 0x20 || c == 0x7f:
+			// No terminal reply carries control characters, so whatever overflowed was typing:
+			// stop discarding at the first key that cannot belong to it.
+			return i, true
 		}
 	}
 	return len(b), false
@@ -68,13 +81,72 @@ func skipString(b []byte, kind stringDiscard) (consumed int, done bool) {
 
 const maxPasteChunk = 1 << 20
 
+var (
+	seqPasteStart = []byte("\x1b[200~")
+	seqPasteEnd   = []byte("\x1b[201~")
+)
+
+// A bracketed paste that receives nothing for pasteStallTimeout and then only a key-sized chunk
+// without its end marker was never closed by the terminal: the paste ends there and the new
+// bytes are read as typing.
+const (
+	pasteStallTimeout = time.Second
+	pasteStallChunk   = 64
+)
+
 func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
-	if len(data) > 0 {
-		p.buf = append(p.buf, data...)
-	}
 	var events []inputEvent
+	if len(data) > 0 {
+		if len(p.resume) > 0 && len(p.buf) == 0 {
+			p.buf = append(p.buf, p.resume...)
+			p.resumeLen = len(p.resume)
+		}
+		p.resume = nil
+		now := time.Now()
+		stalled := p.inPaste && len(data) <= pasteStallChunk && now.Sub(p.pasteAt) >= pasteStallTimeout
+		keep := len(p.buf)
+		p.buf = append(p.buf, data...)
+		if stalled && !bytes.Contains(p.buf, seqPasteEnd) {
+			p.pasteBuf.Write(p.buf[:keep])
+			p.buf = p.buf[keep:]
+			events = p.emitPaste(events, true)
+			p.inPaste = false
+		}
+		p.pasteAt = now
+	}
+	var flushed []byte
+	if flushEsc && p.resumeLen == 0 && !p.inPaste && p.discard == discardNone && splitReplyPrefix(p.buf) {
+		flushed = append(flushed, p.buf...)
+	}
 
 	for len(p.buf) > 0 {
+		if p.resumeLen > 0 {
+			// The prefix already went out as a key; take the bytes back only for a reply.
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc)
+			if needMore && !flushEsc {
+				break
+			}
+			if !needMore && consumed > p.resumeLen && isTerminalReply(ev) {
+				p.resumeLen = 0
+				p.buf = p.buf[consumed:]
+				switch ev := ev.(type) {
+				case pasteStart:
+					p.inPaste = true
+					p.pasteSplit = false
+					p.pasteBuf.Reset()
+					p.pasteAt = time.Now()
+				case stringOverflow:
+					p.discard = ev.kind
+				default:
+					events = append(events, ev)
+				}
+				continue
+			}
+			p.buf = p.buf[p.resumeLen:]
+			p.resumeLen = 0
+			continue
+		}
+
 		if p.discard != discardNone {
 			n, done := skipString(p.buf, p.discard)
 			p.buf = p.buf[n:]
@@ -86,7 +158,15 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
 		}
 
 		if p.inPaste {
-			endIdx := bytes.Index(p.buf, []byte("\x1b[201~"))
+			endIdx := bytes.Index(p.buf, seqPasteEnd)
+			if start := bytes.Index(p.buf, seqPasteStart); start >= 0 && (endIdx < 0 || start < endIdx) {
+				// A new paste began before this one ended, so the terminal never ended it.
+				p.pasteBuf.Write(p.buf[:start])
+				events = p.emitPaste(events, true)
+				p.inPaste = false
+				p.buf = p.buf[start:]
+				continue
+			}
 			if endIdx >= 0 {
 				p.pasteBuf.Write(p.buf[:endIdx])
 				events = p.emitPaste(events, true)
@@ -124,6 +204,7 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
 					p.inPaste = true
 					p.pasteSplit = false
 					p.pasteBuf.Reset()
+					p.pasteAt = time.Now()
 				case stringOverflow:
 					p.discard = ev.kind
 				default:
@@ -155,10 +236,37 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []inputEvent {
 		}
 	}
 
+	if len(flushed) > 0 && len(p.buf) == 0 {
+		p.resume = flushed
+	}
 	if len(p.buf) == 0 && cap(p.buf) > 4096 {
 		p.buf = nil
 	}
 	return events
+}
+
+// splitReplyPrefix reports whether b is an escape prefix the escape timeout delivers as a key but
+// that also starts every terminal reply: ESC, ESC [, ESC ], ESC P or ESC _.
+func splitReplyPrefix(b []byte) bool {
+	switch {
+	case len(b) == 1:
+		return b[0] == 0x1b
+	case len(b) == 2:
+		return b[0] == 0x1b && (b[1] == '[' || b[1] == ']' || b[1] == 'P' || b[1] == '_')
+	}
+	return false
+}
+
+// isTerminalReply reports whether ev is something only the terminal sends: a reply to a query,
+// a clipboard read, or the start of a bracketed paste.
+func isTerminalReply(ev inputEvent) bool {
+	switch ev.(type) {
+	case da1Event, decrpmEvent, kittyKeyboardEvent, kittyGraphicsEvent, xtVersionEvent,
+		foregroundColorEvent, backgroundColorEvent, cellSizeEvent, colorSchemeEvent, dsrAckEvent,
+		clipboardEvent, pasteStart, stringOverflow:
+		return true
+	}
+	return false
 }
 
 type pasteStart struct{}
@@ -200,6 +308,9 @@ func (p *inputParser) emitPaste(events []inputEvent, final bool) []inputEvent {
 func (p *inputParser) hasPendingEscape() bool {
 	if p.inPaste || p.discard != discardNone {
 		return false
+	}
+	if p.resumeLen > 0 {
+		return true
 	}
 	return ambiguousEscapePrefix(p.buf)
 }
@@ -321,6 +432,7 @@ func parseOSC(b []byte) (inputEvent, int, bool) {
 	if len(b) >= 5 && b[2] == '5' && b[3] == '2' && b[4] == ';' {
 		limit = maxOSC52Sequence
 	}
+	number := true // still reading the Ps number every OSC reply starts with
 	for i := 2; i < len(b); i++ {
 		c := b[i]
 		if c == 0x07 {
@@ -335,7 +447,19 @@ func parseOSC(b []byte) (inputEvent, int, bool) {
 				payload := string(b[2:i])
 				return parseOSCPayload(payload), i + 2, false
 			}
+			if number {
+				return KeyEvent{Key: KeyRune, Rune: ']', Mod: ModAlt}, 2, false
+			}
 			return nil, i, false
+		}
+		switch {
+		case number && c >= '0' && c <= '9':
+		case number && c == ';' && i > 2:
+			number = false
+		case number || c < 0x20 || c == 0x7f:
+			// Not a terminal reply, which is OSC Ps ; Pt without control characters: the
+			// introducer was Alt+] and the bytes after it are ordinary typing.
+			return KeyEvent{Key: KeyRune, Rune: ']', Mod: ModAlt}, 2, false
 		}
 		if i >= limit {
 			return stringOverflow{kind: discardOSC}, i, false
@@ -345,8 +469,10 @@ func parseOSC(b []byte) (inputEvent, int, bool) {
 }
 
 func parseStringSequence(b []byte, isAPC bool) (inputEvent, int, bool) {
+	keys := isAPC // APC: still reading the kitty graphics control keys before ';'
 	for i := 2; i < len(b); i++ {
-		if b[i] == 0x1b {
+		c := b[i]
+		if c == 0x1b {
 			if i+1 >= len(b) {
 				return nil, 0, true
 			}
@@ -357,7 +483,28 @@ func parseStringSequence(b []byte, isAPC bool) (inputEvent, int, bool) {
 				}
 				return parseDCSPayload(payload), i + 2, false
 			}
+			if i == 2 {
+				return KeyEvent{Key: KeyRune, Rune: rune(b[1]), Mod: ModAlt}, 2, false
+			}
 			return nil, i, false
+		}
+		// Terminal replies are a DCS starting with a parameter or intermediate byte, or a kitty
+		// graphics APC (G followed by key=value pairs), and never carry control characters.
+		// Anything else means the introducer was Alt+P or Alt+_ and the rest is typing.
+		bad := c < 0x20 || c == 0x7f
+		switch {
+		case bad:
+		case i == 2 && isAPC:
+			bad = c != 'G'
+		case i == 2:
+			bad = c > 0x3f
+		case keys && c == ';':
+			keys = false
+		case keys:
+			bad = !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '=' || c == ',' || c == '-')
+		}
+		if bad {
+			return KeyEvent{Key: KeyRune, Rune: rune(b[1]), Mod: ModAlt}, 2, false
 		}
 		if i >= maxStringSequence {
 			return stringOverflow{kind: discardDCS}, i, false

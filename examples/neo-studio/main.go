@@ -472,7 +472,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			lightCmd.Button(m.ButtonProps{Label: "Light: " + tc.Light.String(), Compact: true}),
 		),
 		m.HStack(
-			shaderCmd.Button(m.ButtonProps{Label: "Render: " + tc.Render.String(), Variant: m.ButtonFlat, Compact: true}),
+			shaderCmd.Button(m.ButtonProps{Label: "Render: " + tc.RenderMode.String(), Variant: m.ButtonFlat, Compact: true}),
 			orderCmd.Button(m.ButtonProps{Label: "Reorder", Variant: m.ButtonSolid, Compact: true, Role: role}),
 		).Gap(1),
 	)
@@ -522,7 +522,7 @@ var studioBody = m.Component(func(c *m.Ctx, props studioProps) m.Node {
 			Mode:       &islandMode,
 			Background: islandBG,
 			Light:      &tc.Light,
-			RenderMode: &tc.Render,
+			RenderMode: &tc.RenderMode,
 			Style:      m.NewStyle().WPct(100).HPct(100).PadAll(1),
 		}, scopedIsland(role)),
 	)
@@ -642,7 +642,7 @@ var studio = m.View(func(c *m.Ctx) m.Node {
 	density, setDensity := m.UseState(c, m.DensityComfortable)
 	return m.ThemeProvider(
 		m.ThemeProviderProps{Background: seeds[0].Dark, Density: density},
-		m.ToastProvider(m.ToastViewportProps{Top: true}, studioBody(studioProps{density: density, setDensity: setDensity})),
+		m.ToastProvider(m.ToastProviderProps{Top: true}, studioBody(studioProps{density: density, setDensity: setDensity})),
 	)
 })
 

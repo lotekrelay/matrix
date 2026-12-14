@@ -14,7 +14,7 @@ import (
 )
 
 // ErrInterrupted is returned by [Run], [RunContext], and [Root.Run] when the application exits
-// due to an unhandled Ctrl+C interrupt.
+// due to an unhandled Ctrl+C interrupt or a termination signal (SIGINT, SIGTERM or SIGHUP).
 var ErrInterrupted = errors.New("matrix: program interrupted")
 
 // Clock abstracts wall-clock time and scheduled timers so time-dependent UI logic can be
@@ -85,7 +85,7 @@ func defaultOptions() options {
 		Theme:        dark,
 		DarkTheme:    dark,
 		LightTheme:   light,
-		Mouse:        MouseInherit,
+		Mouse:        MouseModeInherit,
 		SyncOutput:   true,
 		ProbeTimeout: defaultProbeTimeout,
 	}
@@ -207,10 +207,10 @@ func WithoutBracketedPaste() Option { return func(o *options) { o.DisableBracket
 func WithoutFocusReporting() Option { return func(o *options) { o.DisableFocusReport = true } }
 
 // WithRenderMode selects how Matrix renders surfaces and controls:
-//   - [RenderAuto] (default): uses pixel rendering automatically when supported by the
-//     host terminal and first-class text rendering otherwise.
-//   - [RenderPixels]: prefers pixel rendering wherever the host environment supports it,
-//     falling back cleanly to text rendering when unavailable.
+//   - [RenderAuto] (default): pixels where the terminal can place them under its own text,
+//     and first-class text rendering otherwise. Text is always the terminal's own.
+//   - [RenderPixels]: pixels wherever the terminal can show them, drawing the whole screen as
+//     one image where that is the only way, and falling back to text when unavailable.
 //   - [RenderText]: forces the first-class text renderer across every terminal.
 func WithRenderMode(mode SurfaceRenderMode) Option {
 	return func(o *options) {
@@ -294,7 +294,6 @@ type Root struct {
 	clock        Clock
 	renderer     *diffRenderer
 	compositor   *pixelCompositor
-	nativeSurf   nativeSurface
 	wasFullPixel bool
 	pixelSeq     uint32
 	pixelOut     []byte
@@ -357,7 +356,6 @@ type Root struct {
 	events        *eventQueue
 	execCh        chan execRequest
 	wakeCh        chan struct{}
-	effectCh      chan struct{}
 	flushCh       chan outputFrame
 	completed     chan FrameStats
 	writeErr      error
@@ -376,12 +374,14 @@ type Root struct {
 
 	loopActive         atomic.Bool
 	loopGID            atomic.Uint64
+	pointerPressGID    atomic.Uint64
 	runDone            chan struct{}
 	runDoneOnce        sync.Once
 	abandoned          atomic.Bool
 	tornDown           bool
 	emergencyOnce      sync.Once
 	workerGrace        time.Duration
+	flushGrace         time.Duration
 	unmountGrace       time.Duration
 	emergencyGrace     time.Duration
 	inputStallPatience time.Duration
@@ -389,6 +389,7 @@ type Root struct {
 
 const (
 	defaultWorkerGrace        = 250 * time.Millisecond
+	defaultFlushGrace         = 500 * time.Millisecond
 	defaultUnmountGrace       = time.Second
 	defaultEmergencyGrace     = 2 * time.Second
 	defaultInputStallPatience = 2 * time.Second
@@ -499,9 +500,9 @@ func newRoot(opts options) (*Root, error) {
 		opts.ProbeTimeout = defaultProbeTimeout
 	}
 	if opts.HasRenderMode {
-		opts.Theme.Render = opts.RenderMode
-		opts.DarkTheme.Render = opts.RenderMode
-		opts.LightTheme.Render = opts.RenderMode
+		opts.Theme.RenderMode = opts.RenderMode
+		opts.DarkTheme.RenderMode = opts.RenderMode
+		opts.LightTheme.RenderMode = opts.RenderMode
 	}
 
 	t, err := openConfiguredTerminal(opts)
@@ -514,7 +515,7 @@ func newRoot(opts options) (*Root, error) {
 	if altSetter, ok := t.(AltScreenController); ok {
 		altSetter.SetAltScreen(!opts.Inline)
 	}
-	if mm, ok := t.(MouseModeController); ok && opts.Mouse != MouseInherit {
+	if mm, ok := t.(MouseModeController); ok && opts.Mouse != MouseModeInherit {
 		mm.SetMouseMode(opts.Mouse)
 	}
 	if bp, ok := t.(BracketedPasteController); ok && opts.DisableBracketPaste {
@@ -576,12 +577,12 @@ func newRoot(opts options) (*Root, error) {
 		events:             newEventQueue(),
 		execCh:             make(chan execRequest, 4),
 		wakeCh:             make(chan struct{}, 1),
-		effectCh:           make(chan struct{}, 1),
 		quitCh:             make(chan struct{}),
 		baseCtx:            ctx,
 		cancel:             cancel,
 		runDone:            make(chan struct{}),
 		workerGrace:        defaultWorkerGrace,
+		flushGrace:         defaultFlushGrace,
 		unmountGrace:       defaultUnmountGrace,
 		emergencyGrace:     defaultEmergencyGrace,
 		inputStallPatience: defaultInputStallPatience,
@@ -688,6 +689,17 @@ func (e *Root) Unmount() {
 			waitBounded(e.workerGrace, e.workerWG.Wait)
 			waitBounded(e.unmountGrace, e.reconciler.Unmount)
 		}
+		return
+	}
+	// The loop goroutine runs the cleanups and restores the terminal; wait for it
+	// unless it is the one asking, which tears down as soon as it returns.
+	if currentGoroutineID() != e.loopGID.Load() {
+		timer := time.NewTimer(e.emergencyGrace + e.unmountGrace)
+		defer timer.Stop()
+		select {
+		case <-e.runDone:
+		case <-timer.C:
+		}
 	}
 }
 
@@ -774,13 +786,21 @@ func (e *Root) ActiveFocusID() string {
 	return e.focus.Active()
 }
 
-// FocusVisible reports whether active focus should display a keyboard focus ring (:focus-visible).
+// FocusVisible reports whether the focused element should draw a focus indicator
+// (:focus-visible): always, except after a pointer press put focus there and before the
+// keyboard is used again.
 func (e *Root) FocusVisible() bool {
 	return e.focus.FocusVisible()
 }
 
-// SetFocus moves keyboard focus to the element identified by id.
+// SetFocus moves keyboard focus to the element identified by id and marks it as focused. Called
+// from a handler answering a pointer press, it places focus the way the press itself does:
+// without a focus indicator until the keyboard is used.
 func (e *Root) SetFocus(id string) {
+	if gid := e.pointerPressGID.Load(); gid != 0 && gid == currentGoroutineID() {
+		e.focus.SetPointerFocus(id)
+		return
+	}
 	e.focus.SetFocus(id)
 }
 
@@ -815,9 +835,10 @@ func (e *Root) SetTitle(title string) {
 	e.winState.title = title
 	e.winState.hasTitle = true
 	e.mu.Unlock()
-	e.termWriteMu.Lock()
-	_ = e.term.SetTitle(title)
-	e.termWriteMu.Unlock()
+	if e.lockTermWrite() {
+		_ = e.term.SetTitle(title)
+		e.termWriteMu.Unlock()
+	}
 }
 
 // PrintAbove inserts unmanaged scrollback lines directly above the live inline UI block.
@@ -848,10 +869,11 @@ func (e *Root) Suspend() error {
 		return nil
 	}
 	e.waitFlusherIdle()
-	e.termWriteMu.Lock()
-	_ = e.renderer.clearGraphics(e.term)
-	e.resetWindowOverridesLocked()
-	e.termWriteMu.Unlock()
+	if e.lockTermWrite() {
+		_ = e.renderer.clearGraphics(e.term)
+		e.resetWindowOverridesLocked()
+		e.termWriteMu.Unlock()
+	}
 	return sc.SuspendProcess()
 }
 
@@ -870,11 +892,13 @@ func (e *Root) ReleaseTerminal() error {
 	if ip, ok := e.term.(InputPauser); ok {
 		ip.PauseInput()
 	}
-	e.termWriteMu.Lock()
-	_ = e.renderer.clearGraphics(e.term)
-	e.resetWindowOverridesLocked()
-	err := e.term.Restore()
-	e.termWriteMu.Unlock()
+	var err error
+	if e.lockTermWrite() {
+		_ = e.renderer.clearGraphics(e.term)
+		e.resetWindowOverridesLocked()
+		err = e.term.Restore()
+		e.termWriteMu.Unlock()
+	}
 	return err
 }
 
@@ -889,9 +913,11 @@ func (e *Root) RestoreTerminal() error {
 	e.terminalReleased = false
 	e.mu.Unlock()
 
-	e.termWriteMu.Lock()
-	err := e.term.EnterRaw()
-	e.termWriteMu.Unlock()
+	var err error
+	if e.lockTermWrite() {
+		err = e.term.EnterRaw()
+		e.termWriteMu.Unlock()
+	}
 	if ip, ok := e.term.(InputPauser); ok {
 		ip.ResumeInput()
 	}
@@ -1115,17 +1141,18 @@ func (e *Root) copyClipboard(text string, primary bool) {
 	subs := slices.Clone(e.clipboardSubs)
 	e.mu.Unlock()
 
-	e.termWriteMu.Lock()
-	if primary {
-		if pc, ok := e.term.(PrimaryClipboardCopier); ok {
-			_ = pc.CopyPrimaryClipboard(text)
-		} else if e.Capabilities().OSC52 {
-			_, _ = io.WriteString(e.term, formatOSC52Selection("p", text))
+	if e.lockTermWrite() {
+		if primary {
+			if pc, ok := e.term.(PrimaryClipboardCopier); ok {
+				_ = pc.CopyPrimaryClipboard(text)
+			} else if e.Capabilities().OSC52 {
+				_, _ = io.WriteString(e.term, formatOSC52Selection("p", text))
+			}
+		} else {
+			_ = e.term.CopyClipboard(text)
 		}
-	} else {
-		_ = e.term.CopyClipboard(text)
+		e.termWriteMu.Unlock()
 	}
-	e.termWriteMu.Unlock()
 
 	for _, s := range subs {
 		s.fn(text, primary)
@@ -1141,9 +1168,10 @@ func (e *Root) requestClipboardRead(primary bool) {
 		return
 	}
 	e.queryPending.Store(true)
-	e.termWriteMu.Lock()
-	_, _ = io.WriteString(e.term, formatOSC52Query(primary))
-	e.termWriteMu.Unlock()
+	if e.lockTermWrite() {
+		_, _ = io.WriteString(e.term, formatOSC52Query(primary))
+		e.termWriteMu.Unlock()
+	}
 }
 
 func (e *Root) readClipboard(primary bool) (string, bool) {
@@ -1218,7 +1246,7 @@ func (e *Root) subscribeWindowSize(fn func(Rect)) Cleanup {
 
 func (e *Root) registerFocus(id string, autoFocus bool) (bool, func(), Cleanup) {
 	focused := e.focus.Register(id, autoFocus)
-	focusFn := func() { e.focus.SetFocus(id) }
+	focusFn := func() { e.SetFocus(id) }
 	unreg := func() { e.focus.Unregister(id) }
 	return focused, focusFn, unreg
 }
@@ -1342,7 +1370,7 @@ func (e *Root) computeWindowState() appliedWindowState {
 		case ScreenInline:
 			st.inline = true
 		}
-		if wp.Mouse != MouseInherit {
+		if wp.Mouse != MouseModeInherit {
 			st.mouse = wp.Mouse
 		}
 		if wp.DisableBracketedPaste {
@@ -1390,12 +1418,13 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 	if next.inline != prev.inline {
 		screenSwitched = true
 		e.waitFlusherIdle()
-		e.termWriteMu.Lock()
-		_ = e.renderer.clearGraphics(e.term)
-		if altSetter, ok := e.term.(AltScreenController); ok {
-			altSetter.SetAltScreen(!next.inline)
+		if e.lockTermWrite() {
+			_ = e.renderer.clearGraphics(e.term)
+			if altSetter, ok := e.term.(AltScreenController); ok {
+				altSetter.SetAltScreen(!next.inline)
+			}
+			e.termWriteMu.Unlock()
 		}
-		e.termWriteMu.Unlock()
 
 		e.renderer.Inline = next.inline
 		e.renderer.resetInline()
@@ -1412,23 +1441,26 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 
 	if next.mouse != prev.mouse {
 		if mm, ok := e.term.(MouseModeController); ok {
-			e.termWriteMu.Lock()
-			mm.SetMouseMode(next.mouse)
-			e.termWriteMu.Unlock()
+			if e.lockTermWrite() {
+				mm.SetMouseMode(next.mouse)
+				e.termWriteMu.Unlock()
+			}
 		}
 	}
 	if next.bracketPaste != prev.bracketPaste {
 		if bp, ok := e.term.(BracketedPasteController); ok {
-			e.termWriteMu.Lock()
-			bp.SetBracketedPaste(next.bracketPaste)
-			e.termWriteMu.Unlock()
+			if e.lockTermWrite() {
+				bp.SetBracketedPaste(next.bracketPaste)
+				e.termWriteMu.Unlock()
+			}
 		}
 	}
 	if next.kittyFlags != prev.kittyFlags {
 		if kk, ok := e.term.(KittyKeyboardController); ok {
-			e.termWriteMu.Lock()
-			kk.SetKittyKeyboardFlags(next.kittyFlags)
-			e.termWriteMu.Unlock()
+			if e.lockTermWrite() {
+				kk.SetKittyKeyboardFlags(next.kittyFlags)
+				e.termWriteMu.Unlock()
+			}
 		}
 	}
 
@@ -1437,9 +1469,10 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 		if next.hasTitle {
 			title = next.title
 		}
-		e.termWriteMu.Lock()
-		_ = e.term.SetTitle(title)
-		e.termWriteMu.Unlock()
+		if e.lockTermWrite() {
+			_ = e.term.SetTitle(title)
+			e.termWriteMu.Unlock()
+		}
 	}
 
 	var oscOut []byte
@@ -1472,9 +1505,10 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 		}
 	}
 	if len(oscOut) > 0 {
-		e.termWriteMu.Lock()
-		_, _ = e.term.Write(oscOut)
-		e.termWriteMu.Unlock()
+		if e.lockTermWrite() {
+			_, _ = e.term.Write(oscOut)
+			e.termWriteMu.Unlock()
+		}
 	}
 	return screenSwitched
 }

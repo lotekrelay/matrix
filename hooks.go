@@ -656,18 +656,15 @@ func UseAsyncTransition(c *Ctx) (bool, func(func(context.Context))) {
 	pending, setPending := UseUpdater(c, 0)
 	startRef := UseRef(c, (func(func(context.Context)))(nil))
 	if startRef.Current == nil {
-		rec, services := c.reconciler, c.services()
+		rec, services, owner := c.reconciler, c.services(), c.workInProgress
 		startRef.Current = func(fn func(context.Context)) {
 			setPending(func(n int) int { return n + 1 })
-			rec.beginAsyncTransition()
+			act := rec.beginAsyncTransition()
 			run := func(ctx context.Context) {
-				func() {
-					defer func() { _ = recover() }()
-					fn(ctx)
-				}()
+				rec.runAsyncAction(act, owner, func() { fn(ctx) })
 				rec.StartTransition(func() {
 					setPending(func(n int) int { return n - 1 })
-					rec.endAsyncTransition()
+					rec.endAsyncTransition(act)
 				})
 			}
 			if services != nil {
@@ -687,9 +684,13 @@ func UseDeferredValue[T any](c *Ctx, value T, initial ...T) T {
 		start = initial[0]
 	}
 	deferred, setDeferred := UseState(c, start)
+	target := UseRef(c, start)
 	rec := c.reconciler
 	UseEffect(c, func() Cleanup {
-		if !valuesEqual(deferred, value) {
+		// Compare with the last requested value too: a pending transition toward
+		// an older value must still be superseded when value returns to deferred.
+		if !valuesEqual(deferred, value) || !valuesEqual(target.Current, value) {
+			target.Current = value
 			rec.StartTransition(func() {
 				setDeferred(value)
 			})
@@ -781,7 +782,8 @@ func UseSyncExternalStoreWithEqual[T any](
 
 	effDeps := deps
 	if len(effDeps) == 0 {
-		effDeps = []any{OnMount}
+		// Without deps, resubscribe whenever subscribe itself changes, as React does.
+		effDeps = []any{subscribe}
 	}
 
 	UseLayoutEffect(c, func() Cleanup {
@@ -1004,9 +1006,13 @@ type FocusOpts struct {
 
 // FocusHandle reports live focus state and allows programmatic and spatial focus movement.
 type FocusHandle struct {
-	ID      string
+	ID string
+	// Focused reports whether the element has focus and receives keys. Text fields and data
+	// views show it: a field always shows where typing goes, a list which pane is active.
 	Focused bool
-	// Visible reports whether the element currently has keyboard-visible focus (:focus-visible).
+	// Visible reports whether the element should draw a focus indicator (:focus-visible). It
+	// is false while Focused only after a pointer press put focus on the element, until the
+	// keyboard is used. Buttons and other controls draw their focus ring from it.
 	Visible bool
 	Focus   func()
 	Blur    func()
@@ -1315,6 +1321,7 @@ func UseInterval(c *Ctx, d time.Duration, fn func()) {
 		}
 	})
 	services := c.services()
+	rec, owner := c.reconciler, c.workInProgress
 	UseEffect(c, func() Cleanup {
 		if d <= 0 || services == nil {
 			return nil
@@ -1323,7 +1330,8 @@ func UseInterval(c *Ctx, d time.Duration, fn func()) {
 		if clk == nil {
 			return nil
 		}
-		return clk.Every(d, onTick)
+		// A panicking tick reaches the nearest ErrorBoundary like an effect panic.
+		return clk.Every(d, func() { rec.callRef(owner, onTick) })
 	}, d)
 }
 
@@ -1335,6 +1343,7 @@ func UseTimeout(c *Ctx, d time.Duration, fn func()) {
 		}
 	})
 	services := c.services()
+	rec, owner := c.reconciler, c.workInProgress
 	UseEffect(c, func() Cleanup {
 		if d < 0 || services == nil {
 			return nil
@@ -1343,7 +1352,7 @@ func UseTimeout(c *Ctx, d time.Duration, fn func()) {
 		if clk == nil {
 			return nil
 		}
-		return clk.AfterFunc(d, onFire)
+		return clk.AfterFunc(d, func() { rec.callRef(owner, onFire) })
 	}, d)
 }
 
@@ -1372,7 +1381,13 @@ func UseDebounce[T any](c *Ctx, value T, delay time.Duration) T {
 func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
 	throttled, setThrottled := UseState(c, value)
 	services := c.services()
-	lastRef := UseRef(c, time.Time{})
+	// The time of the last emission is written by the trailing timer on its own
+	// goroutine and read by the effect on the render loop.
+	lastRef := UseRef(c, (*atomic.Pointer[time.Time])(nil))
+	if lastRef.Current == nil {
+		lastRef.Current = new(atomic.Pointer[time.Time])
+	}
+	last := lastRef.Current
 	UseEffect(c, func() Cleanup {
 		if interval <= 0 || services == nil {
 			setThrottled(value)
@@ -1384,14 +1399,15 @@ func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
 			return nil
 		}
 		now := clk.Now()
-		elapsed := now.Sub(lastRef.Current)
-		if lastRef.Current.IsZero() || elapsed >= interval {
-			lastRef.Current = now
+		prev := last.Load()
+		if prev == nil || now.Sub(*prev) >= interval {
+			last.Store(&now)
 			setThrottled(value)
 			return nil
 		}
-		return clk.AfterFunc(interval-elapsed, func() {
-			lastRef.Current = clk.Now()
+		return clk.AfterFunc(interval-now.Sub(*prev), func() {
+			fired := clk.Now()
+			last.Store(&fired)
 			setThrottled(value)
 		})
 	}, value, interval)
@@ -1401,7 +1417,7 @@ func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
 // UseImperativeHandle assigns `create()` to `ref.Current` during commit and resets it on unmount.
 func UseImperativeHandle[T any](c *Ctx, ref *Ref[T], create func() T, deps ...any) {
 	if len(deps) > 0 {
-		deps = append(deps, ref)
+		deps = append(deps[:len(deps):len(deps)], ref)
 	}
 	UseLayoutEffect(c, func() Cleanup {
 		if ref == nil {
@@ -1442,19 +1458,18 @@ func UseActionState[S, P any](c *Ctx, action func(ctx context.Context, prev S, p
 	holder := UseRef(c, (*actionState[S, P])(nil))
 	if holder.Current == nil {
 		as := &actionState[S, P]{latest: initial}
-		rec, services := c.reconciler, c.services()
+		rec, services, owner := c.reconciler, c.services(), c.workInProgress
 		as.dispatch = func(p P) {
 			setPending(func(n int) int { return n + 1 })
-			rec.beginAsyncTransition()
+			act := rec.beginAsyncTransition()
 			run := func(ctx context.Context) {
 				as.mu.Lock()
 				defer as.mu.Unlock()
 				next, ok := as.latest, false
-				func() {
-					defer func() { _ = recover() }()
+				rec.runAsyncAction(act, owner, func() {
 					next = as.currentAction()(ctx, as.latest, p)
 					ok = true
-				}()
+				})
 				if ok {
 					as.latest = next
 				}
@@ -1463,7 +1478,7 @@ func UseActionState[S, P any](c *Ctx, action func(ctx context.Context, prev S, p
 						setState(next)
 					}
 					setPending(func(n int) int { return n - 1 })
-					rec.endAsyncTransition()
+					rec.endAsyncTransition(act)
 				})
 			}
 			if services != nil {
@@ -1479,8 +1494,9 @@ func UseActionState[S, P any](c *Ctx, action func(ctx context.Context, prev S, p
 }
 
 type optimisticState[T, A any] struct {
-	base  T
-	items []A
+	base   T
+	items  []A
+	owners []*asyncAction
 }
 
 // UseOptimistic overlays temporary optimistic updates onto passthrough through reducer until the
@@ -1507,15 +1523,25 @@ type optimisticHolder[T, A any] struct {
 	latest T
 	setSt  func(func(optimisticState[T, A]) optimisticState[T, A])
 	rec    *reconciler
-	clear  *optimisticClear
 }
 
 func newOptimisticHolder[T, A any](rec *reconciler, passthrough T, setSt func(func(optimisticState[T, A]) optimisticState[T, A])) *optimisticHolder[T, A] {
-	h := &optimisticHolder[T, A]{latest: passthrough, setSt: setSt, rec: rec}
-	h.clear = &optimisticClear{fn: func() {
-		setSt(func(optimisticState[T, A]) optimisticState[T, A] { return optimisticState[T, A]{} })
-	}}
-	return h
+	return &optimisticHolder[T, A]{latest: passthrough, setSt: setSt, rec: rec}
+}
+
+// revert drops the optimistic items that act added (nil: those added outside
+// any async action).
+func (h *optimisticHolder[T, A]) revert(act *asyncAction) {
+	h.setSt(func(s optimisticState[T, A]) optimisticState[T, A] {
+		out := optimisticState[T, A]{base: s.base}
+		for i, a := range s.items {
+			if s.owners[i] != act {
+				out.items = append(out.items, a)
+				out.owners = append(out.owners, s.owners[i])
+			}
+		}
+		return out
+	})
 }
 
 func (h *optimisticHolder[T, A]) setLatest(v T) {
@@ -1531,20 +1557,27 @@ func (h *optimisticHolder[T, A]) getLatest() T {
 }
 
 func (h *optimisticHolder[T, A]) add(a A) {
-	inTransition := h.rec.inTransition()
+	act := h.rec.currentAsyncAction()
+	inTransition := act == nil && h.rec.inTransition()
 	h.rec.RunWithUrgentLane(func() {
 		h.setSt(func(s optimisticState[T, A]) optimisticState[T, A] {
 			if latest := h.getLatest(); len(s.items) == 0 || !valuesEqual(s.base, latest) {
 				s = optimisticState[T, A]{base: latest}
 			}
 			s.items = append(slices.Clone(s.items), a)
+			s.owners = append(slices.Clone(s.owners), act)
 			return s
 		})
 	})
 	switch {
-	case h.rec.deferOptimisticClear(h.clear):
+	case act != nil:
+		// Settle with the async action that made the update.
+		h.rec.onAsyncEnd(act, h, func() { h.revert(act) })
 	case inTransition:
-		h.clear.fn()
+		h.revert(nil)
+	default:
+		// Nothing encloses the update, so it settles on the next transition.
+		h.rec.StartTransition(func() { h.revert(nil) })
 	}
 }
 

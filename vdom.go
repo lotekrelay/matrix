@@ -211,7 +211,7 @@ type MouseMode uint8
 
 // MouseMode constants configure declarative mouse tracking via [WithMouse] or [WindowProps.Mouse].
 const (
-	MouseInherit MouseMode = iota
+	MouseModeInherit MouseMode = iota
 	MouseModeNone
 	MouseModeCell
 	MouseModeAll

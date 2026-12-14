@@ -751,6 +751,7 @@ var gaugeComp = Component(func(c *Ctx, p GaugeProps) Node {
 	th := UseTheme(c)
 	app := UseApp(c)
 	services := c.services()
+	artRef, artRect := UseMeasure(c)
 	baseID := UseID(c)
 	if p.ID != "" {
 		baseID = p.ID
@@ -937,16 +938,11 @@ var gaugeComp = Component(func(c *Ctx, p GaugeProps) Node {
 				},
 			}))
 		}
-		padCols, botOff, barH := 0, 0, 2
-		if p.Shadow {
-			padCols = 3
-			botOff = 1
-			if h, ok := resolvedCells(st.Height); !ok || h >= 11 {
-				barH = 3
-			}
-		}
+		// Cover the cells the strip is painted in, measured from the box edge.
+		strip := gaugeStrip(artRect.W, artRect.H, p.Shadow)
+		in := st.borderInsets()
 		overlay = Row(Props{
-			Style: NewStyle().Absolute().LeftOffset(padCols).RightOffset(padCols).BottomOffset(botOff).H(barH),
+			Style: NewStyle().Absolute().LeftOffset(in.Left + st.Padding.Left + strip.X).TopOffset(in.Top + st.Padding.Top + strip.Y).W(strip.W).H(strip.H),
 		}, hitZones...)
 	}
 
@@ -961,7 +957,7 @@ var gaugeComp = Component(func(c *Ctx, p GaugeProps) Node {
 		Count:    n,
 		Slots:    slots,
 		CustomBG: st.BG,
-	}, Props{Style: NewStyle().WPct(100).HPct(100)})
+	}, Props{Ref: artRef, Style: NewStyle().WPct(100).HPct(100)})
 
 	wrapperStyle := st
 	wrapperStyle.BG = NoColor
@@ -1247,6 +1243,38 @@ func (g gaugeGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities)
 	}
 }
 
+// Card cell bounds: 32x9 visible card inside 38x11 (y=90..250px, x=120..440px matching 310x156px web card).
+func gaugeCardPads(w, h int, shadow bool) (padX, padTop, padBot int) {
+	if shadow && w >= 12 && h >= 6 {
+		padX = 2
+		if w >= 38 {
+			padX = 3
+		}
+		if h >= 10 {
+			padTop, padBot = 1, 1
+		} else if h == 9 {
+			padTop, padBot = 0, 1
+		}
+	}
+	return padX, padTop, padBot
+}
+
+// gaugeStrip is the cell rectangle paintCells gives the action strip of a
+// w×h gauge, relative to its top-left cell.
+func gaugeStrip(w, h int, shadow bool) Rect {
+	padX, padTop, padBot := gaugeCardPads(w, h, shadow)
+	cw, ch := w-2*padX, h-padTop-padBot
+	if cw < 4 || ch < 4 {
+		return Rect{}
+	}
+	barRows := 2
+	if ch >= 9 {
+		barRows = 3
+	}
+	chamberRows := max(2, ch-barRows)
+	return Rect{X: padX, Y: padTop + chamberRows, W: cw, H: ch - chamberRows}
+}
+
 func (g gaugeGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	if buf == nil || r.Empty() {
 		return
@@ -1268,19 +1296,7 @@ func (g gaugeGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		return th.BG
 	}
 
-	// Card cell bounds: 32x9 visible card inside 38x11 (y=90..250px, x=120..440px matching 310x156px web card).
-	padX, padTop, padBot := 0, 0, 0
-	if g.Shadow && r.W >= 12 && r.H >= 6 {
-		padX = 2
-		if r.W >= 38 {
-			padX = 3
-		}
-		if r.H >= 10 {
-			padTop, padBot = 1, 1
-		} else if r.H == 9 {
-			padTop, padBot = 0, 1
-		}
-	}
+	padX, padTop, padBot := gaugeCardPads(r.W, r.H, g.Shadow)
 	x0 := r.X + padX
 	y0 := r.Y + padTop
 	cw := r.W - 2*padX

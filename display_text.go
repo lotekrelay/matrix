@@ -14,7 +14,8 @@ type DisplayTextProps struct {
 	FG Color
 	// Role selects a semantic accent color when FG is unset.
 	Role ColorRole
-	// Align controls horizontal alignment inside the allocated box (default TextCenter).
+	// Align places the text inside its box: [TextLeft], [TextCenter] or [TextRight]. Left
+	// unset, it follows Style.TextAlign, and is centered when that is unset too.
 	Align TextAlign
 	// Style applies layout overrides (width, margins, flex growth, etc.).
 	Style Style
@@ -59,8 +60,8 @@ var displayTextComp = Component(func(c *Ctx, a displayTextArgs) Node {
 	}
 
 	align := p.Align
-	if align == TextLeft && p.Style.TextAlign == TextCenter {
-		align = TextCenter
+	if align == TextAuto {
+		align = p.Style.TextAlign
 	}
 	return graphic(displayTextGraphic{
 		Text:     a.Text,
@@ -113,6 +114,14 @@ type displayTextGraphic struct {
 	Align    TextAlign
 }
 
+// align is where the text sits in its box. Display text is centered unless told otherwise.
+func (d displayTextGraphic) align() TextAlign {
+	if d.Align == TextAuto {
+		return TextCenter
+	}
+	return d.Align
+}
+
 func (d displayTextGraphic) resolveFG(th *Theme) Color {
 	if d.FG.IsSet() && !d.FG.IsDefault() {
 		return d.FG
@@ -136,10 +145,7 @@ func (d displayTextGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabiliti
 	}
 	fg := d.resolveFG(th)
 	sfg := d.resolveSuffixFG(th)
-	align := d.Align
-	if align == 0 {
-		align = TextCenter
-	}
+	align := d.align()
 	atlas := getSharedFontAtlas()
 	if atlas == nil {
 		return
@@ -164,10 +170,7 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	fg := d.resolveFG(th)
 	sfg := d.resolveSuffixFG(th)
-	align := d.Align
-	if align == 0 {
-		align = TextCenter
-	}
+	align := d.align()
 
 	// Match text-mode numeral height to pixel-mode cap height (~0.70*em):
 	// Scale <= 2 -> 2-row compact; Scale == 3 -> crisp 5-subpixel sleek digits (3 open bars, 55x50px);
@@ -189,13 +192,16 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	if len(bitmap) == 0 {
 		full := d.Text + d.Suffix
-		tx := r.X + max(0, (r.W-len(full))/2)
-		ty := r.Y + r.H/2
-		for i, ch := range full {
-			if tx+i < r.X+r.W {
-				buf.SetCell(tx+i, ty, Cell{Rune: ch, Width: 1, FG: fg, Attrs: AttrBold})
-			}
+		free := max(0, r.W-StringWidth(full))
+		tx := r.X + free/2
+		switch align {
+		case TextLeft:
+			tx = r.X
+		case TextRight:
+			tx = r.X + free
 		}
+		ty := r.Y + r.H/2
+		buf.DrawText(tx, ty, r.X+r.W-tx, full, fg, NoColor, NoColor, AttrBold, "")
 		return
 	}
 

@@ -3,6 +3,7 @@ package matrix
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"slices"
@@ -25,8 +26,11 @@ func currentGoroutineID() uint64 {
 }
 
 func (e *Root) runResult() error {
-	if e.writeErr != nil {
-		return e.writeErr
+	e.mu.Lock()
+	writeErr := e.writeErr
+	e.mu.Unlock()
+	if writeErr != nil {
+		return writeErr
 	}
 	if e.interrupted.Load() {
 		return ErrInterrupted
@@ -65,6 +69,10 @@ func (e *Root) run() error {
 		return err
 	}
 	defer func() {
+		if e.abandoned.Load() {
+			waitBounded(e.flushGrace, func() { _ = e.term.Restore() })
+			return
+		}
 		_ = e.term.Restore()
 	}()
 	if e.opts.Title != "" {
@@ -91,25 +99,11 @@ func (e *Root) run() error {
 	}
 	e.probeDone.Store(true)
 
-	// 3. Optional terminal-anchored pixel overlay (X11 child, Win32 console, or macOS terminal).
-	e.openNativeSurfaceIfConfigured()
-
-	// 4. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
+	// 3. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
 	e.startFlusher()
 
-	// 4. Off-UI passive effect runner goroutine (UseEffect never blocks paint).
-	e.workerWG.Add(1)
-	go func() {
-		defer e.workerWG.Done()
-		for {
-			select {
-			case <-e.quitCh:
-				return
-			case <-e.effectCh:
-				e.reconciler.FlushPassiveEffects()
-			}
-		}
-	}()
+	// Passive effects run on this goroutine after each frame is handed to the
+	// flusher, so they never overlap render, commit or event handlers.
 
 	// Initial synchronous paint so the screen appears immediately with probed capabilities/theme.
 	e.step(0)
@@ -350,9 +344,11 @@ func (e *Root) writeFrame(frame outputFrame) FrameStats {
 		stats.WriteError = io.ErrShortWrite
 	}
 	if stats.WriteError != nil {
+		e.mu.Lock()
 		if e.writeErr == nil {
 			e.writeErr = stats.WriteError
 		}
+		e.mu.Unlock()
 		e.forceQuit()
 	}
 	return stats
@@ -392,7 +388,15 @@ func (e *Root) startFlusher() {
 	go func() {
 		defer e.flushWG.Done()
 		for frame := range e.flushCh {
-			e.completed <- e.writeFrame(frame)
+			stats := e.writeFrame(frame)
+			select {
+			case e.completed <- stats:
+			default:
+				select {
+				case e.completed <- stats:
+				case <-e.quitCh:
+				}
+			}
 			if b := frame.data; cap(b) > 0 && cap(b) <= 8<<20 {
 				select {
 				case e.freeBufCh <- b[:0]:
@@ -420,10 +424,6 @@ func (e *Root) abortStart() {
 	e.workerMu.Unlock()
 	waitBounded(e.workerGrace, e.workerWG.Wait)
 	waitBounded(e.unmountGrace, e.reconciler.Unmount)
-	if e.nativeSurf != nil {
-		_ = e.nativeSurf.Close()
-		e.nativeSurf = nil
-	}
 	_ = e.term.Close()
 	e.runDoneOnce.Do(func() { close(e.runDone) })
 }
@@ -438,7 +438,9 @@ func (e *Root) drainPendingQueries() {
 	if caps.NoInput || !caps.Probed {
 		return
 	}
-	e.termWriteMu.Lock()
+	if !e.lockTermWrite() {
+		return
+	}
 	_, err := e.term.Write([]byte(seqQueryDA1))
 	e.termWriteMu.Unlock()
 	if err != nil {
@@ -466,7 +468,11 @@ func (e *Root) teardown(afterPanic bool) {
 	e.mu.Unlock()
 	if e.flushCh != nil {
 		close(e.flushCh)
-		e.flushWG.Wait()
+		// A frame write that never returns (stalled PTY, SSH or pipe) must not
+		// keep shutdown from restoring the terminal.
+		if !waitBounded(e.flushGrace, e.flushWG.Wait) {
+			e.abandoned.Store(true)
+		}
 		e.flushCh = nil
 		if !afterPanic {
 			e.publishCompleted()
@@ -477,14 +483,17 @@ func (e *Root) teardown(afterPanic bool) {
 	}
 	if !e.abandoned.Load() {
 		e.setMouseShape(MouseShapeAuto)
-		e.termWriteMu.Lock()
-		_ = e.renderer.clearGraphics(e.term)
-		e.resetWindowOverridesLocked()
-		e.termWriteMu.Unlock()
+		if e.lockTermWrite() {
+			_ = e.renderer.clearGraphics(e.term)
+			e.resetWindowOverridesLocked()
+			e.termWriteMu.Unlock()
+		}
 	}
 	e.cancel()
 	if !e.abandoned.Load() {
 		_ = e.term.Restore()
+	} else {
+		waitBounded(e.flushGrace, func() { _ = e.term.Restore() })
 	}
 
 	e.workerMu.Lock()
@@ -499,17 +508,18 @@ func (e *Root) teardown(afterPanic bool) {
 		}
 	}
 	waitBounded(e.unmountGrace, unmount)
-	if e.nativeSurf != nil {
-		_ = e.nativeSurf.Close()
-		e.nativeSurf = nil
-	}
 	if afterPanic {
+		return
+	}
+	if e.abandoned.Load() {
+		waitBounded(e.flushGrace, func() { _ = e.term.Close() })
 		return
 	}
 	_ = e.term.Close()
 }
 
-func waitBounded(grace time.Duration, fn func()) {
+// waitBounded runs fn and reports whether it returned within grace.
+func waitBounded(grace time.Duration, fn func()) bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -519,8 +529,36 @@ func waitBounded(grace time.Duration, fn func()) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
+		return false
 	}
+}
+
+// lockTermWrite takes termWriteMu. It gives up only when the output has been
+// abandoned, or when shutdown has waited flushGrace behind a frame write that
+// never returns, so a stalled terminal cannot wedge the render loop.
+func (e *Root) lockTermWrite() bool {
+	if e.termWriteMu.TryLock() {
+		return true
+	}
+	var quitAt time.Time
+	for !e.termWriteMu.TryLock() {
+		if e.abandoned.Load() {
+			return false
+		}
+		select {
+		case <-e.quitCh:
+			if quitAt.IsZero() {
+				quitAt = time.Now()
+			} else if time.Since(quitAt) >= e.flushGrace {
+				return false
+			}
+		default:
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	return true
 }
 
 func (e *Root) armEmergencyExit() {
@@ -637,9 +675,7 @@ func (e *Root) flushDiscreteUpdates() {
 	if e.reconcile() {
 		e.syncWindows()
 		e.layoutFrame()
-		if !e.loopActive.Load() {
-			e.reconciler.FlushPassiveEffects()
-		}
+		e.reconciler.FlushPassiveEffects()
 	}
 }
 
@@ -741,52 +777,9 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 
 	paintStart := time.Now()
 	caps := e.Capabilities()
-	activeRender := th.Render
+	activeRender := th.RenderMode
 	if activeRender == RenderAuto && e.opts.HasRenderMode {
 		activeRender = e.opts.RenderMode
-	}
-
-	if e.nativeSurf != nil && activeRender == RenderText {
-		_ = e.nativeSurf.Close()
-		e.nativeSurf = nil
-		forceFull = true
-	}
-
-	if e.nativeSurf != nil {
-		e.mu.Lock()
-		w, h := e.width, e.height
-		e.mu.Unlock()
-		fb, paintRes := e.compositor.CompositeTree(container, portals, w, h, baseBG, baseFG, hl)
-		mirrorBufferCells(e.renderer.Front, e.compositor.workBG)
-		paintDur := time.Since(paintStart)
-		flushStart := time.Now()
-		wErr := e.nativeSurf.Present(fb)
-		presentDur := time.Since(flushStart)
-		nBytes := 0
-		if fb != nil {
-			nBytes = len(fb.Pix)
-		}
-		stats := FrameStats{
-			ReconcileDuration: recDur,
-			LayoutDuration:    layoutDur,
-			PaintDuration:     paintDur,
-			FlushDuration:     presentDur,
-			BytesWritten:      nBytes,
-			CellsPainted:      paintRes.CellsPainted,
-			LayoutVisited:     layoutVisited,
-			WriteError:        wErr,
-			SkippedFrames:     int(e.skippedFrames.Swap(0)),
-		}
-		e.publishFrame(stats)
-		if !e.loopActive.Load() {
-			e.reconciler.FlushPassiveEffects()
-		} else if committed {
-			select {
-			case e.effectCh <- struct{}{}:
-			default:
-			}
-		}
-		return true, presentDur
 	}
 
 	wantFullPixel := shouldUseFullPixelFrame(e.opts.Inline, activeRender, caps, container, portals)
@@ -837,14 +830,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 				}
 				flushDur = time.Duration(e.lastWriteDur.Load())
 			}
-			if !e.loopActive.Load() {
-				e.reconciler.FlushPassiveEffects()
-			} else if committed {
-				select {
-				case e.effectCh <- struct{}{}:
-				default:
-				}
-			}
+			e.reconciler.FlushPassiveEffects()
 			return true, flushDur
 		}
 	} else if e.wasFullPixel {
@@ -897,14 +883,7 @@ func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration
 		flushDur = time.Duration(e.lastWriteDur.Load())
 	}
 
-	if !e.loopActive.Load() {
-		e.reconciler.FlushPassiveEffects()
-	} else if committed {
-		select {
-		case e.effectCh <- struct{}{}:
-		default:
-		}
-	}
+	e.reconciler.FlushPassiveEffects()
 	return true, flushDur
 }
 
@@ -1020,6 +999,9 @@ func (e *Root) inputLoop() {
 				}
 			}
 			if err != nil {
+				if errors.Is(err, errInputSignaled) {
+					e.interrupted.Store(true)
+				}
 				return
 			}
 		}
@@ -1229,8 +1211,7 @@ func (e *Root) applyProbedCapabilities(caps Capabilities, scheduleRefresh bool) 
 	curTheme := e.theme
 	e.mu.Unlock()
 
-	if applier, ok := e.term.(CapabilityApplier); ok {
-		e.termWriteMu.Lock()
+	if applier, ok := e.term.(CapabilityApplier); ok && e.lockTermWrite() {
 		applier.ApplyCapabilities(caps)
 		e.termWriteMu.Unlock()
 	}
@@ -1316,7 +1297,11 @@ func (c *engineRealClock) Every(d time.Duration, fn func()) Cleanup {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				fn()
+				// Like AfterFunc, one panicking tick must not stop the ticker.
+				func() {
+					defer func() { _ = recover() }()
+					fn()
+				}()
 			}
 		}
 	})

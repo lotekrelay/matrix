@@ -1,6 +1,9 @@
 package matrix
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 type gridPlacement struct {
 	node    *HostNode
@@ -698,6 +701,7 @@ func layoutGridChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 	placements, numCols, numRows := placeGridItems(parent, flow)
 
 	colTracks := initTracks(numCols, parent.style.GridTemplateColumns, parent.style.GridAutoColumns, innerW)
+	floorFrColumns(parent, colTracks, placements, innerW)
 	colContribs := make([]trackContrib, 0, len(placements))
 	for _, pl := range placements {
 		ch := pl.node
@@ -864,7 +868,7 @@ func gridItemHeight(parent, ch *HostNode, cellW, maxH int) (int, int, bool) {
 	return w, h, d
 }
 
-func measureGridIntrinsic(parent *HostNode, maxW, maxH int) (int, int, bool) {
+func measureGridIntrinsic(parent *HostNode, maxW, maxH int, definiteW bool) (int, int, bool) {
 	var flow []*HostNode
 	for _, ch := range parent.children {
 		if ch.style.Position != PositionAbsolute {
@@ -878,6 +882,10 @@ func measureGridIntrinsic(parent *HostNode, maxW, maxH int) (int, int, bool) {
 	dependsH := tracksReadAvail(parent.style.GridTemplateRows, parent.style.GridAutoRows, numRows)
 
 	colTracks := initTracks(numCols, parent.style.GridTemplateColumns, parent.style.GridAutoColumns, maxW)
+	floorFrColumns(parent, colTracks, placements, maxW)
+	if !definiteW {
+		percentTracksAsAuto(colTracks, parent.style.GridTemplateColumns, parent.style.GridAutoColumns)
+	}
 	colContribs := make([]trackContrib, 0, len(placements))
 	for _, pl := range placements {
 		ch := pl.node
@@ -885,9 +893,22 @@ func measureGridIntrinsic(parent *HostNode, maxW, maxH int) (int, int, bool) {
 		dependsH = dependsH || chDependsH
 		colContribs = append(colContribs, trackContrib{start: pl.col, span: pl.colSpan, need: cw})
 	}
-	colSizes := resolveTracks(colTracks, colGap, maxW, maxW > 0, false, colContribs)
-	if maxW <= 0 {
-		sizeFlexibleTracksToContent(colTracks, colSizes, colGap, colContribs)
+	// Without a definite width the grid is as wide as its content, up to the
+	// space available, instead of stretching fr columns to fill that space.
+	var colSizes []int
+	if !definiteW && maxW > 0 {
+		contentTracks := slices.Clone(colTracks)
+		colSizes = resolveTracks(contentTracks, colGap, maxW, false, false, colContribs)
+		sizeFlexibleTracksToContent(contentTracks, colSizes, colGap, colContribs)
+		if _, w := trackOffsets(colSizes, colGap); w > maxW {
+			colSizes = nil
+		}
+	}
+	if colSizes == nil {
+		colSizes = resolveTracks(colTracks, colGap, maxW, maxW > 0, false, colContribs)
+		if maxW <= 0 {
+			sizeFlexibleTracksToContent(colTracks, colSizes, colGap, colContribs)
+		}
 	}
 	_, totalW := trackOffsets(colSizes, colGap)
 
@@ -904,6 +925,80 @@ func measureGridIntrinsic(parent *HostNode, maxW, maxH int) (int, int, bool) {
 	sizeFlexibleTracksToContent(rowTracks, rowSizes, rowGap, rowContribs)
 	_, totalH := trackOffsets(rowSizes, rowGap)
 	return totalW, totalH, dependsH
+}
+
+// percentTracksAsAuto sizes percentage tracks like auto ones, as CSS does while
+// the grid's own size is still indefinite.
+func percentTracksAsAuto(tracks []resolvedTrack, templates []GridTrack, autoDef GridTrack) {
+	for i := range tracks {
+		def := trackDefAt(templates, autoDef, i)
+		switch {
+		case def.kind == trackKindPct:
+			tracks[i] = resolvedTrack{maxLimit: -1, intrinsic: true, autoMax: true}
+		case def.kind == trackKindMinMax && def.minKind == trackKindPct:
+			tracks[i].base, tracks[i].intrinsic = 0, true
+		}
+		if def.kind == trackKindMinMax && def.maxKind == trackKindPct {
+			tracks[i].maxLimit, tracks[i].intrinsic, tracks[i].autoMax = -1, true, true
+		}
+	}
+}
+
+// floorFrColumns gives each plain fr column the automatic minimum of its
+// single-column items (CSS 1fr is minmax(auto, 1fr)), so a long word widens
+// its column instead of breaking.
+func floorFrColumns(parent *HostNode, tracks []resolvedTrack, placements []gridPlacement, avail int) {
+	for _, pl := range placements {
+		if pl.colSpan != 1 || pl.col >= len(tracks) {
+			continue
+		}
+		if trackDefAt(parent.style.GridTemplateColumns, parent.style.GridAutoColumns, pl.col).kind != trackKindFr {
+			continue
+		}
+		ch := pl.node
+		need := rowItemMinWidth(ch, avail) + ch.style.Margin.Horizontal()
+		tracks[pl.col].base = max(tracks[pl.col].base, need)
+	}
+}
+
+// gridMinContentWidth is the sum of each column's narrowest width: fixed
+// columns at their size, content-sized columns at their items' min-content.
+func gridMinContentWidth(n *HostNode) int {
+	var flow []*HostNode
+	for _, ch := range n.children {
+		if ch.style.Position != PositionAbsolute {
+			flow = append(flow, ch)
+		}
+	}
+	placements, numCols, _ := placeGridItems(n, flow)
+	if numCols == 0 {
+		return 0
+	}
+	cols := make([]int, numCols)
+	byContent := make([]bool, numCols)
+	for i := range cols {
+		switch def := trackDefAt(n.style.GridTemplateColumns, n.style.GridAutoColumns, i); def.kind {
+		case trackKindCells:
+			cols[i] = max(0, int(math.Round(def.value)))
+		case trackKindMinMax:
+			if def.minKind == trackKindCells {
+				cols[i] = max(0, int(math.Round(def.minVal)))
+			}
+			byContent[i] = def.minKind == trackKindAuto
+		case trackKindAuto, trackKindFr:
+			byContent[i] = true
+		}
+	}
+	for _, pl := range placements {
+		if pl.colSpan == 1 && pl.col < numCols && byContent[pl.col] {
+			cols[pl.col] = max(cols[pl.col], minContentContribution(pl.node))
+		}
+	}
+	sum := (numCols - 1) * n.style.effectiveColGap()
+	for _, c := range cols {
+		sum += c
+	}
+	return sum
 }
 
 func tracksReadAvail(templates []GridTrack, autoDef GridTrack, count int) bool {

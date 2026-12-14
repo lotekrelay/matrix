@@ -249,15 +249,15 @@ func (c Color) ToOKLab() (l, a, b float64) {
 	return L, oa, ob
 }
 
-// ToLinearSRGBRaw returns c's unclamped linear sRGB channels using the CSS Color 4 OKLab matrix.
-func (c Color) ToLinearSRGBRaw() (r, g, b float64) {
+// toLinearSRGBRaw returns c's unclamped linear sRGB channels using the CSS Color 4 OKLab matrix.
+func (c Color) toLinearSRGBRaw() (r, g, b float64) {
 	L, oa, ob := c.ToOKLab()
 	return oklabToLinearSRGB(L, oa, ob)
 }
 
 // InGamut reports whether c maps inside the [0, 1] linear sRGB cube.
 func (c Color) InGamut() bool {
-	r, g, b := c.ToLinearSRGBRaw()
+	r, g, b := c.toLinearSRGBRaw()
 	const eps = -1e-6
 	const hi = 1.0 + 1e-6
 	return r >= eps && r <= hi && g >= eps && g <= hi && b >= eps && b <= hi
@@ -692,13 +692,159 @@ func ansiPaletteRGB(idx uint8) [3]uint8 {
 	return [3]uint8{cubeSteps[n/36], cubeSteps[(n/6)%6], cubeSteps[n%6]}
 }
 
+// A 16-color terminal draws each palette entry in its own shade, so contrast between two
+// entries is judged on the palettes most of them ship: VGA and the legacy Windows console,
+// xterm, and the Linux console. A pair that reads on all three reads on most terminals.
+var ansi16Palettes = [...][16][3]uint8{
+	ansi16Table,
+	{
+		{0, 0, 0}, {205, 0, 0}, {0, 205, 0}, {205, 205, 0},
+		{0, 0, 238}, {205, 0, 205}, {0, 205, 205}, {229, 229, 229},
+		{127, 127, 127}, {255, 0, 0}, {0, 255, 0}, {255, 255, 0},
+		{92, 92, 255}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255},
+	},
+	{
+		{0, 0, 0}, {170, 0, 0}, {0, 170, 0}, {170, 85, 0},
+		{0, 0, 170}, {170, 0, 170}, {0, 170, 170}, {170, 170, 170},
+		{85, 85, 85}, {255, 85, 85}, {85, 255, 85}, {255, 255, 85},
+		{85, 85, 255}, {255, 85, 255}, {85, 255, 255}, {255, 255, 255},
+	},
+}
+
+// ansi16Lab holds the OKLab coordinates of each palette entry, averaged over ansi16Palettes.
+var ansi16Lab = func() (lab [16][3]float64) {
+	for i := range lab {
+		for _, pal := range ansi16Palettes {
+			c := pal[i]
+			l, a, b := linearSRGBToOKLab(srgbToLinear(float64(c[0])/255), srgbToLinear(float64(c[1])/255), srgbToLinear(float64(c[2])/255))
+			lab[i][0] += l / float64(len(ansi16Palettes))
+			lab[i][1] += a / float64(len(ansi16Palettes))
+			lab[i][2] += b / float64(len(ansi16Palettes))
+		}
+	}
+	return lab
+}()
+
+// ansi16Contrast[f][b] is the lowest WCAG contrast of entry f against entry b on any of
+// ansi16Palettes.
+var ansi16Contrast = func() (t [16][16]float64) {
+	for f := range t {
+		for b := range t[f] {
+			t[f][b] = math.Inf(1)
+			for _, pal := range ansi16Palettes {
+				cf, cb := pal[f], pal[b]
+				t[f][b] = min(t[f][b], contrastRatio(RGB(cf[0], cf[1], cf[2]), RGB(cb[0], cb[1], cb[2])))
+			}
+		}
+	}
+	return t
+}()
+
+// ansi16Neutrals are the palette's greys, darkest first.
+var ansi16Neutrals = [4]uint8{0, 8, 7, 15}
+
+func ansi16IsNeutral(idx uint8) bool { return idx == 0 || idx == 7 || idx == 8 || idx == 15 }
+
+// A color maps to one of the palette's twelve hues only when it is clearly a color: at least
+// ansi16HueChroma of OKLCH chroma, and lighter than ansi16HueLightness. The palette's hues are
+// fully saturated, so a tinted grey such as a navy page background belongs with the greys,
+// and so does anything close to black.
+const (
+	ansi16HueChroma    = 0.065
+	ansi16HueLightness = 0.25
+)
+
+// nearestANSI16 maps an sRGB color to one of the 16 palette entries. A grey or tinted grey
+// takes the closest of the four greys. A color takes the perceptually closest hue, so that
+// an accent stays the color it was and light and dark variants keep their order.
 func nearestANSI16(r, g, b uint8) uint8 {
+	l, a, bb := linearSRGBToOKLab(srgbToLinear(float64(r)/255), srgbToLinear(float64(g)/255), srgbToLinear(float64(b)/255))
+	if l >= ansi16HueLightness && math.Hypot(a, bb) >= ansi16HueChroma {
+		best, bestDist := uint8(1), math.Inf(1)
+		for i := range uint8(16) {
+			if ansi16IsNeutral(i) {
+				continue
+			}
+			p := ansi16Lab[i]
+			dl, da, db := l-p[0], a-p[1], bb-p[2]
+			if d := dl*dl + da*da + db*db; d < bestDist {
+				best, bestDist = i, d
+			}
+		}
+		return best
+	}
 	best, bestDist := uint8(0), int(1<<30)
-	for i := range uint8(16) {
+	for _, i := range ansi16Neutrals {
 		c := ansi16Table[i]
 		dr, dg, db := int(r)-int(c[0]), int(g)-int(c[1]), int(b)-int(c[2])
 		if d := dr*dr + dg*dg + db*db; d < bestDist {
 			best, bestDist = i, d
+		}
+	}
+	return best
+}
+
+// ansi16TextContrast is the contrast text must keep on a 16-color terminal, given the
+// contrast its colors had in full color: body text stays clear, secondary text stays
+// legible, and decoration that was faint to begin with is left alone.
+func ansi16TextContrast(fg, bg Color) float64 {
+	switch src := contrastRatio(fg, bg); {
+	case src >= 7:
+		return 4.5
+	case src >= 4.5:
+		return 3
+	case src >= 3:
+		return 2
+	default:
+		return 0
+	}
+}
+
+// ansi16TextIndex returns the palette entry for text drawn in fg over bg, given the entries
+// fi and bi the two colors map to on their own. Text that read clearly in full color keeps
+// enough contrast to read on a 16-color terminal: a hue moves between its dim and bright
+// entry, and a grey moves toward black or white.
+//
+// Many 16-color terminals draw bold text in the bright variant of entries 0 to 7. plain
+// reports whether the text must be sent without bold to stay readable there.
+func ansi16TextIndex(fg, bg Color, fi, bi uint8, bold bool) (idx uint8, plain bool) {
+	want := ansi16TextContrast(fg, bg)
+	if want == 0 {
+		return fi, false
+	}
+	idx = ansi16TextEntry(fg, fi, bi, want)
+	plain = bold && idx < 8 && ansi16Contrast[idx|8][bi] < min(want, 3)
+	return idx, plain
+}
+
+func ansi16TextEntry(fg Color, fi, bi uint8, want float64) uint8 {
+	if !ansi16IsNeutral(fi) {
+		// Moving between a hue's dim and bright entry keeps the hue, so a hue takes
+		// whichever of the two reads better unless the nearer one is already clear. A hue
+		// carries meaning, so it is kept while it can be made out at all.
+		best := fi
+		if alt := fi ^ 8; ansi16Contrast[fi][bi] < 4.5 && ansi16Contrast[alt][bi] > ansi16Contrast[fi][bi] {
+			best = alt
+		}
+		if ansi16Contrast[best][bi] >= 2 {
+			return best
+		}
+	} else if ansi16Contrast[fi][bi] >= want {
+		return fi
+	}
+	l, _, _ := fg.ToOKLab()
+	best, bestDist := fi, math.Inf(1)
+	for _, n := range ansi16Neutrals {
+		if d := math.Abs(l - ansi16Lab[n][0]); ansi16Contrast[n][bi] >= want && d < bestDist {
+			best, bestDist = n, d
+		}
+	}
+	if !math.IsInf(bestDist, 1) {
+		return best
+	}
+	for _, n := range ansi16Neutrals {
+		if ansi16Contrast[n][bi] > ansi16Contrast[best][bi] {
+			best = n
 		}
 	}
 	return best

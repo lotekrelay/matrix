@@ -30,20 +30,42 @@ func TestUnifiedPixelAndTextRenderModes(t *testing.T) {
 		)
 	}
 
-	// 1. RenderAuto automatically uses in-terminal pixel rendering on inline-image terminals
-	//    with zero protocol flags, while keeping Screen() text cells mirrored.
-	var pixelOut bytes.Buffer
-	pixelTerm := newIOTerminal(nil, &pixelOut, Capabilities{
+	// 1. RenderAuto keeps the terminal's own text on a terminal that can only show pixels by
+	//    replacing the whole screen with an image: the frame is text, never an inline image.
+	inlineImageCaps := Capabilities{
 		ColorProfile:   ProfileTrueColor,
 		ITerm2Graphics: true,
 		SyncOutput:     true,
 		CellWidthPx:    10,
 		CellHeightPx:   20,
-	})
+	}
+	var autoOut bytes.Buffer
+	autoRoot, err := CreateRoot(
+		WithTerminal(newIOTerminal(nil, &autoOut, inlineImageCaps)),
+		WithoutProbe(),
+		WithoutSignals(),
+	)
+	if err != nil {
+		t.Fatalf("CreateRoot(auto): %v", err)
+	}
+	defer autoRoot.Unmount()
+	autoRoot.Render(ui())
+	autoRoot.flushSync()
+	if bytes.Contains(autoOut.Bytes(), []byte("\x1b]1337;")) || bytes.Contains(autoOut.Bytes(), []byte("\x1b_G")) {
+		t.Fatalf("RenderAuto drew the screen as an image on an inline-image terminal")
+	}
+	if !bytes.Contains(autoOut.Bytes(), []byte("Unified Surface")) {
+		t.Fatalf("RenderAuto must send the title as terminal text, got len=%d", autoOut.Len())
+	}
+
+	//    RenderPixels asks for the image, and Screen() still mirrors the text cells.
+	var pixelOut bytes.Buffer
+	pixelTerm := newIOTerminal(nil, &pixelOut, inlineImageCaps)
 	root, err := CreateRoot(
 		WithTerminal(pixelTerm),
 		WithoutProbe(),
 		WithoutSignals(),
+		WithRenderMode(RenderPixels),
 	)
 	if err != nil {
 		t.Fatalf("CreateRoot: %v", err)
@@ -53,7 +75,10 @@ func TestUnifiedPixelAndTextRenderModes(t *testing.T) {
 	root.flushSync()
 
 	if !bytes.Contains(pixelOut.Bytes(), []byte("\x1b]1337;File=inline=1;")) {
-		t.Fatalf("expected RenderAuto to automatically stream pixel frame on inline-image terminal, got len=%d", pixelOut.Len())
+		t.Fatalf("expected RenderPixels to stream a pixel frame on an inline-image terminal, got len=%d", pixelOut.Len())
+	}
+	if bytes.Contains(pixelOut.Bytes(), []byte("Unified Surface")) {
+		t.Fatalf("a whole-screen image frame must not also send the text")
 	}
 	if !bytes.Contains([]byte(root.Screen().PlainText()), []byte("Unified Surface")) {
 		t.Fatalf("expected Screen() text cells mirrored during full-frame pixel rendering")
@@ -127,18 +152,51 @@ func TestUnifiedPixelAndTextRenderModes(t *testing.T) {
 	}
 }
 
-func TestAnchoredOverlayGuardsAndVSCodeProbe(t *testing.T) {
-	// Unanchored environment (e.g. Wayland without $WINDOWID) must never spawn a window.
-	noAnchorEnv := func(k string) string {
-		if k == "WAYLAND_DISPLAY" {
-			return "wayland-0"
+// The whole screen becomes one image only when the application asks for pixels and the
+// terminal has no way to put them under its own text.
+func TestWholeScreenImageIsOptIn(t *testing.T) {
+	morph := &HostNode{style: Style{Morph: true}}
+	plain := &HostNode{}
+	iterm := Capabilities{ITerm2Graphics: true, CellWidthPx: 10, CellHeightPx: 20}
+	sixelOdd := Capabilities{Sixel: true, CellWidthPx: 9, CellHeightPx: 19}
+	sixelEven := Capabilities{Sixel: true, CellWidthPx: 9, CellHeightPx: 18}
+	sixelUnknown := Capabilities{Sixel: true}
+	kitty := Capabilities{KittyGraphics: true, ITerm2Graphics: true, Sixel: true}
+	for _, tc := range []struct {
+		name   string
+		inline bool
+		mode   SurfaceRenderMode
+		caps   Capabilities
+		root   *HostNode
+		want   bool
+	}{
+		{"auto, inline images", false, RenderAuto, iterm, morph, false},
+		{"auto, sixel off the cell grid", false, RenderAuto, sixelOdd, morph, false},
+		{"auto, sixel with unknown cell size", false, RenderAuto, sixelUnknown, morph, false},
+		{"auto, sixel on the cell grid", false, RenderAuto, sixelEven, morph, false},
+		{"auto, no graphics", false, RenderAuto, Capabilities{}, morph, false},
+		{"text, inline images", false, RenderText, iterm, morph, false},
+		{"text, sixel", false, RenderText, sixelOdd, morph, false},
+		{"pixels, inline images", false, RenderPixels, iterm, morph, true},
+		{"pixels, inline images, text-only tree", false, RenderPixels, iterm, plain, true},
+		{"pixels, sixel", false, RenderPixels, sixelOdd, morph, true},
+		{"pixels, sixel on the cell grid", false, RenderPixels, sixelEven, morph, true},
+		{"pixels, sixel, nothing to draw in pixels", false, RenderPixels, sixelOdd, plain, false},
+		{"pixels, kitty places pixels under text", false, RenderPixels, kitty, morph, false},
+		{"pixels, no graphics", false, RenderPixels, Capabilities{}, morph, false},
+		{"pixels, inline mode keeps the scrollback", true, RenderPixels, iterm, morph, false},
+	} {
+		if got := shouldUseFullPixelFrame(tc.inline, tc.mode, tc.caps, tc.root, nil); got != tc.want {
+			t.Errorf("%s: whole-screen image = %v, want %v", tc.name, got, tc.want)
 		}
-		return ""
 	}
-	if _, err := openNativeSurface(nativeOverlayConfig{CellW: 10, CellH: 20}, noAnchorEnv); err == nil {
-		t.Fatal("expected errNativeOverlayUnsupported when terminal anchor is absent")
+	// Off the cell grid, automatic mode draws surfaces in text rather than in misaligned sixels.
+	if proto, native := isNativePixelProto(RenderAuto, sixelOdd); native {
+		t.Errorf("sixel off the cell grid draws surfaces natively as %v", proto)
 	}
+}
 
+func TestVSCodeProbeGatesImageProtocols(t *testing.T) {
 	// VS Code without DA1 Sixel param 4 means terminal.integrated.enableImages is disabled;
 	// probe must clear ITerm2Graphics so auto pixel negotiation falls back cleanly to text.
 	ps := newProbeState(Capabilities{InVSCode: true, ITerm2Graphics: true})

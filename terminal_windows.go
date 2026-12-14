@@ -18,6 +18,7 @@ type windowsTerminal struct {
 	in             *os.File
 	out            *os.File
 	ownsIn         bool
+	ownsOut        bool
 	origIn         uint32
 	origOut        uint32
 	mu             sync.Mutex
@@ -75,15 +76,26 @@ func openDefaultTTY() (Terminal, error) {
 			ownsIn = true
 		}
 	}
+	ownsOut := false
+	if !isFileTTY(out) {
+		if conOut, err := os.OpenFile("CONOUT$", os.O_RDWR, 0); err == nil {
+			out = conOut
+			ownsOut = true
+		}
+	}
 	t, err := OpenTTY(in, out)
 	if err != nil {
 		if ownsIn {
 			_ = in.Close()
 		}
+		if ownsOut {
+			_ = out.Close()
+		}
 		return nil, err
 	}
 	if wt, ok := t.(*windowsTerminal); ok {
 		wt.ownsIn = ownsIn
+		wt.ownsOut = ownsOut
 	}
 	return t, nil
 }
@@ -409,7 +421,7 @@ func (t *windowsTerminal) CopyPrimaryClipboard(text string) error {
 
 func (t *windowsTerminal) Close() error {
 	t.mu.Lock()
-	var ownedIn *os.File
+	var ownedIn, ownedOut *os.File
 	justClosed := !t.closed
 	if justClosed {
 		t.closed = true
@@ -417,6 +429,10 @@ func (t *windowsTerminal) Close() error {
 		if t.ownsIn {
 			ownedIn = t.in
 			t.ownsIn = false
+		}
+		if t.ownsOut {
+			ownedOut = t.out
+			t.ownsOut = false
 		}
 	}
 	t.mu.Unlock()
@@ -433,6 +449,9 @@ func (t *windowsTerminal) Close() error {
 	err := t.Restore()
 	if ownedIn != nil {
 		_ = ownedIn.Close()
+	}
+	if ownedOut != nil {
+		_ = ownedOut.Close()
 	}
 	return err
 }

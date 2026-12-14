@@ -19,10 +19,16 @@ const (
 )
 
 // focusManager tracks active keyboard focus, Tab/Shift+Tab ordering, and modal focus traps.
+//
+// Focus is indicated unless a pointer press put it where it is. The indicator comes back as
+// soon as the keyboard is used: Tab or spatial navigation, a key the focused control acts on,
+// or a focus request from the application. Focus the runtime moves on its own, when the
+// focused control unmounts or a dialog closes, keeps whichever state was current.
 type focusManager struct {
-	mu        sync.Mutex
-	order     []string
-	activeID  string
+	mu       sync.Mutex
+	order    []string
+	activeID string
+	// pointer records that a pointer press was the last thing to place focus.
 	pointer   bool
 	unchecked bool
 	onChange  func(prev, next string)
@@ -102,10 +108,10 @@ func (fm *focusManager) Register(id string, autoFocus bool) bool {
 			changed = true
 		}
 	} else if fm.activeID == "" {
-		// Assign initial default focus silently (matching browser :focus-visible):
-		// keyboard navigation or AutoFocus activates visible focus rings.
+		// With nothing focused, the first control to register takes focus so keys have
+		// somewhere to go. It is indicated like any other, unless a pointer press was the
+		// last thing the user did.
 		fm.activeID = id
-		fm.pointer = true
 		changed = true
 	}
 	focused := fm.activeID == id
@@ -183,6 +189,31 @@ func (fm *focusManager) Blur() {
 	fm.SetFocus("")
 }
 
+// Reveal shows the focus indicator again after a pointer press hid it.
+func (fm *focusManager) Reveal() {
+	fm.mu.Lock()
+	if fm.activeID == "" || !fm.pointer {
+		fm.mu.Unlock()
+		return
+	}
+	fm.pointer = false
+	fm.mu.Unlock()
+	fm.notify()
+}
+
+// moveFocus hands focus to id without changing whether it is indicated.
+func (fm *focusManager) moveFocus(id string) {
+	fm.mu.Lock()
+	if fm.activeID == id {
+		fm.mu.Unlock()
+		return
+	}
+	fm.activeID = id
+	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
+	fm.mu.Unlock()
+	fm.notify()
+}
+
 func (fm *focusManager) needsRepair() bool {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
@@ -229,7 +260,7 @@ func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs
 	}
 
 	if restore != "" && slices.Contains(candidates, restore) {
-		fm.SetFocus(restore)
+		fm.moveFocus(restore)
 		return
 	}
 

@@ -36,7 +36,7 @@ type ThemeControls struct {
 	Theme           Theme
 	Mode            ThemeMode
 	Light           LightSource
-	Render          SurfaceRenderMode
+	RenderMode      SurfaceRenderMode
 	ShadowIntensity float64
 
 	SetMode         func(ThemeMode)
@@ -56,7 +56,7 @@ func defaultThemeControls() ThemeControls {
 		Theme:           th,
 		Mode:            th.Mode,
 		Light:           th.Light,
-		Render:          th.Render,
+		RenderMode:      th.RenderMode,
 		ShadowIntensity: th.ShadowIntensity,
 		SetMode:         func(ThemeMode) {},
 		ToggleMode:      func() {},
@@ -82,7 +82,7 @@ func UseThemeControls(c *Ctx) ThemeControls {
 		tc.Theme = th
 		tc.Mode = th.Mode
 		tc.Light = th.Light
-		tc.Render = th.Render
+		tc.RenderMode = th.RenderMode
 		tc.ShadowIntensity = th.ShadowIntensity
 	}
 	return tc
@@ -90,23 +90,23 @@ func UseThemeControls(c *Ctx) ThemeControls {
 
 // ThemeProviderProps configures a [ThemeProvider].
 type ThemeProviderProps struct {
-	Density           Density
-	InitialMode       ThemeMode
-	Mode              *ThemeMode
-	InitialLight      LightSource
-	Light             *LightSource
-	InitialRenderMode SurfaceRenderMode
-	RenderMode        *SurfaceRenderMode
-	ShadowIntensity   float64
-	Background        Color
-	Text              Color
-	Primary           Color
-	DisableMotion     bool
-	OnModeChange      func(ThemeMode)
-	OnLightChange     func(LightSource)
-	OnRenderChange    func(SurfaceRenderMode)
-	Style             Style
-	ID                string
+	Density            Density
+	DefaultMode        ThemeMode
+	Mode               *ThemeMode
+	DefaultLight       LightSource
+	Light              *LightSource
+	DefaultRenderMode  SurfaceRenderMode
+	RenderMode         *SurfaceRenderMode
+	ShadowIntensity    float64
+	Background         Color
+	Text               Color
+	Primary            Color
+	DisableMotion      bool
+	OnModeChange       func(ThemeMode)
+	OnLightChange      func(LightSource)
+	OnRenderModeChange func(SurfaceRenderMode)
+	Style              Style
+	ID                 string
 }
 
 type themeModeOverrides struct {
@@ -139,13 +139,13 @@ func isRootThemeProvider(f *fiber) bool {
 
 var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 	parentTh := UseTheme(c)
-	initRender := p.InitialRenderMode
-	if p.RenderMode == nil && initRender == RenderAuto && parentTh.initialized && parentTh.Render != RenderAuto {
-		initRender = parentTh.Render
+	initRender := p.DefaultRenderMode
+	if p.RenderMode == nil && initRender == RenderAuto && parentTh.initialized && parentTh.RenderMode != RenderAuto {
+		initRender = parentTh.RenderMode
 	}
-	curMode, changeMode := useControlValue(c, p.Mode, p.InitialMode, p.OnModeChange)
-	curLight, changeLight := useControlValue(c, p.Light, p.InitialLight, p.OnLightChange)
-	curRender, changeRender := useControlValue(c, p.RenderMode, initRender, p.OnRenderChange)
+	curMode, changeMode := useControlValue(c, p.Mode, p.DefaultMode, p.OnModeChange)
+	curLight, changeLight := useControlValue(c, p.Light, p.DefaultLight, p.OnLightChange)
+	curRender, changeRender := useControlValue(c, p.RenderMode, initRender, p.OnRenderModeChange)
 	overrides, setOverrides := UseUpdater(c, themeModeOverrides{})
 	slot := themeSlot(curMode)
 	liveSlot := UseRef(c, slot)
@@ -167,7 +167,7 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 			Text:            fgSeed,
 			Primary:         p.Primary,
 			Light:           curLight,
-			Render:          curRender,
+			RenderMode:      curRender,
 			ShadowIntensity: p.ShadowIntensity,
 			DisableMotion:   p.DisableMotion,
 			Density:         p.Density,
@@ -188,7 +188,7 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 		Theme:           th,
 		Mode:            curMode,
 		Light:           curLight,
-		Render:          curRender,
+		RenderMode:      curRender,
 		ShadowIntensity: th.ShadowIntensity,
 		SetMode:         setMode,
 		ToggleMode:      func() { setMode(curMode.Toggle()) },
@@ -276,7 +276,7 @@ func controlDepth(elev, def int) int {
 	if elev == 0 {
 		return def
 	}
-	return absInt(CoerceElevation(elev, MinShallowElevation, MaxShallowElevation))
+	return absInt(coerceElevation(elev, MinShallowElevation, MaxShallowElevation))
 }
 
 func depthTone(tone float64, depth, def int) float64 {
@@ -295,7 +295,7 @@ func controlAccent(role ColorRole, th *Theme) Color {
 
 func controlWell(base Color, tone float64, lightElev, depth, def int, th *Theme, src LightSource) morphLighting {
 	if depth != def {
-		lightElev = CoerceElevation(lightElev-(depth-def), MinElevation, -1)
+		lightElev = coerceElevation(lightElev-(depth-def), MinElevation, -1)
 	}
 	return resolveMorphLighting(morphVisual{Elevation: lightElev}, Mix(base, th.ShadowDark, depthTone(tone, depth, def)), th, src)
 }
@@ -340,15 +340,15 @@ type SurfaceProps struct {
 
 var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	th := UseTheme(c)
-	_, usePixels := isNativePixelProto(th.Render, UseApp(c).Capabilities())
+	_, usePixels := isNativePixelProto(th.RenderMode, UseApp(c).Capabilities())
 	pulsePhase := useSkeletonPulse(c, p.Skeleton && th.Animations)
 
-	effElev := ResolveElevation(p.Elevation, p.Hover, p.Active, p.Hovered, p.IsActive)
+	effElev := resolveElevation(p.Elevation, p.Hover, p.Active, p.Hovered, p.IsActive)
 	pressed := p.Pressed || (p.IsActive && effElev < 0 && p.Elevation >= 0)
 
 	tweenRef := UseRef(c, surfaceTween{})
 	tick, bumpTick := UseUpdater(c, 0)
-	target := SurfaceTweenFrom{
+	target := surfaceTweenFrom{
 		Set:       true,
 		Elevation: effElev,
 		Pressed:   pressed,
@@ -382,14 +382,14 @@ var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	st.SurfaceFocused = p.Focused
 	st.SurfaceActive = p.IsActive
 	st.SurfaceSkeleton = p.Skeleton
-	st.SurfacePulsePhase = pulsePhase
+	st.surfacePulsePhase = pulsePhase
 	if p.Wave > 0 {
-		st.SurfaceWave = p.Wave
-		st.SurfaceWaveElev = p.Elevation
-		st.SurfaceWaveCoalesce = p.WaveCoalesce
+		st.surfaceWave = p.Wave
+		st.surfaceWaveElev = p.Elevation
+		st.surfaceWaveCoalesce = p.WaveCoalesce
 	}
-	st.SurfaceTween = tweenFrom
-	st.SurfaceTweenT = tweenT
+	st.surfaceTween = tweenFrom
+	st.surfaceTweenT = tweenT
 
 	if !st.FG.IsSet() {
 		vis := morphVisualFromStyle(st, th)
@@ -495,7 +495,7 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 		}, p.Footer, p.Action)
 	}
 
-	_, usePixels := isNativePixelProto(th.Render, UseApp(c).Capabilities())
+	_, usePixels := isNativePixelProto(th.RenderMode, UseApp(c).Capabilities())
 	st := p.Style
 	if !st.BG.IsSet() && !p.Glass && !p.Skeleton && elev >= 0 && usePixels {
 		st.BG = th.BG
@@ -921,7 +921,7 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 		fillCol = th.RoleColor(p.Role)
 	}
 	bufCol := Mix(th.BGSecondary, fillCol, 0.42)
-	elev := CoerceElevation(p.Elevation, MinElevation, MaxElevation)
+	elev := coerceElevation(p.Elevation, MinElevation, MaxElevation)
 	if elev == 0 {
 		elev = -progressDefaultDepth
 	}

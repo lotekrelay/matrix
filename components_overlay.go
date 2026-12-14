@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -25,9 +26,65 @@ func overlayLevel(c *Ctx, level int) int {
 	return level
 }
 
-func useDismiss(c *Ctx, open bool, closeFn func()) {
+// Escape belongs to the topmost open overlay: the highest level, then the most
+// recently opened. Root key subscribers run newest first, and a parent overlay
+// can subscribe after an overlay nested inside it.
+type openOverlay struct {
+	root  runtimeServices
+	level int
+	seq   uint64
+}
+
+var openOverlays struct {
+	sync.Mutex
+	set map[*openOverlay]struct{}
+	seq uint64
+}
+
+// useTopOverlay registers an open overlay and reports whether it is on top.
+func useTopOverlay(c *Ctx, open bool, level int) func() bool {
+	services := c.services()
+	entry := UseRef(c, (*openOverlay)(nil))
+	UseLayoutEffect(c, func() Cleanup {
+		if !open {
+			return nil
+		}
+		o := &openOverlay{root: services, level: level}
+		openOverlays.Lock()
+		if openOverlays.set == nil {
+			openOverlays.set = make(map[*openOverlay]struct{})
+		}
+		openOverlays.seq++
+		o.seq = openOverlays.seq
+		openOverlays.set[o] = struct{}{}
+		openOverlays.Unlock()
+		entry.Current = o
+		return func() {
+			openOverlays.Lock()
+			delete(openOverlays.set, o)
+			openOverlays.Unlock()
+		}
+	}, open, level)
+	return func() bool {
+		o := entry.Current
+		openOverlays.Lock()
+		defer openOverlays.Unlock()
+		if _, ok := openOverlays.set[o]; !ok {
+			return true
+		}
+		for other := range openOverlays.set {
+			if other.root == o.root && (other.level > o.level || other.level == o.level && other.seq > o.seq) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func useDismiss(c *Ctx, open bool, level int, closeFn func()) {
+	onTop := useTopOverlay(c, open, overlayLevel(c, level))
 	UseKey(c, func(ev *KeyEvent) {
-		if open && ev.Key == KeyEscape && closeFn != nil {
+		if open && ev.Key == KeyEscape && closeFn != nil && onTop() {
 			ev.StopPropagation()
 			ev.PreventDefault()
 			closeFn()
@@ -56,7 +113,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	th := UseTheme(c)
 	win := UseWindowSize(c)
 
-	useDismiss(c, p.Open, p.OnClose)
+	useDismiss(c, p.Open, 500, p.OnClose)
 	if !p.Open {
 		return nil
 	}
@@ -160,7 +217,7 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 	}
 	prog := UseSpring(c, target, SpringSmooth)
 
-	useDismiss(c, p.Open, p.OnClose)
+	useDismiss(c, p.Open, 450, p.OnClose)
 	if !p.Open && prog <= 0.02 {
 		return nil
 	}
@@ -360,8 +417,8 @@ func UseToast(c *Ctx) ToastHandle {
 	return UseContext(c, toastContext)
 }
 
-// ToastViewportProps configures the stacked notification overlay of [ToastProvider].
-type ToastViewportProps struct {
+// ToastProviderProps configures the stacked notification overlay of [ToastProvider].
+type ToastProviderProps struct {
 	MaxVisible int
 	Width      int
 	Top        bool // Anchor to top-right instead of bottom-right
@@ -376,7 +433,7 @@ type toastEntry struct {
 
 var nextToastSeq atomic.Uint64
 
-var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
+var toastProviderComp = Component(func(c *Ctx, p ToastProviderProps) Node {
 	th := UseTheme(c)
 	app := UseApp(c)
 	win := UseWindowSize(c)
@@ -551,7 +608,7 @@ var toastProviderComp = Component(func(c *Ctx, p ToastViewportProps) Node {
 })
 
 // ToastProvider supplies [UseToast] to descendant components and renders stacked Neo notifications via [Portal].
-func ToastProvider(props ToastViewportProps, children ...Node) *Element {
+func ToastProvider(props ToastProviderProps, children ...Node) *Element {
 	return toastProviderComp(props, children...)
 }
 
@@ -755,13 +812,14 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		setSelIdx(i)
 	}
 
+	onTop := useTopOverlay(c, p.Open, overlayLevel(c, 600))
 	UseKey(c, func(ev *KeyEvent) {
 		if !p.Open {
 			return
 		}
 		switch ev.Key {
 		case KeyEscape:
-			if p.OnClose != nil {
+			if p.OnClose != nil && onTop() {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				p.OnClose()

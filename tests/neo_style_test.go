@@ -64,9 +64,9 @@ func TestBuildThemeDirectionalLightingAndScopedIslands(t *testing.T) {
 	// in curved directional OKLCH text mode.
 	renderCard := func(src matrix.LightSource) *matrix.Buffer {
 		th := matrix.BuildTheme(matrix.ThemeOpts{
-			Mode:   matrix.ModeDark,
-			Light:  src,
-			Render: matrix.RenderText,
+			Mode:       matrix.ModeDark,
+			Light:      src,
+			RenderMode: matrix.RenderText,
 		})
 		h := utils.Render(t,
 			matrix.Box(matrix.Props{
@@ -138,5 +138,121 @@ func TestBuildThemeDirectionalLightingAndScopedIslands(t *testing.T) {
 	lightInteriorBG := hScoped.Screen().At(14, 1).BG
 	if lightInteriorBG.Luminance() <= darkInteriorBG.Luminance() {
 		t.Fatalf("expected scoped light island BG (%v) brighter than dark root BG (%v)", lightInteriorBG, darkInteriorBG)
+	}
+}
+
+func wcagContrast(a, b matrix.Color) float64 {
+	la, lb := a.Luminance(), b.Luminance()
+	return (max(la, lb) + .05) / (min(la, lb) + .05)
+}
+
+// A seed pinned for one mode must give a readable theme in the other.
+func TestThemeSeedsFollowMode(t *testing.T) {
+	seeds := []matrix.Color{
+		matrix.Hex("#181C24"), matrix.Hex("#EEF2F8"),
+		matrix.OKLCH(0.22, 0.045, 255), matrix.OKLCH(0.92, 0.025, 255),
+		matrix.OKLCH(0.23, 0.048, 355), matrix.OKLCH(0.94, 0.024, 72),
+		matrix.Hex("#000000"), matrix.Hex("#FFFFFF"),
+	}
+	for _, seed := range seeds {
+		seedL, _, seedH, _ := seed.ToOKLCH()
+		for _, mode := range []matrix.ThemeMode{matrix.ModeDark, matrix.ModeLight} {
+			th := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode, Background: seed})
+			l, c, h, _ := th.BG.ToOKLCH()
+			if dark := l < 0.6; dark != (mode == matrix.ModeDark) || th.Mode != mode {
+				t.Errorf("%s in %s: background %s is on the wrong side", seed, mode, th.BG)
+			}
+			if got := wcagContrast(th.BG, th.FG); got < 7 {
+				t.Errorf("%s in %s: text contrast %.2f on %s", seed, mode, got, th.BG.HexString())
+			}
+			if got := wcagContrast(th.BG, th.Primary); got < 3 {
+				t.Errorf("%s in %s: primary contrast %.2f", seed, mode, got)
+			}
+			if c > 0.004 && math.Abs(h-seedH) > 0.5 {
+				t.Errorf("%s in %s: hue moved from %.1f to %.1f", seed, mode, seedH, h)
+			}
+			if suits := (seedL < 0.6) == (mode == matrix.ModeDark); suits && th.BG.HexString() != seed.HexString() {
+				t.Errorf("%s suits %s but became %s", seed.HexString(), mode, th.BG.HexString())
+			}
+			// Switching back gives the seed back.
+			back := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode.Toggle(), Background: th.BG})
+			again := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode, Background: back.BG})
+			if again.BG.HexString() != th.BG.HexString() {
+				t.Errorf("%s in %s: %s did not survive a round trip, got %s", seed, mode, th.BG.HexString(), again.BG.HexString())
+			}
+		}
+	}
+
+	for _, text := range []matrix.Color{matrix.Hex("#ECEFF4"), matrix.Hex("#1D222C")} {
+		for _, mode := range []matrix.ThemeMode{matrix.ModeDark, matrix.ModeLight} {
+			th := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode, Text: text})
+			if got := wcagContrast(th.BG, th.FG); got < 7 {
+				t.Errorf("text %s in %s: contrast %.2f", text.HexString(), mode, got)
+			}
+			light := text.Luminance() > 0.5
+			if light == (mode == matrix.ModeDark) && th.FG.HexString() != text.HexString() {
+				t.Errorf("text %s suits %s but became %s", text.HexString(), mode, th.FG.HexString())
+			}
+		}
+	}
+
+	// A primary that shows is kept as given; one that would vanish into the background is not.
+	brand := matrix.OKLCH(0.56, 0.2, 265)
+	pastel := matrix.OKLCH(0.9, 0.06, 150)
+	for _, mode := range []matrix.ThemeMode{matrix.ModeDark, matrix.ModeLight} {
+		if th := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode, Primary: brand}); th.Primary.HexString() != brand.HexString() {
+			t.Errorf("legible primary changed in %s: %s", mode, th.Primary.HexString())
+		}
+		th := matrix.BuildTheme(matrix.ThemeOpts{Mode: mode, Primary: pastel})
+		_, _, h, _ := th.Primary.ToOKLCH()
+		if got := wcagContrast(th.BG, th.Primary); got < 3 || math.Abs(h-150) > 0.5 {
+			t.Errorf("pastel primary in %s: contrast %.2f, hue %.1f", mode, got, h)
+		}
+		if mode == matrix.ModeDark && th.Primary.HexString() != pastel.HexString() {
+			t.Errorf("pastel primary shows on dark and must be kept, got %s", th.Primary.HexString())
+		}
+	}
+}
+
+// ToggleMode on a provider whose Background and Text are pinned keeps the screen readable.
+func TestToggleModeWithPinnedSeeds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		props matrix.ThemeProviderProps
+	}{
+		{"dark background", matrix.ThemeProviderProps{Background: matrix.Hex("#181C24")}},
+		{"light background", matrix.ThemeProviderProps{DefaultMode: matrix.ModeLight, Background: matrix.Hex("#EEF2F8")}},
+		{"background and text", matrix.ThemeProviderProps{Background: matrix.Hex("#151820"), Text: matrix.Hex("#ECEFF4")}},
+		{"text only", matrix.ThemeProviderProps{Text: matrix.Hex("#ECEFF4")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var toggle func()
+			body := matrix.View(func(c *matrix.Ctx) matrix.Node {
+				toggle = matrix.UseThemeControls(c).ToggleMode
+				return matrix.VStack(matrix.Text("Readable"), matrix.Text("Muted", matrix.NewStyle().FGColor(matrix.UseTheme(c).FGSecondary)))
+			})
+			h := utils.Render(t, matrix.ThemeProvider(tc.props, body()), utils.WithSize(20, 4))
+			check := func(when string) matrix.Cell {
+				t.Helper()
+				cell := h.Screen().At(0, 0)
+				if cell.Rune != 'R' || wcagContrast(cell.FG, cell.BG) < 7 {
+					t.Fatalf("%s: text %s on %s, contrast %.2f", when, cell.FG.HexString(), cell.BG.HexString(), wcagContrast(cell.FG, cell.BG))
+				}
+				if muted := h.Screen().At(0, 1); wcagContrast(muted.FG, muted.BG) < 4.5 {
+					t.Fatalf("%s: secondary text %s on %s", when, muted.FG.HexString(), muted.BG.HexString())
+				}
+				return cell
+			}
+			first := check("initial")
+			h.Root().FlushSync(toggle)
+			flipped := check("after ToggleMode")
+			if (first.BG.Luminance() < 0.2) == (flipped.BG.Luminance() < 0.2) {
+				t.Fatalf("ToggleMode left the background on the same side: %s then %s", first.BG.HexString(), flipped.BG.HexString())
+			}
+			h.Root().FlushSync(toggle)
+			if back := check("after toggling back"); back.BG != first.BG || back.FG != first.FG {
+				t.Fatalf("toggling back gave %s on %s, started with %s on %s", back.FG.HexString(), back.BG.HexString(), first.FG.HexString(), first.BG.HexString())
+			}
+		})
 	}
 }

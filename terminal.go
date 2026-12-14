@@ -2,13 +2,19 @@ package matrix
 
 import (
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
+
+// errInputSignaled is returned by a terminal's Read when a termination signal, rather than the
+// end of its input, stopped it, so Run can report [ErrInterrupted].
+var errInputSignaled = errors.New("matrix: input ended by a termination signal")
 
 // ColorProfile specifies a terminal's supported ANSI/TrueColor output fidelity.
 type ColorProfile uint8
@@ -164,8 +170,8 @@ type PrimaryClipboardCopier interface {
 	CopyPrimaryClipboard(text string) error
 }
 
-// EnvLookup returns a key lookup closure over an `os.Environ()`-formatted `KEY=VALUE` slice.
-func EnvLookup(env []string) func(string) string {
+// envLookup returns a key lookup closure over an `os.Environ()`-formatted `KEY=VALUE` slice.
+func envLookup(env []string) func(string) string {
 	return func(key string) string {
 		prefix := key + "="
 		for i := len(env) - 1; i >= 0; i-- {
@@ -177,14 +183,9 @@ func EnvLookup(env []string) func(string) string {
 	}
 }
 
-// DetectColorProfile inspects active process environment variables to pick the highest supported color fidelity.
-func DetectColorProfile() ColorProfile {
-	return DetectColorProfileFromEnv(os.Getenv)
-}
-
-// DetectColorProfileFromEnv inspects environment variables supplied by getenv to determine
+// detectColorProfileFromEnv inspects environment variables supplied by getenv to determine
 // the highest color fidelity the terminal is known to support.
-func DetectColorProfileFromEnv(getenv func(string) string) ColorProfile {
+func detectColorProfileFromEnv(getenv func(string) string) ColorProfile {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
@@ -228,16 +229,16 @@ func DetectColorProfileFromEnv(getenv func(string) string) ColorProfile {
 
 // DetectCapabilities inspects active process environment variables to initialize conservative terminal [Capabilities].
 func DetectCapabilities() Capabilities {
-	return DetectCapabilitiesFromEnv(os.Getenv)
+	return detectCapabilitiesFromEnv(os.Getenv)
 }
 
 // DetectCapabilitiesEnv detects terminal capabilities from an explicit `KEY=VALUE` environment slice.
 func DetectCapabilitiesEnv(env []string) Capabilities {
-	return DetectCapabilitiesFromEnv(EnvLookup(env))
+	return detectCapabilitiesFromEnv(envLookup(env))
 }
 
-// DetectCapabilitiesFromEnv detects terminal capabilities from environment variables supplied by getenv.
-func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
+// detectCapabilitiesFromEnv detects terminal capabilities from environment variables supplied by getenv.
+func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
@@ -259,7 +260,7 @@ func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		!isKitty && !isGhostty && !isWezTerm && !isAlacritty && !isFoot && !isWT
 
 	caps := Capabilities{
-		ColorProfile:   DetectColorProfileFromEnv(getenv),
+		ColorProfile:   detectColorProfileFromEnv(getenv),
 		SyncOutput:     !isLegacy,
 		UnicodeCore:    !inTmux && !inScreen && (isKitty || isGhostty || isWezTerm || isFoot),
 		SyncHold:       isKonsole && !isLegacy,
@@ -348,6 +349,7 @@ const (
 	seqResetSGR                 = "\x1b[0m"
 	seqSaveCursor               = "\x1b7"
 	seqRestoreCursor            = "\x1b8"
+	seqResetScrollRegion        = "\x1b[r"
 
 	defaultKittyKeyboardFlags = 3 // Disambiguate escape codes (1) + report event types (2)
 )
@@ -504,34 +506,74 @@ func formatProgressBar(pb *ProgressBar) string {
 	}
 }
 
+// sanitizeOSC7501Val keeps the characters the Program Status Protocol allows in a value:
+// [A-Za-z0-9_.,+/=-].
 func sanitizeOSC7501Val(s string) string {
-	s = sanitizeOSCString(s)
-	return strings.ReplaceAll(s, ";", ",")
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.,+/=-", r) {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// formatProgramStatusID shapes id into a Program Status Protocol path: at most 8 segments of
+// 1 to 32 characters from [A-Za-z0-9_.+-] joined by '/', 128 bytes in all.
+func formatProgramStatusID(id string) string {
+	var sb strings.Builder
+	n := 0
+	for seg := range strings.SplitSeq(id, "/") {
+		seg = strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.+-", r) {
+				return r
+			}
+			return '_'
+		}, seg)
+		seg = seg[:min(len(seg), 32)]
+		if seg == "" || n == 8 || sb.Len()+len(seg)+1 > 128 {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('/')
+		}
+		sb.WriteString(seg)
+		n++
+	}
+	return sb.String()
 }
 
 func formatProgramStatus(ps *ProgramStatus) string {
 	if ps == nil || ps.State == "" || ps.State == StatusClear {
 		return seqResetProgramStatus
 	}
+	// OSC 7501 ; pairs ST, where pairs are key=value separated by ':', progress is 0..100 and
+	// msg is base64 of at most 2048 bytes of UTF-8 text without control characters.
 	var sb strings.Builder
 	sb.Grow(64)
 	sb.WriteString("\x1b]7501;state=")
 	sb.WriteString(sanitizeOSC7501Val(string(ps.State)))
-	if ps.ID != "" {
-		sb.WriteString(";id=")
-		sb.WriteString(sanitizeOSC7501Val(ps.ID))
+	if id := formatProgramStatusID(ps.ID); id != "" {
+		sb.WriteString(":id=")
+		sb.WriteString(id)
 	}
 	if ps.Kind != "" {
-		sb.WriteString(";kind=")
+		sb.WriteString(":kind=")
 		sb.WriteString(sanitizeOSC7501Val(string(ps.Kind)))
 	}
 	if ps.Percent >= 0 {
-		sb.WriteString(";percent=")
+		sb.WriteString(":progress=")
 		sb.WriteString(strconv.Itoa(min(100, ps.Percent)))
 	}
-	if ps.Message != "" {
-		sb.WriteString(";message=")
-		sb.WriteString(sanitizeOSC7501Val(ps.Message))
+	if msg := sanitizeOSCString(ps.Message); msg != "" {
+		if len(msg) > 2048 {
+			cut := 2048
+			for cut > 0 && !utf8.RuneStart(msg[cut]) {
+				cut--
+			}
+			msg = msg[:cut]
+		}
+		sb.WriteString(":msg=")
+		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(msg)))
 	}
 	sb.WriteByte(0x07)
 	return sb.String()
@@ -558,7 +600,7 @@ type modeTracker struct {
 func newModeTracker(altScreen bool) modeTracker {
 	return modeTracker{
 		AltScreen:      altScreen,
-		Mouse:          MouseInherit,
+		Mouse:          MouseModeInherit,
 		BracketedPaste: true,
 		FocusReporting: true,
 		KittyFlags:     defaultKittyKeyboardFlags,
@@ -569,7 +611,7 @@ func (m *modeTracker) resolvedMouse(caps Capabilities) MouseMode {
 	if !caps.MouseSGR || caps.NoInput {
 		return MouseModeNone
 	}
-	if m.Mouse != MouseInherit {
+	if m.Mouse != MouseModeInherit {
 		return m.Mouse
 	}
 	if m.AltScreen {
@@ -698,6 +740,9 @@ func (m *modeTracker) endRestore(syncHold bool) string {
 	sb.WriteString(seqResetSGR)
 	sb.WriteString(seqShowCursor)
 	if m.AltScreenEntered {
+		// Scroll margins outlive the alternate screen, so a frame cut off between setting
+		// and resetting them would leave the shell scrolling inside a band.
+		sb.WriteString(seqResetScrollRegion)
 		sb.WriteString(seqExitAltScreen)
 		m.AltScreenEntered = false
 	}
@@ -719,6 +764,7 @@ func (m *modeTracker) syncCapabilities(caps Capabilities) string {
 		if m.AltScreen {
 			sb.WriteString(seqEnterAltScreen)
 		} else {
+			sb.WriteString(seqResetScrollRegion)
 			sb.WriteString(seqExitAltScreen)
 		}
 		sb.WriteString(seqHideCursor)

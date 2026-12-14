@@ -1,5 +1,7 @@
 package matrix
 
+import "math"
+
 // ThemeMode selects light or dark perceptual theme polarity.
 type ThemeMode uint8
 
@@ -63,11 +65,15 @@ type SurfaceRenderMode uint8
 // SurfaceRenderMode constants select between automatic negotiation, pixel rendering,
 // and first-class text rendering.
 const (
-	// RenderAuto automatically uses pixel rendering whenever supported by the host
-	// terminal and seamlessly falls back to first-class text rendering otherwise.
+	// RenderAuto draws surfaces in pixels where the terminal can place them under its own
+	// text (Kitty graphics, or Sixel when a cell is a whole number of sixel rows tall) and
+	// in text everywhere else. Text is always the terminal's own.
 	RenderAuto SurfaceRenderMode = iota
-	// RenderPixels prefers pixel rendering wherever supported by the host environment,
-	// falling back cleanly to text rendering when unavailable.
+	// RenderPixels draws in pixels wherever the terminal can show them at all. Where pixels
+	// cannot go under text (iTerm2 inline images, or Sixel on other cell heights) the whole
+	// screen is drawn as one image, text included: it can no longer be selected or read by a
+	// screen reader, and every frame sends a full image. On a terminal with no graphics it
+	// falls back to text.
 	RenderPixels
 	// RenderText forces the first-class text renderer across every terminal.
 	RenderText
@@ -149,6 +155,11 @@ func (d Density) padding() int {
 }
 
 // ThemeOpts configures perceptual Neo [Theme] generation via [BuildTheme].
+//
+// Mode decides whether the theme is dark or light. Background, Text and Primary are seeds:
+// each is used as given when it suits Mode. A seed from the other side, such as a dark
+// background in [ModeLight], keeps its hue and takes the matching lightness on Mode's side, so
+// one seed gives a readable theme in both modes.
 type ThemeOpts struct {
 	Density         Density
 	Name            string
@@ -157,7 +168,7 @@ type ThemeOpts struct {
 	Text            Color // Optional custom seed text
 	Primary         Color // Optional custom seed primary accent
 	Light           LightSource
-	Render          SurfaceRenderMode
+	RenderMode      SurfaceRenderMode
 	ShadowIntensity float64
 	DisableMotion   bool
 }
@@ -171,7 +182,7 @@ type Theme struct {
 	Name            string
 	Mode            ThemeMode
 	Light           LightSource
-	Render          SurfaceRenderMode
+	RenderMode      SurfaceRenderMode
 	ShadowIntensity float64
 	Animations      bool
 
@@ -279,12 +290,10 @@ func BuildTheme(opts ThemeOpts) Theme {
 		name = opts.Name
 	}
 	if opts.Background.IsSet() {
-		l, c, h, _ := opts.Background.ToOKLCH()
-		bg = OKLCH(l, c, h)
+		bg = backgroundSeedFor(opts.Background, isDark)
 	}
 	if opts.Text.IsSet() {
-		l, c, h, _ := opts.Text.ToOKLCH()
-		fg = OKLCH(l, c, h)
+		fg = textSeedFor(opts.Text, isDark)
 	}
 
 	t := Theme{
@@ -293,7 +302,7 @@ func BuildTheme(opts ThemeOpts) Theme {
 		Name:            name,
 		Mode:            opts.Mode,
 		Light:           opts.Light,
-		Render:          opts.Render,
+		RenderMode:      opts.RenderMode,
 		ShadowIntensity: normZero(intensity),
 		Animations:      !opts.DisableMotion,
 		BG:              bg,
@@ -307,8 +316,7 @@ func BuildTheme(opts ThemeOpts) Theme {
 		toward = NeoBlack
 		t.Primary, t.Secondary = NeoBlueDark, NeoPurpleLight
 		if opts.Primary.IsSet() {
-			l, c, h, _ := opts.Primary.ToOKLCH()
-			t.Primary = OKLCH(l, c, h)
+			t.Primary = primarySeedFor(opts.Primary, bg, isDark)
 		}
 		t.Success, t.Warning, t.Error = NeoGreenLight, NeoOrangeLight, NeoRedLight
 		t.FGHighlight, t.FGHover = fg.DeltaL(.15), fg.DeltaL(-.075)
@@ -328,8 +336,7 @@ func BuildTheme(opts ThemeOpts) Theme {
 	} else {
 		t.Primary, t.Secondary = NeoBlue, NeoPurple
 		if opts.Primary.IsSet() {
-			l, c, h, _ := opts.Primary.ToOKLCH()
-			t.Primary = OKLCH(l, c, h)
+			t.Primary = primarySeedFor(opts.Primary, bg, isDark)
 		}
 		t.Success, t.Warning, t.Error = NeoGreen, NeoOrange, NeoRed
 		t.FGHighlight, t.FGHover = fg.DeltaL(-.15), fg.DeltaL(.075)
@@ -408,6 +415,83 @@ func BuildTheme(opts ThemeOpts) Theme {
 	return t
 }
 
+// lightSeedChroma is how much of a dark background's chroma its light counterpart keeps. A
+// light surface reads as tinted with about half the chroma of a dark one. Seeds between the
+// two default backgrounds keep more, up to all of it at the midpoint, which does not move.
+const lightSeedChroma = 0.55
+
+// minPrimaryContrast is the WCAG contrast a primary accent needs against the background to
+// show as a rule, ring or large label.
+const minPrimaryContrast = 3.0
+
+// mirrorLightness maps a lightness onto the opposite side of a dark/light pair of anchors:
+// the dark anchor becomes the light one, black becomes white, and the point halfway between
+// the anchors stays put. Applying it twice returns the original.
+func mirrorLightness(l, dark, light float64) float64 {
+	switch {
+	case l <= dark:
+		return 1 - l/dark*(1-light)
+	case l >= light:
+		return dark * (1 - l) / (1 - light)
+	default:
+		return dark + light - l
+	}
+}
+
+// backgroundSeedFor returns seed as a background for the mode: unchanged when it is already
+// on the mode's side, otherwise its counterpart on the other side with the same hue.
+func backgroundSeedFor(seed Color, isDark bool) Color {
+	l, c, h, _ := seed.ToOKLCH()
+	dark, light := NeoGrey.l, NeoWhiteSoft.l
+	mid := (dark + light) / 2
+	if seedIsDark := l < mid; seedIsDark != isDark {
+		keep := lerpF(1, lightSeedChroma, math.Abs(l-mid)/(mid-dark))
+		l = mirrorLightness(l, dark, light)
+		if isDark {
+			c /= keep
+		} else {
+			c *= keep
+		}
+	}
+	return OKLCH(l, c, h)
+}
+
+// textSeedFor returns seed as body text for the mode: light text on a dark theme, dark text
+// on a light one.
+func textSeedFor(seed Color, isDark bool) Color {
+	l, c, h, _ := seed.ToOKLCH()
+	dark, light := NeoGreyDark.l, NeoWhiteSoft.l
+	if seedIsLight := l > (dark+light)/2; seedIsLight != isDark {
+		l = mirrorLightness(l, dark, light)
+	}
+	return OKLCH(l, c, h)
+}
+
+// primarySeedFor returns seed as the primary accent over bg. A seed that would not show
+// against the background moves toward the mode's side in lightness until it does.
+func primarySeedFor(seed, bg Color, isDark bool) Color {
+	l, c, h, _ := seed.ToOKLCH()
+	out := OKLCH(l, c, h)
+	step := -0.02
+	if isDark {
+		step = 0.02
+	}
+	for contrastRatio(out, bg) < minPrimaryContrast {
+		l += step
+		if l <= 0 || l >= 1 {
+			break
+		}
+		out = OKLCH(l, c, h)
+	}
+	return out
+}
+
+// contrastRatio returns the WCAG contrast ratio between a and b, from 1 to 21.
+func contrastRatio(a, b Color) float64 {
+	la, lb := a.Luminance(), b.Luminance()
+	return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+}
+
 // RoleColor returns the semantic [Color] token corresponding to role.
 func (t Theme) RoleColor(role ColorRole) Color {
 	switch role {
@@ -434,7 +518,7 @@ func (t Theme) WithLight(src LightSource) Theme {
 
 // WithRenderMode returns a copy of t with its [SurfaceRenderMode] set to rm.
 func (t Theme) WithRenderMode(rm SurfaceRenderMode) Theme {
-	t.Render = rm
+	t.RenderMode = rm
 	return t
 }
 

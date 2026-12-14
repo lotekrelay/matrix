@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/rivo/uniseg"
 )
 
 type layoutStats struct {
@@ -78,10 +80,12 @@ func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layo
 	n.paintPending = true
 	unshiftStickyChildren(n, lp)
 
-	border := n.style.borderInsets()
+	border := n.style.borderInsetsAt(w, h)
 	pad := n.style.Padding
-	innerX := x + border.Left + pad.Left
-	innerY := y + border.Top + pad.Top
+	// Insets wider than the box leave an empty content box at its far edge
+	// rather than outside it.
+	innerX := x + min(border.Left+pad.Left, w)
+	innerY := y + min(border.Top+pad.Top, h)
 	innerW := max(0, w-border.Horizontal()-pad.Horizontal())
 	innerH := max(0, h-border.Vertical()-pad.Vertical())
 	n.contentRect = Rect{X: innerX, Y: innerY, W: innerW, H: innerH}
@@ -104,6 +108,7 @@ func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layo
 			layoutChildren(n, childClip, lp)
 		}
 		if isScrollport {
+			addDescendantOverflow(n)
 			applyStickyOffsets(n, lp)
 		}
 	} else {
@@ -123,6 +128,39 @@ func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layo
 	n.lastScrollY = n.scrollY
 
 	lp.notify(n)
+}
+
+// addDescendantOverflow grows a scrollport's content size to cover in-flow
+// descendants that overflow its children, so they can be scrolled into view.
+func addDescendantOverflow(n *HostNode) {
+	originX := n.contentRect.X - n.scrollX
+	originY := n.contentRect.Y - n.scrollY
+	for _, ch := range n.children {
+		if ch.style.Position == PositionAbsolute || !ch.childOverflow {
+			continue
+		}
+		ext := flowExtent(ch, 0, 0)
+		n.contentW = max(n.contentW, ext.Right()-originX)
+		n.contentH = max(n.contentH, ext.Bottom()-originY)
+	}
+}
+
+// flowExtent bounds n and the in-flow descendants it does not clip, at their
+// positions before sticky offsets.
+func flowExtent(n *HostNode, offX, offY int) Rect {
+	offX, offY = offX+n.stickyOffX, offY+n.stickyOffY
+	r := n.rect
+	r.X -= offX
+	r.Y -= offY
+	if !n.childOverflow || clipsChildren(n) {
+		return r
+	}
+	for _, ch := range n.children {
+		if ch.style.Position != PositionAbsolute {
+			r = r.Union(flowExtent(ch, offX, offY))
+		}
+	}
+	return r
 }
 
 type flexItem struct {
@@ -159,7 +197,7 @@ func newFlexItem(parent, ch *HostNode, isRow, wrap bool, mainAvail, crossAvail i
 	m := ch.style.Margin
 	if isRow {
 		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Left, m.Right, m.Top, m.Bottom
-		it.minMain, it.maxMain = ch.style.MinWidth, ch.style.MaxWidth
+		it.minMain, it.maxMain = rowItemMinWidth(ch, mainAvail), ch.style.MaxWidth
 	} else {
 		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Top, m.Bottom, m.Left, m.Right
 		it.minMain, it.maxMain = ch.style.MinHeight, ch.style.MaxHeight
@@ -181,6 +219,109 @@ func newFlexItem(parent, ch *HostNode, isRow, wrap bool, mainAvail, crossAvail i
 		it.flexBase = columnItemHeight(ch, crossAvail, availC, availM, !wrap && isStretched(parent, ch))
 	}
 	it.hypMain = clampSize(it.flexBase, it.minMain, it.maxMain)
+}
+
+// rowItemMinWidth is a row item's minimum width: MinWidth when set, otherwise
+// its automatic minimum (CSS min-width: auto), so shrinking does not break a
+// word in two. Clipping items keep no automatic minimum.
+func rowItemMinWidth(ch *HostNode, mainAvail int) int {
+	s := &ch.style
+	if s.MinWidth > 0 || s.Overflow != OverflowVisible {
+		return s.MinWidth
+	}
+	auto := minContentWidth(ch)
+	if rw, ok := s.Width.Resolve(mainAvail); ok {
+		auto = min(auto, rw)
+	}
+	if s.MaxWidth > 0 {
+		auto = min(auto, s.MaxWidth)
+	}
+	return auto
+}
+
+// minContentWidth is the narrowest border-box width at which n's text needs no
+// break inside a word. Text that clips or truncates rather than wrapping, and
+// boxes that clip their content, set no minimum beyond their insets.
+func minContentWidth(n *HostNode) int {
+	s := &n.style
+	border := s.borderInsets()
+	w := border.Horizontal() + s.Padding.Horizontal()
+	switch n.kind {
+	case kindText:
+		if s.TextWrap == WrapWord || s.TextWrap == WrapChar {
+			text, chars := n.displayText(), s.TextWrap == WrapChar
+			if !n.minWordKnown || n.minWordChars != chars || n.minWordText != text {
+				n.minWordText, n.minWordChars, n.minWordKnown = text, chars, true
+				n.minWordWidth = widestUnbreakable(text, chars)
+			}
+			w += n.minWordWidth
+		}
+	case kindBox:
+		if s.Overflow != OverflowVisible {
+			break
+		}
+		if s.Display == DisplayGrid {
+			w += gridMinContentWidth(n)
+			break
+		}
+		row := s.FlexDirection.IsRow() && s.FlexWrap != Wrap
+		sum, count := 0, 0
+		for _, ch := range n.children {
+			if ch.style.Position == PositionAbsolute {
+				continue
+			}
+			c := minContentContribution(ch)
+			if row {
+				sum += c
+				count++
+			} else {
+				sum = max(sum, c)
+			}
+		}
+		if count > 1 {
+			sum += (count - 1) * s.effectiveColGap()
+		}
+		w += sum
+	}
+	return w
+}
+
+// minContentContribution is the room ch needs inside its parent at min-content:
+// a fixed width as given, otherwise its min-content width, plus margins.
+func minContentContribution(ch *HostNode) int {
+	w, ok := resolvedCells(ch.style.Width)
+	if !ok {
+		w = minContentWidth(ch)
+	}
+	return clampSize(max(0, w), ch.style.MinWidth, ch.style.MaxWidth) + ch.style.Margin.Horizontal()
+}
+
+// widestUnbreakable is the widest word (or, for character wrapping, the widest
+// grapheme) in text.
+func widestUnbreakable(text string, chars bool) int {
+	widest := 0
+	if chars {
+		gr := uniseg.NewGraphemes(text)
+		for gr.Next() {
+			widest = max(widest, gr.Width())
+		}
+		return widest
+	}
+	start := -1
+	for i, r := range text {
+		if r == '\n' || isBreakingSpace(r) {
+			if start >= 0 {
+				widest = max(widest, StringWidth(text[start:i]))
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		widest = max(widest, StringWidth(text[start:]))
+	}
+	return widest
 }
 
 func columnItemHeight(ch *HostNode, crossAvail, availC, availM int, stretched bool) int {
@@ -450,6 +591,7 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 
 	allowShrink := parent.style.Overflow != OverflowScroll
 	singleLine := len(lines) == 1
+	singleLineExtent := 0
 
 	for li := range lines {
 		line := &lines[li]
@@ -490,8 +632,11 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 				maxLineCross = spanC
 			}
 		}
-		if singleLine && crossAvail > maxLineCross {
+		if singleLine {
+			// A single line is as tall as its container, even when an item
+			// overflows it; the overflow still counts toward the content size.
 			line.crossSize = crossAvail
+			singleLineExtent = maxLineCross
 		} else {
 			line.crossSize = maxLineCross
 		}
@@ -569,7 +714,7 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 		}
 		crossCursor += line.crossSize
 	}
-	totalContentCross := crossCursor
+	totalContentCross := max(crossCursor, singleLineExtent)
 
 	if isRow {
 		parent.contentW = totalContentMain
@@ -794,6 +939,12 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	var w, h int
 	switch n.kind {
 	case kindText:
+		if exactW && innerMaxW <= 0 {
+			// No column is left to paint into: wrapping at width 1 would only
+			// add blank rows.
+			w, h = extraW, 1+extraH
+			break
+		}
 		availTextW := max(1, innerMaxW)
 		if len(n.spans) > 0 {
 			if n.singleLineSpans {
@@ -855,9 +1006,11 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 		var cw, ch int
 		var contentDependsH bool
 		if s.Display == DisplayGrid {
-			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH)
+			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH, hasW)
 		} else {
+			stash := percentsAsAuto(n, !hasW, !hasH)
 			cw, ch, contentDependsH, cr = measureFlexContent(n, innerMaxW, innerMaxH, extraW, hasW)
+			restorePercents(stash)
 		}
 		w = cw + extraW
 		h = ch + extraH
@@ -874,6 +1027,75 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	}
 	return w, h, dependsH, rng
 }
+
+type percentStash struct {
+	node                *HostNode
+	width, height, base Dimension
+	valid               bool
+	measureN, next      uint8
+	cache               [measureCacheSize]measureEntry
+	spill               []measureEntry
+	spillGen            uint64
+}
+
+// percentsAsAuto makes n's children's percentage sizes auto, with fresh
+// measure caches, along each axis where n's own size is not yet definite.
+// Layout later resolves them against n's final size; measuring them against
+// the space merely available made the two passes disagree. restorePercents
+// undoes it.
+func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
+	indefMain := indefH
+	if n.style.FlexDirection.IsRow() {
+		indefMain = indefW
+	}
+	var stash *[]percentStash
+	for _, ch := range n.children {
+		autoW := indefW && ch.style.Width.unit == unitPercent
+		autoH := indefH && ch.style.Height.unit == unitPercent
+		autoB := indefMain && ch.style.FlexBasis.unit == unitPercent
+		if !autoW && !autoH && !autoB {
+			continue
+		}
+		if stash == nil {
+			stash = percentStashPool.Get().(*[]percentStash)
+		}
+		*stash = append(*stash, percentStash{
+			node: ch, width: ch.style.Width, height: ch.style.Height, base: ch.style.FlexBasis,
+			valid: ch.intrinsicValid, measureN: ch.measureN, next: ch.measureNext,
+			cache: ch.measureCache, spill: ch.measureSpill, spillGen: ch.measureSpillGen,
+		})
+		if autoW {
+			ch.style.Width = Auto()
+		}
+		if autoH {
+			ch.style.Height = Auto()
+		}
+		if autoB {
+			ch.style.FlexBasis = Auto()
+		}
+		ch.intrinsicValid = false
+		ch.measureSpill = nil
+	}
+	return stash
+}
+
+func restorePercents(stash *[]percentStash) {
+	if stash == nil {
+		return
+	}
+	for i := range *stash {
+		s := &(*stash)[i]
+		ch := s.node
+		ch.style.Width, ch.style.Height, ch.style.FlexBasis = s.width, s.height, s.base
+		ch.intrinsicValid, ch.measureN, ch.measureNext = s.valid, s.measureN, s.next
+		ch.measureCache, ch.measureSpill, ch.measureSpillGen = s.cache, s.spill, s.spillGen
+	}
+	clear(*stash)
+	*stash = (*stash)[:0]
+	percentStashPool.Put(stash)
+}
+
+var percentStashPool = sync.Pool{New: func() any { return new([]percentStash) }}
 
 func widestLine(s string) int {
 	widest := 0
@@ -952,6 +1174,14 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 			}
 		}
 		if isRow {
+			// Layout never makes a row item narrower than its automatic minimum,
+			// so measure it at that width when the space available is smaller.
+			if floor := rowItemMinWidth(ch, innerMaxW); cw < floor {
+				var d2 bool
+				cw, chH, d2 = measureAtWidth(ch, floor, availH)
+				d = d || d2
+				cr = onlyWidth(innerMaxW)
+			}
 			base := cw
 			if b, ok := ch.style.FlexBasis.Resolve(innerMaxW); ok {
 				base = b
@@ -960,7 +1190,7 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 					cr = onlyWidth(innerMaxW)
 				}
 			}
-			hyp = clampSize(base, ch.style.MinWidth, ch.style.MaxWidth)
+			hyp = clampSize(base, rowItemMinWidth(ch, innerMaxW), ch.style.MaxWidth)
 		} else {
 			base := chH
 			if b, ok := ch.style.FlexBasis.Resolve(innerMaxH); ok {

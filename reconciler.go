@@ -133,8 +133,7 @@ type reconciler struct {
 	committing bool
 
 	asyncMu     sync.Mutex
-	asyncActive int
-	optClear    map[*optimisticClear]struct{}
+	asyncOwners map[uint64]*asyncAction
 
 	lastStats            renderStats
 	starvationPromotions atomic.Uint64
@@ -213,43 +212,74 @@ func (r *reconciler) StartTransition(fn func()) {
 	fn()
 }
 
-type optimisticClear struct{ fn func() }
-
-func (r *reconciler) beginAsyncTransition() {
-	r.asyncMu.Lock()
-	r.asyncActive++
-	r.asyncMu.Unlock()
+// asyncAction is one async transition (UseAsyncTransition or UseActionState).
+// Optimistic updates made while it runs settle when it ends, not when every
+// other action in the root has ended.
+type asyncAction struct {
+	settled bool
+	onEnd   map[any]func()
 }
 
-func (r *reconciler) endAsyncTransition() {
+func (r *reconciler) beginAsyncTransition() *asyncAction {
+	return &asyncAction{}
+}
+
+func (r *reconciler) endAsyncTransition(act *asyncAction) {
 	r.asyncMu.Lock()
-	if r.asyncActive > 0 {
-		r.asyncActive--
-	}
-	var fns []func()
-	if r.asyncActive == 0 {
-		for c := range r.optClear {
-			fns = append(fns, c.fn)
-		}
-		clear(r.optClear)
-	}
+	act.settled = true
+	fns := act.onEnd
+	act.onEnd = nil
 	r.asyncMu.Unlock()
 	for _, fn := range fns {
 		fn()
 	}
 }
 
-func (r *reconciler) deferOptimisticClear(c *optimisticClear) bool {
+// runAsyncAction runs fn on the calling worker goroutine as act, routing a
+// panic to owner's nearest ErrorBoundary like an effect panic.
+func (r *reconciler) runAsyncAction(act *asyncAction, owner *fiber, fn func()) {
+	gid := currentGoroutineID()
+	r.asyncMu.Lock()
+	if r.asyncOwners == nil {
+		r.asyncOwners = make(map[uint64]*asyncAction)
+	}
+	r.asyncOwners[gid] = act
+	r.asyncMu.Unlock()
+	defer func() {
+		r.asyncMu.Lock()
+		delete(r.asyncOwners, gid)
+		r.asyncMu.Unlock()
+	}()
+	r.callRef(owner, fn)
+}
+
+// currentAsyncAction reports the async action running on this goroutine.
+func (r *reconciler) currentAsyncAction() *asyncAction {
+	r.asyncMu.Lock()
+	n := len(r.asyncOwners)
+	r.asyncMu.Unlock()
+	if n == 0 {
+		return nil
+	}
+	gid := currentGoroutineID()
 	r.asyncMu.Lock()
 	defer r.asyncMu.Unlock()
-	if r.asyncActive == 0 {
-		return false
+	return r.asyncOwners[gid]
+}
+
+// onAsyncEnd runs fn (once per key) when act ends, or now if it already has.
+func (r *reconciler) onAsyncEnd(act *asyncAction, key any, fn func()) {
+	r.asyncMu.Lock()
+	if !act.settled {
+		if act.onEnd == nil {
+			act.onEnd = make(map[any]func())
+		}
+		act.onEnd[key] = fn
+		r.asyncMu.Unlock()
+		return
 	}
-	if r.optClear == nil {
-		r.optClear = make(map[*optimisticClear]struct{})
-	}
-	r.optClear[c] = struct{}{}
-	return true
+	r.asyncMu.Unlock()
+	fn()
 }
 
 // Priority is dynamically scoped to the callback's goroutine. A timer or a
@@ -494,6 +524,8 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 	if r.committing {
 		return false, true
 	}
+	// The previous commit's passive effects always finish before the next render.
+	r.FlushPassiveEffects()
 	r.drainScheduledUpdates()
 	if fatal := r.fatal; fatal != nil {
 		r.fatal = nil
@@ -698,7 +730,12 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		propsSame = wip.ClonedWithoutUpdate
 		if !propsSame && wip.Tag == tagMemo {
 			if wip.CompareFn != nil {
-				propsSame = wip.CompareFn(current.MemoizedProps, wip.PendingProps)
+				stack, err := catchRenderPanic(func() {
+					propsSame = wip.CompareFn(current.MemoizedProps, wip.PendingProps)
+				})
+				if err != nil {
+					return r.throwToBoundary(wip, err, stack)
+				}
 			} else {
 				propsSame = valuesEqual(current.MemoizedProps, wip.PendingProps)
 			}
@@ -775,7 +812,12 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 						cb(lane)
 					}
 				}
-				fallbackNode = props.Fallback(wip.CapturedError, wip.CapturedStack, reset)
+				stack, err := catchRenderPanic(func() {
+					fallbackNode = props.Fallback(wip.CapturedError, wip.CapturedStack, reset)
+				})
+				if err != nil {
+					return r.throwToBoundary(wip, err, stack)
+				}
 			}
 			wip.Child = r.reconcileOnlyChild(wip, childOf(current), fallbackNode, renderLanes)
 			return wip.Child
@@ -1000,17 +1042,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 	}
 
 	if caughtErr != nil {
-		if eb := r.findBoundary(wip, tagErrorBoundary); eb != nil {
-			r.unwindTo(wip, eb)
-			eb.CapturedError = caughtErr
-			eb.CapturedStack = caughtStack
-			if props, ok := eb.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
-				props.OnError(caughtErr, caughtStack)
-			}
-			r.wip = eb
-			return eb
-		}
-		panic(fmt.Sprintf("matrix: uncaught error in component %s: %v\n%s", wip.Name, caughtErr, caughtStack))
+		return r.throwToBoundary(wip, caughtErr, caughtStack)
 	}
 
 	if !isMount && propsSame && !mustRender && !stateChanged {
@@ -1028,6 +1060,39 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 
 	wip.Child = r.reconcileOnlyChild(wip, childOf(current), rendered, renderLanes)
 	return wip.Child
+}
+
+// throwToBoundary hands an error raised while rendering wip to the nearest
+// ErrorBoundary above it, or panics when there is none.
+func (r *reconciler) throwToBoundary(wip *fiber, err error, stack string) *fiber {
+	if eb := r.findBoundary(wip, tagErrorBoundary); eb != nil {
+		r.unwindTo(wip, eb)
+		eb.CapturedError = err
+		eb.CapturedStack = stack
+		if props, ok := eb.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
+			r.callRef(eb, func() { props.OnError(err, stack) })
+		}
+		r.wip = eb
+		return eb
+	}
+	panic(fmt.Sprintf("matrix: uncaught error in component %s: %v\n%s", wip.Name, err, stack))
+}
+
+// catchRenderPanic runs user code that belongs to the render phase and
+// returns what it panicked with, as renderWithHooks does for components.
+func catchRenderPanic(fn func()) (stack string, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if e, ok := rec.(error); ok {
+				err = e
+			} else {
+				err = fmt.Errorf("%v", rec)
+			}
+			stack = string(debug.Stack())
+		}
+	}()
+	fn()
+	return "", nil
 }
 
 func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig suspenseSignal) *fiber {

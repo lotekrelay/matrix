@@ -281,12 +281,22 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 		buf.DrawShadow(n.rect, sc)
 	}
 
+	if !isRoot {
+		// A layer's cells blend with what lies under it, so painting it reads
+		// all of that; a repaint region grows to cover it. Until it does, the
+		// cells outside the region are last frame's, so wait for the retry.
+		buf.notePlacement(n.rect)
+		if vis := n.rect.Intersect(Rect{W: buf.Width, H: buf.Height}); buf.regionActive && vis.Intersect(buf.region) != vis {
+			return
+		}
+	}
 	valid := !n.paintDirty &&
 		n.layerBuf != nil &&
 		n.layerW == n.rect.W &&
 		n.layerH == n.rect.H &&
 		n.layerBuf.Caps == buf.Caps &&
-		n.layerFG == inheritedFG && (!isRoot || n.layerBaseBG == baseBG)
+		n.layerFG == inheritedFG && (!isRoot || n.layerBaseBG == baseBG) &&
+		(isRoot || n.layerBuf.paintedOver(buf, n.rect))
 
 	if valid {
 		res.LayerHits++
@@ -301,7 +311,7 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 		if isRoot {
 			n.layerBuf.Clear(baseBG)
 		} else {
-			n.layerBuf.ClearTransparent()
+			n.layerBuf.paintOver(buf, n.rect)
 		}
 
 		ox, oy := n.rect.X, n.rect.Y
@@ -312,6 +322,9 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 		paintNode(n, n.layerBuf, &layerRes, true, inheritedFG)
 		if ox != 0 || oy != 0 {
 			offsetSubtreeGeometry(n, ox, oy)
+		}
+		if !isRoot {
+			n.layerBuf.keepPainted()
 		}
 		res.LayerHits += layerRes.LayerHits
 		res.LayerRepaints += layerRes.LayerRepaints
@@ -324,6 +337,9 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 	}
 
 	buf.Blit(n.layerBuf, n.rect.X, n.rect.Y)
+	if !isRoot {
+		buf.restoreContinuations(n.layerBuf, n.rect.X, n.rect.Y)
+	}
 
 	if n.layerCursor.Visible {
 		cx := n.layerCursor.X + n.rect.X
@@ -525,7 +541,7 @@ func paintPixels(n *HostNode, buf *Buffer) {
 			return
 		}
 		var supported bool
-		resolved, supported = isNativePixelProto(n.theme.Render, buf.Caps)
+		resolved, supported = isNativePixelProto(n.theme.RenderMode, buf.Caps)
 		native, _ = art.(nativeGraphic)
 		if !supported || native == nil {
 			art.paintCells(buf, cr, &n.theme)
@@ -564,7 +580,7 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		n.pixelsDirty = false
 	}
 	placementID := sanitizePlacementID(uint32(n.id*16777619) ^ 0x504958)
-	buf.DrawImagePrehashed(placementID, cr, n.pixelsFB, n.pixelsHash, resolved)
+	buf.drawImagePrehashed(placementID, cr, n.pixelsFB, n.pixelsHash, resolved)
 }
 
 func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {

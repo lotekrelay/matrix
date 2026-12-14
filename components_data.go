@@ -103,14 +103,14 @@ func ScrollView(props ScrollViewProps, children ...Node) *Element {
 
 // SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
 type SplitPaneProps struct {
-	DefaultRatio  float64  // Initial fraction, defaults to 0.5.
-	Ratio         *float64 // Overrides any saved Dock ratio.
-	Vertical      bool     // Stack Top / Bottom instead of Left / Right
-	MinFirst      int
-	MinSecond     int
-	ID            string
-	Style         Style
-	OnRatioChange func(float64)
+	DefaultRatio float64  // Initial fraction, defaults to 0.5.
+	Ratio        *float64 // Overrides any saved Dock ratio.
+	Vertical     bool     // Stack Top / Bottom instead of Left / Right
+	MinFirst     int
+	MinSecond    int
+	ID           string
+	Style        Style
+	OnChange     func(float64)
 }
 
 var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
@@ -127,7 +127,7 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		}
 		p.Ratio = &ratio
 	}
-	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnRatioChange)
+	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnChange)
 	if !(ratio > 0 && ratio < 1) {
 		ratio = 0.5
 	}
@@ -164,10 +164,10 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		first = first.Grow(ratio)
 	}
 	fg := th.Border.BlendOver(th.BG)
-	if focus.Focused {
+	if focus.Visible {
 		fg = th.Primary
 	}
-	inner := boxRect.Inset(st.borderInsets()).Inset(st.Padding)
+	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
 	length, line, grip, gripSize := inner.H, "│", "┃", 3
 	if p.Vertical {
 		length, line, grip, gripSize = inner.W, "─", "━", 5
@@ -223,20 +223,20 @@ type TabItem struct {
 
 // TabsProps configures a morphonic Neo [Tabs] switcher.
 type TabsProps struct {
-	Items       []TabItem
-	ActiveID    *string
-	DefaultID   string
-	KeepMounted bool // Preserve state in inactive panels with Activity.
-	Glass       bool
-	Rounded     Radius
-	Role        ColorRole
-	ID          string
-	Style       Style
-	OnChange    func(id string)
+	Items           []TabItem
+	ActiveID        *string
+	DefaultActiveID string
+	KeepMounted     bool // Preserve state in inactive panels with Activity.
+	Glass           bool
+	Rounded         Radius
+	Role            ColorRole
+	ID              string
+	Style           Style
+	OnChange        func(id string)
 }
 
 var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
-	activeState, selectTab := useControlValue(c, p.ActiveID, p.DefaultID, p.OnChange)
+	activeState, selectTab := useControlValue(c, p.ActiveID, p.DefaultActiveID, p.OnChange)
 	disabled := func(i int) bool { return p.Items[i].Disabled }
 	if p.ActiveID == nil && !slices.ContainsFunc(p.Items, func(it TabItem) bool { return it.ID == activeState && !it.Disabled }) {
 		if i := enabledItem(len(p.Items), 0, 1, -1, disabled); i >= 0 {
@@ -439,7 +439,9 @@ type rowWindow struct {
 	scroll               func(int)
 }
 
-func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, defaultSelected int, followEnd bool, focus func(), onSelect, onActivate func(int, T)) rowWindow {
+// selected, when set, is the selection a caller owns; accepts reports that the
+// caller always takes the selection it is offered through onSelect.
+func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, accepts bool, defaultSelected int, followEnd bool, focus func(), onSelect, onActivate func(int, T)) rowWindow {
 	last := len(rows) - 1
 	maxTop := max(0, len(rows)-page)
 	clamp := func(i int) int { return max(0, min(i, last)) }
@@ -470,7 +472,7 @@ func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, 
 			return
 		}
 		i = clamp(i)
-		if selected == nil || i == pos.selected {
+		if selected == nil || accepts || i == pos.selected {
 			set(rowPosition{following: followEnd && i == last, selected: i, top: reveal(pos.top, i)})
 		}
 		if onSelect != nil {
@@ -583,7 +585,7 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 		if vpRect.H <= 0 {
 			page = 12
 		}
-		view := useRowWindow(c, p.Items, page, itemH, p.Selected, p.DefaultSelected, p.FollowEnd, focus.Focus, p.OnSelect, p.OnActivate)
+		view := useRowWindow(c, p.Items, page, itemH, p.Selected, false, p.DefaultSelected, p.FollowEnd, focus.Focus, p.OnSelect, p.OnActivate)
 		count := view.end - view.start
 		cache := UseMemo(c, func() []listLabel {
 			if p.RenderItem != nil {
@@ -645,14 +647,21 @@ type TableColumn[T any] struct {
 type TableProps[T any] struct {
 	Columns         []TableColumn[T]
 	Rows            []T
-	Selected        *int // Display index owned by the parent.
+	Selected        *int // Index into Rows of the selected row, owned by the parent.
 	DefaultSelected int
 	RowKey          func(T) string // Stable unique row key. Defaults to the display index.
 	ID              string
 	AutoFocus       bool
 	Style           Style
-	OnSelect        func(index int, row T)
-	OnActivate      func(index int, row T)
+	OnSelect        func(index int, row T) // index is the row's position in Rows, whatever the sort.
+	OnActivate      func(index int, row T) // index is the row's position in Rows, whatever the sort.
+}
+
+// tableOrder holds a table's rows in display order. When a column sort is
+// active, index maps each display position to its Rows index and pos maps back.
+type tableOrder[T any] struct {
+	rows       []T
+	index, pos []int
 }
 
 // Share one grid template across the header and visible rows. Shrink gaps
@@ -705,30 +714,67 @@ func Table[T any](props TableProps[T]) *Element {
 
 		sortCol, setSortCol := UseState(c, -1)
 		sortDesc, setSortDesc := UseState(c, false)
+		ownSel, setOwnSel := UseState(c, p.DefaultSelected)
 
 		var compare func(T, T) int
 		if sortCol >= 0 && sortCol < len(p.Columns) {
 			compare = p.Columns[sortCol].Compare
 		}
-		ordered := UseMemo(c, func() []T {
+		sorted := UseMemo(c, func() tableOrder[T] {
 			if compare == nil {
-				return p.Rows
+				return tableOrder[T]{rows: p.Rows}
 			}
-			cp := slices.Clone(p.Rows)
-			slices.SortStableFunc(cp, func(a, b T) int {
+			o := tableOrder[T]{rows: make([]T, len(p.Rows)), index: make([]int, len(p.Rows)), pos: make([]int, len(p.Rows))}
+			for i := range o.index {
+				o.index[i] = i
+			}
+			slices.SortStableFunc(o.index, func(a, b int) int {
 				if sortDesc {
-					return compare(b, a)
+					return compare(p.Rows[b], p.Rows[a])
 				}
-				return compare(a, b)
+				return compare(p.Rows[a], p.Rows[b])
 			})
-			return cp
+			for d, i := range o.index {
+				o.rows[d], o.pos[i] = p.Rows[i], d
+			}
+			return o
 		}, p.Rows, compare, sortDesc)
+		ordered := sorted.rows
+
+		// Selection is a Rows index; the row window works in display order.
+		selRow := ownSel
+		if p.Selected != nil {
+			selRow = *p.Selected
+		}
+		shown := selRow
+		if sorted.pos != nil && selRow >= 0 && selRow < len(sorted.pos) {
+			shown = sorted.pos[selRow]
+		}
+		rowsIndex := func(d int) int {
+			if sorted.index != nil && d >= 0 && d < len(sorted.index) {
+				return sorted.index[d]
+			}
+			return d
+		}
+		onSelect := func(d int, row T) {
+			i := rowsIndex(d)
+			if p.Selected == nil {
+				setOwnSel(i)
+			}
+			if p.OnSelect != nil {
+				p.OnSelect(i, row)
+			}
+		}
+		var onActivate func(int, T)
+		if p.OnActivate != nil {
+			onActivate = func(d int, row T) { p.OnActivate(rowsIndex(d), row) }
+		}
 
 		page := bodyRect.H
 		if page <= 0 {
 			page = 10
 		}
-		view := useRowWindow(c, ordered, page, 1, p.Selected, p.DefaultSelected, false, focus.Focus, p.OnSelect, p.OnActivate)
+		view := useRowWindow(c, ordered, page, 1, &shown, p.Selected == nil, shown, false, focus.Focus, onSelect, onActivate)
 
 		bar := useScrollbar(c, bodyRect.H, page, len(ordered), view.start, view.scroll)
 		width := bodyRect.W
@@ -866,6 +912,34 @@ type treeIndex struct {
 	byID map[string]int
 }
 
+// treeRowOf finds the row showing id: its own row, or the row of its nearest
+// visible ancestor when a collapsed parent hides it.
+func treeRowOf(roots []TreeNode, byID map[string]int, id string) int {
+	if i, ok := byID[id]; ok {
+		return i
+	}
+	var path []string
+	var find func([]TreeNode) bool
+	find = func(nodes []TreeNode) bool {
+		for _, n := range nodes {
+			path = append(path, n.ID)
+			if n.ID == id || find(n.Children) {
+				return true
+			}
+			path = path[:len(path)-1]
+		}
+		return false
+	}
+	if find(roots) {
+		for j := len(path) - 1; j >= 0; j-- {
+			if i, ok := byID[path[j]]; ok {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
 var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
@@ -915,7 +989,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	}
 	flat := index.rows
 	page := max(1, bounds.H)
-	view := useRowWindow(c, flat, page, 1, new(index.byID[sel]), 0, false, focus.Focus, selectRow, activate)
+	view := useRowWindow(c, flat, page, 1, new(treeRowOf(p.Roots, index.byID, sel)), false, 0, false, focus.Focus, selectRow, activate)
 	keys := func(ev *KeyEvent) {
 		if len(flat) == 0 {
 			return

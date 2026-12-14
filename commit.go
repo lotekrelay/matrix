@@ -77,24 +77,30 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 
 	r.root.host.resetAfterCommit()
 
-	for _, d := range r.pendingLayoutDestroys {
-		r.callCleanup(d.owner, d.fn)
+	if len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 || len(r.profiled) > 0 {
+		// Updates scheduled from layout effects, refs and profiler callbacks are
+		// urgent, so they render before this commit is painted.
+		r.RunWithUrgentLane(func() {
+			for _, d := range r.pendingLayoutDestroys {
+				r.callCleanup(d.owner, d.fn)
+			}
+			clear(r.pendingLayoutDestroys)
+			r.pendingLayoutDestroys = r.pendingLayoutDestroys[:0]
+			for _, f := range r.refAttach {
+				r.attachRef(f)
+			}
+			clear(r.refAttach)
+			r.refAttach = r.refAttach[:0]
+			r.runEffects(r.pendingLayoutEffects)
+			clear(r.pendingLayoutEffects)
+			r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
+			for _, f := range r.profiled {
+				r.reportProfile(f)
+			}
+			clear(r.profiled)
+			r.profiled = r.profiled[:0]
+		})
 	}
-	clear(r.pendingLayoutDestroys)
-	r.pendingLayoutDestroys = r.pendingLayoutDestroys[:0]
-	for _, f := range r.refAttach {
-		r.attachRef(f)
-	}
-	clear(r.refAttach)
-	r.refAttach = r.refAttach[:0]
-	r.runEffects(r.pendingLayoutEffects)
-	clear(r.pendingLayoutEffects)
-	r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
-	for _, f := range r.profiled {
-		r.reportProfile(f)
-	}
-	clear(r.profiled)
-	r.profiled = r.profiled[:0]
 
 	if len(r.stagedPassives) > 0 {
 		r.mu.Lock()
@@ -560,7 +566,7 @@ func (r *reconciler) routeEffectError(e effectError) {
 			cur.Alternate.CapturedStack = e.stack
 		}
 		if props, ok := cur.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
-			props.OnError(e.err, e.stack)
+			r.callRef(cur, func() { props.OnError(e.err, e.stack) })
 		}
 		markUpdateLaneFromFiberToRoot(cur, syncLane)
 		return

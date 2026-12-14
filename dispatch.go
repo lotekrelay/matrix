@@ -235,6 +235,8 @@ func (e *Root) scrollAncestor(start *HostNode, dx, dy int) bool {
 			cur.scrollX = nx
 			cur.scrollY = ny
 			cur.markLayoutOnlyDirty()
+			// A layer caches its scrolled children, so the cache is stale too.
+			cur.paintDirty = true
 			e.mu.Lock()
 			e.needFrame = true
 			e.mu.Unlock()
@@ -254,30 +256,6 @@ func (e *Root) handleEvent(ev inputEvent) {
 		return
 	}
 	switch ev := ev.(type) {
-	case nativePixelResizeEvent:
-		if cols, rows, err := e.term.Size(); err == nil && cols > 0 && rows > 0 {
-			if e.compositor != nil && e.nativeSurf != nil {
-				caps := e.Capabilities()
-				if caps.CellWidthPx <= 0 && ev.WidthPx > 0 && ev.HeightPx > 0 {
-					sc := max(1, e.nativeSurf.Scale())
-					e.compositor.SetCellSize(max(4, ev.WidthPx/cols)*sc, max(8, ev.HeightPx/rows)*sc)
-				}
-			}
-			e.handleEvent(ResizeEvent{Width: cols, Height: rows})
-			return
-		}
-		caps := e.Capabilities()
-		cw, ch := caps.CellWidthPx, caps.CellHeightPx
-		if cw <= 0 {
-			cw = 10
-		}
-		if ch <= 0 {
-			ch = 20
-		}
-		cols := max(10, ev.WidthPx/max(1, cw))
-		rows := max(4, ev.HeightPx/max(1, ch))
-		e.handleEvent(ResizeEvent{Width: cols, Height: rows})
-		return
 	case ResizeEvent:
 		if ev.Width <= 0 || ev.Height <= 0 {
 			return
@@ -330,6 +308,11 @@ func (e *Root) handleEvent(ev inputEvent) {
 			return
 		}
 		dispatchKeyEvent(focusedNode, &ke)
+		// A key the focused control acted on is keyboard use of that control, so its focus
+		// shows even if a click put it there. Keys it lets through are the application's.
+		if focusedNode != nil && (ke.PropagationStopped() || ke.DefaultPrevented()) {
+			e.focus.Reveal()
+		}
 
 		e.mu.Lock()
 		subs := slices.Clone(e.keySubs)
@@ -424,13 +407,18 @@ func (e *Root) handleEvent(ev inputEvent) {
 					break
 				}
 			}
-			dispatchMouseEvent(target, &me, mouseDown)
-			if ev.Button == MouseLeft {
-				clickEv := ev
-				clickEv.Target = target
-				clickEv.stopped, clickEv.prevented = false, false
-				dispatchMouseEvent(target, &clickEv, mouseClick)
-			}
+			// Focus a handler moves while answering the press was still placed by the pointer.
+			e.pointerPressGID.Store(currentGoroutineID())
+			func() {
+				defer e.pointerPressGID.Store(0)
+				dispatchMouseEvent(target, &me, mouseDown)
+				if ev.Button == MouseLeft {
+					clickEv := ev
+					clickEv.Target = target
+					clickEv.stopped, clickEv.prevented = false, false
+					dispatchMouseEvent(target, &clickEv, mouseClick)
+				}
+			}()
 		case MouseRelease:
 			e.mu.Lock()
 			e.capturedNode = nil
@@ -488,8 +476,10 @@ func (e *Root) setMouseShape(shape MouseShape) {
 	if !caps.MouseShapes {
 		return
 	}
+	if !e.lockTermWrite() {
+		return
+	}
 	e.mouseShape = shape
-	e.termWriteMu.Lock()
 	_, _ = io.WriteString(e.term, formatMouseShape(shape, caps.mouseShapeX11Names()))
 	e.termWriteMu.Unlock()
 }

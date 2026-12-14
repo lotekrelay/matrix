@@ -121,6 +121,11 @@ type HostNode struct {
 	measureN        uint8
 	measureNext     uint8
 	measureCache    [measureCacheSize]measureEntry
+	// The widest unbreakable run of the text, kept until the text or wrap mode changes.
+	minWordText     string
+	minWordWidth    int
+	minWordChars    bool
+	minWordKnown    bool
 	measureSpill    []measureEntry
 	measureSpillGen uint64
 
@@ -166,9 +171,6 @@ func (n *HostNode) Bounds() Rect {
 	}
 	return n.rect
 }
-
-// Rect is an alias for [HostNode.Bounds].
-func (n *HostNode) Rect() Rect { return n.Bounds() }
 
 // ContentRect returns the node's inner content [Rect] (inside borders, morphonic ring, and padding).
 func (n *HostNode) ContentRect() Rect {

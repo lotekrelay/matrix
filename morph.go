@@ -9,18 +9,15 @@ import (
 
 // Canonical Neo elevation bounds and defaults.
 const (
-	MinElevation            = -5
-	MaxElevation            = 5
-	MinShallowElevation     = -3
-	MaxShallowElevation     = 3
-	DefaultElevation        = 3
-	DefaultHoverElevation   = -1
-	DefaultActiveElevation  = -2
-	DefaultPressedElevation = -2
+	MinElevation        = -5
+	MaxElevation        = 5
+	MinShallowElevation = -3
+	MaxShallowElevation = 3
+	DefaultElevation    = 3
 )
 
-// CoerceElevation clamps elevation v into [minV, maxV] (defaulting to [-5, +5] if bounds are zero).
-func CoerceElevation(v, minV, maxV int) int {
+// coerceElevation clamps elevation v into [minV, maxV] (defaulting to [-5, +5] if bounds are zero).
+func coerceElevation(v, minV, maxV int) int {
 	if minV == 0 && maxV == 0 {
 		minV, maxV = MinElevation, MaxElevation
 	}
@@ -30,15 +27,15 @@ func CoerceElevation(v, minV, maxV int) int {
 	return min(maxV, max(minV, v))
 }
 
-// ResolveElevation computes the effective elevation given base, hover delta, active override,
+// resolveElevation computes the effective elevation given base, hover delta, active override,
 // and live hovered / active states, clamped to [-5, +5].
-func ResolveElevation(base, hoverDelta, active int, hovered, activeState bool) int {
-	eff := CoerceElevation(base, MinElevation, MaxElevation)
+func resolveElevation(base, hoverDelta, active int, hovered, activeState bool) int {
+	eff := coerceElevation(base, MinElevation, MaxElevation)
 	if activeState && active != 0 {
-		return CoerceElevation(active, MinElevation, MaxElevation)
+		return coerceElevation(active, MinElevation, MaxElevation)
 	}
 	if hovered && hoverDelta != 0 {
-		eff = CoerceElevation(eff+hoverDelta, MinElevation, MaxElevation)
+		eff = coerceElevation(eff+hoverDelta, MinElevation, MaxElevation)
 	}
 	return eff
 }
@@ -67,14 +64,14 @@ type morphVisual struct {
 	RenderMode   SurfaceRenderMode
 	CustomBG     Color
 	CustomFG     Color
-	Tween        SurfaceTweenFrom
+	Tween        surfaceTweenFrom
 	TweenT       float64
 	AsymRight    bool
 }
 
 func morphVisualFromStyle(s Style, th Theme) morphVisual {
 	return morphVisual{
-		Elevation:    CoerceElevation(s.SurfaceElevation, MinElevation, MaxElevation),
+		Elevation:    coerceElevation(s.SurfaceElevation, MinElevation, MaxElevation),
 		Pressed:      s.SurfacePressed,
 		Convex:       s.SurfaceConvex,
 		Glass:        s.SurfaceGlass,
@@ -89,15 +86,15 @@ func morphVisualFromStyle(s Style, th Theme) morphVisual {
 		Focused:      s.SurfaceFocused,
 		Active:       s.SurfaceActive,
 		Skeleton:     s.SurfaceSkeleton,
-		PulsePhase:   s.SurfacePulsePhase,
-		Wave:         s.SurfaceWave,
-		WaveElev:     s.SurfaceWaveElev,
-		WaveCoalesce: s.SurfaceWaveCoalesce,
-		RenderMode:   th.Render,
+		PulsePhase:   s.surfacePulsePhase,
+		Wave:         s.surfaceWave,
+		WaveElev:     s.surfaceWaveElev,
+		WaveCoalesce: s.surfaceWaveCoalesce,
+		RenderMode:   th.RenderMode,
 		CustomBG:     s.BG,
 		CustomFG:     s.FG,
-		Tween:        s.SurfaceTween,
-		TweenT:       s.SurfaceTweenT,
+		Tween:        s.surfaceTween,
+		TweenT:       s.surfaceTweenT,
 	}
 }
 
@@ -106,12 +103,12 @@ func (v morphVisual) fromVisual() (morphVisual, bool) {
 		return morphVisual{}, false
 	}
 	cp := v
-	cp.Elevation = CoerceElevation(v.Tween.Elevation, MinElevation, MaxElevation)
+	cp.Elevation = coerceElevation(v.Tween.Elevation, MinElevation, MaxElevation)
 	cp.Pressed = v.Tween.Pressed
 	cp.Hovered = v.Tween.Hovered
 	cp.Focused = v.Tween.Focused
 	cp.Active = v.Tween.Active
-	cp.Tween = SurfaceTweenFrom{}
+	cp.Tween = surfaceTweenFrom{}
 	cp.TweenT = 0
 	return cp, true
 }
@@ -124,18 +121,18 @@ const (
 
 type surfaceTween struct {
 	init        bool
-	from, to    SurfaceTweenFrom
+	from, to    surfaceTweenFrom
 	step, steps int
 	lastTick    int
 }
 
 func surfaceTweenEase(t float64) float64 { return cubicBezierEase(t, 0, 0, 0.58, 1) }
 
-func (st *surfaceTween) advance(target SurfaceTweenFrom, tick int, animate bool) (SurfaceTweenFrom, float64, bool) {
+func (st *surfaceTween) advance(target surfaceTweenFrom, tick int, animate bool) (surfaceTweenFrom, float64, bool) {
 	target.Set = true
 	if !st.init || !animate {
 		*st = surfaceTween{init: true, to: target, lastTick: tick}
-		return SurfaceTweenFrom{}, 0, false
+		return surfaceTweenFrom{}, 0, false
 	}
 	if tick != st.lastTick {
 		st.step = min(st.steps, st.step+max(0, tick-st.lastTick))
@@ -158,7 +155,7 @@ func (st *surfaceTween) advance(target SurfaceTweenFrom, tick int, animate bool)
 	}
 	st.to = target
 	if st.step >= st.steps {
-		return SurfaceTweenFrom{}, 0, false
+		return surfaceTweenFrom{}, 0, false
 	}
 	return st.from, float64(st.step) / float64(st.steps), true
 }
@@ -1231,7 +1228,7 @@ func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight boo
 	}
 	proto, native := isNativePixelProto(cfg.RenderMode, buf.Caps)
 	if !native || cfg.TweenT <= 0 || cfg.TweenT >= 1 {
-		cfg.Tween = SurfaceTweenFrom{}
+		cfg.Tween = surfaceTweenFrom{}
 		cfg.TweenT = 0
 	}
 
@@ -1497,10 +1494,10 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 			putCachedSurfaceStrips(cacheKey, set)
 		}
 		if set.strips[0].pb != nil {
-			buf.DrawImagePrehashed(surfaceStripID(rect, 10), leftRect, set.strips[0].pb, set.strips[0].hash, proto)
+			buf.drawImagePrehashed(surfaceStripID(rect, 10), leftRect, set.strips[0].pb, set.strips[0].hash, proto)
 		}
 		if set.strips[1].pb != nil {
-			buf.DrawImagePrehashed(surfaceStripID(rect, 11), rightRect, set.strips[1].pb, set.strips[1].hash, proto)
+			buf.drawImagePrehashed(surfaceStripID(rect, 11), rightRect, set.strips[1].pb, set.strips[1].hash, proto)
 		}
 		return
 	}
@@ -1542,17 +1539,17 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 		putCachedSurfaceStrips(cacheKey, set)
 	}
 	if set.strips[0].pb != nil {
-		buf.DrawImagePrehashed(surfaceStripID(rect, 0), topStrip, set.strips[0].pb, set.strips[0].hash, proto)
+		buf.drawImagePrehashed(surfaceStripID(rect, 0), topStrip, set.strips[0].pb, set.strips[0].hash, proto)
 	}
 	if set.strips[1].pb != nil {
-		buf.DrawImagePrehashed(surfaceStripID(rect, 1), botStrip, set.strips[1].pb, set.strips[1].hash, proto)
+		buf.drawImagePrehashed(surfaceStripID(rect, 1), botStrip, set.strips[1].pb, set.strips[1].hash, proto)
 	}
 	if midH > 0 {
 		if set.strips[2].pb != nil {
-			buf.DrawImagePrehashed(surfaceStripID(rect, 2), leftStrip, set.strips[2].pb, set.strips[2].hash, proto)
+			buf.drawImagePrehashed(surfaceStripID(rect, 2), leftStrip, set.strips[2].pb, set.strips[2].hash, proto)
 		}
 		if set.strips[3].pb != nil {
-			buf.DrawImagePrehashed(surfaceStripID(rect, 3), rightStrip, set.strips[3].pb, set.strips[3].hash, proto)
+			buf.drawImagePrehashed(surfaceStripID(rect, 3), rightStrip, set.strips[3].pb, set.strips[3].hash, proto)
 		}
 	}
 }
@@ -2081,7 +2078,7 @@ type surfaceVisualKey struct {
 	wave         float64
 	waveCoalesce bool
 	waveElev     int
-	tween        SurfaceTweenFrom
+	tween        surfaceTweenFrom
 	tweenT       float64
 	asymRight    bool
 }

@@ -605,6 +605,11 @@ type Buffer struct {
 	linkMap map[string]uint32
 
 	imgIdx imageIndex
+
+	// backdrop holds, for a layer's buffer, the cells it was painted over,
+	// and backdropClip the part of it that was visible then.
+	backdrop     []Cell
+	backdropClip Rect
 }
 
 // NewBuffer allocates a [Buffer] of size w x h filled with blank cells.
@@ -995,6 +1000,102 @@ func (b *Buffer) notePlacement(r Rect) {
 		r = r.Intersect(Rect{W: b.Width, H: b.Height})
 		if r.Intersect(b.region) != r {
 			b.regionRead = b.regionRead.Union(r)
+		}
+	}
+}
+
+// backdropAt returns dst's cell under layer cell i of r, with its hyperlink
+// re-interned into b; outside dst it is a transparent cell.
+func (b *Buffer) backdropAt(dst *Buffer, r Rect, i int) Cell {
+	x, y := r.X+i%r.W, r.Y+i/r.W
+	if x < 0 || y < 0 || x >= dst.Width || y >= dst.Height {
+		return transparentCell()
+	}
+	c := dst.Cells[y*dst.Width+x]
+	if c.linkID != 0 {
+		c.linkID = b.internLink(dst.linkURL(c.linkID))
+	}
+	return c
+}
+
+// layerClip is the part of layer rect r visible through dst's clip, in the
+// layer's own coordinates.
+func layerClip(dst *Buffer, r Rect) Rect {
+	c := dst.clip.Intersect(r)
+	c.X -= r.X
+	c.Y -= r.Y
+	return c
+}
+
+// paintOver starts a repaint of layer buffer b, sized to r, over the cells
+// under r in dst: b begins as a copy of them and clipped as dst is, so what is
+// painted into it reads, blends and clips exactly as it would painted into dst.
+func (b *Buffer) paintOver(dst *Buffer, r Rect) {
+	b.ClearTransparent()
+	b.backdrop = b.backdrop[:0]
+	for i := range r.W * r.H {
+		b.backdrop = append(b.backdrop, b.backdropAt(dst, r, i))
+	}
+	copy(b.Cells, b.backdrop)
+	b.backdropClip = layerClip(dst, r)
+	b.clip = b.backdropClip
+}
+
+// keepPainted reduces b to the cells painted since paintOver; the rest become
+// transparent, so blitting b writes only what the layer itself drew.
+func (b *Buffer) keepPainted() {
+	for i := range b.Cells {
+		if sameCell(&b.Cells[i], &b.backdrop[i]) {
+			b.Cells[i] = transparentCell()
+		}
+	}
+}
+
+// paintedOver reports whether the cells under r in dst are still the ones
+// layer buffer b was painted over.
+func (b *Buffer) paintedOver(dst *Buffer, r Rect) bool {
+	if len(b.backdrop) != r.W*r.H || b.backdropClip != layerClip(dst, r) {
+		return false
+	}
+	for i := range b.backdrop {
+		x, y := r.X+i%r.W, r.Y+i/r.W
+		if x < 0 || y < 0 || x >= dst.Width || y >= dst.Height {
+			if !b.backdrop[i].isTransparent() {
+				return false
+			}
+			continue
+		}
+		c, s := dst.Cells[y*dst.Width+x], b.backdrop[i]
+		if dst.linkURL(c.linkID) != b.linkURL(s.linkID) {
+			return false
+		}
+		c.linkID = s.linkID
+		if !sameCell(&c, &s) {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreContinuations follows a blit of layer at (x0, y0): where the layer
+// only recoloured the first half of a wide character, the blit rewrote its
+// second half too, which painting directly leaves as it was. Put it back.
+func (b *Buffer) restoreContinuations(layer *Buffer, x0, y0 int) {
+	for ly := range layer.Height {
+		for lx := range layer.Width - 1 {
+			i := ly*layer.Width + lx
+			if layer.Cells[i].Width != 2 || !layer.Cells[i+1].isTransparent() || layer.backdrop[i+1].Width != 0 {
+				continue
+			}
+			x, y := x0+lx+1, y0+ly
+			if !b.clip.Contains(x, y) || !b.clip.Contains(x-1, y) || b.Cells[y*b.Width+x-1].Width != 2 {
+				continue
+			}
+			c := layer.backdrop[i+1]
+			if c.linkID != 0 {
+				c.linkID = b.internLink(layer.linkURL(c.linkID))
+			}
+			b.Cells[y*b.Width+x] = c
 		}
 	}
 }
@@ -1537,16 +1638,16 @@ func (b *Buffer) DrawBorder(r Rect, kind BorderKind, sides BorderSides, fg, bg C
 
 // DrawImage renders img into rect using mode, resolving [GraphicsAuto] against b.Caps.
 func (b *Buffer) DrawImage(rect Rect, img *Framebuffer, mode GraphicsMode) {
-	b.DrawImageWithID(0, rect, img, mode)
+	b.drawImageWithID(0, rect, img, mode)
 }
 
-// DrawImageWithID renders img into rect with a stable placement ID for zero-retransmit Kitty diffing.
-func (b *Buffer) DrawImageWithID(id uint32, rect Rect, img *Framebuffer, mode GraphicsMode) {
+// drawImageWithID renders img into rect with a stable placement ID for zero-retransmit Kitty diffing.
+func (b *Buffer) drawImageWithID(id uint32, rect Rect, img *Framebuffer, mode GraphicsMode) {
 	b.drawImageInternal(id, rect, img, 0, false, mode)
 }
 
-// DrawImagePrehashed renders an immutable [Framebuffer] with a precomputed ContentHash.
-func (b *Buffer) DrawImagePrehashed(id uint32, rect Rect, img *Framebuffer, preHash uint64, mode GraphicsMode) {
+// drawImagePrehashed renders an immutable [Framebuffer] with a precomputed ContentHash.
+func (b *Buffer) drawImagePrehashed(id uint32, rect Rect, img *Framebuffer, preHash uint64, mode GraphicsMode) {
 	b.drawImageInternal(id, rect, img, preHash, true, mode)
 }
 

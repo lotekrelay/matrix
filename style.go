@@ -182,8 +182,8 @@ func (r Radius) String() string {
 	}
 }
 
-// SurfaceTweenFrom captures the origin interaction state during a smooth morphonic transition.
-type SurfaceTweenFrom struct {
+// surfaceTweenFrom captures the origin interaction state during a smooth morphonic transition.
+type surfaceTweenFrom struct {
 	Set       bool
 	Elevation int
 	Pressed   bool
@@ -489,7 +489,10 @@ type TextAlign uint8
 
 // TextAlign constants control horizontal line alignment for text and border titles.
 const (
-	TextLeft TextAlign = iota
+	// TextAuto is the zero value: the element's own alignment, which is left for text, border
+	// titles and table cells, and centered for [DisplayText].
+	TextAuto TextAlign = iota
+	TextLeft
 	TextCenter
 	TextRight
 )
@@ -595,12 +598,12 @@ type Style struct {
 	SurfaceFocused      bool
 	SurfaceActive       bool
 	SurfaceSkeleton     bool
-	SurfacePulsePhase   float64
-	SurfaceWave         float64
-	SurfaceWaveElev     int
-	SurfaceWaveCoalesce bool
-	SurfaceTween        SurfaceTweenFrom
-	SurfaceTweenT       float64
+	surfacePulsePhase   float64
+	surfaceWave         float64
+	surfaceWaveElev     int
+	surfaceWaveCoalesce bool
+	surfaceTween        surfaceTweenFrom
+	surfaceTweenT       float64
 
 	// Colors, gradients, shadows & typography
 	FG             Color
@@ -863,7 +866,7 @@ func (s Style) Surface() Style {
 func (s Style) Elevation(level int) Style {
 	s.Morph = true
 	s.Border = BorderNone
-	s.SurfaceElevation = CoerceElevation(level, MinElevation, MaxElevation)
+	s.SurfaceElevation = coerceElevation(level, MinElevation, MaxElevation)
 	return s
 }
 
@@ -887,7 +890,7 @@ func (s Style) Pressed(depth ...int) Style {
 	s.Morph = true
 	s.Border = BorderNone
 	s.SurfacePressed = true
-	s.SurfaceElevation = -CoerceElevation(d, 1, MaxElevation)
+	s.SurfaceElevation = -coerceElevation(d, 1, MaxElevation)
 	return s
 }
 
@@ -987,7 +990,7 @@ func (s Style) Skeleton(pulsePhase float64) Style {
 	s.Morph = true
 	s.Border = BorderNone
 	s.SurfaceSkeleton = true
-	s.SurfacePulsePhase = normZero(pulsePhase)
+	s.surfacePulsePhase = normZero(pulsePhase)
 	return s
 }
 
@@ -1063,12 +1066,12 @@ func (s Style) Equal(o Style) bool {
 		s.SurfaceFocused == o.SurfaceFocused &&
 		s.SurfaceActive == o.SurfaceActive &&
 		s.SurfaceSkeleton == o.SurfaceSkeleton &&
-		floatsIdentical(s.SurfacePulsePhase, o.SurfacePulsePhase) &&
-		floatsIdentical(s.SurfaceWave, o.SurfaceWave) &&
-		s.SurfaceWaveElev == o.SurfaceWaveElev &&
-		s.SurfaceWaveCoalesce == o.SurfaceWaveCoalesce &&
-		s.SurfaceTween == o.SurfaceTween &&
-		floatsIdentical(s.SurfaceTweenT, o.SurfaceTweenT) &&
+		floatsIdentical(s.surfacePulsePhase, o.surfacePulsePhase) &&
+		floatsIdentical(s.surfaceWave, o.surfaceWave) &&
+		s.surfaceWaveElev == o.surfaceWaveElev &&
+		s.surfaceWaveCoalesce == o.surfaceWaveCoalesce &&
+		s.surfaceTween == o.surfaceTween &&
+		floatsIdentical(s.surfaceTweenT, o.surfaceTweenT) &&
 		s.FG == o.FG &&
 		s.BG == o.BG &&
 		s.Attrs == o.Attrs &&
@@ -1228,33 +1231,75 @@ func (s Style) Merge(over Style) Style {
 	if over.BorderTitle != "" {
 		s.BorderTitle = over.BorderTitle
 	}
-	if over.BorderTitleAlign != 0 {
+	if over.BorderTitleAlign != TextAuto {
 		s.BorderTitleAlign = over.BorderTitleAlign
 	}
 	if over.Morph {
 		s.Morph = true
 		s.Border = BorderNone
+	}
+	if over.SurfaceElevation != 0 {
 		s.SurfaceElevation = over.SurfaceElevation
-		s.SurfacePressed = over.SurfacePressed
-		s.SurfaceConvex = over.SurfaceConvex
-		s.SurfaceGlass = over.SurfaceGlass
-		s.SurfaceFilled = over.SurfaceFilled
-		s.SurfaceOpaque = over.SurfaceOpaque
-		s.SurfaceTinted = over.SurfaceTinted
-		s.SurfaceBorderless = over.SurfaceBorderless
-		s.SurfaceShadow = over.SurfaceShadow
+	}
+	if over.SurfacePressed {
+		s.SurfacePressed = true
+	}
+	if over.SurfaceConvex {
+		s.SurfaceConvex = true
+	}
+	if over.SurfaceGlass {
+		s.SurfaceGlass = true
+	}
+	if over.SurfaceFilled {
+		s.SurfaceFilled = true
+	}
+	if over.SurfaceOpaque {
+		s.SurfaceOpaque = true
+	}
+	if over.SurfaceTinted {
+		s.SurfaceTinted = true
+	}
+	if over.SurfaceBorderless {
+		s.SurfaceBorderless = true
+	}
+	if over.SurfaceShadow {
+		s.SurfaceShadow = true
+	}
+	if over.SurfaceRadius != RadiusMD {
 		s.SurfaceRadius = over.SurfaceRadius
+	}
+	if over.SurfaceRole != RoleDefault {
 		s.SurfaceRole = over.SurfaceRole
-		s.SurfaceHovered = over.SurfaceHovered
-		s.SurfaceFocused = over.SurfaceFocused
-		s.SurfaceActive = over.SurfaceActive
-		s.SurfaceSkeleton = over.SurfaceSkeleton
-		s.SurfacePulsePhase = over.SurfacePulsePhase
-		s.SurfaceWave = over.SurfaceWave
-		s.SurfaceWaveElev = over.SurfaceWaveElev
-		s.SurfaceWaveCoalesce = over.SurfaceWaveCoalesce
-		s.SurfaceTween = over.SurfaceTween
-		s.SurfaceTweenT = over.SurfaceTweenT
+	}
+	if over.SurfaceHovered {
+		s.SurfaceHovered = true
+	}
+	if over.SurfaceFocused {
+		s.SurfaceFocused = true
+	}
+	if over.SurfaceActive {
+		s.SurfaceActive = true
+	}
+	if over.SurfaceSkeleton {
+		s.SurfaceSkeleton = true
+	}
+	if over.surfacePulsePhase != 0 {
+		s.surfacePulsePhase = over.surfacePulsePhase
+	}
+	if over.surfaceWave != 0 {
+		s.surfaceWave = over.surfaceWave
+	}
+	if over.surfaceWaveElev != 0 {
+		s.surfaceWaveElev = over.surfaceWaveElev
+	}
+	if over.surfaceWaveCoalesce {
+		s.surfaceWaveCoalesce = true
+	}
+	if over.surfaceTween.Set {
+		s.surfaceTween = over.surfaceTween
+	}
+	if over.surfaceTweenT != 0 {
+		s.surfaceTweenT = over.surfaceTweenT
 	}
 	if over.FG.IsSet() {
 		s.FG = over.FG
@@ -1280,7 +1325,7 @@ func (s Style) Merge(over Style) Style {
 	if over.ShadowColor.IsSet() {
 		s.ShadowColor = over.ShadowColor
 	}
-	if over.TextAlign != 0 {
+	if over.TextAlign != TextAuto {
 		s.TextAlign = over.TextAlign
 	}
 	if over.TextWrap != 0 {
@@ -1340,21 +1385,43 @@ func (s Style) borderInsets() Edges {
 }
 
 func (s Style) morphInsets() Edges {
-	halo := 0
 	minDim := 5
 	if s.SurfaceBorderless {
 		minDim = 3
 	}
 	fitsDeclared := !dimSmallerThan(s.Height, minDim) && !dimSmallerThan(s.Width, minDim) &&
 		(s.MaxWidth <= 0 || s.MaxWidth >= minDim) && (s.MaxHeight <= 0 || s.MaxHeight >= minDim)
-	if s.SurfaceShadow && fitsDeclared {
+	w, wOK := resolvedCells(s.Width)
+	h, hOK := resolvedCells(s.Height)
+	return s.morphEdges(fitsDeclared, w, wOK, h, hOK)
+}
+
+// borderInsetsAt is borderInsets for a node laid out at w×h cells. A surface
+// takes its edges from that size, the one its perimeter is painted at, rather
+// than from its declared dimensions.
+func (s Style) borderInsetsAt(w, h int) Edges {
+	if !s.Morph {
+		return s.borderInsets()
+	}
+	minDim := 5
+	if s.SurfaceBorderless {
+		minDim = 3
+	}
+	return s.morphEdges(w >= minDim && h >= minDim, w, true, h, true)
+}
+
+// morphEdges resolves a surface's insets from its width and height, each
+// known or not.
+func (s Style) morphEdges(fits bool, w int, wOK bool, h int, hOK bool) Edges {
+	halo := 0
+	if s.SurfaceShadow && fits {
 		halo = 1
 	}
 
 	var bt, bb, bl, br int
-	hasRelief := s.SurfaceElevation != 0 || (s.SurfaceTween.Set && s.SurfaceTween.Elevation != 0)
+	hasRelief := s.SurfaceElevation != 0 || (s.surfaceTween.Set && s.surfaceTween.Elevation != 0)
 	if s.SurfaceBorderless && hasRelief {
-		if h, ok := resolvedCells(s.Height); !ok || h >= 3 {
+		if !hOK || h >= 3 {
 			if s.Padding.Top == 0 {
 				bt = 1
 			}
@@ -1370,8 +1437,8 @@ func (s Style) morphInsets() Edges {
 		}
 	}
 	if !s.SurfaceBorderless {
-		if h, ok := resolvedCells(s.Height); ok && h <= 1 {
-			if w, okW := resolvedCells(s.Width); !okW || w >= 4 {
+		if hOK && h <= 1 {
+			if !wOK || w >= 4 {
 				bl, br = 1, 1
 			}
 		} else {

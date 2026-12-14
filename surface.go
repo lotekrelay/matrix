@@ -1,125 +1,5 @@
 package matrix
 
-import (
-	"errors"
-	"os"
-)
-
-// errNativeOverlayUnsupported is returned internally when a strictly terminal-anchored
-// pixel overlay cannot be attached in the current host environment.
-var errNativeOverlayUnsupported = errors.New("matrix: terminal-anchored overlay unavailable in this environment")
-
-type nativeOverlayConfig struct {
-	CellW int
-	CellH int
-	Scale int
-}
-
-type nativePixelResizeEvent struct {
-	WidthPx  int
-	HeightPx int
-}
-
-func (nativePixelResizeEvent) isInputEvent() {}
-
-// nativeSurface is implemented per OS strictly as a terminal-anchored overlay.
-type nativeSurface interface {
-	Present(fb *Framebuffer) error
-	Resize(widthPx, heightPx int) error
-	Size() (widthPx, heightPx int)
-	Scale() int
-	Backend() string
-	Events() <-chan inputEvent
-	Close() error
-}
-
-// rgbaToBGRA converts packed RGBA8888 pixels into little-endian ARGB8888/BGRA8888
-// expected by X11 ZPixmap, Win32 DIB, and macOS CGImage.
-func rgbaToBGRA(dst, src []byte) {
-	n := min(len(dst), len(src)) &^ 3
-	for i := 0; i < n; i += 4 {
-		dst[i] = src[i+2]
-		dst[i+1] = src[i+1]
-		dst[i+2] = src[i]
-		dst[i+3] = src[i+3]
-	}
-}
-
-func (e *Root) openNativeSurfaceIfConfigured() {
-	if e.opts.Inline {
-		return
-	}
-	e.mu.Lock()
-	caps := e.caps
-	termCols, termRows := e.width, e.height
-	renderMode := e.theme.Render
-	if e.opts.HasRenderMode && renderMode == RenderAuto {
-		renderMode = e.opts.RenderMode
-	}
-	e.mu.Unlock()
-
-	// Only attempt an invisible terminal-anchored OS overlay when the developer explicitly
-	// requested RenderPixels and the terminal itself has no in-terminal pixel capability.
-	if renderMode != RenderPixels || caps.SupportsPixels() || caps.InVSCode || caps.InSSH {
-		return
-	}
-
-	cw, ch := caps.CellWidthPx, caps.CellHeightPx
-	if cw <= 0 {
-		cw = 10
-	}
-	if ch <= 0 {
-		ch = 20
-	}
-
-	getenv := os.Getenv
-	if e.opts.HasEnv {
-		getenv = EnvLookup(e.opts.Env)
-	}
-	surf, err := openNativeSurface(nativeOverlayConfig{CellW: cw, CellH: ch, Scale: 1}, getenv)
-	if err != nil {
-		return
-	}
-
-	// Match the overlay's pixel-per-cell geometry to the host terminal grid so mouse
-	// coordinates coming from the terminal align 1:1 with rendered controls.
-	if sw, sh := surf.Size(); sw > 0 && sh > 0 {
-		if termCols > 0 && termRows > 0 {
-			if caps.CellWidthPx <= 0 {
-				cw = max(4, sw/termCols)
-			}
-			if caps.CellHeightPx <= 0 {
-				ch = max(8, sh/termRows)
-			}
-		} else {
-			cols := max(10, sw/cw)
-			rows := max(4, sh/ch)
-			e.mu.Lock()
-			e.width, e.height = cols, rows
-			e.mu.Unlock()
-		}
-	}
-
-	physScale := max(1, surf.Scale())
-	e.compositor = newPixelCompositor(cw*physScale, ch*physScale)
-	e.nativeSurf = surf
-
-	evCh := surf.Events()
-	go func() {
-		for {
-			select {
-			case <-e.quitCh:
-				return
-			case ev, ok := <-evCh:
-				if !ok {
-					return
-				}
-				e.events.push(ev)
-			}
-		}
-	}()
-}
-
 // RenderFramebuffer composites the current mounted UI tree directly into a
 // HiDPI RGBA [Framebuffer] using Matrix's unified pixel renderer, regardless
 // of the host terminal's display capabilities.
@@ -157,17 +37,22 @@ func (e *Root) RenderFramebuffer(cellW, cellH int) *Framebuffer {
 	return fb
 }
 
+// shouldUseFullPixelFrame reports whether the whole screen is drawn as one image.
+//
+// That replaces the terminal's own text with a picture of text: it cannot be selected,
+// searched or read by a screen reader, it is set in a font found on the machine the program
+// runs on rather than the user's, every frame costs a full image, and a terminal that turns
+// out not to draw the image shows nothing at all. So it is never chosen for the application:
+// only [RenderPixels] asks for it, and only where the terminal has no way to put pixels
+// under its text. Kitty graphics always can, so it never needs it.
 func shouldUseFullPixelFrame(inline bool, mode SurfaceRenderMode, caps Capabilities, root *HostNode, portals []*HostNode) bool {
-	if inline || mode == RenderText || caps.KittyGraphics {
+	if inline || mode != RenderPixels || caps.KittyGraphics {
 		return false
 	}
 	if caps.ITerm2Graphics {
 		return true
 	}
-	if caps.Sixel && treeHasMorphSurface(root, portals) {
-		return mode == RenderPixels || caps.CellHeightPx <= 0 || caps.CellHeightPx%6 != 0
-	}
-	return false
+	return caps.Sixel && treeHasMorphSurface(root, portals)
 }
 
 func fullPixelCellSize(caps Capabilities, cols int) (int, int) {

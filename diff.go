@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 type diffStats struct {
@@ -66,6 +69,8 @@ type diffRenderer struct {
 	skipScroll  bool
 
 	binds [1024]uint32
+
+	ansi16Cache map[ansi16PairKey]ansi16PairColors
 
 	inlineMove func(buf []byte, row, col int) []byte
 }
@@ -318,7 +323,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 			for _, raw := range lines {
 				for _, seg := range strings.Split(raw, "\n") {
 					seg = strings.TrimSuffix(seg, "\r")
-					buf = append(buf, seg...)
+					buf = append(buf, sanitizeAboveLine(seg)...)
 					buf = append(buf, seqResetSGR...)
 					buf = append(buf, "\r\n"...)
 				}
@@ -559,6 +564,28 @@ func graphemePrintable(s string) bool {
 	return true
 }
 
+// sanitizeAboveLine keeps a line printed above the inline block from driving the terminal, as
+// cell text already is: ESC, C0 controls other than tab, DEL and C1 controls are dropped, and
+// bytes that are not UTF-8 become U+FFFD.
+func sanitizeAboveLine(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < 0x20 && c != '\t') || c >= 0x7f {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && (r < 0x20 || (r >= 0x7f && r <= 0x9f)) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func appendOSC8URI(buf []byte, uri string) []byte {
 	const hex = "0123456789ABCDEF"
 	for i := 0; i < len(uri); i++ {
@@ -622,6 +649,66 @@ type diffCursor struct {
 	curLink      uint32
 	sgrKnown     bool
 	changed      int
+
+	// sgrFG, sgrBG and sgrAttrs are what the terminal was last sent for curFG, curBG and
+	// curAttrs. They differ from them only on a 16-color terminal, where the colors are
+	// palette entries and bold is withheld from text it would make unreadable.
+	sgrFG    Color
+	sgrBG    Color
+	sgrAttrs TextAttr
+}
+
+// ansi16Colors holds the palette as cell colors, so mapped colors compare by value.
+var ansi16Colors = func() (t [16]Color) {
+	for i := range t {
+		t[i] = ANSI16(uint8(i))
+	}
+	return t
+}()
+
+// isAreaGlyph reports whether r fills part of its cell with the foreground color the way a
+// background does: block elements, sextants and other mosaics, and the pill end-caps. Their
+// foreground must be the same palette entry the color maps to as a background, or a surface
+// would change shade where its edge meets its interior.
+func isAreaGlyph(r rune) bool {
+	return (r >= 0x2580 && r <= 0x259F) || (r >= 0x1FB00 && r <= 0x1FBFF) || (r >= 0xE0B0 && r <= 0xE0BF)
+}
+
+type ansi16PairKey struct {
+	fg, bg     Color
+	text, bold bool
+}
+
+type ansi16PairColors struct {
+	fg, bg Color
+	plain  bool
+}
+
+// ansi16Pair maps a cell's colors to the 16-color palette. The background and the foreground
+// of an area glyph each take their nearest entry. The foreground of text also keeps the
+// contrast it had against its background, and plain reports that it must be sent without
+// bold to do so; see [ansi16TextIndex].
+func (d *diffRenderer) ansi16Pair(fg, bg Color, text, bold bool) (mfg, mbg Color, plain bool) {
+	key := ansi16PairKey{fg: fg, bg: bg, text: text, bold: text && bold}
+	if hit, ok := d.ansi16Cache[key]; ok {
+		return hit.fg, hit.bg, hit.plain
+	}
+	mfg, mbg = fg, bg
+	if isPaletteOrRGB(bg) {
+		mbg = ansi16Colors[bg.toANSI16()]
+	}
+	if isPaletteOrRGB(fg) {
+		fi := fg.toANSI16()
+		if text && fg.kind != colorANSI16 && isPaletteOrRGB(bg) {
+			fi, plain = ansi16TextIndex(fg, bg, fi, mbg.Index, bold)
+		}
+		mfg = ansi16Colors[fi]
+	}
+	if d.ansi16Cache == nil || len(d.ansi16Cache) >= 4096 {
+		d.ansi16Cache = make(map[ansi16PairKey]ansi16PairColors, 256)
+	}
+	d.ansi16Cache[key] = ansi16PairColors{fg: mfg, bg: mbg, plain: plain}
+	return mfg, mbg, plain
 }
 
 func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back []Cell, nc *Cell, hasGraphics bool) []byte {
@@ -631,7 +718,7 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 		if !bound && dc.termY == y && dc.termX >= 0 && dc.termX < x {
 			gap := back[dc.termX:x]
 			if dc.sgrKnown && !hasGraphics && len(gap) <= maxBridgedGap &&
-				bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) {
+				bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) && d.bridgeKeepsPalette(gap, dc) {
 				buf = appendBridge(buf, gap)
 			} else {
 				buf = appendCursorForward(buf, len(gap))
@@ -656,9 +743,11 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 	emitRune := nc.Rune
 	emitFG := nc.FG
 	emitBG := nc.BG
+	// A blank cell shows no foreground, so it keeps whichever one is current.
+	blank := nc.Grapheme == "" && (emitRune == ' ' || emitRune == 0) &&
+		nc.Attrs&(AttrUnderline|AttrCurlyUnderline|AttrDottedUnderline|AttrDashedUnderline|AttrStrikethrough|AttrReverse) == 0
 	if dc.sgrKnown && nc.Grapheme == "" {
-		if (emitRune == ' ' || emitRune == 0) &&
-			nc.Attrs&(AttrUnderline|AttrCurlyUnderline|AttrDottedUnderline|AttrDashedUnderline|AttrStrikethrough|AttrReverse) == 0 {
+		if blank {
 			emitFG = dc.curFG
 		} else if emitRune == '▀' && nc.Attrs&^AttrReverse == 0 && nc.Attrs == dc.curAttrs &&
 			nc.UnderlineColor == dc.curUL && d.Profile != ProfileNone &&
@@ -668,11 +757,27 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 			emitFG, emitBG = emitBG, emitFG
 		}
 	}
-	if !dc.sgrKnown || nc.Attrs != dc.curAttrs || emitFG != dc.curFG || emitBG != dc.curBG || nc.UnderlineColor != dc.curUL {
-		buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, nc.Attrs, emitFG, emitBG, nc.UnderlineColor)
+	sgrFG, sgrBG, sgrAttrs := emitFG, emitBG, nc.Attrs
+	if d.Profile == ProfileANSI16 {
+		text := !blank && (nc.Grapheme != "" || !isAreaGlyph(emitRune))
+		var plain bool
+		sgrFG, sgrBG, plain = d.ansi16Pair(emitFG, emitBG, text, nc.Attrs.Has(AttrBold))
+		if plain {
+			sgrAttrs &^= AttrBold
+		}
+		if blank && dc.sgrKnown {
+			sgrFG = dc.sgrFG
+		}
+	}
+	if !dc.sgrKnown || nc.Attrs != dc.curAttrs || emitFG != dc.curFG || emitBG != dc.curBG || nc.UnderlineColor != dc.curUL ||
+		sgrFG != dc.sgrFG || sgrAttrs != dc.sgrAttrs {
+		buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.sgrAttrs, dc.sgrFG, dc.sgrBG, dc.curUL, sgrAttrs, sgrFG, sgrBG, nc.UnderlineColor)
 		dc.curAttrs = nc.Attrs
 		dc.curFG = emitFG
 		dc.curBG = emitBG
+		dc.sgrAttrs = sgrAttrs
+		dc.sgrFG = sgrFG
+		dc.sgrBG = sgrBG
 		dc.curUL = nc.UnderlineColor
 		dc.sgrKnown = true
 	}
@@ -681,7 +786,7 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 	switch {
 	case nc.Grapheme != "":
 		if graphemePrintable(nc.Grapheme) {
-			buf = append(buf, nc.Grapheme...)
+			buf = d.appendCluster(buf, nc.Grapheme, int(nc.Width), x, idx-x, len(back))
 		} else {
 			buf = append(buf, "\uFFFD"...)
 			substituted = true
@@ -719,6 +824,53 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 	return buf
 }
 
+// appendCluster writes a multi-code-point grapheme cluster occupying width cells at column x.
+// A terminal that does not join clusters draws each code point at its own width, so the cluster
+// can come out narrower than its cells (VS16 emoji, keycaps) or wider (ZWJ sequences, skin tones,
+// flags). Its cells are blanked first so a narrower drawing leaves no stale glyph, the cells a
+// wider drawing runs over are drawn again after it, and a drawing that would run past the right
+// margin is kept from wrapping the line or scrolling the screen.
+func (d *diffRenderer) appendCluster(buf []byte, cluster string, width, x, rowBase, rowW int) []byte {
+	drawn := codepointWidth(cluster)
+	if drawn == width {
+		return append(buf, cluster...)
+	}
+	if drawn < width {
+		buf = appendCSI(buf, width, 0, 'X')
+		return append(buf, cluster...)
+	}
+	if x+drawn > rowW {
+		buf = append(buf, "\x1b[?7l"...)
+		buf = append(buf, cluster...)
+		buf = append(buf, "\x1b[?7h"...)
+	} else {
+		buf = append(buf, cluster...)
+	}
+	for i := x + width; i < min(x+drawn, rowW); i++ {
+		d.Front.Cells[rowBase+i].Rune = -1
+	}
+	return buf
+}
+
+// codepointWidth is the width of s on a terminal that draws every code point on its own.
+func codepointWidth(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) || (r >= 0x1160 && r < 0x1200) {
+			continue
+		}
+		w := uniseg.StringWidth(string(r))
+		switch {
+		case r >= 0x1F3FB && r <= 0x1F3FF: // emoji skin tone modifiers are wide on their own
+			w = 2
+		case w == 0:
+			w = 1
+		}
+		n += w
+	}
+	return n
+}
+
 const maxBridgedGap = 3
 
 const fgVisibleOnBlank = underlineAttrs | AttrStrikethrough | AttrReverse
@@ -739,6 +891,31 @@ func bridgeable(gap []Cell, attrs TextAttr, fg, bg, ul Color, link uint32) bool 
 				return false
 			}
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// bridgeKeepsPalette reports whether reprinting gap leaves each of its cells in the colors
+// it was drawn with. On a 16-color terminal those depend on the glyph as well as the cell's
+// colors, so cells that share colors with the last one sent can still need different ones.
+func (d *diffRenderer) bridgeKeepsPalette(gap []Cell, dc *diffCursor) bool {
+	if d.Profile != ProfileANSI16 {
+		return true
+	}
+	for i := range gap {
+		c := &gap[i]
+		blank := c.Rune == ' ' || c.Rune == 0
+		if blank && c.Attrs&fgVisibleOnBlank == 0 {
+			continue
+		}
+		fg, _, plain := d.ansi16Pair(c.FG, c.BG, !blank, c.Attrs.Has(AttrBold))
+		attrs := c.Attrs
+		if plain {
+			attrs &^= AttrBold
+		}
+		if fg != dc.sgrFG || attrs != dc.sgrAttrs {
 			return false
 		}
 	}

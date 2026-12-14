@@ -215,7 +215,7 @@ func TestNeoFormInputsThemeProviderAndButtons(t *testing.T) {
 	})
 
 	h := utils.Render(t, matrix.ThemeProvider(matrix.ThemeProviderProps{
-		InitialMode: matrix.ModeDark,
+		DefaultMode: matrix.ModeDark,
 	}, app()), utils.WithSize(90, 34))
 
 	h.ExpectText("Studio-dark-top-left-kitty")
@@ -398,7 +398,7 @@ func TestDataViewsTabsOverlaysToastsAndCommandPalette(t *testing.T) {
 		)
 	})
 
-	h := utils.Render(t, matrix.ToastProvider(matrix.ToastViewportProps{}, inner()), utils.WithSize(90, 28))
+	h := utils.Render(t, matrix.ToastProvider(matrix.ToastProviderProps{}, inner()), utils.WithSize(90, 28))
 	h.ExpectText("Processes")
 	h.ExpectText("worker")
 

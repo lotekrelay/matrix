@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/gomono"
+	"golang.org/x/image/font/gofont/gomonobold"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 )
@@ -72,9 +74,20 @@ func newFontAtlas() *fontAtlas {
 		glyphs:  make(map[glyphKey]cachedGlyph, 512),
 	}
 	a.regFont = loadFirstFont(monoRegularCandidates())
+	// With no system monospace font, fall back to the bundled Go Mono rather
+	// than drawing no text at all.
+	embedded := a.regFont == nil
+	if embedded {
+		a.regFont, _ = opentype.Parse(gomono.TTF)
+	}
 	a.bldFont = loadFirstFont(monoBoldCandidates())
 	if a.bldFont == nil {
 		a.bldFont = a.regFont
+		if embedded {
+			if f, err := opentype.Parse(gomonobold.TTF); err == nil {
+				a.bldFont = f
+			}
+		}
 	}
 	a.sansFont = loadFirstFont(sansDisplayCandidates())
 	if a.sansFont == nil {

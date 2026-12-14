@@ -131,7 +131,7 @@ func anchoredStyle(r Rect) Style {
 var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 	win := UseWindowSize(c)
 	ref, anchor := UseMeasure(c)
-	useDismiss(c, p.Open, p.OnClose)
+	useDismiss(c, p.Open, 400, p.OnClose)
 	var popup Node
 	if p.Open && !anchor.Empty() {
 		w, h := p.Width, p.Height

@@ -586,7 +586,7 @@ var workbenchBody = m.Component(func(c *m.Ctx, props wbProps) m.Node {
 			m.Heading("Appearance"),
 			m.HStack(
 				m.Button(m.ButtonProps{Label: "Mode: " + tc.Mode.String(), Compact: true, Variant: m.ButtonFlat, OnClick: tc.ToggleMode}),
-				m.Button(m.ButtonProps{Label: "Render: " + tc.Render.String(), Compact: true, Variant: m.ButtonFlat, OnClick: tc.CycleRenderMode}),
+				m.Button(m.ButtonProps{Label: "Render: " + tc.RenderMode.String(), Compact: true, Variant: m.ButtonFlat, OnClick: tc.CycleRenderMode}),
 			).Gap(1),
 			m.Button(m.ButtonProps{Label: "Light: " + tc.Light.String(), Compact: true, Variant: m.ButtonFlat, OnClick: tc.CycleLight}),
 			m.Text("Density", m.NewStyle().FGColor(th.FGSecondary)),
@@ -1030,7 +1030,7 @@ var workbench = m.View(func(c *m.Ctx) m.Node {
 		Density:      density,
 		Background:   bg,
 		Text:         text,
-	}, m.ToastProvider(m.ToastViewportProps{Top: true},
+	}, m.ToastProvider(m.ToastProviderProps{Top: true},
 		workbenchBody(wbProps{density: density, setDensity: setDensity}),
 	))
 })

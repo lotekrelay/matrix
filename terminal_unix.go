@@ -19,6 +19,7 @@ type unixTerminal struct {
 	in             *os.File
 	out            *os.File
 	ownsIn         bool
+	ownsOut        bool
 	orig           *unix.Termios
 	mu             sync.Mutex
 	modes          modeTracker
@@ -52,6 +53,9 @@ var stopProcess atomic.Pointer[func()]
 
 var endSignals = [...]os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT}
 
+// wakeSignaled is the wake-pipe byte that ends Read because one of endSignals arrived.
+const wakeSignaled = 3
+
 const defaultEndGrace = 3 * time.Second
 
 var raiseSignal atomic.Pointer[func(os.Signal)]
@@ -78,14 +82,25 @@ func openDefaultTTY() (Terminal, error) {
 			ownsIn = true
 		}
 	}
+	ownsOut := false
+	if !isFileTTY(out) {
+		if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
+			out = tty
+			ownsOut = true
+		}
+	}
 	t, err := newUnixTerminal(in, out)
 	if err != nil {
 		if ownsIn {
 			_ = in.Close()
 		}
+		if ownsOut {
+			_ = out.Close()
+		}
 		return nil, err
 	}
 	t.ownsIn = ownsIn
+	t.ownsOut = ownsOut
 	return t, nil
 }
 
@@ -263,12 +278,29 @@ func (t *unixTerminal) enterRawLocked() error {
 	return nil
 }
 
+// restoreWriteGrace bounds how long restoring the terminal waits to send its
+// closing control sequences before it puts the tty back in cooked mode anyway.
+const restoreWriteGrace = 250 * time.Millisecond
+
 func (t *unixTerminal) restoreLocked() error {
 	seq := t.modes.endRestore(t.caps.SyncHold)
 	if seq == "" {
 		return nil
 	}
-	_, _ = t.writeControl(seq)
+	// An output that has stopped draining (a stalled PTY, SSH session or pipe)
+	// blocks this write, possibly behind a frame write that will never return.
+	// The shell must still get its line editing back.
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		_, _ = t.writeControl(seq)
+	}()
+	grace := time.NewTimer(restoreWriteGrace)
+	select {
+	case <-sent:
+	case <-grace.C:
+	}
+	grace.Stop()
 
 	if t.orig != nil {
 		return unix.IoctlSetTermios(int(t.in.Fd()), ioctlWriteTermios, t.orig)
@@ -316,7 +348,7 @@ func (t *unixTerminal) endInput() bool {
 	if t.closed || t.wakeW == nil {
 		return false
 	}
-	_, err := t.wakeW.Write([]byte{1})
+	_, err := t.wakeW.Write([]byte{wakeSignaled})
 	return err == nil
 }
 
@@ -516,8 +548,11 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			var cmd [8]byte
 			n, _ := t.wakeR.Read(cmd[:])
 			for i := range n {
-				if cmd[i] == 1 {
+				switch cmd[i] {
+				case 1:
 					return 0, io.EOF
+				case wakeSignaled:
+					return 0, errInputSignaled
 				}
 			}
 			if t.inputPaused.Load() {
@@ -599,7 +634,7 @@ func (t *unixTerminal) CopyPrimaryClipboard(text string) error {
 
 func (t *unixTerminal) Close() error {
 	t.mu.Lock()
-	var wakeR, wakeW, ownedIn *os.File
+	var wakeR, wakeW, ownedIn, ownedOut *os.File
 	justClosed := false
 	if !t.closed {
 		t.closed = true
@@ -610,6 +645,10 @@ func (t *unixTerminal) Close() error {
 		if t.ownsIn {
 			ownedIn = t.in
 			t.ownsIn = false
+		}
+		if t.ownsOut {
+			ownedOut = t.out
+			t.ownsOut = false
 		}
 	}
 	t.mu.Unlock()
@@ -627,6 +666,9 @@ func (t *unixTerminal) Close() error {
 	err := t.Restore()
 	if ownedIn != nil {
 		_ = ownedIn.Close()
+	}
+	if ownedOut != nil {
+		_ = ownedOut.Close()
 	}
 	return err
 }

@@ -1265,6 +1265,8 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 
 			var mask uint8
 			var sumR, sumG, sumB, litCount uint32
+			var samples [8][3]uint8
+			opaque := 0
 			for sy := range 4 {
 				syOff := rowBase + sy*pixStride + lx*8
 				for sx := range 2 {
@@ -1274,6 +1276,10 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 						r, g, bl, a = pix[off], pix[off+1], pix[off+2], pix[off+3]
 					} else {
 						r, g, bl, a = fb.sampleAreaOrBilinear(lx*2+sx, ly*4+sy, scaleX, scaleY)
+					}
+					samples[sy*2+sx] = [3]uint8{r, g, bl}
+					if a == 255 {
+						opaque++
 					}
 					if a < 64 {
 						continue
@@ -1290,6 +1296,14 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 					}
 				}
 			}
+			if bgUnset && opaque == len(samples) {
+				// Over the terminal's own background every opaque pixel differs
+				// from it, so lighting them all would lose the shape. Split the
+				// cell into its two colors instead: dots for the smaller group.
+				b.writeBrailleTwoColor(cellRow, cx, cy, samples[:])
+				rowDirty = true
+				continue
+			}
 			if mask == 0 {
 				continue
 			}
@@ -1303,6 +1317,24 @@ func (b *Buffer) BlitBraille(rect Rect, fb *Framebuffer) {
 			b.dirtyRows[cy] = true
 		}
 	}
+}
+
+func (b *Buffer) writeBrailleTwoColor(cellRow []Cell, cx, cy int, samples [][3]uint8) {
+	split, fg, bg := partitionTwoColors(samples)
+	if fg == bg {
+		b.writeBlitCell(cellRow, cx, cy, ' ', bg, bg)
+		return
+	}
+	if bits.OnesCount8(split) > len(samples)/2 {
+		split, fg, bg = ^split, bg, fg
+	}
+	var mask uint8
+	for i := range samples {
+		if split&(1<<uint(i)) != 0 {
+			mask |= brailleBit[i/2][i%2]
+		}
+	}
+	b.writeBlitCell(cellRow, cx, cy, rune(0x2800+int(mask)), fg, bg)
 }
 
 const asciiRamp = " .:-=+*#%@"

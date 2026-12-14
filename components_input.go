@@ -1,8 +1,12 @@
 package matrix
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -600,10 +604,243 @@ func lineCells(line []string, n int) int {
 	return w
 }
 
-// textAreaCaret is the cursor of a [TextArea], with the position an edit
-// started from in the same way as [inputCaret].
+// graphemeByteOffset returns the UTF-8 byte offset of the nth grapheme cluster in clusters.
+func graphemeByteOffset(clusters []string, n int) int {
+	off := 0
+	for _, g := range clusters[:n] {
+		off += len(g)
+	}
+	return off
+}
+
+type inputSuggestion struct {
+	full   string
+	suffix string
+}
+
+type inputSugCycle struct {
+	val string
+	idx int
+}
+
+// matchPrefixSuffix matches prefix against candidate case-insensitively by rune and returns the
+// remaining non-empty suffix of candidate.
+func matchPrefixSuffix(prefix, candidate string) (string, bool) {
+	if prefix == "" {
+		return "", false
+	}
+	pr := []rune(prefix)
+	cr := []rune(candidate)
+	if len(cr) <= len(pr) {
+		return "", false
+	}
+	for i, r := range pr {
+		if unicode.ToLower(cr[i]) != unicode.ToLower(r) {
+			return "", false
+		}
+	}
+	return string(cr[len(pr):]), true
+}
+
+const textAreaUndoLimit = 128
+
+type textPos struct {
+	row, col int
+}
+
+func textPosLess(a, b textPos) bool {
+	return a.row < b.row || (a.row == b.row && a.col < b.col)
+}
+
+type textAreaSnapshot struct {
+	val      string
+	row, col int
+}
+
+type textAreaHistory struct {
+	undo []textAreaSnapshot
+	redo []textAreaSnapshot
+}
+
+func pushBoundedSnapshot(s []textAreaSnapshot, snap textAreaSnapshot) []textAreaSnapshot {
+	if len(s) >= textAreaUndoLimit {
+		copy(s, s[1:])
+		s[len(s)-1] = snap
+		return s
+	}
+	return append(s, snap)
+}
+
+func (h *textAreaHistory) pushUndo(snap textAreaSnapshot) {
+	h.undo = pushBoundedSnapshot(h.undo, snap)
+	h.redo = h.redo[:0]
+}
+
+func (h *textAreaHistory) popUndo(cur textAreaSnapshot) (textAreaSnapshot, bool) {
+	if len(h.undo) == 0 {
+		return textAreaSnapshot{}, false
+	}
+	snap := h.undo[len(h.undo)-1]
+	h.undo = h.undo[:len(h.undo)-1]
+	h.redo = pushBoundedSnapshot(h.redo, cur)
+	return snap, true
+}
+
+func (h *textAreaHistory) popRedo(cur textAreaSnapshot) (textAreaSnapshot, bool) {
+	if len(h.redo) == 0 {
+		return textAreaSnapshot{}, false
+	}
+	snap := h.redo[len(h.redo)-1]
+	h.redo = h.redo[:len(h.redo)-1]
+	h.undo = pushBoundedSnapshot(h.undo, cur)
+	return snap, true
+}
+
+func mergeTextLines(lines [][]string, row int) [][]string {
+	merged := append(append([]string(nil), lines[row]...), lines[row+1]...)
+	next := make([][]string, 0, len(lines)-1)
+	next = append(next, lines[:row]...)
+	next = append(next, merged)
+	next = append(next, lines[row+2:]...)
+	return next
+}
+
+func splitTextAreaLines(val string) [][]string {
+	raw := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
+	lines := make([][]string, len(raw))
+	for i, line := range raw {
+		lines[i] = splitGraphemes(line)
+	}
+	return lines
+}
+
+func textAreaGraphemeCount(lines [][]string) int {
+	n := max(0, len(lines)-1)
+	for _, line := range lines {
+		n += len(line)
+	}
+	return n
+}
+
+func clampTextAreaValue(s string, charLimit, maxLines int) string {
+	if maxLines > 0 {
+		raw := strings.Split(s, "\n")
+		if len(raw) > maxLines {
+			s = strings.Join(raw[:maxLines], "\n")
+		}
+	}
+	if charLimit > 0 {
+		cl := splitGraphemes(s)
+		if len(cl) > charLimit {
+			s = strings.Join(cl[:charLimit], "")
+		}
+	}
+	return s
+}
+
+func selectedRangeText(lines [][]string, start, end textPos) string {
+	if start.row == end.row {
+		return strings.Join(lines[start.row][start.col:end.col], "")
+	}
+	parts := make([]string, 0, end.row-start.row+1)
+	parts = append(parts, strings.Join(lines[start.row][start.col:], ""))
+	for r := start.row + 1; r < end.row; r++ {
+		parts = append(parts, strings.Join(lines[r], ""))
+	}
+	parts = append(parts, strings.Join(lines[end.row][:end.col], ""))
+	return strings.Join(parts, "\n")
+}
+
+func selectionGraphemeCount(lines [][]string, start, end textPos) int {
+	if start.row == end.row {
+		return max(0, end.col-start.col)
+	}
+	n := len(lines[start.row]) - start.col + 1 // remainder of start line + '\n'
+	for r := start.row + 1; r < end.row; r++ {
+		n += len(lines[r]) + 1
+	}
+	n += end.col
+	return n
+}
+
+func deleteSelectedRange(lines [][]string, start, end textPos) ([][]string, int, int) {
+	merged := make([]string, 0, start.col+len(lines[end.row])-end.col)
+	merged = append(merged, lines[start.row][:start.col]...)
+	merged = append(merged, lines[end.row][end.col:]...)
+	next := make([][]string, 0, len(lines)-(end.row-start.row))
+	next = append(next, lines[:start.row]...)
+	next = append(next, merged)
+	next = append(next, lines[end.row+1:]...)
+	return next, start.row, start.col
+}
+
+type textVisualLine struct {
+	row        int
+	start, end int
+	first      bool
+}
+
+func buildVisualLines(lines [][]string, availW int) []textVisualLine {
+	if availW < 1 {
+		availW = 1
+	}
+	out := make([]textVisualLine, 0, len(lines))
+	for r, line := range lines {
+		if len(line) == 0 {
+			out = append(out, textVisualLine{row: r, start: 0, end: 0, first: true})
+			continue
+		}
+		start := 0
+		first := true
+		for start < len(line) {
+			w := 0
+			end := start
+			lastSpaceEnd := -1
+			for end < len(line) {
+				cw := max(1, StringWidth(line[end]))
+				if end > start && w+cw > availW {
+					break
+				}
+				w += cw
+				end++
+				if classifyWordCluster(line[end-1]) == wordSpace {
+					lastSpaceEnd = end
+				}
+			}
+			if end < len(line) && lastSpaceEnd > start {
+				end = lastSpaceEnd
+			}
+			out = append(out, textVisualLine{row: r, start: start, end: end, first: first})
+			start = end
+			first = false
+		}
+	}
+	return out
+}
+
+func logicalToVisual(vlines []textVisualLine, lines [][]string, row, col int) (vIdx, vx int) {
+	for i, vl := range vlines {
+		if vl.row != row {
+			continue
+		}
+		isLast := i+1 == len(vlines) || vlines[i+1].row != row
+		if col < vl.end || (isLast && col <= vl.end) {
+			return i, lineCells(lines[row][vl.start:], col-vl.start)
+		}
+	}
+	if len(vlines) == 0 {
+		return 0, 0
+	}
+	last := vlines[len(vlines)-1]
+	return len(vlines) - 1, lineCells(lines[last.row][last.start:], last.end-last.start)
+}
+
+// textAreaCaret is the cursor (and optional selection anchor) of a [TextArea],
+// with the position an edit started from in the same way as [inputCaret].
 type textAreaCaret struct {
 	row, col, prevRow, prevCol int
+	hasSel                     bool
+	anchorRow, anchorCol       int
 	base, want                 string
 }
 
@@ -622,7 +859,12 @@ type InputProps struct {
 	Prefix       string
 	Suffix       string
 	Password     bool
+	EchoNone     bool // Password mode with zero visible mask characters so length is not leaked.
 	MaskRune     rune
+	CharLimit    int      // Maximum grapheme cluster count (<= 0 means unlimited).
+	Suggestions  []string // Inline autocomplete suggestions matched case-insensitively by prefix.
+	Validate     func(string) error
+	Error        string // External validation error override; takes precedence over Validate.
 	Disabled     bool
 	ReadOnly     bool
 	Framed       bool // 3-row carved morphonic frame instead of compact 1-row capsule well
@@ -633,6 +875,7 @@ type InputProps struct {
 	Style        Style
 	OnChange     func(string)
 	OnSubmit     func(string)
+	OnValidate   func(error)
 }
 
 var inputComp = Component(func(c *Ctx, p InputProps) Node {
@@ -644,6 +887,9 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	internalVal, setInternalVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 	clusters := UseMemo(c, func() []string { return splitGraphemes(internalVal) }, internalVal)
 	caret, setCaret := UseState(c, inputCaret{idx: len(clusters)})
+	sugCycle, setSugCycle := UseState(c, inputSugCycle{})
+	everValidated := UseRef(c, false)
+
 	cursorIdx := caret.idx
 	if caret.base != caret.want && internalVal == caret.base {
 		cursorIdx = caret.prev
@@ -670,12 +916,65 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		propose(head+strings.Join(nextClusters[nextCursor:], ""), len(head))
 	}
 
+	// Validation: Error overrides Validate; notify parent via OnValidate when changed.
+	var valErr error
+	if p.Validate != nil {
+		valErr = p.Validate(internalVal)
+	}
+	errMsg := p.Error
+	if errMsg == "" && valErr != nil {
+		errMsg = valErr.Error()
+	}
+	if p.Validate != nil || p.Error != "" {
+		everValidated.Current = true
+	}
+	reportErr := valErr
+	if p.Error != "" {
+		if valErr == nil || valErr.Error() != p.Error {
+			reportErr = errors.New(p.Error)
+		}
+	}
+	onValidate := UseEffectEvent(c, func(err error) {
+		if p.OnValidate != nil {
+			p.OnValidate(err)
+		}
+	})
+	hasValidator := p.Validate != nil || p.Error != ""
+	UseEffect(c, func() Cleanup {
+		if everValidated.Current {
+			onValidate(reportErr)
+		}
+		return nil
+	}, internalVal, errMsg, hasValidator)
+
+	// Inline autocomplete suggestions (disabled in password/echo-none modes).
+	var sugMatches []inputSuggestion
+	if len(p.Suggestions) > 0 && internalVal != "" && !p.Password && !p.EchoNone && !p.Disabled {
+		for _, cand := range p.Suggestions {
+			if suffix, ok := matchPrefixSuffix(internalVal, cand); ok {
+				sugMatches = append(sugMatches, inputSuggestion{full: cand, suffix: suffix})
+			}
+		}
+	}
+	sugIdx := 0
+	if len(sugMatches) > 0 && sugCycle.val == internalVal {
+		sugIdx = ((sugCycle.idx % len(sugMatches)) + len(sugMatches)) % len(sugMatches)
+	}
+	var activeSug inputSuggestion
+	if len(sugMatches) > 0 && focus.Focused && !p.Disabled && !p.ReadOnly && cursorIdx == len(clusters) {
+		activeSug = sugMatches[sugIdx]
+	}
+
 	mask := p.MaskRune
 	if mask == 0 {
 		mask = '•'
 	}
 	displayClusters := clusters
-	if p.Password && len(clusters) > 0 {
+	displayCursor := cursorIdx
+	if p.EchoNone {
+		displayClusters = nil
+		displayCursor = 0
+	} else if p.Password && len(clusters) > 0 {
 		mStr := string(mask)
 		displayClusters = make([]string, len(clusters))
 		for i := range displayClusters {
@@ -684,7 +983,7 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 
 	availW := max(1, fieldRect.W)
-	curScroll, cursorCellX := cursorWindow(displayClusters, cursorIdx, availW)
+	curScroll, cursorCellX := cursorWindow(displayClusters, displayCursor, availW)
 	visible := displayClusters[curScroll:]
 	fg := th.FG
 	shown := strings.Join(visible[:graphemesFitting(visible, availW)], "")
@@ -708,6 +1007,24 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		}
 	}
 
+	var textContent Node
+	if activeSug.suffix != "" {
+		remW := availW - StringWidth(shown)
+		if remW > 0 {
+			ghostCl := splitGraphemes(activeSug.suffix)
+			ghostShown := strings.Join(ghostCl[:graphemesFitting(ghostCl, remW)], "")
+			if ghostShown != "" {
+				textContent = RichText(Props{Style: NewStyle().NoWrapText()},
+					S(shown, NewStyle().FGColor(fg)),
+					S(ghostShown, NewStyle().FGColor(th.FGSecondary).Dim()),
+				)
+			}
+		}
+	}
+	if textContent == nil {
+		textContent = Text(shown, Style{FG: fg, TextWrap: WrapNone})
+	}
+
 	textCell := Box(Props{
 		Ref:    measureRef,
 		Cursor: hwCursor,
@@ -717,9 +1034,11 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 				return
 			}
 			focus.Focus()
-			setCursorIdx(curScroll + graphemesFitting(visible, ev.LocalX))
+			if !p.EchoNone {
+				setCursorIdx(curScroll + graphemesFitting(visible, ev.LocalX))
+			}
 		},
-	}, Text(shown, Style{FG: fg, TextWrap: WrapNone}))
+	}, textContent)
 
 	var children []Node
 	if p.Prefix != "" {
@@ -732,6 +1051,11 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	children = append(children, textCell)
 	if p.Suffix != "" {
 		children = append(children, Text(p.Suffix, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()))
+	}
+
+	role := p.Role
+	if errMsg != "" {
+		role = RoleDanger
 	}
 
 	st := p.Style
@@ -763,6 +1087,30 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		} else if hovered && !p.Disabled {
 			st.BG = Mix(th.BGInset, th.BGSecondary, .45)
 		}
+		if errMsg != "" && !p.Disabled {
+			st.BG = Mix(st.BG, th.Error, .18)
+		}
+	}
+
+	var outerSt Style
+	if everValidated.Current {
+		outerSt = Style{
+			Width:         st.Width,
+			MinWidth:      st.MinWidth,
+			MaxWidth:      st.MaxWidth,
+			FlexGrow:      st.FlexGrow,
+			FlexShrink:    st.FlexShrink,
+			NoShrink:      st.NoShrink,
+			AlignSelf:     st.AlignSelf,
+			Margin:        st.Margin,
+			FlexDirection: FlexColumn,
+		}
+		st.Width = Pct(100)
+		st.MinWidth, st.MaxWidth = 0, 0
+		st.FlexGrow, st.FlexShrink = 0, 0
+		st.NoShrink = true
+		st.AlignSelf = AlignAuto
+		st.Margin = Edges{}
 	}
 
 	rad := p.Rounded
@@ -770,14 +1118,25 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		rad = RadiusPill
 	}
 
-	return Surface(SurfaceProps{
+	acceptSuggestion := func() {
+		if activeSug.full == "" || p.Disabled || p.ReadOnly {
+			return
+		}
+		sugCl := splitGraphemes(activeSug.full)
+		if p.CharLimit > 0 && len(sugCl) > p.CharLimit {
+			sugCl = sugCl[:p.CharLimit]
+		}
+		commitValue(sugCl, len(sugCl))
+	}
+
+	surf := Surface(SurfaceProps{
 		ID:         focus.ID,
 		Focusable:  !p.Disabled,
 		AutoFocus:  p.AutoFocus,
 		Elevation:  -2,
 		Borderless: !p.Framed,
 		Rounded:    rad,
-		Role:       p.Role,
+		Role:       role,
 		Hovered:    hovered && !p.Disabled,
 		Focused:    focus.Focused && !p.Disabled,
 		Style:      st,
@@ -797,6 +1156,16 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			if clean == "" {
 				return
 			}
+			if p.CharLimit > 0 {
+				rem := p.CharLimit - len(clusters)
+				if rem <= 0 {
+					return
+				}
+				ins := splitGraphemes(clean)
+				if len(ins) > rem {
+					clean = strings.Join(ins[:rem], "")
+				}
+			}
 			head := strings.Join(clusters[:cursorIdx], "") + clean
 			propose(head+strings.Join(clusters[cursorIdx:], ""), len(head))
 		},
@@ -811,29 +1180,67 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 					ev.PreventDefault()
 					p.OnSubmit(internalVal)
 				}
-			case ev.Key == KeyLeft || ev.Matches("ctrl+b"):
+			case ev.Matches("alt+left") || ev.Matches("alt+b"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				setCursorIdx(PrevWordBoundary(clusters, cursorIdx))
+			case ev.Matches("alt+right") || ev.Matches("alt+f"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				setCursorIdx(NextWordBoundary(clusters, cursorIdx))
+			case ev.Matches("ctrl+w") || ev.Matches("alt+backspace"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				i := PrevWordBoundary(clusters, cursorIdx)
+				if i < cursorIdx {
+					commitValue(spliceGraphemes(clusters, i, cursorIdx), i)
+				}
+			case ev.Matches("alt+d"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				i := NextWordBoundary(clusters, cursorIdx)
+				if i > cursorIdx {
+					commitValue(spliceGraphemes(clusters, cursorIdx, i), cursorIdx)
+				}
+			case ev.Matches("ctrl+n") && len(sugMatches) > 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				setSugCycle(inputSugCycle{val: internalVal, idx: (sugIdx + 1) % len(sugMatches)})
+			case ev.Matches("ctrl+p") && len(sugMatches) > 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				setSugCycle(inputSugCycle{val: internalVal, idx: (sugIdx - 1 + len(sugMatches)) % len(sugMatches)})
+			case ev.Key == KeyTab && ev.Mod == ModNone && activeSug.full != "":
+				ev.StopPropagation()
+				ev.PreventDefault()
+				acceptSuggestion()
+			case ev.Key == KeyRight && ev.Mod == ModNone && activeSug.full != "":
+				ev.StopPropagation()
+				ev.PreventDefault()
+				acceptSuggestion()
+			case (ev.Key == KeyLeft && ev.Mod == ModNone) || ev.Matches("ctrl+b"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setCursorIdx(max(0, cursorIdx-1))
-			case ev.Key == KeyRight || ev.Matches("ctrl+f"):
+			case (ev.Key == KeyRight && ev.Mod == ModNone) || ev.Matches("ctrl+f"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setCursorIdx(min(len(clusters), cursorIdx+1))
-			case ev.Key == KeyHome || ev.Matches("ctrl+a"):
+			case (ev.Key == KeyHome && ev.Mod == ModNone) || ev.Matches("ctrl+a"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setCursorIdx(0)
-			case ev.Key == KeyEnd || ev.Matches("ctrl+e"):
+			case (ev.Key == KeyEnd && ev.Mod == ModNone) || ev.Matches("ctrl+e"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setCursorIdx(len(clusters))
-			case ev.Key == KeyBackspace:
+			case ev.Key == KeyBackspace && ev.Mod == ModNone:
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if cursorIdx > 0 {
 					commitValue(spliceGraphemes(clusters, cursorIdx-1, cursorIdx), cursorIdx-1)
 				}
-			case ev.Key == KeyDelete || ev.Matches("ctrl+d"):
+			case (ev.Key == KeyDelete && ev.Mod == ModNone) || ev.Matches("ctrl+d"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if cursorIdx < len(clusters) {
@@ -847,24 +1254,25 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				commitValue(clusters[:cursorIdx], cursorIdx)
-			case ev.Matches("ctrl+w"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				i := cursorIdx
-				for i > 0 && clusters[i-1] == " " {
-					i--
-				}
-				for i > 0 && clusters[i-1] != " " {
-					i--
-				}
-				commitValue(spliceGraphemes(clusters, i, cursorIdx), i)
 			case isPrintableKey(ev):
 				ev.StopPropagation()
 				ev.PreventDefault()
+				if p.CharLimit > 0 && len(clusters) >= p.CharLimit {
+					return
+				}
 				commitValue(spliceGraphemes(clusters, cursorIdx, cursorIdx, string(ev.Rune)), cursorIdx+1)
 			}
 		},
 	}, children...)
+
+	if everValidated.Current {
+		var errNode Node
+		if errMsg != "" {
+			errNode = Text(errMsg, NewStyle().FGColor(th.Error).H(1).Fixed().Truncate().PadXY(1, 0))
+		}
+		return Col(Props{Style: outerSt}, surf, errNode)
+	}
+	return surf
 })
 
 // Input renders a grapheme-aware single-line Neo morphonic text input.
@@ -879,6 +1287,10 @@ type TextAreaProps struct {
 	Placeholder     string
 	Rows            int
 	ShowLineNumbers bool
+	SoftWrap        bool // Visually wrap long lines at available width while preserving logical '\n' lines.
+	CharLimit       int  // Maximum total grapheme cluster count including newlines (<= 0 means unlimited).
+	MaxLines        int  // Maximum logical line count (<= 0 means unlimited).
+	ExternalEditor  bool // Enable Ctrl+G (and Ctrl+X without selection) to edit in $VISUAL/$EDITOR.
 	Disabled        bool
 	ReadOnly        bool
 	Role            ColorRole
@@ -891,30 +1303,69 @@ type TextAreaProps struct {
 
 var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	th := UseTheme(c)
+	app := UseApp(c)
+	clipboard := UseClipboard(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	measureRef, vpRect := UseMeasure(c)
 
 	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-	lines := UseMemo(c, func() [][]string {
-		raw := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
-		lines := make([][]string, len(raw))
-		for i, line := range raw {
-			lines[i] = splitGraphemes(line)
-		}
-		return lines
-	}, val)
+	lines := UseMemo(c, func() [][]string { return splitTextAreaLines(val) }, val)
 
 	caret, setCaret := UseState(c, textAreaCaret{row: len(lines) - 1, col: len(lines[len(lines)-1])})
+	histRef := UseRef(c, (*textAreaHistory)(nil))
+	if histRef.Current == nil {
+		histRef.Current = &textAreaHistory{}
+	}
+	dragging := UseRef(c, false)
+	dragAnchor := UseRef(c, textPos{})
+
 	curRow, curCol := caret.row, caret.col
+	hasSel := caret.hasSel
+	anchorRow, anchorCol := caret.anchorRow, caret.anchorCol
 	if caret.base != caret.want && val == caret.base {
 		curRow, curCol = caret.prevRow, caret.prevCol
+		hasSel = false
 	}
-	moveCaret := func(r, col int) { setCaret(textAreaCaret{row: r, col: col}) }
 	topRow, setTopRow := UseState(c, 0)
 	manual, setManual := UseState(c, false)
 
 	curRow = max(0, min(len(lines)-1, curRow))
 	curCol = max(0, min(len(lines[curRow]), curCol))
+	anchorRow = max(0, min(len(lines)-1, anchorRow))
+	anchorCol = max(0, min(len(lines[anchorRow]), anchorCol))
+	hasSel = hasSel && (curRow != anchorRow || curCol != anchorCol)
+
+	selStart, selEnd := textPos{anchorRow, anchorCol}, textPos{curRow, curCol}
+	if textPosLess(selEnd, selStart) {
+		selStart, selEnd = selEnd, selStart
+	}
+
+	moveCaret := func(r, col int) {
+		if manual {
+			setManual(false)
+		}
+		setCaret(textAreaCaret{row: r, col: col})
+	}
+	moveOrExtend := func(r, col int, extend bool) {
+		if manual {
+			setManual(false)
+		}
+		if !extend {
+			setCaret(textAreaCaret{row: r, col: col})
+			return
+		}
+		aRow, aCol := curRow, curCol
+		if hasSel {
+			aRow, aCol = anchorRow, anchorCol
+		}
+		setCaret(textAreaCaret{
+			row:       r,
+			col:       col,
+			hasSel:    r != aRow || col != aCol,
+			anchorRow: aRow,
+			anchorCol: aCol,
+		})
+	}
 
 	// Keep the intrinsic height independent from the last constrained
 	// viewport, so shrinking a form cannot permanently collapse its editor.
@@ -926,12 +1377,70 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	if vpRect.H > 0 {
 		visRows = vpRect.H
 	}
-	topRow = max(0, min(len(lines)-visRows, topRow))
+
+	gutterW := 0
+	if p.ShowLineNumbers {
+		gutterW = len(strconv.Itoa(len(lines))) + 2
+		if vpRect.W <= gutterW {
+			gutterW = 0
+		}
+	}
+	availW := max(1, vpRect.W-gutterW)
+
+	vlines := UseMemo(c, func() []textVisualLine {
+		if !p.SoftWrap {
+			return nil
+		}
+		return buildVisualLines(lines, availW)
+	}, p.SoftWrap, lines, availW)
+
+	var curVisRow, curVisX int
+	var left, cursorX, leftCells int
+	var totalDisplayRows, curDisplayRow, curDisplayX int
+	if p.SoftWrap {
+		curVisRow, curVisX = logicalToVisual(vlines, lines, curRow, curCol)
+		totalDisplayRows = len(vlines)
+		curDisplayRow = curVisRow
+		curDisplayX = curVisX
+	} else {
+		left, cursorX = cursorWindow(lines[curRow], curCol, availW)
+		leftCells = lineCells(lines[curRow], left)
+		totalDisplayRows = len(lines)
+		curDisplayRow = curRow
+		curDisplayX = cursorX
+	}
+
+	scrolled := func(r int) int {
+		if r == curRow {
+			return left
+		}
+		return graphemesFitting(lines[r], leftCells)
+	}
+	visibleLine := func(r int) []string {
+		return lines[r][scrolled(r):]
+	}
+
+	topRow = max(0, min(totalDisplayRows-visRows, topRow))
 	if !manual {
-		if y := windowReveal(topRow, curRow, visRows, len(lines)); y != topRow {
+		if y := windowReveal(topRow, curDisplayRow, visRows, totalDisplayRows); y != topRow {
 			topRow = y
 			setTopRow(y)
 		}
+	}
+
+	applySnapshot := func(snap textAreaSnapshot) {
+		if p.Disabled || p.ReadOnly {
+			return
+		}
+		if manual {
+			setManual(false)
+		}
+		setCaret(textAreaCaret{
+			row: snap.row, col: snap.col,
+			prevRow: curRow, prevCol: curCol,
+			base: val, want: snap.val,
+		})
+		setVal(snap.val)
 	}
 
 	commitLines := func(next [][]string, r, col int) {
@@ -949,65 +1458,175 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		col = max(0, min(len(next[r]), col))
 		col = graphemeCursor(strs[r], len(strings.Join(next[r][:col], "")))
 		joined := strings.Join(strs, "\n")
+		if joined != val {
+			histRef.Current.pushUndo(textAreaSnapshot{val: val, row: curRow, col: curCol})
+		}
 		setCaret(textAreaCaret{row: r, col: col, prevRow: curRow, prevCol: curCol, base: val, want: joined})
 		setVal(joined)
 	}
 
-	gutterW := 0
-	if p.ShowLineNumbers {
-		gutterW = len(strconv.Itoa(len(lines))) + 2
-		if vpRect.W <= gutterW {
-			gutterW = 0
+	launchEditor := func() {
+		if p.Disabled || p.ReadOnly || !p.ExternalEditor {
+			return
 		}
-	}
-	availW := max(1, vpRect.W-gutterW)
-	left, cursorX := cursorWindow(lines[curRow], curCol, availW)
-	// Every row scrolls by the cells hidden left of the cursor row.
-	leftCells := lineCells(lines[curRow], left)
-	scrolled := func(r int) int {
-		if r == curRow {
-			return left
+		f, err := os.CreateTemp("", "matrix-edit-*.txt")
+		if err != nil {
+			return
 		}
-		return graphemesFitting(lines[r], leftCells)
-	}
-	visibleLine := func(r int) []string {
-		return lines[r][scrolled(r):]
+		tmpPath := f.Name()
+		if _, err := f.WriteString(val); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		cmd, err := OpenEditor(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		removed := false
+		cleanupTmp := func() {
+			if !removed {
+				removed = true
+				_ = os.Remove(tmpPath)
+			}
+		}
+		if err := app.Exec(cmd, func(execErr error) {
+			defer cleanupTmp()
+			if execErr != nil {
+				return
+			}
+			data, readErr := os.ReadFile(tmpPath)
+			if readErr != nil {
+				return
+			}
+			edited := strings.ReplaceAll(string(data), "\r\n", "\n")
+			edited = strings.ReplaceAll(edited, "\r", "\n")
+			edited = clampTextAreaValue(edited, p.CharLimit, p.MaxLines)
+			if edited == val {
+				return
+			}
+			histRef.Current.pushUndo(textAreaSnapshot{val: val, row: curRow, col: curCol})
+			edLines := splitTextAreaLines(edited)
+			endRow := len(edLines) - 1
+			endCol := len(edLines[endRow])
+			if manual {
+				setManual(false)
+			}
+			setCaret(textAreaCaret{row: endRow, col: endCol, prevRow: curRow, prevCol: curCol, base: val, want: edited})
+			setVal(edited)
+		}); err != nil {
+			cleanupTmp()
+		}
 	}
 
-	rowNodes := make([]Node, 0, min(visRows, len(lines)))
-	for r := topRow; r < min(len(lines), topRow+visRows); r++ {
-		line := visibleLine(r)
-		lineStr := strings.Join(line[:graphemesFitting(line, availW)], "")
+	hitPos := func(localX, localY int) textPos {
+		x := max(0, localX-gutterW)
+		if p.SoftWrap {
+			visIdx := clampInt(topRow+max(0, localY), 0, len(vlines)-1)
+			vl := vlines[visIdx]
+			seg := lines[vl.row][vl.start:vl.end]
+			rel := graphemesFitting(seg, x)
+			isLast := visIdx+1 == len(vlines) || vlines[visIdx+1].row != vl.row
+			if !isLast && rel >= len(seg) && len(seg) > 0 {
+				rel = len(seg) - 1
+			}
+			return textPos{row: vl.row, col: vl.start + rel}
+		}
+		r := max(0, min(len(lines)-1, topRow+max(0, localY)))
+		col := graphemesFitting(visibleLine(r), x) + scrolled(r)
+		return textPos{row: r, col: col}
+	}
+
+	buildRowNode := func(key string, logRow, segStart, segEnd int, showLineNum bool) Node {
+		seg := lines[logRow][segStart:segEnd]
+		lineStr := strings.Join(seg, "")
 		fg, numFG := th.FG, th.FGSecondary
 		style := NewStyle().WPct(100).H(1).Fixed().NoWrapText()
-		if r == curRow && focus.Focused && !p.Disabled {
+		if logRow == curRow && focus.Focused && !p.Disabled {
 			numFG = th.Primary
 			style.BG = th.Primary.Alpha(.08)
 		}
-		if val == "" {
+		if val == "" && logRow == 0 && segStart == 0 {
 			lineStr, fg = Truncate(p.Placeholder, availW, "…"), th.FGSecondary
 		}
 		if p.Disabled {
 			fg = th.FGDisabled
 		}
+
+		// Compute selection highlight spans for this segment using StyleRanges.
+		var textSpans []Span
+		if hasSel && val != "" && logRow >= selStart.row && logRow <= selEnd.row {
+			sCol := 0
+			if logRow == selStart.row {
+				sCol = selStart.col
+			}
+			eCol := len(lines[logRow])
+			if logRow == selEnd.row {
+				eCol = selEnd.col
+			}
+			lo := max(segStart, sCol)
+			hi := min(segEnd, eCol)
+			selSt := NewStyle().FGColor(th.FGHighlight).BGColor(th.FGHighlightBG)
+			if lo < hi {
+				bStart := graphemeByteOffset(seg, lo-segStart)
+				bEnd := graphemeByteOffset(seg, hi-segStart)
+				textSpans = StyleRanges(lineStr, NewStyle().FGColor(fg), StyleRange{Start: bStart, End: bEnd, Style: selSt})
+			} else if len(seg) == 0 && logRow < selEnd.row {
+				textSpans = []Span{S(" ", selSt)}
+			}
+		}
+
 		var row *Element
 		if gutterW > 0 {
-			row = RichText(Props{Style: style},
-				S(fmt.Sprintf("%*d  ", gutterW-2, r+1), NewStyle().FGColor(numFG)),
-				S(lineStr, NewStyle().FGColor(fg)))
+			gutterStr := strings.Repeat(" ", gutterW)
+			if showLineNum {
+				gutterStr = fmt.Sprintf("%*d  ", gutterW-2, logRow+1)
+			}
+			if len(textSpans) > 0 {
+				spans := make([]Span, 0, 1+len(textSpans))
+				spans = append(spans, S(gutterStr, NewStyle().FGColor(numFG)))
+				spans = append(spans, textSpans...)
+				row = RichText(Props{Style: style}, spans...)
+			} else {
+				row = RichText(Props{Style: style},
+					S(gutterStr, NewStyle().FGColor(numFG)),
+					S(lineStr, NewStyle().FGColor(fg)))
+			}
+		} else if len(textSpans) > 0 {
+			row = RichText(Props{Style: style}, textSpans...)
 		} else {
 			row = Text(lineStr, style.FGColor(fg))
 		}
-		rowNodes = append(rowNodes, row.Key(strconv.Itoa(r)))
+		return row.Key(key)
+	}
+
+	rowNodes := make([]Node, 0, min(visRows, totalDisplayRows))
+	if p.SoftWrap {
+		for vi := topRow; vi < min(len(vlines), topRow+visRows); vi++ {
+			vl := vlines[vi]
+			rowNodes = append(rowNodes, buildRowNode(strconv.Itoa(vi), vl.row, vl.start, vl.end, vl.first))
+		}
+	} else {
+		for r := topRow; r < min(len(lines), topRow+visRows); r++ {
+			sc := scrolled(r)
+			vis := lines[r][sc:]
+			fit := graphemesFitting(vis, availW)
+			rowNodes = append(rowNodes, buildRowNode(strconv.Itoa(r), r, sc, sc+fit, true))
+		}
 	}
 
 	var hwCursor Cursor
-	if focus.Focused && !p.Disabled && curRow >= topRow && curRow < topRow+visRows {
-		cx := gutterW + cursorX
+	if focus.Focused && !p.Disabled && curDisplayRow >= topRow && curDisplayRow < topRow+visRows {
+		cx := gutterW + min(availW-1, curDisplayX)
 		hwCursor = Cursor{
 			Active: true,
 			X:      min(max(0, vpRect.W-1), cx),
-			Y:      curRow - topRow,
+			Y:      curDisplayRow - topRow,
 			Shape:  CursorBar,
 			Blink:  true,
 			Color:  th.Primary,
@@ -1044,40 +1663,76 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 			if len(pasted) == 0 {
 				return
 			}
-			before := append([]string(nil), lines[curRow][:curCol]...)
-			after := append([]string(nil), lines[curRow][curCol:]...)
-			next := make([][]string, 0, len(lines)+len(pasted)-1)
-			next = append(next, lines[:curRow]...)
-			if len(pasted) == 1 {
-				ins := splitGraphemes(pasted[0])
+			baseLines := lines
+			baseRow, baseCol := curRow, curCol
+			if hasSel {
+				baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
+			}
+			if p.MaxLines > 0 {
+				maxNew := max(0, p.MaxLines-len(baseLines))
+				if len(pasted)-1 > maxNew {
+					pasted = pasted[:maxNew+1]
+				}
+			}
+			pastedGr := make([][]string, len(pasted))
+			for i, line := range pasted {
+				pastedGr[i] = splitGraphemes(line)
+			}
+			if p.CharLimit > 0 {
+				rem := p.CharLimit - textAreaGraphemeCount(baseLines)
+				if rem <= 0 {
+					if hasSel {
+						commitLines(baseLines, baseRow, baseCol)
+					}
+					return
+				}
+				trimmed := make([][]string, 0, len(pastedGr))
+				for i, cl := range pastedGr {
+					if i > 0 {
+						if rem <= 0 {
+							break
+						}
+						rem-- // account for '\n'
+					}
+					if len(cl) > rem {
+						trimmed = append(trimmed, cl[:rem])
+						break
+					}
+					trimmed = append(trimmed, cl)
+					rem -= len(cl)
+				}
+				pastedGr = trimmed
+				if len(pastedGr) == 0 {
+					return
+				}
+			}
+			before := append([]string(nil), baseLines[baseRow][:baseCol]...)
+			after := append([]string(nil), baseLines[baseRow][baseCol:]...)
+			next := make([][]string, 0, len(baseLines)+len(pastedGr)-1)
+			next = append(next, baseLines[:baseRow]...)
+			if len(pastedGr) == 1 {
+				ins := pastedGr[0]
 				merged := append(before, ins...)
 				merged = append(merged, after...)
 				next = append(next, merged)
-				next = append(next, lines[curRow+1:]...)
-				commitLines(next, curRow, len(before)+len(ins))
+				next = append(next, baseLines[baseRow+1:]...)
+				commitLines(next, baseRow, len(before)+len(ins))
 				return
 			}
-			first := append(before, splitGraphemes(pasted[0])...)
+			first := append(before, pastedGr[0]...)
 			next = append(next, first)
-			for _, mid := range pasted[1 : len(pasted)-1] {
-				next = append(next, splitGraphemes(mid))
-			}
-			lastIns := splitGraphemes(pasted[len(pasted)-1])
+			next = append(next, pastedGr[1:len(pastedGr)-1]...)
+			lastIns := pastedGr[len(pastedGr)-1]
 			last := append(append([]string(nil), lastIns...), after...)
 			next = append(next, last)
-			next = append(next, lines[curRow+1:]...)
-			commitLines(next, curRow+len(pasted)-1, len(lastIns))
+			next = append(next, baseLines[baseRow+1:]...)
+			commitLines(next, baseRow+len(pastedGr)-1, len(lastIns))
 		},
 		OnKeyDown: func(ev *KeyEvent) {
 			if p.Disabled {
 				return
 			}
-			if manual {
-				switch ev.Key {
-				case KeyUp, KeyDown, KeyLeft, KeyRight, KeyHome, KeyEnd:
-					setManual(false)
-				}
-			}
+			extend := ev.Mod.Has(ModShift)
 			switch {
 			case ev.Key == KeyEnter && (ev.Mod.Has(ModCtrl) || ev.Mod.Has(ModAlt)):
 				ev.StopPropagation()
@@ -1085,91 +1740,247 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 				if p.OnSubmit != nil {
 					p.OnSubmit(val)
 				}
-			case ev.Key == KeyEnter:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				before := append([]string(nil), lines[curRow][:curCol]...)
-				after := append([]string(nil), lines[curRow][curCol:]...)
-				next := make([][]string, 0, len(lines)+1)
-				next = append(next, lines[:curRow]...)
-				next = append(next, before, after)
-				next = append(next, lines[curRow+1:]...)
-				commitLines(next, curRow+1, 0)
-			case ev.Key == KeyUp:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if curRow > 0 {
-					nr := curRow - 1
-					moveCaret(nr, graphemesFitting(lines[nr], lineCells(lines[curRow], curCol)))
+			case ev.Matches("ctrl+shift+z") || ev.Matches("ctrl+y"):
+				if p.ReadOnly {
+					return
 				}
-			case ev.Key == KeyDown:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				if curRow < len(lines)-1 {
-					nr := curRow + 1
-					moveCaret(nr, graphemesFitting(lines[nr], lineCells(lines[curRow], curCol)))
+				if snap, ok := histRef.Current.popRedo(textAreaSnapshot{val: val, row: curRow, col: curCol}); ok {
+					applySnapshot(snap)
 				}
-			case ev.Key == KeyLeft:
+			case ev.Matches("ctrl+z"):
+				if p.ReadOnly {
+					return
+				}
+				ev.StopPropagation()
+				ev.PreventDefault()
+				if snap, ok := histRef.Current.popUndo(textAreaSnapshot{val: val, row: curRow, col: curCol}); ok {
+					applySnapshot(snap)
+				}
+			case ev.Matches("ctrl+a"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				lastR := len(lines) - 1
+				lastC := len(lines[lastR])
+				setCaret(textAreaCaret{
+					row:       lastR,
+					col:       lastC,
+					hasSel:    lastR > 0 || lastC > 0,
+					anchorRow: 0,
+					anchorCol: 0,
+				})
+			case ev.Matches("ctrl+c"):
+				if hasSel {
+					ev.StopPropagation()
+					ev.PreventDefault()
+					clipboard.Copy(selectedRangeText(lines, selStart, selEnd))
+				}
+			case ev.Matches("ctrl+x"):
+				if hasSel {
+					ev.StopPropagation()
+					ev.PreventDefault()
+					clipboard.Copy(selectedRangeText(lines, selStart, selEnd))
+					if !p.ReadOnly {
+						next, r, col := deleteSelectedRange(lines, selStart, selEnd)
+						commitLines(next, r, col)
+					}
+				} else if p.ExternalEditor && !p.ReadOnly {
+					ev.StopPropagation()
+					ev.PreventDefault()
+					launchEditor()
+				}
+			case ev.Matches("ctrl+g"):
+				if p.ExternalEditor && !p.ReadOnly {
+					ev.StopPropagation()
+					ev.PreventDefault()
+					launchEditor()
+				}
+			case ev.Matches("alt+left") || ev.Matches("alt+b") || ev.Matches("alt+shift+left"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if curCol > 0 {
-					moveCaret(curRow, curCol-1)
+					moveOrExtend(curRow, PrevWordBoundary(lines[curRow], curCol), extend)
 				} else if curRow > 0 {
-					moveCaret(curRow-1, len(lines[curRow-1]))
+					nr := curRow - 1
+					moveOrExtend(nr, PrevWordBoundary(lines[nr], len(lines[nr])), extend)
 				}
-			case ev.Key == KeyRight:
+			case ev.Matches("alt+right") || ev.Matches("alt+f") || ev.Matches("alt+shift+right"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if curCol < len(lines[curRow]) {
-					moveCaret(curRow, curCol+1)
+					moveOrExtend(curRow, NextWordBoundary(lines[curRow], curCol), extend)
 				} else if curRow < len(lines)-1 {
-					moveCaret(curRow+1, 0)
+					nr := curRow + 1
+					moveOrExtend(nr, NextWordBoundary(lines[nr], 0), extend)
 				}
-			case ev.Key == KeyHome || ev.Matches("ctrl+a"):
+			case ev.Matches("ctrl+w") || ev.Matches("alt+backspace"):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				moveCaret(curRow, 0)
-			case ev.Key == KeyEnd || ev.Matches("ctrl+e"):
+				if hasSel {
+					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
+					commitLines(next, r, col)
+				} else if curCol > 0 {
+					i := PrevWordBoundary(lines[curRow], curCol)
+					next := append([][]string(nil), lines...)
+					next[curRow] = spliceGraphemes(lines[curRow], i, curCol)
+					commitLines(next, curRow, i)
+				} else if curRow > 0 {
+					commitLines(mergeTextLines(lines, curRow-1), curRow-1, len(lines[curRow-1]))
+				}
+			case ev.Matches("alt+d"):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				moveCaret(curRow, len(lines[curRow]))
-			case ev.Key == KeyBackspace:
+				if hasSel {
+					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
+					commitLines(next, r, col)
+				} else if curCol < len(lines[curRow]) {
+					i := NextWordBoundary(lines[curRow], curCol)
+					next := append([][]string(nil), lines...)
+					next[curRow] = spliceGraphemes(lines[curRow], curCol, i)
+					commitLines(next, curRow, curCol)
+				} else if curRow < len(lines)-1 {
+					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
+				}
+			case ev.Matches("ctrl+k"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				if curCol < len(lines[curRow]) {
+					next := append([][]string(nil), lines...)
+					next[curRow] = append([]string(nil), lines[curRow][:curCol]...)
+					commitLines(next, curRow, curCol)
+				} else if curRow < len(lines)-1 {
+					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
+				}
+			case ev.Matches("ctrl+u"):
 				ev.StopPropagation()
 				ev.PreventDefault()
 				if curCol > 0 {
+					next := append([][]string(nil), lines...)
+					next[curRow] = append([]string(nil), lines[curRow][curCol:]...)
+					commitLines(next, curRow, 0)
+				}
+			case ev.Key == KeyEnter && ev.Mod == ModNone:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				baseLines := lines
+				baseRow, baseCol := curRow, curCol
+				if hasSel {
+					baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
+				}
+				if p.MaxLines > 0 && len(baseLines) >= p.MaxLines {
+					return
+				}
+				if p.CharLimit > 0 && textAreaGraphemeCount(baseLines)+1 > p.CharLimit {
+					return
+				}
+				before := append([]string(nil), baseLines[baseRow][:baseCol]...)
+				after := append([]string(nil), baseLines[baseRow][baseCol:]...)
+				next := make([][]string, 0, len(baseLines)+1)
+				next = append(next, baseLines[:baseRow]...)
+				next = append(next, before, after)
+				next = append(next, baseLines[baseRow+1:]...)
+				commitLines(next, baseRow+1, 0)
+			case (ev.Key == KeyUp || ev.Key == KeyDown) && ev.Mod&^ModShift == 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				delta := 1
+				if ev.Key == KeyUp {
+					delta = -1
+				}
+				if p.SoftWrap {
+					tIdx := curVisRow + delta
+					if tIdx >= 0 && tIdx < len(vlines) {
+						tv := vlines[tIdx]
+						seg := lines[tv.row][tv.start:tv.end]
+						rel := graphemesFitting(seg, curVisX)
+						isLast := tIdx+1 == len(vlines) || vlines[tIdx+1].row != tv.row
+						if !isLast && rel >= len(seg) && len(seg) > 0 {
+							rel = len(seg) - 1
+						}
+						moveOrExtend(tv.row, tv.start+rel, extend)
+					} else if !extend && hasSel {
+						moveCaret(curRow, curCol)
+					}
+				} else if nr := curRow + delta; nr >= 0 && nr < len(lines) {
+					moveOrExtend(nr, graphemesFitting(lines[nr], lineCells(lines[curRow], curCol)), extend)
+				} else if !extend && hasSel {
+					moveCaret(curRow, curCol)
+				}
+			case ev.Key == KeyLeft && ev.Mod&^ModShift == 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				if !extend && hasSel {
+					moveCaret(selStart.row, selStart.col)
+				} else if curCol > 0 {
+					moveOrExtend(curRow, curCol-1, extend)
+				} else if curRow > 0 {
+					moveOrExtend(curRow-1, len(lines[curRow-1]), extend)
+				}
+			case ev.Key == KeyRight && ev.Mod&^ModShift == 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				if !extend && hasSel {
+					moveCaret(selEnd.row, selEnd.col)
+				} else if curCol < len(lines[curRow]) {
+					moveOrExtend(curRow, curCol+1, extend)
+				} else if curRow < len(lines)-1 {
+					moveOrExtend(curRow+1, 0, extend)
+				}
+			case ev.Key == KeyHome && ev.Mod&^ModShift == 0:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				moveOrExtend(curRow, 0, extend)
+			case (ev.Key == KeyEnd && ev.Mod&^ModShift == 0) || ev.Matches("ctrl+e"):
+				ev.StopPropagation()
+				ev.PreventDefault()
+				moveOrExtend(curRow, len(lines[curRow]), extend)
+			case ev.Key == KeyBackspace && ev.Mod == ModNone:
+				ev.StopPropagation()
+				ev.PreventDefault()
+				if hasSel {
+					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
+					commitLines(next, r, col)
+				} else if curCol > 0 {
 					next := append([][]string(nil), lines...)
 					next[curRow] = spliceGraphemes(lines[curRow], curCol-1, curCol)
 					commitLines(next, curRow, curCol-1)
 				} else if curRow > 0 {
-					prevLen := len(lines[curRow-1])
-					merged := append(append([]string(nil), lines[curRow-1]...), lines[curRow]...)
-					next := make([][]string, 0, len(lines)-1)
-					next = append(next, lines[:curRow-1]...)
-					next = append(next, merged)
-					next = append(next, lines[curRow+1:]...)
-					commitLines(next, curRow-1, prevLen)
+					commitLines(mergeTextLines(lines, curRow-1), curRow-1, len(lines[curRow-1]))
 				}
-			case ev.Key == KeyDelete:
+			case ev.Key == KeyDelete && ev.Mod == ModNone:
 				ev.StopPropagation()
 				ev.PreventDefault()
-				if curCol < len(lines[curRow]) {
+				if hasSel {
+					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
+					commitLines(next, r, col)
+				} else if curCol < len(lines[curRow]) {
 					next := append([][]string(nil), lines...)
 					next[curRow] = spliceGraphemes(lines[curRow], curCol, curCol+1)
 					commitLines(next, curRow, curCol)
 				} else if curRow < len(lines)-1 {
-					merged := append(append([]string(nil), lines[curRow]...), lines[curRow+1]...)
-					next := make([][]string, 0, len(lines)-1)
-					next = append(next, lines[:curRow]...)
-					next = append(next, merged)
-					next = append(next, lines[curRow+2:]...)
-					commitLines(next, curRow, curCol)
+					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
 				}
 			case isPrintableKey(ev):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				next := append([][]string(nil), lines...)
-				next[curRow] = spliceGraphemes(lines[curRow], curCol, curCol, string(ev.Rune))
-				commitLines(next, curRow, curCol+1)
+				if p.CharLimit > 0 {
+					selN := 0
+					if hasSel {
+						selN = selectionGraphemeCount(lines, selStart, selEnd)
+					}
+					if textAreaGraphemeCount(lines)-selN+1 > p.CharLimit {
+						return
+					}
+				}
+				baseLines := lines
+				baseRow, baseCol := curRow, curCol
+				if hasSel {
+					baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
+				}
+				next := append([][]string(nil), baseLines...)
+				next[baseRow] = spliceGraphemes(baseLines[baseRow], baseCol, baseCol, string(ev.Rune))
+				commitLines(next, baseRow, baseCol+1)
 			}
 		},
 	}, Col(Props{
@@ -1178,20 +1989,50 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		Style:  NewStyle().WPct(100).Grow(1).Clip(),
 		OnWheel: wheelRows(func(delta int) {
 			setManual(true)
-			setTopRow(max(0, min(len(lines)-visRows, topRow+delta)))
+			setTopRow(max(0, min(totalDisplayRows-visRows, topRow+delta)))
 		}),
-		OnClick: func(ev *MouseEvent) {
-			if p.Disabled {
+		OnMouseDown: func(ev *MouseEvent) {
+			if ev.Button != MouseLeft || p.Disabled {
 				return
 			}
+			ev.StopPropagation()
 			focus.Focus()
+			pos := hitPos(ev.LocalX, ev.LocalY)
+			dragging.Current = true
+			if ev.Mod.Has(ModShift) {
+				anchor := textPos{row: curRow, col: curCol}
+				if hasSel {
+					anchor = textPos{row: anchorRow, col: anchorCol}
+				}
+				dragAnchor.Current = anchor
+				moveOrExtend(pos.row, pos.col, true)
+			} else {
+				dragAnchor.Current = pos
+				moveCaret(pos.row, pos.col)
+			}
+		},
+		OnMouseMove: func(ev *MouseEvent) {
+			if ev.Action != MouseDrag || !dragging.Current || p.Disabled {
+				return
+			}
+			ev.StopPropagation()
+			pos := hitPos(ev.LocalX, ev.LocalY)
+			anchor := dragAnchor.Current
 			if manual {
 				setManual(false)
 			}
-			r := max(0, min(len(lines)-1, topRow+max(0, ev.LocalY)))
-			x := max(0, ev.LocalX-gutterW)
-			col := graphemesFitting(visibleLine(r), x) + scrolled(r)
-			moveCaret(r, col)
+			setCaret(textAreaCaret{
+				row:       pos.row,
+				col:       pos.col,
+				hasSel:    pos != anchor,
+				anchorRow: anchor.row,
+				anchorCol: anchor.col,
+			})
+		},
+		OnMouseUp: func(ev *MouseEvent) {
+			if ev.Button == MouseLeft {
+				dragging.Current = false
+			}
 		},
 	}, rowNodes...))
 })
@@ -2193,19 +3034,104 @@ func Slider(props SliderProps) *Element {
 	return sliderComp(props)
 }
 
+// filteredChoice maps a filtered option row back to its index in Options.
+type filteredChoice struct {
+	origIdx   int
+	score     int
+	positions []int
+}
+
+func filterChoices[T comparable](options []Choice[T], query string, filterable bool) []filteredChoice {
+	out := make([]filteredChoice, 0, len(options))
+	q := ""
+	if filterable {
+		q = strings.TrimSpace(query)
+	}
+	for i, o := range options {
+		if q == "" {
+			out = append(out, filteredChoice{origIdx: i})
+			continue
+		}
+		if sc, pos, ok := FuzzyMatch(q, o.Label); ok {
+			out = append(out, filteredChoice{origIdx: i, score: sc, positions: pos})
+		}
+	}
+	if q != "" {
+		slices.SortStableFunc(out, func(a, b filteredChoice) int {
+			return cmp.Compare(b.score, a.score)
+		})
+	}
+	return out
+}
+
+func dropLastGrapheme(s string) string {
+	cl := splitGraphemes(s)
+	if len(cl) == 0 {
+		return ""
+	}
+	return strings.Join(cl[:len(cl)-1], "")
+}
+
+func choiceFilterBar(th *Theme, query, placeholder string, trailing Node) *Element {
+	text := query
+	st := NewStyle().FGColor(th.FG)
+	if text == "" {
+		text = placeholder
+		st = NewStyle().FGColor(th.FGSecondary).Dim()
+	}
+	return Row(Props{
+		Style: Style{
+			Width:      Pct(100),
+			Height:     Cells(1),
+			Padding:    PadXY(1, 0),
+			BG:         th.BGInset,
+			Gap:        1,
+			AlignItems: AlignCenter,
+			NoShrink:   true,
+		},
+	},
+		Text("/", NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()),
+		Text(text, st.Grow(1).Truncate()),
+		trailing,
+	)
+}
+
+func highlightedChoiceLabel(th *Theme, prefix, label string, positions []int, fg Color, attrs TextAttr, grow bool) Node {
+	if len(positions) == 0 {
+		st := Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate}
+		if grow {
+			st.FlexGrow = 1
+		}
+		return Text(prefix+label, st)
+	}
+	baseSt := Style{FG: fg, Attrs: attrs}
+	matchSt := Style{FG: th.Primary, Attrs: attrs | AttrBold | AttrUnderline}
+	spans := StyleIndices(label, positions, matchSt, baseSt)
+	if prefix != "" {
+		spans = append([]Span{S(prefix, baseSt)}, spans...)
+	}
+	st := NewStyle().Truncate()
+	if grow {
+		st = st.Grow(1)
+	}
+	return RichText(Props{Style: st}, spans...)
+}
+
 // SelectProps configures a tactile Neo dropdown [Select].
 type SelectProps[T comparable] struct {
-	Options      []Choice[T]
-	Value        *T // When set, the parent owns the value.
-	DefaultValue T
-	Placeholder  string
-	Disabled     bool
-	Compact      bool
-	Role         ColorRole
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func(T)
+	Options           []Choice[T]
+	Value             *T // When set, the parent owns the value.
+	DefaultValue      T
+	Placeholder       string
+	Filterable        bool
+	FilterPlaceholder string
+	Disabled          bool
+	Compact           bool
+	Role              ColorRole
+	ID                string
+	AutoFocus         bool
+	Style             Style
+	OnChange          func(T)
 }
 
 // Select renders a tactile Neo dropdown trigger and floating Portal menu.
@@ -2220,9 +3146,14 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		hovered, setHovered := UseState(c, false)
 		hiIdx, setHiIdx := UseState(c, 0)
 		top, setTop := UseState(c, 0)
+		query, setQuery := UseState(c, "")
 		if open && (!focus.Focused || p.Disabled || len(p.Options) == 0) {
 			open = false
 			setOpen(false)
+			if query != "" {
+				query = ""
+				setQuery("")
+			}
 		}
 		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 
@@ -2244,47 +3175,86 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			}
 		}
 
-		count := len(p.Options)
-		disabled := func(i int) bool { return p.Options[i].Disabled }
-		next := func(i, delta int) int { return enabledItem(count, i, delta, hiIdx, disabled) }
+		filtered := UseMemo(c, func() []filteredChoice {
+			return filterChoices(p.Options, query, p.Filterable)
+		}, p.Options, query, p.Filterable)
+
+		count := len(filtered)
+		disabled := func(i int) bool { return p.Options[filtered[i].origIdx].Disabled }
+		next := func(i, delta int) int {
+			if count == 0 {
+				return 0
+			}
+			return enabledItem(count, i, delta, hiIdx, disabled)
+		}
+		filterRows := 0
+		if p.Filterable {
+			filterRows = 1
+		}
+		menuRows := max(1, count) + filterRows
 		menuW := min(max(16, win.W-2), max(16, trigRect.W, maxOptW+6))
-		menu := anchorPanel(win, trigRect, menuW, count+2, false, false)
+		menu := anchorPanel(win, trigRect, menuW, menuRows+2, false, false)
+		minMenuH := 3 + filterRows
 		// If neither side can fit a framed row, float across the trigger.
-		if menu.H < 3 {
-			menu.H = min(win.H, count+2)
+		if menu.H < minMenuH {
+			menu.H = min(win.H, menuRows+2)
 			menu.Y = min(menu.Y, win.H-menu.H)
 		}
-		page := max(1, menu.H-2)
+		page := max(1, menu.H-2-filterRows)
 		reveal := func(i int) {
+			if count == 0 {
+				setHiIdx(0)
+				setTop(0)
+				return
+			}
 			setHiIdx(i)
 			setTop(windowReveal(top, i, page, count))
 		}
+		closeMenu := func() {
+			setOpen(false)
+			if query != "" {
+				setQuery("")
+			}
+		}
 		show := func() {
-			if count == 0 {
+			if len(p.Options) == 0 {
 				return
 			}
-			i := nearestEnabled(count, matchIdx, 1, -1, disabled)
+			if query != "" {
+				setQuery("")
+			}
+			allDisabled := func(i int) bool { return p.Options[i].Disabled }
+			i := nearestEnabled(len(p.Options), matchIdx, 1, -1, allDisabled)
 			if i < 0 {
 				return
 			}
-			reveal(i)
+			setHiIdx(i)
+			setTop(windowReveal(0, i, page, len(p.Options)))
 			setOpen(true)
 		}
 		if open {
-			hiIdx = min(hiIdx, count-1)
-			if disabled(hiIdx) {
-				hiIdx = nearestEnabled(count, hiIdx, 1, hiIdx, disabled)
+			if count == 0 {
+				hiIdx, top = 0, 0
+			} else {
+				hiIdx = max(0, min(hiIdx, count-1))
+				if disabled(hiIdx) {
+					hiIdx = nearestEnabled(count, hiIdx, 1, hiIdx, disabled)
+				}
+				top = windowReveal(top, hiIdx, page, count)
 			}
-			top = windowReveal(top, hiIdx, page, count)
 		}
 
-		commitIdx := func(idx int) {
-			if idx < 0 || idx >= len(p.Options) || p.Options[idx].Disabled {
+		commitFiltered := func(visIdx int) {
+			if visIdx < 0 || visIdx >= len(filtered) {
 				return
 			}
-			setOpen(false)
+			origIdx := filtered[visIdx].origIdx
+			if p.Options[origIdx].Disabled {
+				return
+			}
+			closeMenu()
 			focus.Focus()
-			setCurVal(p.Options[idx].Value)
+			setCurVal(p.Options[origIdx].Value)
 		}
 
 		st := p.Style
@@ -2338,53 +3308,69 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		var popup Node
 		if open && len(p.Options) > 0 {
 			end := min(count, top+page)
-			optNodes := make([]Node, 0, end-top)
-			for idx := top; idx < end; idx++ {
-				o := p.Options[idx]
-				isHi := idx == hiIdx
-				isSel := hasMatch && o.Value == curVal
-				fg := th.FG
-				bg := NoColor
-				var attrs TextAttr
-				if o.Disabled {
-					fg = th.disabledInk()
-					attrs |= AttrDim
-				} else if isHi {
-					fg = th.Primary
-					bg = th.FGHighlightBG
-					attrs |= AttrBold
-				} else if isSel {
-					attrs |= AttrBold
+			optNodes := make([]Node, 0, filterRows+max(1, end-top))
+			if p.Filterable {
+				ph := p.FilterPlaceholder
+				if ph == "" {
+					ph = "Filter…"
 				}
-				prefix := "  "
-				if isSel {
-					prefix = "✓ "
+				optNodes = append(optNodes, choiceFilterBar(&th, query, ph, nil).Key("sel-filter"))
+			}
+			if count == 0 {
+				optNodes = append(optNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("sel-empty"))
+			} else {
+				for idx := top; idx < end; idx++ {
+					fc := filtered[idx]
+					o := p.Options[fc.origIdx]
+					isHi := idx == hiIdx
+					isSel := hasMatch && o.Value == curVal
+					fg := th.FG
+					bg := NoColor
+					var attrs TextAttr
+					if o.Disabled {
+						fg = th.disabledInk()
+						attrs |= AttrDim
+					} else if isHi {
+						fg = th.Primary
+						bg = th.FGHighlightBG
+						attrs |= AttrBold
+					} else if isSel {
+						attrs |= AttrBold
+					}
+					prefix := "  "
+					if isSel {
+						prefix = "✓ "
+					}
+					labelNode := highlightedChoiceLabel(&th, prefix, o.Label, fc.positions, fg, attrs, false)
+					optNodes = append(optNodes, Row(Props{
+						Style: Style{
+							Width:      Pct(100),
+							Height:     Cells(1),
+							Padding:    PadXY(1, 0),
+							BG:         bg,
+							AlignItems: AlignCenter,
+							NoShrink:   true,
+						},
+						OnMouseEnter: func(*MouseEvent) {
+							if !o.Disabled {
+								setHiIdx(idx)
+							}
+						},
+						OnClick: func(ev *MouseEvent) {
+							ev.StopPropagation()
+							commitFiltered(idx)
+						},
+					}, labelNode).Key(fmt.Sprintf("sel-%d", fc.origIdx)))
 				}
-				optNodes = append(optNodes, Row(Props{
-					Style: Style{
-						Width:      Pct(100),
-						Height:     Cells(1),
-						Padding:    PadXY(1, 0),
-						BG:         bg,
-						AlignItems: AlignCenter,
-						NoShrink:   true,
-					},
-					OnMouseEnter: func(*MouseEvent) {
-						if !o.Disabled {
-							setHiIdx(idx)
-						}
-					},
-					OnClick: func(ev *MouseEvent) {
-						ev.StopPropagation()
-						commitIdx(idx)
-					},
-				}, Text(prefix+o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})).Key(fmt.Sprintf("sel-%d", idx)))
 			}
 
 			popup = PortalWith(PortalProps{ZIndex: overlayLevel(c, zLayerSelect)},
 				Box(Props{
 					Style: NewStyle().WPct(100).HPct(100),
 					OnWheel: wheelRows(func(delta int) {
+						if count == 0 {
+							return
+						}
 						i := max(0, min(count-1, hiIdx+delta))
 						dir := 1
 						if delta < 0 {
@@ -2394,7 +3380,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 					}),
 					OnClick: func(ev *MouseEvent) {
 						ev.StopPropagation()
-						setOpen(false)
+						closeMenu()
 					},
 				},
 					Surface(SurfaceProps{
@@ -2434,7 +3420,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				ev.StopPropagation()
 				focus.Focus()
 				if open {
-					setOpen(false)
+					closeMenu()
 				} else {
 					show()
 				}
@@ -2451,26 +3437,50 @@ func Select[T comparable](props SelectProps[T]) *Element {
 					}
 					return
 				}
-				switch ev.Key {
-				case KeyEscape:
-					setOpen(false)
-				case KeyTab, KeyBackTab:
-					setOpen(false)
+				switch {
+				case ev.Key == KeyEscape:
+					if p.Filterable && query != "" {
+						setQuery("")
+						setHiIdx(0)
+						setTop(0)
+					} else {
+						closeMenu()
+					}
+				case ev.Key == KeyTab || ev.Key == KeyBackTab:
+					closeMenu()
 					return
-				case KeyUp:
+				case ev.Key == KeyUp:
 					reveal(next(hiIdx-1, -1))
-				case KeyDown:
+				case ev.Key == KeyDown:
 					reveal(next(hiIdx+1, 1))
-				case KeyHome:
+				case ev.Key == KeyHome:
 					reveal(next(0, 1))
-				case KeyEnd:
+				case ev.Key == KeyEnd:
 					reveal(next(count-1, -1))
-				case KeyPageUp:
+				case ev.Key == KeyPageUp:
 					reveal(next(max(0, hiIdx-page), -1))
-				case KeyPageDown:
+				case ev.Key == KeyPageDown:
 					reveal(next(min(count-1, hiIdx+page), 1))
-				case KeyEnter, KeySpace:
-					commitIdx(hiIdx)
+				case ev.Key == KeyEnter:
+					commitFiltered(hiIdx)
+				case ev.Key == KeySpace && !p.Filterable:
+					commitFiltered(hiIdx)
+				case p.Filterable && ev.Key == KeyBackspace:
+					if query != "" {
+						setQuery(dropLastGrapheme(query))
+						setHiIdx(0)
+						setTop(0)
+					}
+				case p.Filterable && ev.Matches("ctrl+u"):
+					if query != "" {
+						setQuery("")
+						setHiIdx(0)
+						setTop(0)
+					}
+				case p.Filterable && isPrintableKey(ev):
+					setQuery(query + string(ev.Rune))
+					setHiIdx(0)
+					setTop(0)
 				default:
 					return
 				}
@@ -2483,4 +3493,566 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			popup,
 		)
 	})
+}
+
+// MultiSelectProps configures a multi-option checklist [MultiSelect] with optional fuzzy filtering.
+type MultiSelectProps[T comparable] struct {
+	Options      []Choice[T]
+	Value        *[]T // When set, the parent owns the selected values.
+	DefaultValue []T
+	Limit        int // Maximum number of selectable options (<= 0 means unlimited).
+	MinSelect    int // Minimum selections required before OnSubmit fires.
+	Height       int // Visible option rows (default min(8, max(1, len(Options)))).
+	Filterable   bool
+	Disabled     bool
+	Role         ColorRole
+	ID           string
+	AutoFocus    bool
+	Style        Style
+	OnChange     func([]T)
+	OnSubmit     func([]T)
+}
+
+// MultiSelect renders a windowed multi-selection list reusing Checkbox indicators, fuzzy filtering,
+// keyboard navigation, mouse click/wheel scrolling, and selection limits.
+func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
+	return genericComponent("MultiSelect", props, func(c *Ctx, p MultiSelectProps[T]) Node {
+		th := UseTheme(c)
+		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+		measureRef, bodyRect := UseMeasure(c)
+
+		selected, setSelected := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+		hiIdx, setHiIdx := UseState(c, 0)
+		top, setTop := UseState(c, 0)
+		hover, setHover := UseState(c, -1)
+		query, setQuery := UseState(c, "")
+		filtering, setFiltering := UseState(c, false)
+
+		filtered := UseMemo(c, func() []filteredChoice {
+			return filterChoices(p.Options, query, p.Filterable)
+		}, p.Options, query, p.Filterable)
+
+		count := len(filtered)
+		disabled := func(i int) bool { return p.Options[filtered[i].origIdx].Disabled }
+		next := func(i, delta int) int {
+			if count == 0 {
+				return 0
+			}
+			return enabledItem(count, i, delta, hiIdx, disabled)
+		}
+
+		visRows := p.Height
+		if visRows <= 0 {
+			visRows = min(8, max(1, len(p.Options)))
+		}
+		page := visRows
+		if bodyRect.H > 0 {
+			page = bodyRect.H
+		}
+
+		if count == 0 {
+			hiIdx, top = 0, 0
+		} else {
+			hiIdx = max(0, min(hiIdx, count-1))
+			if disabled(hiIdx) {
+				hiIdx = nearestEnabled(count, hiIdx, 1, hiIdx, disabled)
+			}
+			top = max(0, min(max(0, count-page), top))
+		}
+
+		reveal := func(i int) {
+			if count == 0 {
+				setHiIdx(0)
+				setTop(0)
+				return
+			}
+			setHiIdx(i)
+			setTop(windowReveal(top, i, page, count))
+		}
+
+		toggleValue := func(v T) {
+			if p.Disabled {
+				return
+			}
+			if idx := slices.Index(selected, v); idx >= 0 {
+				nextSel := make([]T, 0, len(selected)-1)
+				nextSel = append(nextSel, selected[:idx]...)
+				nextSel = append(nextSel, selected[idx+1:]...)
+				setSelected(nextSel)
+				return
+			}
+			if p.Limit > 0 && len(selected) >= p.Limit {
+				return
+			}
+			nextSel := make([]T, len(selected)+1)
+			copy(nextSel, selected)
+			nextSel[len(selected)] = v
+			setSelected(nextSel)
+		}
+
+		toggleAll := func() {
+			if p.Disabled || p.Limit > 0 || count == 0 {
+				return
+			}
+			allSel := true
+			hasEnabled := false
+			for _, fc := range filtered {
+				o := p.Options[fc.origIdx]
+				if o.Disabled {
+					continue
+				}
+				hasEnabled = true
+				if !slices.Contains(selected, o.Value) {
+					allSel = false
+					break
+				}
+			}
+			if !hasEnabled {
+				return
+			}
+			if allSel {
+				nextSel := make([]T, 0, len(selected))
+				for _, v := range selected {
+					inFiltered := false
+					for _, fc := range filtered {
+						o := p.Options[fc.origIdx]
+						if !o.Disabled && o.Value == v {
+							inFiltered = true
+							break
+						}
+					}
+					if !inFiltered {
+						nextSel = append(nextSel, v)
+					}
+				}
+				setSelected(nextSel)
+				return
+			}
+			nextSel := slices.Clone(selected)
+			for _, fc := range filtered {
+				o := p.Options[fc.origIdx]
+				if !o.Disabled && !slices.Contains(nextSel, o.Value) {
+					nextSel = append(nextSel, o.Value)
+				}
+			}
+			setSelected(nextSel)
+		}
+
+		submit := func() {
+			if p.Disabled || p.OnSubmit == nil {
+				return
+			}
+			if p.MinSelect > 0 && len(selected) < p.MinSelect {
+				return
+			}
+			p.OnSubmit(slices.Clone(selected))
+		}
+
+		var filterBar Node
+		filterRows := 0
+		if p.Filterable {
+			filterRows = 1
+			ph := "Type or / to filter…"
+			if filtering {
+				ph = "Filter…"
+			}
+			countText := ""
+			countFG := th.FGSecondary
+			switch {
+			case p.Limit > 0:
+				countText = fmt.Sprintf("%d/%d", len(selected), p.Limit)
+			case p.MinSelect > 0 && len(selected) < p.MinSelect:
+				countText = fmt.Sprintf("%d/%d min", len(selected), p.MinSelect)
+				countFG = th.Warning
+			case len(selected) > 0:
+				countText = fmt.Sprintf("%d selected", len(selected))
+			}
+			var countNode Node
+			if countText != "" {
+				countNode = Text(countText, NewStyle().FGColor(countFG).NoWrapText().Fixed())
+			}
+			filterBar = choiceFilterBar(&th, query, ph, countNode)
+		}
+
+		end := min(count, top+page)
+		rowNodes := make([]Node, 0, max(1, end-top))
+		if count == 0 {
+			rowNodes = append(rowNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("ms-empty"))
+		} else {
+			for idx := top; idx < end; idx++ {
+				fc := filtered[idx]
+				o := p.Options[fc.origIdx]
+				checked := slices.Contains(selected, o.Value)
+				isHi := idx == hiIdx
+				rowDisabled := p.Disabled || o.Disabled
+				atLimit := !checked && p.Limit > 0 && len(selected) >= p.Limit
+
+				fg := th.FG
+				bg := NoColor
+				var attrs TextAttr
+				if rowDisabled {
+					fg = th.disabledInk()
+					attrs |= AttrDim
+				} else if isHi && focus.Focused {
+					fg = th.Primary
+					bg = th.FGHighlightBG
+					attrs |= AttrBold
+				} else if isHi {
+					bg = th.BGTinted
+				} else if idx == hover {
+					bg = th.BGSecondaryHover
+				} else if checked {
+					attrs |= AttrBold
+				}
+				if atLimit && !rowDisabled {
+					attrs |= AttrDim
+				}
+
+				boxNode := graphic(checkboxGraphic{
+					Checked:  checked,
+					Focused:  isHi && focus.Visible && !rowDisabled,
+					Disabled: rowDisabled || atLimit,
+					Role:     p.Role,
+				}, Props{Style: NewStyle().W(3).H(1).Fixed()})
+
+				labelNode := highlightedChoiceLabel(&th, "", o.Label, fc.positions, fg, attrs, true)
+
+				cursor := MouseShapePointer
+				if rowDisabled || atLimit {
+					cursor = MouseShapeAuto
+				}
+				rowNodes = append(rowNodes, Row(Props{
+					Style: Style{
+						Width:      Pct(100),
+						Height:     Cells(1),
+						Padding:    PadXY(1, 0),
+						Gap:        1,
+						BG:         bg,
+						AlignItems: AlignCenter,
+						MouseShape: cursor,
+						NoShrink:   true,
+					},
+					OnMouseEnter: func(*MouseEvent) {
+						if !rowDisabled {
+							setHover(idx)
+						}
+					},
+					OnMouseLeave: func(*MouseEvent) {
+						setHover(-1)
+					},
+					OnClick: func(ev *MouseEvent) {
+						if rowDisabled {
+							return
+						}
+						ev.StopPropagation()
+						focus.Focus()
+						setHiIdx(idx)
+						toggleValue(o.Value)
+					},
+				}, boxNode, labelNode).Key(fmt.Sprintf("ms-%d", fc.origIdx)))
+			}
+		}
+
+		bar := useScrollbar(c, bodyRect.H, page, count, top, func(nextTop int) {
+			setTop(max(0, min(max(0, count-page), nextTop)))
+		})
+
+		st := p.Style
+		if st.Width.IsAuto() {
+			st.Width = Pct(100)
+		}
+		if st.Height.IsAuto() {
+			st.Height = Cells(visRows + filterRows + 2 + st.Padding.Vertical())
+		}
+		st.FlexDirection = FlexColumn
+
+		return Surface(SurfaceProps{
+			ID:        focus.ID,
+			Focusable: !p.Disabled,
+			AutoFocus: p.AutoFocus,
+			Elevation: -2,
+			Role:      p.Role,
+			Focused:   focus.Focused && !p.Disabled,
+			Style:     st,
+			OnKeyDown: func(ev *KeyEvent) {
+				if p.Disabled {
+					return
+				}
+				switch {
+				case ev.Key == KeyUp || (!p.Filterable && ev.Matches("k")):
+					reveal(next(hiIdx-1, -1))
+				case ev.Key == KeyDown || (!p.Filterable && ev.Matches("j")):
+					reveal(next(hiIdx+1, 1))
+				case ev.Key == KeyHome:
+					reveal(next(0, 1))
+				case ev.Key == KeyEnd:
+					reveal(next(count-1, -1))
+				case ev.Key == KeyPageUp:
+					reveal(next(max(0, hiIdx-page), -1))
+				case ev.Key == KeyPageDown:
+					reveal(next(min(count-1, hiIdx+page), 1))
+				case ev.Key == KeySpace && ev.Mod == ModNone:
+					if count > 0 && hiIdx >= 0 && hiIdx < count {
+						o := p.Options[filtered[hiIdx].origIdx]
+						if !o.Disabled {
+							toggleValue(o.Value)
+						}
+					}
+				case ev.Key == KeyEnter && ev.Mod == ModNone:
+					submit()
+				case ev.Matches("ctrl+a"):
+					toggleAll()
+				case p.Filterable && ev.Key == KeyEscape:
+					if query != "" || filtering {
+						setQuery("")
+						setFiltering(false)
+						setHiIdx(0)
+						setTop(0)
+					} else {
+						return
+					}
+				case p.Filterable && ev.Key == KeyBackspace:
+					if query != "" {
+						setQuery(dropLastGrapheme(query))
+						setHiIdx(0)
+						setTop(0)
+					} else if filtering {
+						setFiltering(false)
+					}
+				case p.Filterable && ev.Matches("ctrl+u"):
+					if query != "" {
+						setQuery("")
+						setHiIdx(0)
+						setTop(0)
+					}
+				case p.Filterable && ev.Key == KeyRune && ev.Mod&^ModShift == 0 && ev.Rune != 0:
+					if ev.Rune == '/' && !filtering && query == "" {
+						setFiltering(true)
+					} else {
+						setFiltering(true)
+						setQuery(query + string(ev.Rune))
+						setHiIdx(0)
+						setTop(0)
+					}
+				default:
+					return
+				}
+				ev.StopPropagation()
+				ev.PreventDefault()
+			},
+		},
+			filterBar,
+			Row(Props{
+				Ref:   measureRef,
+				Style: NewStyle().WPct(100).Grow(1).Clip(),
+				OnWheel: wheelRows(func(delta int) {
+					setTop(max(0, min(max(0, count-page), top+delta)))
+				}),
+			},
+				Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip()}, rowNodes...),
+				bar,
+			),
+		)
+	})
+}
+
+// ConfirmProps configures a binary confirmation prompt [Confirm].
+type ConfirmProps struct {
+	Title        string
+	Description  string
+	Affirmative  string // Label for true choice (default "Yes").
+	Negative     string // Label for false choice (default "No").
+	Value        *bool  // When set, the parent owns the value.
+	DefaultValue bool
+	Disabled     bool
+	Inline       bool // Render title and Yes/No controls on a single horizontal row.
+	Role         ColorRole
+	ID           string
+	AutoFocus    bool
+	Style        Style
+	OnChange     func(bool)
+	OnSubmit     func(bool)
+}
+
+var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
+	th := UseTheme(c)
+	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+	hoverBtn, setHoverBtn := UseState(c, 0) // 0=none, 1=affirmative, 2=negative
+
+	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+
+	affirm := p.Affirmative
+	if affirm == "" {
+		affirm = "Yes"
+	}
+	neg := p.Negative
+	if neg == "" {
+		neg = "No"
+	}
+
+	choose := func(next bool, submit bool) {
+		if p.Disabled {
+			return
+		}
+		if next != val {
+			setVal(next)
+		}
+		if submit && p.OnSubmit != nil {
+			p.OnSubmit(next)
+		}
+	}
+
+	yesRole := p.Role
+	if yesRole == RoleDefault {
+		yesRole = RolePrimary
+	}
+	noRole := RolePrimary
+	if p.Role != RoleDefault && p.Role != RoleDanger {
+		noRole = p.Role
+	}
+
+	choicePill := func(label string, target bool, hoverID int, activeRole ColorRole) Node {
+		active := val == target
+		hovered := hoverBtn == hoverID && !p.Disabled
+		accent := th.RoleColor(activeRole)
+		fg := th.FGSecondary
+		bg := th.BGInset
+		var attrs TextAttr
+		if hovered && !active {
+			fg = th.FG
+			bg = th.BGSecondaryHover
+		}
+		if active {
+			fg = contrastInk(accent)
+			bg = accent
+			attrs = AttrBold
+		}
+		if p.Disabled {
+			fg = th.disabledInk()
+			bg = th.BGInset
+			attrs = AttrDim
+		}
+		btnSt := NewStyle().Row().H(1).Justify(JustifyCenter).Align(AlignCenter).PadXY(2, 0).BGColor(bg).Fixed()
+		if !p.Disabled {
+			btnSt.MouseShape = MouseShapePointer
+		}
+		return Surface(SurfaceProps{
+			Borderless: true,
+			Rounded:    RadiusPill,
+			Role:       activeRole,
+			Hovered:    hovered,
+			IsActive:   active && !p.Disabled,
+			Style:      btnSt,
+			OnMouseEnter: func(*MouseEvent) {
+				if !p.Disabled {
+					setHoverBtn(hoverID)
+				}
+			},
+			OnMouseLeave: func(*MouseEvent) {
+				setHoverBtn(0)
+			},
+			OnClick: func(ev *MouseEvent) {
+				if p.Disabled {
+					return
+				}
+				ev.StopPropagation()
+				focus.Focus()
+				choose(target, true)
+			},
+		}, Text(label, Style{FG: fg, Attrs: attrs, TextWrap: WrapNone}))
+	}
+
+	yesBtn := choicePill(affirm, true, 1, yesRole)
+	noBtn := choicePill(neg, false, 2, noRole)
+
+	onKeyDown := func(ev *KeyEvent) {
+		if p.Disabled {
+			return
+		}
+		switch {
+		case ev.Matches("y") || ev.Matches("Y"):
+			choose(true, true)
+		case ev.Matches("n") || ev.Matches("N"):
+			choose(false, true)
+		case ev.Key == KeyLeft || ev.Key == KeyRight || (ev.Key == KeyTab && ev.Mod == ModNone) || ev.Matches("h") || ev.Matches("l"):
+			choose(!val, false)
+		case ev.Key == KeyEnter || ev.Key == KeySpace:
+			choose(val, true)
+		default:
+			return
+		}
+		ev.StopPropagation()
+		ev.PreventDefault()
+	}
+
+	titleFG := th.FG
+	if p.Disabled {
+		titleFG = th.disabledInk()
+	}
+
+	if p.Inline {
+		st := p.Style
+		st.FlexDirection = FlexRow
+		st.AlignItems = AlignCenter
+		if st.Gap == 0 {
+			st.Gap = 2
+		}
+		st.NoShrink = true
+		var parts []Node
+		if p.Title != "" {
+			parts = append(parts, Text(p.Title, Style{FG: titleFG, Attrs: AttrBold, TextWrap: WrapNone, NoShrink: true}))
+		}
+		if p.Description != "" {
+			parts = append(parts, Text(p.Description, Style{FG: th.FGSecondary, TextWrap: WrapTruncate}))
+		}
+		parts = append(parts, Row(Props{Style: NewStyle().GapAll(1).Align(AlignCenter).Fixed()}, yesBtn, noBtn))
+		return Row(Props{
+			ID:        focus.ID,
+			Focusable: !p.Disabled,
+			AutoFocus: p.AutoFocus,
+			Style:     st,
+			OnKeyDown: onKeyDown,
+		}, parts...)
+	}
+
+	st := p.Style
+	st.FlexDirection = FlexColumn
+	if st.Padding == (Edges{}) {
+		st.Padding = PadXY(2, 1)
+	}
+	if st.Gap == 0 {
+		st.Gap = 1
+	}
+	st.NoShrink = true
+
+	var body []Node
+	if p.Title != "" {
+		body = append(body, Text(p.Title, Style{FG: titleFG, Attrs: AttrBold}))
+	}
+	if p.Description != "" {
+		descFG := th.FGSecondary
+		if p.Disabled {
+			descFG = th.disabledInk()
+		}
+		body = append(body, Text(p.Description, Style{FG: descFG}))
+	}
+	body = append(body, Row(Props{Style: NewStyle().GapAll(2).Align(AlignCenter).Fixed()}, yesBtn, noBtn))
+
+	return Surface(SurfaceProps{
+		ID:        focus.ID,
+		Focusable: !p.Disabled,
+		AutoFocus: p.AutoFocus,
+		Elevation: 1,
+		Rounded:   RadiusLG,
+		Role:      p.Role,
+		Focused:   focus.Visible && !p.Disabled,
+		Style:     st,
+		OnKeyDown: onKeyDown,
+	}, body...)
+})
+
+// Confirm renders an interactive binary confirmation prompt with single-key (y/n),
+// toggle navigation (arrows/Tab/h/l), and clickable affirmative/negative buttons.
+func Confirm(props ConfirmProps) *Element {
+	return confirmComp(props)
 }

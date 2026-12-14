@@ -99,7 +99,7 @@ func (f *FieldInput) runAccessible(r *bufio.Reader, w io.Writer) error {
 		return err
 	}
 	for {
-		if *ptr != "" && !f.password {
+		if *ptr != "" && !f.password && !f.echoNone {
 			if _, err := fmt.Fprintf(w, "[%s]> ", *ptr); err != nil {
 				return err
 			}
@@ -115,6 +115,12 @@ func (f *FieldInput) runAccessible(r *bufio.Reader, w io.Writer) error {
 		candidate := line
 		if candidate == "" && *ptr != "" {
 			candidate = *ptr
+		}
+		if f.charLimit > 0 && len(splitGraphemes(candidate)) > f.charLimit {
+			if _, wErr := fmt.Fprintf(w, "Error: must be at most %d character(s)\n", f.charLimit); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 		if f.validate != nil {
 			if vErr := f.validate(candidate); vErr != nil {
@@ -155,6 +161,24 @@ func (f *FieldText) runAccessible(r *bufio.Reader, w io.Writer) error {
 			lines = append(lines, line)
 		}
 		candidate := strings.Join(lines, "\n")
+		if f.maxLines > 0 && len(lines) > f.maxLines {
+			if _, wErr := fmt.Fprintf(w, "Error: must be at most %d line(s)\n", f.maxLines); wErr != nil {
+				return wErr
+			}
+			if eof {
+				return fmt.Errorf("must be at most %d line(s)", f.maxLines)
+			}
+			continue
+		}
+		if f.charLimit > 0 && len(splitGraphemes(candidate)) > f.charLimit {
+			if _, wErr := fmt.Fprintf(w, "Error: must be at most %d character(s)\n", f.charLimit); wErr != nil {
+				return wErr
+			}
+			if eof {
+				return fmt.Errorf("must be at most %d character(s)", f.charLimit)
+			}
+			continue
+		}
 		if f.validate != nil {
 			if vErr := f.validate(candidate); vErr != nil {
 				if _, wErr := fmt.Fprintf(w, "Error: %v\n", vErr); wErr != nil {
@@ -272,9 +296,14 @@ func (f *FieldMultiSelect[T]) runAccessible(r *bufio.Reader, w io.Writer) error 
 
 	for {
 		var err error
-		if f.limit > 0 {
+		switch {
+		case f.minSelect > 0 && f.limit > 0:
+			_, err = fmt.Fprintf(w, "Enter comma-separated numbers (1-%d, %d-%d items): ", len(opts), f.minSelect, f.limit)
+		case f.limit > 0:
 			_, err = fmt.Fprintf(w, "Enter comma-separated numbers (1-%d, max %d): ", len(opts), f.limit)
-		} else {
+		case f.minSelect > 0:
+			_, err = fmt.Fprintf(w, "Enter comma-separated numbers (1-%d, min %d): ", len(opts), f.minSelect)
+		default:
 			_, err = fmt.Fprintf(w, "Enter comma-separated numbers (1-%d): ", len(opts))
 		}
 		if err != nil {
@@ -316,6 +345,12 @@ func (f *FieldMultiSelect[T]) runAccessible(r *bufio.Reader, w io.Writer) error 
 			if bad {
 				continue
 			}
+		}
+		if f.minSelect > 0 && len(picked) < f.minSelect {
+			if _, wErr := fmt.Fprintf(w, "Error: select at least %d item(s)\n", f.minSelect); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 		if f.limit > 0 && len(picked) > f.limit {
 			if _, wErr := fmt.Fprintf(w, "Error: select at most %d item(s)\n", f.limit); wErr != nil {

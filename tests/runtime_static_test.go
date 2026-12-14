@@ -732,6 +732,23 @@ func TestDiffWireOptimizationsMatchVT(t *testing.T) {
 	if diff := st.Mismatch(0); diff != "" {
 		t.Fatalf("updated frame VT mismatch: %s", diff)
 	}
+
+	// Verify short leftward cursor motion on the same row uses compact BS (\b) and matches VT.
+	st.Element = m.Box(m.Props{Style: m.NewStyle().W(80).H(16).BGColor(bg).Col()},
+		m.Text("Short header!", m.NewStyle().Bold().FGColor(m.RGB(230, 235, 245))),
+		m.Text("Line two", m.NewStyle().FGColor(m.RGB(180, 200, 220))),
+		m.Text("Line 3", m.NewStyle().FGColor(m.RGB(160, 180, 200))),
+	)
+	st.Frame()
+	st.Element = m.Box(m.Props{Style: m.NewStyle().W(80).H(16).BGColor(bg).Col()},
+		m.Text("Short header?", m.NewStyle().Bold().FGColor(m.RGB(230, 235, 245))),
+		m.Text("Line two", m.NewStyle().FGColor(m.RGB(180, 200, 220))),
+		m.Text("Line 3", m.NewStyle().FGColor(m.RGB(160, 180, 200))),
+	)
+	st.Frame()
+	if diff := st.Mismatch(0); diff != "" {
+		t.Fatalf("short leftward move VT mismatch: %s", diff)
+	}
 }
 
 type fakeExecCommand struct {

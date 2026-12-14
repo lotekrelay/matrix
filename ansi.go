@@ -264,21 +264,119 @@ func setExtendedColor(st *ansiState, target int, c Color) {
 	}
 }
 
-func applyColonSGR(st *ansiState, tok string) {
-	var parts [8]string
+type sgrScanner struct {
+	params string
+	pos    int
+	done   bool
+}
+
+func (sc *sgrScanner) next() (string, bool) {
+	if sc.done {
+		return "", false
+	}
+	if semi := strings.IndexByte(sc.params[sc.pos:], ';'); semi >= 0 {
+		tok := sc.params[sc.pos : sc.pos+semi]
+		sc.pos += semi + 1
+		return tok, true
+	}
+	tok := sc.params[sc.pos:]
+	sc.done = true
+	return tok, true
+}
+
+func splitColonSGR(tok string, dst *[8]string) int {
 	n := 0
 	rem := tok
-	for n < len(parts) {
+	for n < len(dst) {
 		idx := strings.IndexByte(rem, ':')
 		if idx < 0 {
-			parts[n] = rem
+			dst[n] = rem
 			n++
 			break
 		}
-		parts[n] = rem[:idx]
+		dst[n] = rem[:idx]
 		n++
 		rem = rem[idx+1:]
 	}
+	return n
+}
+
+func parseSGRColonColor(args []string) (Color, bool) {
+	if len(args) == 0 {
+		return NoColor, false
+	}
+	mode, ok := parseSGRUint(args[0])
+	if !ok {
+		return NoColor, false
+	}
+	switch mode {
+	case 5:
+		if len(args) >= 2 {
+			if idx, ok := parseSGRByte(args[1]); ok {
+				return ANSI256(idx), true
+			}
+		}
+	case 2:
+		switch {
+		case len(args) >= 5:
+			// 2:<colorspace>:r:g:b[:...]
+			r, okR := parseSGRByte(args[2])
+			g, okG := parseSGRByte(args[3])
+			b, okB := parseSGRByte(args[4])
+			if okR && okG && okB {
+				return RGB(r, g, b), true
+			}
+		case len(args) == 4:
+			// 2:r:g:b
+			r, okR := parseSGRByte(args[1])
+			g, okG := parseSGRByte(args[2])
+			b, okB := parseSGRByte(args[3])
+			if okR && okG && okB {
+				return RGB(r, g, b), true
+			}
+		}
+	}
+	return NoColor, false
+}
+
+func parseSGRSemiColor(sc *sgrScanner) (Color, bool) {
+	modeTok, ok := sc.next()
+	if !ok {
+		return NoColor, false
+	}
+	mode, ok := parseSGRUint(modeTok)
+	if !ok {
+		return NoColor, false
+	}
+	switch mode {
+	case 5:
+		idxTok, ok := sc.next()
+		if !ok {
+			return NoColor, false
+		}
+		if idx, ok := parseSGRByte(idxTok); ok {
+			return ANSI256(idx), true
+		}
+	case 2:
+		rt, ok1 := sc.next()
+		gt, ok2 := sc.next()
+		bt, ok3 := sc.next()
+		if !ok1 || !ok2 || !ok3 {
+			return NoColor, false
+		}
+		r, okR := parseSGRByte(rt)
+		g, okG := parseSGRByte(gt)
+		b, okB := parseSGRByte(bt)
+		if okR && okG && okB {
+			return RGB(r, g, b), true
+		}
+	}
+	return NoColor, false
+}
+
+func applyColonSGR(st *ansiState, tok string) {
+	var parts [8]string
+	n := splitColonSGR(tok, &parts)
 	code, ok := parseSGRUint(parts[0])
 	if !ok {
 		return
@@ -306,37 +404,8 @@ func applyColonSGR(st *ansiState, tok string) {
 			st.attrs |= AttrDashedUnderline
 		}
 	case 38, 48, 58:
-		if n < 2 {
-			return
-		}
-		mode, ok := parseSGRUint(parts[1])
-		if !ok {
-			return
-		}
-		switch mode {
-		case 5:
-			if n >= 3 {
-				if idx, ok := parseSGRByte(parts[2]); ok {
-					setExtendedColor(st, code, ANSI256(idx))
-				}
-			}
-		case 2:
-			switch {
-			case n >= 6:
-				r, okR := parseSGRByte(parts[3])
-				g, okG := parseSGRByte(parts[4])
-				b, okB := parseSGRByte(parts[5])
-				if okR && okG && okB {
-					setExtendedColor(st, code, RGB(r, g, b))
-				}
-			case n == 5:
-				r, okR := parseSGRByte(parts[2])
-				g, okG := parseSGRByte(parts[3])
-				b, okB := parseSGRByte(parts[4])
-				if okR && okG && okB {
-					setExtendedColor(st, code, RGB(r, g, b))
-				}
-			}
+		if c, ok := parseSGRColonColor(parts[1:n]); ok {
+			setExtendedColor(st, code, c)
 		}
 	}
 }
@@ -346,25 +415,9 @@ func applySGR(st *ansiState, params string) {
 		st.fg, st.bg, st.ul, st.attrs = NoColor, NoColor, NoColor, AttrNone
 		return
 	}
-	pos := 0
-	done := false
-	nextTok := func() (string, bool) {
-		if done {
-			return "", false
-		}
-		semi := strings.IndexByte(params[pos:], ';')
-		if semi < 0 {
-			tok := params[pos:]
-			done = true
-			return tok, true
-		}
-		tok := params[pos : pos+semi]
-		pos += semi + 1
-		return tok, true
-	}
-
+	sc := sgrScanner{params: params}
 	for {
-		tok, ok := nextTok()
+		tok, ok := sc.next()
 		if !ok {
 			break
 		}
@@ -420,36 +473,8 @@ func applySGR(st *ansiState, params string) {
 		case n >= 100 && n <= 107:
 			st.bg = ANSI16(uint8(n - 100 + 8))
 		case n == 38 || n == 48 || n == 58:
-			modeTok, ok := nextTok()
-			if !ok {
-				break
-			}
-			mode, ok := parseSGRUint(modeTok)
-			if !ok {
-				continue
-			}
-			switch mode {
-			case 5:
-				idxTok, ok := nextTok()
-				if !ok {
-					break
-				}
-				if idx, ok := parseSGRByte(idxTok); ok {
-					setExtendedColor(st, n, ANSI256(idx))
-				}
-			case 2:
-				rt, ok1 := nextTok()
-				gt, ok2 := nextTok()
-				bt, ok3 := nextTok()
-				if !ok1 || !ok2 || !ok3 {
-					break
-				}
-				r, okR := parseSGRByte(rt)
-				g, okG := parseSGRByte(gt)
-				b, okB := parseSGRByte(bt)
-				if okR && okG && okB {
-					setExtendedColor(st, n, RGB(r, g, b))
-				}
+			if c, ok := parseSGRSemiColor(&sc); ok {
+				setExtendedColor(st, n, c)
 			}
 		}
 	}
@@ -773,36 +798,7 @@ func appendANSITransition(buf []byte, cur, target ansiState) []byte {
 	}
 
 	if added := target.attrs &^ cur.attrs; added != 0 {
-		if added.Has(AttrBold) {
-			buf = appendSGRToken(buf, start, "1")
-		}
-		if added.Has(AttrDim) {
-			buf = appendSGRToken(buf, start, "2")
-		}
-		if added.Has(AttrItalic) {
-			buf = appendSGRToken(buf, start, "3")
-		}
-		if added.Has(AttrUnderline) {
-			buf = appendSGRToken(buf, start, "4")
-		}
-		if added.Has(AttrCurlyUnderline) {
-			buf = appendSGRToken(buf, start, "4:3")
-		}
-		if added.Has(AttrDottedUnderline) {
-			buf = appendSGRToken(buf, start, "4:4")
-		}
-		if added.Has(AttrDashedUnderline) {
-			buf = appendSGRToken(buf, start, "4:5")
-		}
-		if added.Has(AttrBlink) {
-			buf = appendSGRToken(buf, start, "5")
-		}
-		if added.Has(AttrReverse) {
-			buf = appendSGRToken(buf, start, "7")
-		}
-		if added.Has(AttrStrikethrough) {
-			buf = appendSGRToken(buf, start, "9")
-		}
+		buf = appendAddedSGRAttrs(buf, start, added)
 	}
 
 	if target.fg != cur.fg && target.fg.IsSet() {
@@ -821,18 +817,9 @@ func appendANSITransition(buf []byte, cur, target ansiState) []byte {
 	return append(buf, 'm')
 }
 
-func appendSGRToken(buf []byte, start int, tok string) []byte {
-	if len(buf) > start+2 {
-		buf = append(buf, ';')
-	}
-	return append(buf, tok...)
-}
-
 // targetKind: 0 = FG, 1 = BG, 2 = UnderlineColor.
 func appendSGRColorToken(buf []byte, start int, c Color, targetKind int) []byte {
-	if len(buf) > start+2 {
-		buf = append(buf, ';')
-	}
+	buf = appendSGRParam(buf, start, "")
 	switch c.kind {
 	case colorANSI16:
 		idx := uint64(c.Index & 0x0F)

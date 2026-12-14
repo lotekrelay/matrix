@@ -218,6 +218,7 @@ func (s *staticRuntimeServices) FocusVisible() bool                        { ret
 func (s *staticRuntimeServices) SetFocus(string)                           {}
 func (s *staticRuntimeServices) Blur()                                     {}
 func (s *staticRuntimeServices) MoveFocus(FocusDirection) bool             { return false }
+func (s *staticRuntimeServices) hasOtherFocusable(string) bool             { return false }
 func (s *staticRuntimeServices) subscribeKey(func(*KeyEvent)) Cleanup      { return func() {} }
 func (s *staticRuntimeServices) registerFrame(func(time.Duration)) Cleanup { return func() {} }
 func (s *staticRuntimeServices) registerBeforeQuit(func() bool) Cleanup    { return func() {} }
@@ -426,13 +427,17 @@ func (cw *colorWriter) appendDownsampledSGR(out, params []byte) []byte {
 	start := len(out)
 	out = append(out, '\x1b', '[')
 
-	parts := strings.Split(string(params), ";")
-	for i := 0; i < len(parts); i++ {
-		tok := parts[i]
-		if strings.ContainsRune(tok, ':') {
-			sub := strings.Split(tok, ":")
+	sc := sgrScanner{params: string(params)}
+	for {
+		tok, ok := sc.next()
+		if !ok {
+			break
+		}
+		if strings.IndexByte(tok, ':') >= 0 {
+			var sub [8]string
+			n := splitColonSGR(tok, &sub)
 			if sub[0] == "38" || sub[0] == "48" || sub[0] == "58" {
-				if c, ok := parseSGRColonColor(sub[1:]); ok {
+				if c, ok := parseSGRColonColor(sub[1:n]); ok {
 					out = cw.emitColorParam(out, start, sub[0], c)
 				}
 				continue
@@ -444,32 +449,14 @@ func (cw *colorWriter) appendDownsampledSGR(out, params []byte) []byte {
 			out = appendSGRParam(out, start, "0")
 			continue
 		}
-		n, err := strconv.Atoi(tok)
-		if err != nil {
+		n, ok := parseSGRUint(tok)
+		if !ok {
 			continue
 		}
 		switch {
 		case n == 38 || n == 48 || n == 58:
-			if i+1 >= len(parts) {
-				continue
-			}
-			switch parts[i+1] {
-			case "5":
-				if i+2 >= len(parts) {
-					continue
-				}
-				idx, _ := parseSGRByte(parts[i+2])
-				i += 2
-				out = cw.emitColorParam(out, start, tok, ANSI256(idx))
-			case "2":
-				if i+4 >= len(parts) {
-					continue
-				}
-				r, _ := parseSGRByte(parts[i+2])
-				g, _ := parseSGRByte(parts[i+3])
-				b, _ := parseSGRByte(parts[i+4])
-				i += 4
-				out = cw.emitColorParam(out, start, tok, RGB(r, g, b))
+			if c, ok := parseSGRSemiColor(&sc); ok {
+				out = cw.emitColorParam(out, start, tok, c)
 			}
 		case n >= 30 && n <= 37:
 			out = cw.emitColorParam(out, start, "38", ANSI16(uint8(n-30)))
@@ -511,34 +498,4 @@ func (cw *colorWriter) emitColorParam(out []byte, start int, code string, c Colo
 		return out
 	}
 	return cw.dr.appendColor(appendSGRParam(out, start, ""), dc, code == "48")
-}
-
-func parseSGRColonColor(args []string) (Color, bool) {
-	if len(args) == 0 {
-		return NoColor, false
-	}
-	switch args[0] {
-	case "5":
-		if len(args) < 2 {
-			return NoColor, false
-		}
-		idx, _ := parseSGRByte(args[1])
-		return ANSI256(idx), true
-	case "2":
-		if len(args) >= 5 {
-			// 2:<colorspace>:r:g:b
-			r, _ := parseSGRByte(args[2])
-			g, _ := parseSGRByte(args[3])
-			b, _ := parseSGRByte(args[4])
-			return RGB(r, g, b), true
-		}
-		if len(args) >= 4 {
-			// 2:r:g:b
-			r, _ := parseSGRByte(args[1])
-			g, _ := parseSGRByte(args[2])
-			b, _ := parseSGRByte(args[3])
-			return RGB(r, g, b), true
-		}
-	}
-	return NoColor, false
 }

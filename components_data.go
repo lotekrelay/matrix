@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 	"unsafe"
 )
 
@@ -562,14 +561,6 @@ func filterKeyOf[T any](fn func(T) string, item T) string {
 	return toLabel(item)
 }
 
-func trimLastRune(s string) string {
-	if s == "" {
-		return ""
-	}
-	_, size := utf8.DecodeLastRuneInString(s)
-	return s[:len(s)-size]
-}
-
 // editFilterKey processes text-editing keystrokes for inline filter/search bars.
 func editFilterKey(ev *KeyEvent, query string) (handled bool, nextQuery string, stillEditing bool) {
 	switch {
@@ -578,7 +569,7 @@ func editFilterKey(ev *KeyEvent, query string) (handled bool, nextQuery string, 
 	case ev.Key == KeyEnter:
 		return true, query, false
 	case ev.Key == KeyBackspace:
-		return true, trimLastRune(query), true
+		return true, dropLastGrapheme(query), true
 	case ev.Matches("ctrl+u"):
 		return true, "", true
 	case ev.Key == KeySpace && ev.Mod&(ModCtrl|ModAlt|ModSuper) == 0:
@@ -602,14 +593,14 @@ func isNavKey(k Key) bool {
 	return false
 }
 
-func sanitizeInlinePaste(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	return s
+func filterCountNode(th Theme, text string) Node {
+	if text == "" {
+		return nil
+	}
+	return Text(text, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
 }
 
-func renderFilterBar(th Theme, prefix, query, placeholder string, editing bool, right string) Node {
+func renderFilterBar(th Theme, prefix, query, placeholder string, editing bool, trailing Node) *Element {
 	bg := th.BGInset
 	if editing {
 		bg = th.BGTinted
@@ -626,14 +617,10 @@ func renderFilterBar(th Theme, prefix, query, placeholder string, editing bool, 
 	} else if query == "" && placeholder != "" {
 		querySpans = append(querySpans, S(placeholder, NewStyle().FGColor(th.FGSecondary)))
 	}
-	var rightNode Node
-	if right != "" {
-		rightNode = Text(right, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
-	}
-	return Row(Props{Style: NewStyle().WPct(100).H(1).Fixed().BGColor(bg).PadXY(1, 0).GapAll(1).Clip()},
+	return Row(Props{Style: NewStyle().WPct(100).H(1).Fixed().BGColor(bg).PadXY(1, 0).GapAll(1).Align(AlignCenter).Clip()},
 		Text(prefix, NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()),
 		RichText(Props{Style: NewStyle().Grow(1).H(1).Truncate()}, querySpans...),
-		rightNode,
+		trailing,
 	)
 }
 
@@ -879,6 +866,9 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 				}
 				if isNavKey(ev.Key) {
 					view.keyDown(ev)
+				} else if ev.Key == KeyLeft || ev.Key == KeyRight {
+					ev.StopPropagation()
+					ev.PreventDefault()
 				}
 				return
 			}
@@ -902,12 +892,12 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			}
 			ev.StopPropagation()
 			ev.PreventDefault()
-			updateFilter(filterText+sanitizeInlinePaste(ev.Text), filtering)
+			updateFilter(filterText+sanitizePaste(ev.Text, false), filtering)
 		}
 
 		var filterBar Node
 		if filtering || filterText != "" {
-			filterBar = renderFilterBar(th, "/", filterText, "Filter…", filtering, fmt.Sprintf("%d/%d", len(displayItems), len(p.Items)))
+			filterBar = renderFilterBar(th, "/", filterText, "Filter…", filtering, filterCountNode(th, fmt.Sprintf("%d/%d", len(displayItems), len(p.Items)))).Key("vl-filter")
 		}
 
 		st := fillStyle(p.Style)
@@ -921,7 +911,7 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			OnPaste:   onPaste,
 		},
 			filterBar,
-			Row(Props{Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+			Row(Props{Key: "vl-body", Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
 				rowBody(rows, view.click),
 				useScrollbar(c, vpRect.H, page, len(displayItems), view.start, view.scroll),
 			),
@@ -1235,7 +1225,7 @@ func Table[T any](props TableProps[T]) *Element {
 				}
 				ev.StopPropagation()
 				ev.PreventDefault()
-				setFilterText(filterText + sanitizeInlinePaste(ev.Text))
+				setFilterText(filterText + sanitizePaste(ev.Text, false))
 			}
 		}
 
@@ -1288,7 +1278,7 @@ func Table[T any](props TableProps[T]) *Element {
 		var filterBar Node
 		showFilterBar := hasFilterFeature && (filtering || filterText != "")
 		if showFilterBar {
-			filterBar = renderFilterBar(th, "/", filterText, "Filter…", filtering, fmt.Sprintf("%d/%d", len(ordered), len(p.Rows)))
+			filterBar = renderFilterBar(th, "/", filterText, "Filter…", filtering, filterCountNode(th, fmt.Sprintf("%d/%d", len(ordered), len(p.Rows)))).Key("tbl-filter")
 		}
 
 		if p.Bordered {
@@ -1380,7 +1370,7 @@ func Table[T any](props TableProps[T]) *Element {
 				ruleNode('┌', '┬', '┐'),
 				header,
 				ruleNode('├', '┼', '┤'),
-				Row(Props{Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+				Row(Props{Key: "tbl-body", Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
 					Col(Props{
 						Style:   NewStyle().Grow(1).HPct(100).Clip().CursorShape(MouseShapePointer),
 						OnClick: view.click,

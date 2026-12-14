@@ -246,6 +246,7 @@ type runtimeServices interface {
 	SetFocus(id string)
 	Blur()
 	MoveFocus(dir FocusDirection) bool
+	hasOtherFocusable(id string) bool
 	subscribeKey(fn func(*KeyEvent)) Cleanup
 	registerFrame(fn func(dt time.Duration)) Cleanup
 	registerBeforeQuit(guard func() bool) Cleanup

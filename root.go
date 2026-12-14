@@ -865,6 +865,24 @@ func (e *Root) MoveFocus(dir FocusDirection) bool {
 	return e.focus.MoveSpatial(e.host.Root, e.host.Portals, dir)
 }
 
+func (e *Root) hasOtherFocusable(id string) bool {
+	scope, trapped := focusScope(e.host.Root, e.host.Portals)
+	candidates := focusableIDs(scope)
+	if len(candidates) == 0 && !trapped {
+		e.focus.mu.Lock()
+		n := len(e.focus.order)
+		hasSelf := slices.Contains(e.focus.order, id)
+		e.focus.mu.Unlock()
+		return n > 1 || (n == 1 && !hasSelf)
+	}
+	for _, cand := range candidates {
+		if cand != id {
+			return true
+		}
+	}
+	return false
+}
+
 // Clock returns the active [Clock] used by timers and time-based hooks.
 func (e *Root) Clock() Clock {
 	return e.clock

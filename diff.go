@@ -328,7 +328,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 					if plainProfile {
 						buf = append(buf, sanitizeANSI(seg, false)...)
 					} else {
-						buf = append(buf, sanitizeAboveLine(seg)...)
+						buf = append(buf, SanitizeANSI(seg)...)
 						buf = append(buf, seqResetSGR...)
 					}
 					buf = append(buf, "\r\n"...)
@@ -578,12 +578,6 @@ func graphemePrintable(s string) bool {
 		}
 	}
 	return true
-}
-
-// sanitizeAboveLine keeps a line printed above the inline block from driving the terminal
-// while preserving safe SGR (\x1b[...m) and OSC 8 (\x1b]8;...) styling sequences.
-func sanitizeAboveLine(s string) string {
-	return SanitizeANSI(s)
 }
 
 func appendOSC8URI(buf []byte, uri string) []byte {
@@ -1019,6 +1013,12 @@ func (dc *diffCursor) appendOptimalMove(d *diffRenderer, buf []byte, y, x, width
 		}
 		if dc.termX < width && x < dc.termX {
 			dx := dc.termX - x
+			if dx <= 2 && dx < cup {
+				for range dx {
+					buf = append(buf, '\b')
+				}
+				return buf
+			}
 			cubLen := csiSingleLen(dx)
 			chaLen := csiSingleLen(x + 1)
 			if cubLen <= chaLen && cubLen < cup {
@@ -1214,36 +1214,7 @@ func (d *diffRenderer) appendSGRDiff(
 	}
 
 	if added := newAttrs &^ oldAttrs; added != 0 {
-		if added.Has(AttrBold) {
-			buf = appendSGRParam(buf, start, "1")
-		}
-		if added.Has(AttrDim) {
-			buf = appendSGRParam(buf, start, "2")
-		}
-		if added.Has(AttrItalic) {
-			buf = appendSGRParam(buf, start, "3")
-		}
-		if added.Has(AttrUnderline) {
-			buf = appendSGRParam(buf, start, "4")
-		}
-		if added.Has(AttrCurlyUnderline) {
-			buf = appendSGRParam(buf, start, "4:3")
-		}
-		if added.Has(AttrDottedUnderline) {
-			buf = appendSGRParam(buf, start, "4:4")
-		}
-		if added.Has(AttrDashedUnderline) {
-			buf = appendSGRParam(buf, start, "4:5")
-		}
-		if added.Has(AttrBlink) {
-			buf = appendSGRParam(buf, start, "5")
-		}
-		if added.Has(AttrReverse) {
-			buf = appendSGRParam(buf, start, "7")
-		}
-		if added.Has(AttrStrikethrough) {
-			buf = appendSGRParam(buf, start, "9")
-		}
+		buf = appendAddedSGRAttrs(buf, start, added)
 	}
 
 	if colors {
@@ -1272,6 +1243,40 @@ func (d *diffRenderer) appendSGRDiff(
 		return buf[:start]
 	}
 	return append(buf, 'm')
+}
+
+func appendAddedSGRAttrs(buf []byte, start int, added TextAttr) []byte {
+	if added.Has(AttrBold) {
+		buf = appendSGRParam(buf, start, "1")
+	}
+	if added.Has(AttrDim) {
+		buf = appendSGRParam(buf, start, "2")
+	}
+	if added.Has(AttrItalic) {
+		buf = appendSGRParam(buf, start, "3")
+	}
+	if added.Has(AttrUnderline) {
+		buf = appendSGRParam(buf, start, "4")
+	}
+	if added.Has(AttrCurlyUnderline) {
+		buf = appendSGRParam(buf, start, "4:3")
+	}
+	if added.Has(AttrDottedUnderline) {
+		buf = appendSGRParam(buf, start, "4:4")
+	}
+	if added.Has(AttrDashedUnderline) {
+		buf = appendSGRParam(buf, start, "4:5")
+	}
+	if added.Has(AttrBlink) {
+		buf = appendSGRParam(buf, start, "5")
+	}
+	if added.Has(AttrReverse) {
+		buf = appendSGRParam(buf, start, "7")
+	}
+	if added.Has(AttrStrikethrough) {
+		buf = appendSGRParam(buf, start, "9")
+	}
+	return buf
 }
 
 func appendSGRParam(buf []byte, start int, param string) []byte {

@@ -82,7 +82,6 @@ func ValidateOneOf(options ...string) func(string) error {
 }
 
 type formFieldRenderCtx struct {
-	c         *Ctx
 	th        Theme
 	fieldID   string
 	autoFocus bool
@@ -151,6 +150,9 @@ type FieldInput struct {
 	meta        fieldMeta
 	placeholder string
 	password    bool
+	echoNone    bool
+	charLimit   int
+	suggestions []string
 	val         *string
 	own         string
 	validate    func(string) error
@@ -183,6 +185,18 @@ func (f *FieldInput) Placeholder(s string) *FieldInput { f.placeholder = s; retu
 
 // Password masks typed characters when enabled.
 func (f *FieldInput) Password(enabled bool) *FieldInput { f.password = enabled; return f }
+
+// EchoNone hides typed characters completely so input length is not leaked.
+func (f *FieldInput) EchoNone(enabled bool) *FieldInput { f.echoNone = enabled; return f }
+
+// CharLimit sets the maximum grapheme cluster count (<= 0 means unlimited).
+func (f *FieldInput) CharLimit(n int) *FieldInput { f.charLimit = n; return f }
+
+// Suggestions sets inline autocomplete candidates matched case-insensitively by prefix.
+func (f *FieldInput) Suggestions(suggestions ...string) *FieldInput {
+	f.suggestions = slices.Clone(suggestions)
+	return f
+}
 
 // Value binds the field to a caller-owned string pointer.
 func (f *FieldInput) Value(ptr *string) *FieldInput { f.val = ptr; return f }
@@ -219,6 +233,9 @@ func (f *FieldInput) render(rc formFieldRenderCtx) Node {
 		Value:       ptr,
 		Placeholder: f.placeholder,
 		Password:    f.password,
+		EchoNone:    f.echoNone,
+		CharLimit:   f.charLimit,
+		Suggestions: f.suggestions,
 		Role:        fieldRole(rc.errMsg),
 		OnChange: func(v string) {
 			*ptr = v
@@ -237,6 +254,10 @@ type FieldText struct {
 	placeholder     string
 	rows            int
 	showLineNumbers bool
+	softWrap        bool
+	charLimit       int
+	maxLines        int
+	externalEditor  bool
 	val             *string
 	own             string
 	validate        func(string) error
@@ -272,6 +293,18 @@ func (f *FieldText) Rows(n int) *FieldText { f.rows = n; return f }
 
 // ShowLineNumbers toggles line number display in the editor gutter.
 func (f *FieldText) ShowLineNumbers(show bool) *FieldText { f.showLineNumbers = show; return f }
+
+// SoftWrap toggles visual soft-wrapping of long lines at the editor width.
+func (f *FieldText) SoftWrap(enabled bool) *FieldText { f.softWrap = enabled; return f }
+
+// CharLimit sets the maximum total grapheme cluster count including newlines (<= 0 means unlimited).
+func (f *FieldText) CharLimit(n int) *FieldText { f.charLimit = n; return f }
+
+// MaxLines sets the maximum logical line count (<= 0 means unlimited).
+func (f *FieldText) MaxLines(n int) *FieldText { f.maxLines = n; return f }
+
+// ExternalEditor enables launching $VISUAL/$EDITOR via Ctrl+G (or Ctrl+X without selection).
+func (f *FieldText) ExternalEditor(enabled bool) *FieldText { f.externalEditor = enabled; return f }
 
 // Value binds the field to a caller-owned string pointer.
 func (f *FieldText) Value(ptr *string) *FieldText { f.val = ptr; return f }
@@ -309,6 +342,10 @@ func (f *FieldText) render(rc formFieldRenderCtx) Node {
 		Placeholder:     f.placeholder,
 		Rows:            f.rows,
 		ShowLineNumbers: f.showLineNumbers,
+		SoftWrap:        f.softWrap,
+		CharLimit:       f.charLimit,
+		MaxLines:        f.maxLines,
+		ExternalEditor:  f.externalEditor,
 		Role:            fieldRole(rc.errMsg),
 		OnChange: func(v string) {
 			*ptr = v
@@ -323,12 +360,13 @@ func (f *FieldText) render(rc formFieldRenderCtx) Node {
 
 // FieldSelect is a declarative single-choice dropdown field backed by [Select].
 type FieldSelect[T comparable] struct {
-	meta      fieldMeta
-	options   []Choice[T]
-	optionsFn func() []Choice[T]
-	val       *T
-	own       T
-	validate  func(T) error
+	meta       fieldMeta
+	options    []Choice[T]
+	optionsFn  func() []Choice[T]
+	filterable bool
+	val        *T
+	own        T
+	validate   func(T) error
 }
 
 // NewFieldSelect creates a new [FieldSelect] builder.
@@ -373,6 +411,12 @@ func (f *FieldSelect[T]) OptionsFunc(fn func() []Choice[T]) *FieldSelect[T] {
 	return f
 }
 
+// Filterable enables live fuzzy filtering inside the dropdown menu.
+func (f *FieldSelect[T]) Filterable(enabled bool) *FieldSelect[T] {
+	f.filterable = enabled
+	return f
+}
+
 // Value binds the field to a caller-owned value pointer.
 func (f *FieldSelect[T]) Value(ptr *T) *FieldSelect[T] { f.val = ptr; return f }
 
@@ -410,13 +454,14 @@ func (f *FieldSelect[T]) Skip() bool { return false }
 func (f *FieldSelect[T]) render(rc formFieldRenderCtx) Node {
 	ptr := f.valuePtr()
 	ctrl := Select(SelectProps[T]{
-		ID:        rc.fieldID,
-		AutoFocus: rc.autoFocus,
-		Options:   f.resolvedOptions(),
-		Value:     ptr,
-		Compact:   true,
-		Role:      fieldRole(rc.errMsg),
-		Style:     NewStyle().WPct(100),
+		ID:         rc.fieldID,
+		AutoFocus:  rc.autoFocus,
+		Options:    f.resolvedOptions(),
+		Value:      ptr,
+		Filterable: f.filterable,
+		Compact:    true,
+		Role:       fieldRole(rc.errMsg),
+		Style:      NewStyle().WPct(100),
 		OnChange: func(v T) {
 			*ptr = v
 			rc.onChange()
@@ -425,15 +470,18 @@ func (f *FieldSelect[T]) render(rc formFieldRenderCtx) Node {
 	return renderFieldBlock(rc.th, rc.fieldID, f.meta.resolvedTitle(), f.meta.resolvedDesc(), rc.errMsg, ctrl)
 }
 
-// FieldMultiSelect is a declarative multi-choice field backed by Matrix [Checkbox] controls.
+// FieldMultiSelect is a declarative multi-choice field backed by [MultiSelect].
 type FieldMultiSelect[T comparable] struct {
-	meta      fieldMeta
-	options   []Choice[T]
-	optionsFn func() []Choice[T]
-	limit     int
-	val       *[]T
-	own       []T
-	validate  func([]T) error
+	meta       fieldMeta
+	options    []Choice[T]
+	optionsFn  func() []Choice[T]
+	limit      int
+	minSelect  int
+	filterable bool
+	height     int
+	val        *[]T
+	own        []T
+	validate   func([]T) error
 }
 
 // NewFieldMultiSelect creates a new [FieldMultiSelect] builder.
@@ -484,6 +532,18 @@ func (f *FieldMultiSelect[T]) OptionsFunc(fn func() []Choice[T]) *FieldMultiSele
 // Limit sets the maximum number of selectable items (<= 0 means unlimited).
 func (f *FieldMultiSelect[T]) Limit(n int) *FieldMultiSelect[T] { f.limit = n; return f }
 
+// MinSelect sets the minimum number of selections required before advancing or submitting.
+func (f *FieldMultiSelect[T]) MinSelect(n int) *FieldMultiSelect[T] { f.minSelect = n; return f }
+
+// Filterable enables live fuzzy filtering over the multi-select options.
+func (f *FieldMultiSelect[T]) Filterable(enabled bool) *FieldMultiSelect[T] {
+	f.filterable = enabled
+	return f
+}
+
+// Height sets the visible option row count (<= 0 uses [MultiSelect]'s default height).
+func (f *FieldMultiSelect[T]) Height(rows int) *FieldMultiSelect[T] { f.height = rows; return f }
+
 // Value binds the field to a caller-owned slice pointer.
 func (f *FieldMultiSelect[T]) Value(ptr *[]T) *FieldMultiSelect[T] { f.val = ptr; return f }
 
@@ -512,8 +572,15 @@ func (f *FieldMultiSelect[T]) GetKey() string { return f.meta.key }
 
 // ValidateValue validates the current field selection.
 func (f *FieldMultiSelect[T]) ValidateValue() error {
+	cur := *f.valuePtr()
+	if f.minSelect > 0 && len(cur) < f.minSelect {
+		return fmt.Errorf("select at least %d item(s)", f.minSelect)
+	}
+	if f.limit > 0 && len(cur) > f.limit {
+		return fmt.Errorf("select at most %d item(s)", f.limit)
+	}
 	if f.validate != nil {
-		return f.validate(*f.valuePtr())
+		return f.validate(cur)
 	}
 	return nil
 }
@@ -523,60 +590,28 @@ func (f *FieldMultiSelect[T]) Skip() bool { return false }
 
 func (f *FieldMultiSelect[T]) render(rc formFieldRenderCtx) Node {
 	ptr := f.valuePtr()
-	cur := *ptr
-	opts := f.resolvedOptions()
-	role := fieldRole(rc.errMsg)
-	items := make([]Node, 0, len(opts)+1)
-	for i, opt := range opts {
-		checked := slices.Contains(cur, opt.Value)
-		atLimit := f.limit > 0 && !checked && len(cur) >= f.limit
-		itemID := rc.fieldID
-		if i > 0 {
-			itemID = fmt.Sprintf("%s-%d", rc.fieldID, i)
-		}
-		v := opt.Value
-		isChecked := checked
-		items = append(items, Checkbox(CheckboxProps{
-			ID:        itemID,
-			AutoFocus: rc.autoFocus && i == 0,
-			Checked:   &isChecked,
-			Label:     opt.Label,
-			Disabled:  opt.Disabled || atLimit,
-			Role:      role,
-			OnChange: func(next bool) {
-				existing := *ptr
-				if next {
-					if slices.Contains(existing, v) || (f.limit > 0 && len(existing) >= f.limit) {
-						return
-					}
-					updated := make([]T, len(existing)+1)
-					copy(updated, existing)
-					updated[len(existing)] = v
-					*ptr = updated
-				} else {
-					updated := make([]T, 0, len(existing))
-					for _, x := range existing {
-						if x != v {
-							updated = append(updated, x)
-						}
-					}
-					*ptr = updated
-				}
-				rc.onChange()
-			},
-		}).Key(fmt.Sprintf("opt-%d", i)))
-	}
-	if f.limit > 0 {
-		items = append(items, Text(
-			fmt.Sprintf("Selected %d/%d", len(cur), f.limit),
-			NewStyle().FGColor(rc.th.FGSecondary),
-		))
-	}
-	ctrl := Col(Props{Style: NewStyle().WPct(100)}, items...)
+	ctrl := MultiSelect(MultiSelectProps[T]{
+		ID:         rc.fieldID,
+		AutoFocus:  rc.autoFocus,
+		Options:    f.resolvedOptions(),
+		Value:      ptr,
+		Limit:      f.limit,
+		MinSelect:  f.minSelect,
+		Height:     f.height,
+		Filterable: f.filterable,
+		Role:       fieldRole(rc.errMsg),
+		OnChange: func(v []T) {
+			*ptr = v
+			rc.onChange()
+		},
+		OnSubmit: func([]T) {
+			rc.onSubmit()
+		},
+	})
 	return renderFieldBlock(rc.th, rc.fieldID, f.meta.resolvedTitle(), f.meta.resolvedDesc(), rc.errMsg, ctrl)
 }
 
-// FieldConfirm is a declarative boolean confirmation field backed by Matrix [Button] controls.
+// FieldConfirm is a declarative boolean confirmation field backed by [Confirm].
 type FieldConfirm struct {
 	meta        fieldMeta
 	affirmative string
@@ -652,60 +687,24 @@ func (f *FieldConfirm) Skip() bool { return false }
 
 func (f *FieldConfirm) render(rc formFieldRenderCtx) Node {
 	ptr := f.valuePtr()
-	cur := *ptr
 	aff, neg := f.labels()
-	app := UseApp(rc.c)
-	yesID := rc.fieldID
-	noID := suffixID(rc.fieldID, "no")
-
-	yesVar, noVar := ButtonFlat, ButtonSolid
-	yesRole, noRole := RoleDefault, RolePrimary
-	if cur {
-		yesVar, noVar = ButtonSolid, ButtonFlat
-		yesRole, noRole = RolePrimary, RoleDefault
-	}
-
-	choose := func(v bool, focusID string) {
-		*ptr = v
-		if focusID != "" {
-			app.SetFocus(focusID)
-		}
-		rc.onChange()
-	}
-
-	ctrl := Row(Props{
-		Style: NewStyle().GapAll(1).Align(AlignCenter),
-		OnKeyDown: func(ev *KeyEvent) {
-			switch {
-			case ev.Key == KeyLeft || ev.Matches("y"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				choose(true, yesID)
-			case ev.Key == KeyRight || ev.Matches("n"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				choose(false, noID)
-			}
+	ctrl := Confirm(ConfirmProps{
+		ID:          rc.fieldID,
+		AutoFocus:   rc.autoFocus,
+		Affirmative: aff,
+		Negative:    neg,
+		Value:       ptr,
+		Inline:      true,
+		Role:        fieldRole(rc.errMsg),
+		OnChange: func(v bool) {
+			*ptr = v
+			rc.onChange()
 		},
-	},
-		Button(ButtonProps{
-			ID:        yesID,
-			AutoFocus: rc.autoFocus,
-			Label:     aff,
-			Compact:   true,
-			Variant:   yesVar,
-			Role:      yesRole,
-			OnClick:   func() { choose(true, "") },
-		}),
-		Button(ButtonProps{
-			ID:      noID,
-			Label:   neg,
-			Compact: true,
-			Variant: noVar,
-			Role:    noRole,
-			OnClick: func() { choose(false, "") },
-		}),
-	)
+		OnSubmit: func(v bool) {
+			*ptr = v
+			rc.onSubmit()
+		},
+	})
 	return renderFieldBlock(rc.th, rc.fieldID, f.meta.resolvedTitle(), f.meta.resolvedDesc(), rc.errMsg, ctrl)
 }
 
@@ -835,6 +834,7 @@ func (f *FieldFilePicker) render(rc formFieldRenderCtx) Node {
 type FieldNote struct {
 	meta      fieldMeta
 	nextLabel string
+	markdown  bool
 }
 
 // NewFieldNote creates a new [FieldNote] builder.
@@ -862,6 +862,9 @@ func (f *FieldNote) DescriptionFunc(fn func() string) *FieldNote { f.meta.descFn
 // NextLabel overrides the enclosing group's advance button label (and accessible continuation prompt).
 func (f *FieldNote) NextLabel(s string) *FieldNote { f.nextLabel = s; return f }
 
+// Markdown toggles native CommonMark/GFM rendering of the note description via [Markdown].
+func (f *FieldNote) Markdown(enabled bool) *FieldNote { f.markdown = enabled; return f }
+
 // GetKey returns the field key.
 func (f *FieldNote) GetKey() string { return f.meta.key }
 
@@ -879,7 +882,11 @@ func (f *FieldNote) render(rc formFieldRenderCtx) Node {
 		titleNode = Text(title, NewStyle().FGColor(rc.th.Primary).Bold())
 	}
 	if desc != "" {
-		descNode = Text(desc, NewStyle().FGColor(rc.th.FG))
+		if f.markdown {
+			descNode = Markdown(MarkdownProps{Content: desc})
+		} else {
+			descNode = Text(desc, NewStyle().FGColor(rc.th.FG))
+		}
 	}
 	return Surface(SurfaceProps{
 		Elevation: 1,
@@ -1124,7 +1131,6 @@ var formViewComp = Component(func(c *Ctx, p formViewProps) Node {
 			noteNextLabel = note.nextLabel
 		}
 		fieldNodes = append(fieldNodes, field.render(formFieldRenderCtx{
-			c:         c,
 			th:        th,
 			fieldID:   fieldID(groupIdx, idx),
 			autoFocus: idx == firstInteractive,

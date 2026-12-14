@@ -1,7 +1,6 @@
 package matrix
 
 import (
-	"cmp"
 	"fmt"
 	"io/fs"
 	"os"
@@ -52,8 +51,6 @@ type fpRow struct {
 	selectable bool
 	size       int64
 	perm       string
-	score      int
-	positions  []int
 }
 
 func resolvePickerDir(dir, fallback string) string {
@@ -175,7 +172,6 @@ func formatFileSize(n int64) string {
 
 var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	th := UseTheme(c)
-	app := UseApp(c)
 	autoID := UseID(c)
 	listID := p.ID
 	if listID == "" {
@@ -189,18 +185,16 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	syncedHidden, setSyncedHidden := UseState(c, p.ShowHidden)
 	selKey, setSelKey := UseState(c, "")
 	lastIdx, setLastIdx := UseState(c, 0)
-	filtering, setFiltering := UseState(c, false)
 	query, setQuery := UseState(c, "")
 
 	if p.Dir != "" && p.Dir != syncedDir {
 		nextDir := resolvePickerDir(p.Dir, "")
 		curDir = nextDir
-		selKey, lastIdx, filtering, query = "", 0, false, ""
+		selKey, lastIdx, query = "", 0, ""
 		setSyncedDir(p.Dir)
 		setCurDir(nextDir)
 		setSelKey("")
 		setLastIdx(0)
-		setFiltering(false)
 		setQuery("")
 	}
 	if p.ShowHidden != syncedHidden {
@@ -221,10 +215,9 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	}, curDir)
 
 	rows := UseMemo(c, func() []fpRow {
-		q := strings.TrimSpace(query)
 		out := make([]fpRow, 0, len(readRes.entries)+1)
 		parent := filepath.Dir(curDir)
-		if q == "" && parent != curDir {
+		if parent != curDir {
 			out = append(out, fpRow{
 				key:        "..",
 				name:       "..",
@@ -238,15 +231,6 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 			if !showHidden && e.hidden {
 				continue
 			}
-			var score int
-			var pos []int
-			if q != "" {
-				var ok bool
-				score, pos, ok = FuzzyMatch(q, e.name)
-				if !ok {
-					continue
-				}
-			}
 			selectable := dirAllowed
 			if !e.isDir {
 				selectable = fileAllowed && matchesNormalizedExt(e.name, normExts)
@@ -259,17 +243,17 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 				selectable: selectable,
 				size:       e.size,
 				perm:       e.perm,
-				score:      score,
-				positions:  pos,
-			})
-		}
-		if q != "" {
-			slices.SortStableFunc(out, func(a, b fpRow) int {
-				return cmp.Compare(b.score, a.score)
 			})
 		}
 		return out
-	}, curDir, readRes, showHidden, normExts, fileAllowed, dirAllowed, query)
+	}, curDir, readRes, showHidden, normExts, fileAllowed, dirAllowed)
+
+	filterKey := func(r fpRow) string {
+		if r.isParent {
+			return ""
+		}
+		return r.name
+	}
 
 	selIdx := 0
 	if len(rows) > 0 {
@@ -292,9 +276,24 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		}
 	}
 
+	activeIdx := selIdx
+	hasMatches := len(rows) > 0
+	if hasMatches && query != "" {
+		if _, _, ok := FuzzyMatch(query, filterKey(rows[activeIdx])); !ok {
+			hasMatches = false
+			for i, r := range rows {
+				if _, _, ok := FuzzyMatch(query, filterKey(r)); ok {
+					activeIdx = i
+					hasMatches = true
+					break
+				}
+			}
+		}
+	}
+
 	activePath := ""
-	if len(rows) > 0 {
-		activePath = rows[selIdx].path
+	if hasMatches {
+		activePath = rows[activeIdx].path
 	}
 
 	lastHighlighted := UseRef(c, "")
@@ -316,7 +315,6 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		setSelKey("")
 		setLastIdx(0)
 		setQuery("")
-		setFiltering(false)
 	}
 
 	goParent := func() {
@@ -328,7 +326,6 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		setSelKey(filepath.Base(curDir))
 		setLastIdx(0)
 		setQuery("")
-		setFiltering(false)
 	}
 
 	activate := func(item fpRow, forceEnterDir bool) {
@@ -364,6 +361,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	}
 
 	header := Row(Props{
+		Key: "fp-header",
 		Style: NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).GapAll(1).
 			BGColor(th.BGTinted).Justify(JustifySpaceBetween).Align(AlignCenter),
 	},
@@ -371,45 +369,33 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		badgeRow,
 	)
 
-	var filterBar Node
-	if filtering || query != "" {
-		filterBar = Input(InputProps{
-			ID:          suffixID(listID, "filter"),
-			AutoFocus:   filtering,
-			Value:       &query,
-			Prefix:      "/",
-			Placeholder: "Filter…",
-			OnChange: func(v string) {
-				setQuery(v)
-				setSelKey("")
-				setLastIdx(0)
-			},
-			OnSubmit: func(string) {
-				setFiltering(false)
-				app.SetFocus(listID)
-			},
-		})
-	}
-
 	var statusLine Node
 	if readRes.err != nil && len(rows) == 0 {
-		statusLine = Text(readRes.err.Error(), NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.Error).Truncate())
-	} else if len(rows) == 0 {
+		statusLine = Text(readRes.err.Error(), NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.Error).Truncate()).Key("fp-status")
+	} else if !hasMatches {
 		msg := "Empty directory"
 		if strings.TrimSpace(query) != "" {
 			msg = "No matching files"
 		}
-		statusLine = Text(msg, NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate())
+		statusLine = Text(msg, NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
 	}
 
 	list := VirtualList(VirtualListProps[fpRow]{
 		ID:         listID,
-		AutoFocus:  p.AutoFocus && !filtering,
+		AutoFocus:  p.AutoFocus,
 		Items:      rows,
 		ItemHeight: 1,
 		Selected:   &selIdx,
 		ItemKey:    func(r fpRow) string { return r.key },
-		Style:      NewStyle().WPct(100).Grow(1),
+		Filterable: true,
+		FilterText: &query,
+		FilterKey:  filterKey,
+		OnFilterChange: func(v string) {
+			setQuery(v)
+			setSelKey("")
+			setLastIdx(0)
+		},
+		Style: NewStyle().WPct(100).Grow(1),
 		OnSelect: func(idx int, item fpRow) {
 			setSelKey(item.key)
 			setLastIdx(idx)
@@ -475,11 +461,15 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 				nameSt = nameSt.FGColor(th.FGHighlight)
 			}
 
+			var positions []int
+			if query != "" && !item.isParent {
+				_, positions, _ = FuzzyMatch(query, item.name)
+			}
 			var spans []Span
 			spans = append(spans, S(prefix, NewStyle().FGColor(prefixFG)))
-			if len(item.positions) > 0 {
+			if len(positions) > 0 {
 				matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
-				spans = append(spans, StyleIndices(displayName, item.positions, matchSt, nameSt)...)
+				spans = append(spans, StyleIndices(displayName, positions, matchSt, nameSt)...)
 			} else {
 				spans = append(spans, S(displayName, nameSt))
 			}
@@ -502,7 +492,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 				sizeNode,
 			)
 		},
-	})
+	}).Key("fp-list")
 
 	st := p.Style
 	if st.Width.IsAuto() {
@@ -522,22 +512,12 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		Elevation: -2,
 		Style:     st,
 		OnKeyDown: func(ev *KeyEvent) {
-			if filtering {
-				if ev.Key == KeyEscape {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					setFiltering(false)
-					setQuery("")
-					app.SetFocus(listID)
-				}
-				return
-			}
 			switch {
 			case ev.Key == KeyRight || ev.Matches("l"):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				if len(rows) > 0 {
-					activate(rows[selIdx], true)
+				if hasMatches {
+					activate(rows[activeIdx], true)
 				}
 			case ev.Key == KeyBackspace || ev.Key == KeyLeft || ev.Matches("h"):
 				ev.StopPropagation()
@@ -547,17 +527,9 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 				ev.StopPropagation()
 				ev.PreventDefault()
 				setShowHidden(!showHidden)
-			case ev.Matches("/"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setFiltering(true)
-			case ev.Key == KeyEscape && query != "":
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setQuery("")
 			}
 		},
-	}, header, filterBar, statusLine, list)
+	}, header, statusLine, list)
 })
 
 // FilePicker renders a navigable filesystem picker with directory traversal, symlink-aware

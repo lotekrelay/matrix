@@ -706,7 +706,7 @@ func mergeTextLines(lines [][]string, row int) [][]string {
 }
 
 func splitTextAreaLines(val string) [][]string {
-	raw := strings.Split(strings.ReplaceAll(val, "\r\n", "\n"), "\n")
+	raw := strings.Split(normalizeNewlines(val), "\n")
 	lines := make([][]string, len(raw))
 	for i, line := range raw {
 		lines[i] = splitGraphemes(line)
@@ -1504,9 +1504,7 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 			if readErr != nil {
 				return
 			}
-			edited := strings.ReplaceAll(string(data), "\r\n", "\n")
-			edited = strings.ReplaceAll(edited, "\r", "\n")
-			edited = clampTextAreaValue(edited, p.CharLimit, p.MaxLines)
+			edited := clampTextAreaValue(normalizeNewlines(string(data)), p.CharLimit, p.MaxLines)
 			if edited == val {
 				return
 			}
@@ -3065,35 +3063,17 @@ func filterChoices[T comparable](options []Choice[T], query string, filterable b
 }
 
 func dropLastGrapheme(s string) string {
+	if s == "" {
+		return ""
+	}
+	if last := s[len(s)-1]; last >= 0x20 && last < 0x7f {
+		return s[:len(s)-1]
+	}
 	cl := splitGraphemes(s)
 	if len(cl) == 0 {
 		return ""
 	}
 	return strings.Join(cl[:len(cl)-1], "")
-}
-
-func choiceFilterBar(th *Theme, query, placeholder string, trailing Node) *Element {
-	text := query
-	st := NewStyle().FGColor(th.FG)
-	if text == "" {
-		text = placeholder
-		st = NewStyle().FGColor(th.FGSecondary).Dim()
-	}
-	return Row(Props{
-		Style: Style{
-			Width:      Pct(100),
-			Height:     Cells(1),
-			Padding:    PadXY(1, 0),
-			BG:         th.BGInset,
-			Gap:        1,
-			AlignItems: AlignCenter,
-			NoShrink:   true,
-		},
-	},
-		Text("/", NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()),
-		Text(text, st.Grow(1).Truncate()),
-		trailing,
-	)
 }
 
 func highlightedChoiceLabel(th *Theme, prefix, label string, positions []int, fg Color, attrs TextAttr, grow bool) Node {
@@ -3314,7 +3294,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				if ph == "" {
 					ph = "Filter…"
 				}
-				optNodes = append(optNodes, choiceFilterBar(&th, query, ph, nil).Key("sel-filter"))
+				optNodes = append(optNodes, renderFilterBar(th, "/", query, ph, true, nil).Key("sel-filter"))
 			}
 			if count == 0 {
 				optNodes = append(optNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("sel-empty"))
@@ -3671,7 +3651,7 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 			if countText != "" {
 				countNode = Text(countText, NewStyle().FGColor(countFG).NoWrapText().Fixed())
 			}
-			filterBar = choiceFilterBar(&th, query, ph, countNode)
+			filterBar = renderFilterBar(th, "/", query, ph, filtering, countNode)
 		}
 
 		end := min(count, top+page)
@@ -3876,6 +3856,7 @@ type ConfirmProps struct {
 
 var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 	th := UseTheme(c)
+	services := c.services()
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	hoverBtn, setHoverBtn := UseState(c, 0) // 0=none, 1=affirmative, 2=negative
 
@@ -3941,6 +3922,7 @@ var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 			Rounded:    RadiusPill,
 			Role:       activeRole,
 			Hovered:    hovered,
+			Focused:    active && focus.Visible && !p.Disabled,
 			IsActive:   active && !p.Disabled,
 			Style:      btnSt,
 			OnMouseEnter: func(*MouseEvent) {
@@ -3974,7 +3956,12 @@ var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 			choose(true, true)
 		case ev.Matches("n") || ev.Matches("N"):
 			choose(false, true)
-		case ev.Key == KeyLeft || ev.Key == KeyRight || (ev.Key == KeyTab && ev.Mod == ModNone) || ev.Matches("h") || ev.Matches("l"):
+		case ev.Key == KeyLeft || ev.Key == KeyRight || ev.Matches("h") || ev.Matches("l"):
+			choose(!val, false)
+		case ev.Key == KeyTab && ev.Mod == ModNone:
+			if services != nil && services.hasOtherFocusable(focus.ID) {
+				return
+			}
 			choose(!val, false)
 		case ev.Key == KeyEnter || ev.Key == KeySpace:
 			choose(val, true)

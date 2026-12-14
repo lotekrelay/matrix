@@ -554,7 +554,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		}
 		ev.StopPropagation()
 		ev.PreventDefault()
-		setSearchQuery(searchQuery + sanitizeInlinePaste(ev.Text))
+		setSearchQuery(searchQuery + sanitizePaste(ev.Text, false))
 	}
 	onClick := func(ev *MouseEvent) {
 		extend.Current = ev.Mod.Has(ModShift)
@@ -700,7 +700,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 				}
 			}
 		}
-		searchBar = renderFilterBar(th, "/", searchQuery, "Search…", searching, right)
+		searchBar = renderFilterBar(th, "/", searchQuery, "Search…", searching, filterCountNode(th, right)).Key("stream-search")
 	}
 
 	st := fillStyle(p.Style)
@@ -714,7 +714,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		OnPaste:   onPaste,
 	},
 		searchBar,
-		Row(Props{Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+		Row(Props{Key: "stream-body", Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
 			Col(Props{Ref: bodyRef, Style: NewStyle().Grow(1).HPct(100).Clip(), OnClick: onClick}, rows...),
 			useScrollbar(c, bodyRect.H, page, rowCount, view.start, view.scroll),
 		),

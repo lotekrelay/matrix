@@ -255,6 +255,19 @@ func TestFilePickerFuzzyFilter(t *testing.T) {
 	// Escape clears filter and restores full listing.
 	h.Press("esc")
 	h.ExpectText("zeta/")
+
+	// Typing navigation keys ('h', 'l', '.', backspace, left/right) inside active filter must not leave directory.
+	h.Type("/")
+	h.Type("h.l")
+	h.Press("left")
+	h.Press("right")
+	h.Press("backspace")
+	h.Press("backspace")
+	h.Press("backspace")
+	h.Type("readme")
+	h.ExpectText("README.md")
+	h.Press("esc")
+	h.ExpectText("alpha/")
 }
 
 func TestFormValidators(t *testing.T) {
@@ -393,15 +406,14 @@ func TestFormInteractiveWizardTUI(t *testing.T) {
 	}
 	h.Press("enter")
 
-	// Enable custom host with 'y' -> Server group unhides -> Step 1 of 3!
-	h.Type("y")
+	// Toggle custom host with Right arrow -> Server group unhides live -> Step 1 of 3!
+	h.Press("right")
 	if !useCustom {
-		t.Fatal("expected useCustom to be true after pressing 'y'")
+		t.Fatal("expected useCustom to be true after pressing Right on FieldConfirm")
 	}
 	h.ExpectText("Step 1 of 3")
 
-	// Tab past "Skip" button to "Next" button and press Enter.
-	h.Press("tab")
+	// Tab out of FieldConfirm directly to "Next" button and press Enter.
 	h.Press("tab")
 	h.Press("enter")
 
@@ -426,17 +438,18 @@ func TestFormInteractiveWizardTUI(t *testing.T) {
 		t.Fatalf("env = %q, want custom-prod", env)
 	}
 
-	// Tab into MultiSelect checkboxes: check Metrics and Tracing; Audit hits Limit(2) and stays disabled.
+	// Tab into MultiSelect: toggle Metrics and Tracing; Audit hits Limit(2) and cannot be selected.
 	h.Press("tab")
 	h.Press("space") // Metrics
-	h.Press("tab")
+	h.Press("down")
 	h.Press("space") // Tracing
-	h.ExpectText("Selected 2/2")
+	h.Press("down")
+	h.Press("space") // Audit (blocked by Limit(2))
 	if !slices.Equal(addons, []string{"metrics", "tracing"}) {
 		t.Fatalf("addons = %v, want [metrics tracing]", addons)
 	}
 
-	// Tab to Back, then Tab to Launch (Audit checkbox is disabled so skipped by focus!).
+	// Tab to Back, then Tab to Launch and submit.
 	h.Press("tab") // Back
 	h.Press("tab") // Launch
 	h.Press("enter")
@@ -973,5 +986,204 @@ func TestFormAccessibleDirOnlyFilePickerAndFieldKeys(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Error: path must be a directory") {
 		t.Fatalf("expected directory-only rejection message:\n%s", out.String())
+	}
+}
+
+func TestFormUnifiedConfirmMultiSelectMarkdownAndBuilders(t *testing.T) {
+	var (
+		handle   string
+		secret   string
+		notes    string
+		region   string
+		features []string
+		proceed  bool
+		done     bool
+	)
+
+	form := m.NewForm(
+		m.NewFormGroup(
+			m.NewFieldNote().
+				Key("guide").
+				Title("Deployment Guide").
+				Markdown(true).
+				Description("# Checklist\n\nUse **zero** `redundancy` and read [docs](https://example.com/docs).\n\n- Verify tests\n- Ship cleanly").
+				NextLabel("Continue"),
+		).Title("Intro"),
+		m.NewFormGroup(
+			m.NewFieldInput().
+				Key("handle").
+				Title("Handle").
+				CharLimit(6).
+				Suggestions("gopher", "golang").
+				Value(&handle),
+			m.NewFieldInput().
+				Key("secret").
+				Title("Passphrase").
+				EchoNone(true).
+				Value(&secret),
+			m.NewFieldText().
+				Key("notes").
+				Title("Notes").
+				Rows(3).
+				SoftWrap(true).
+				CharLimit(12).
+				MaxLines(2).
+				ExternalEditor(true).
+				Value(&notes),
+		).Title("Inputs"),
+		m.NewFormGroup(
+			m.NewFieldSelect[string]().
+				Key("region").
+				Title("Region").
+				Filterable(true).
+				Options(
+					m.Choice[string]{Label: "US East", Value: "us-east"},
+					m.Choice[string]{Label: "EU Central", Value: "eu-central"},
+					m.Choice[string]{Label: "AP Tokyo", Value: "ap-tokyo"},
+				).
+				Value(&region),
+			m.NewFieldMultiSelect[string]().
+				Key("features").
+				Title("Features").
+				Filterable(true).
+				MinSelect(2).
+				Limit(2).
+				Height(3).
+				Options(
+					m.Choice[string]{Label: "Alpha Cache", Value: "alpha"},
+					m.Choice[string]{Label: "Beta Queue", Value: "beta"},
+					m.Choice[string]{Label: "Gamma Metrics", Value: "gamma"},
+				).
+				Value(&features),
+		).Title("Choices"),
+		m.NewFormGroup(
+			m.NewFieldConfirm().
+				Key("proceed").
+				Title("Deploy now?").
+				Affirmative("Ship").
+				Negative("Hold").
+				Value(&proceed),
+		).Title("Confirm"),
+	).WithTitle("Unified Form")
+
+	h := matrixtest.Render(t, form.View(func() { done = true }, nil), matrixtest.WithSize(72, 24))
+
+	// 1. FieldNote with .Markdown(true) renders via native Markdown (heading, bold, inline code, list, OSC 8 link).
+	h.ExpectText("Deployment Guide")
+	h.ExpectText("Checklist")
+	h.ExpectText("Verify tests")
+	if h.Contains("**zero**") || h.Contains("[docs](") {
+		t.Fatalf("expected Markdown syntax to be rendered, not raw:\n%s", h.PlainText())
+	}
+	foundLink := strings.Contains(h.Terminal().Output(), "\x1b]8;;https://example.com/docs\x1b\\")
+	foundBold := false
+	for y := range h.Screen().Height {
+		for x := range h.Screen().Width {
+			cell := h.Screen().At(x, y)
+			if cell.Rune == 'z' && cell.Attrs.Has(m.AttrBold) {
+				foundBold = true
+			}
+		}
+	}
+	if !foundLink || !foundBold {
+		t.Fatalf("expected Markdown OSC 8 link (%v) and bold span (%v):\n%s", foundLink, foundBold, h.PlainText())
+	}
+	h.Press("enter") // Continue to Inputs step
+
+	// 2. FieldInput pass-through: Suggestions (Tab accept) + CharLimit(6) + EchoNone(true).
+	h.ExpectText("Handle")
+	h.Type("gop")
+	h.Press("tab") // accepts "gopher" suggestion (length 6)
+	h.Type("XYZ")  // blocked by CharLimit(6)
+	if handle != "gopher" {
+		t.Fatalf("handle = %q, want gopher", handle)
+	}
+	h.Press("enter") // move to EchoNone FieldInput
+
+	h.Type("topsecret")
+	if secret != "topsecret" {
+		t.Fatalf("secret = %q, want topsecret", secret)
+	}
+	if h.Contains("topsecret") || h.Contains("•") {
+		t.Fatalf("EchoNone should display neither plaintext nor mask bullets:\n%s", h.PlainText())
+	}
+	h.Press("enter") // move to FieldText
+
+	// 3. FieldText pass-through: MaxLines(2) + CharLimit(12).
+	h.Type("abc")
+	h.Press("enter")
+	h.Type("def")
+	h.Press("enter")    // blocked by MaxLines(2)
+	h.Type("123456789") // clamped at CharLimit(12) -> "abc\ndef12345"
+	if notes != "abc\ndef12345" {
+		t.Fatalf("notes = %q, want %q", notes, "abc\ndef12345")
+	}
+	h.Press("ctrl+enter") // submit FieldText -> Choices step
+
+	// 4. FieldSelect.Filterable(true) filters choices live inside dropdown.
+	h.ExpectText("Region")
+	h.Press("enter") // open Select
+	h.Type("tok")
+	h.ExpectText("AP Tokyo")
+	if h.Contains("US East") {
+		t.Fatalf("expected filterable FieldSelect to filter out US East:\n%s", h.PlainText())
+	}
+	h.Press("enter") // commit AP Tokyo
+	if region != "ap-tokyo" {
+		t.Fatalf("region = %q, want ap-tokyo", region)
+	}
+
+	// 5. FieldMultiSelect backed by MultiSelect: Filterable + MinSelect(2) + Limit(2) + Enter submit.
+	h.Press("tab") // focus FieldMultiSelect
+	h.ExpectText("Type or / to filter")
+	h.Type("gam") // live fuzzy filter via MultiSelect!
+	h.ExpectText("Gamma Metrics")
+	if h.Contains("Alpha Cache") {
+		t.Fatalf("expected filterable FieldMultiSelect to filter out Alpha Cache:\n%s", h.PlainText())
+	}
+	h.Press("space") // select Gamma Metrics (1/2)
+	h.Press("enter") // blocked by MinSelect(2)
+	h.ExpectText("Step 3 of 4")
+	h.Press("esc")   // clear filter
+	h.Press("space") // select Alpha Cache (2/2)
+	h.ExpectText("2/2")
+	h.Press("down")
+	h.Press("space") // Beta Queue blocked by Limit(2)
+	if !slices.Equal(features, []string{"gamma", "alpha"}) {
+		t.Fatalf("features = %v, want [gamma alpha]", features)
+	}
+	h.Press("enter") // MinSelect(2) satisfied -> MultiSelect OnSubmit advances to Confirm step!
+
+	// 6. FieldConfirm backed by Confirm: single-key 'y' selects Affirmative & submits form immediately!
+	h.ExpectText("Deploy now?")
+	h.ExpectText("Ship")
+	h.ExpectText("Hold")
+	h.Type("y")
+	if !proceed || !done {
+		t.Fatalf("expected 'y' on FieldConfirm to set proceed=true and submit form: proceed=%v done=%v\n%s", proceed, done, h.PlainText())
+	}
+
+	// 7. Accessible mode enforces FieldMultiSelect.MinSelect and FieldInput.CharLimit.
+	var accVals []string
+	var accName string
+	accForm := m.NewForm(m.NewFormGroup(
+		m.NewFieldInput().Title("Code").CharLimit(4).Value(&accName),
+		m.NewFieldMultiSelect[string]().Title("Pick Two").MinSelect(2).Limit(2).Options(
+			m.Choice[string]{Label: "One", Value: "1"},
+			m.Choice[string]{Label: "Two", Value: "2"},
+			m.Choice[string]{Label: "Three", Value: "3"},
+		).Value(&accVals),
+	)).WithAccessible(true)
+	var accOut bytes.Buffer
+	accForm.WithIO(strings.NewReader("toolong\nabcd\n1\n1,2\n"), &accOut)
+	if err := accForm.Run(context.Background()); err != nil {
+		t.Fatalf("accessible Run failed: %v\n%s", err, accOut.String())
+	}
+	if accName != "abcd" || !slices.Equal(accVals, []string{"1", "2"}) {
+		t.Fatalf("accessible results: name=%q vals=%v", accName, accVals)
+	}
+	if !strings.Contains(accOut.String(), "Error: must be at most 4 character(s)") ||
+		!strings.Contains(accOut.String(), "Error: select at least 2 item(s)") {
+		t.Fatalf("missing expected accessible limit errors:\n%s", accOut.String())
 	}
 }

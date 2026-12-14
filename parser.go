@@ -24,6 +24,10 @@ type inputParser struct {
 	// so a terminal reply split right after it is still read as the reply.
 	resume    []byte
 	resumeLen int
+
+	// expectCursorPos reports whether an on-demand DSR cursor position query (CSI 6 n) is in flight,
+	// disambiguating top-row CPR replies (CSI 1 ; 2..16 R) from modified xterm F3 keystrokes.
+	expectCursorPos func() bool
 }
 
 type stringDiscard uint8
@@ -155,7 +159,8 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 	for len(p.buf) > 0 {
 		if p.resumeLen > 0 {
 			// The prefix already went out as a key; take the bytes back only for a reply.
-			ev, consumed, needMore := parseEscape(p.buf, flushEsc)
+			expectPos := p.expectCursorPos != nil && p.expectCursorPos()
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc, expectPos)
 			if needMore && !flushEsc {
 				break
 			}
@@ -215,7 +220,8 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 				}
 				break
 			}
-			ev, consumed, needMore := parseEscape(p.buf, flushEsc)
+			expectPos := p.expectCursorPos != nil && p.expectCursorPos()
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc, expectPos)
 			if needMore {
 				break
 			}
@@ -265,6 +271,7 @@ func isTerminalReply(ev Event) bool {
 	switch ev.(type) {
 	case da1Event, decrpmEvent, kittyKeyboardEvent, kittyGraphicsEvent, xtVersionEvent,
 		foregroundColorEvent, backgroundColorEvent, cellSizeEvent, colorSchemeEvent,
+		cursorPositionEvent, cursorColorEvent,
 		clipboardEvent, pasteStart, stringOverflow:
 		return true
 	}
@@ -358,7 +365,7 @@ func allDigits(b []byte) bool {
 	return true
 }
 
-func parseEscape(b []byte, flush bool) (Event, int, bool) {
+func parseEscape(b []byte, flush, expectCursorPos bool) (Event, int, bool) {
 	if len(b) < 2 {
 		return nil, 0, true
 	}
@@ -372,7 +379,7 @@ func parseEscape(b []byte, flush bool) (Event, int, bool) {
 			}
 			return nil, 0, true
 		}
-		return parseCSI(b, flush)
+		return parseCSI(b, flush, expectCursorPos)
 	case 'O':
 		return parseSS3(b, flush)
 	case ']', 'P', '_':
@@ -407,7 +414,7 @@ func parseEscEsc(b []byte, flush bool) (Event, int, bool) {
 	if b[2] != '[' && b[2] != 'O' {
 		return KeyEvent{Key: KeyEscape}, 1, false
 	}
-	ev, n, more := parseEscape(b[1:], false)
+	ev, n, more := parseEscape(b[1:], false, false)
 	if more {
 		if flush {
 			return KeyEvent{Key: KeyEscape}, 1, false
@@ -517,6 +524,10 @@ func parseOSCPayload(payload string) Event {
 		if c, ok := parseOSC11Color(payload[3:]); ok {
 			return backgroundColorEvent{Color: c}
 		}
+	case strings.HasPrefix(payload, "12;"):
+		if c, ok := parseOSC11Color(payload[3:]); ok {
+			return cursorColorEvent{Color: c}
+		}
 	case strings.HasPrefix(payload, "52;"):
 		rest := payload[3:]
 		idx := strings.IndexByte(rest, ';')
@@ -575,7 +586,7 @@ func parseAPCPayload(payload string) Event {
 	return ev
 }
 
-func parseCSI(b []byte, flush bool) (Event, int, bool) {
+func parseCSI(b []byte, flush, expectCursorPos bool) (Event, int, bool) {
 	switch b[2] {
 	case '[':
 		if len(b) < 4 {
@@ -643,6 +654,13 @@ func parseCSI(b []byte, flush bool) (Event, int, bool) {
 			}
 			if final == 'u' {
 				return parseKittyKey(params), consumed, false
+			}
+			if final == 'R' {
+				if ev, decPrivate, ok := parseCursorPosition(params); ok {
+					if decPrivate || ev.Y > 0 || ev.X == 0 || ev.X >= 16 || expectCursorPos {
+						return ev, consumed, false
+					}
+				}
 			}
 			return parseCSIKey(params, final), consumed, false
 		}
@@ -1123,4 +1141,21 @@ func parseCellSize(body string) Event {
 		return nil
 	}
 	return cellSizeEvent{WidthPx: w, HeightPx: h}
+}
+
+func parseCursorPosition(params string) (ev cursorPositionEvent, decPrivate bool, ok bool) {
+	if strings.HasPrefix(params, "?") {
+		decPrivate = true
+		params = params[1:]
+	}
+	idx := strings.IndexByte(params, ';')
+	if idx <= 0 || idx >= len(params)-1 || strings.IndexByte(params[idx+1:], ';') >= 0 {
+		return cursorPositionEvent{}, false, false
+	}
+	row, err1 := strconv.Atoi(params[:idx])
+	col, err2 := strconv.Atoi(params[idx+1:])
+	if err1 != nil || err2 != nil || row <= 0 || col <= 0 {
+		return cursorPositionEvent{}, false, false
+	}
+	return cursorPositionEvent{X: col - 1, Y: row - 1}, decPrivate, true
 }

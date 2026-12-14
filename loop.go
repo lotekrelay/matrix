@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -38,8 +40,29 @@ func (e *Root) runResult() error {
 	return nil
 }
 
-func (e *Root) run() error {
+func (e *Root) run() (retErr error) {
 	defer e.runDoneOnce.Do(func() { close(e.runDone) })
+	defer func() {
+		if rec := recover(); rec != nil {
+			e.mu.Lock()
+			already := e.tornDown
+			e.mu.Unlock()
+			if !already {
+				e.forceQuit()
+				e.teardown(true)
+			}
+			e.restoreTerm()
+			if e.opts.WithoutCatchPanics {
+				panic(rec)
+			}
+			stack := debug.Stack()
+			if err, ok := rec.(error); ok {
+				retErr = fmt.Errorf("%w: %w\n%s", ErrPanic, err, stack)
+			} else {
+				retErr = fmt.Errorf("%w: %v\n%s", ErrPanic, rec, stack)
+			}
+		}
+	}()
 	select {
 	case <-e.quitCh:
 		e.mu.Lock()
@@ -494,10 +517,7 @@ func (e *Root) teardown(afterPanic bool) {
 	e.cancel()
 	e.restoreTerm()
 	e.stopWorkersAndUnmount(afterPanic)
-	if afterPanic {
-		return
-	}
-	if e.abandoned.Load() {
+	if afterPanic || e.abandoned.Load() {
 		waitBounded(defaultFlushGrace, func() { _ = e.term.Close() })
 		return
 	}
@@ -636,13 +656,7 @@ func (e *Root) layoutFrame() {
 }
 
 func (e *Root) fitInlineBlock(container *HostNode, maxRows int) int {
-	rows := 0
-	for _, ch := range container.children {
-		if bottom := ch.rect.Y + ch.rect.H; bottom > rows {
-			rows = bottom
-		}
-	}
-	rows = max(1, min(rows, maxRows))
+	rows := inlineBlockHeight(container, maxRows)
 	e.renderer.setInlineHeight(rows)
 	return rows
 }
@@ -896,10 +910,28 @@ func (e *Root) healGraphics() {
 	e.mu.Unlock()
 }
 
+func (e *Root) filterEvent(ev Event) Event {
+	if e.opts.EventFilter == nil {
+		return ev
+	}
+	switch ev.(type) {
+	case KeyEvent, MouseEvent, PasteEvent, ResizeEvent:
+		return e.opts.EventFilter(ev)
+	default:
+		return ev
+	}
+}
+
+func (e *Root) dispatchFiltered(ev Event) {
+	if ev = e.filterEvent(ev); ev != nil {
+		e.handleEvent(ev)
+	}
+}
+
 func (e *Root) injectEvent(ev Event) {
 	e.reconciler.RunWithUrgentLane(func() {
 		e.flushDiscreteUpdates()
-		e.handleEvent(ev)
+		e.dispatchFiltered(ev)
 	})
 }
 
@@ -928,7 +960,7 @@ func (e *Root) flushSync() {
 }
 
 func (e *Root) inputLoop() {
-	var parser inputParser
+	parser := inputParser{expectCursorPos: e.expectingCursorPosition}
 	readCh := make(chan []byte, 32)
 
 	go func() {
@@ -965,6 +997,14 @@ func (e *Root) inputLoop() {
 	stalled := false
 
 	push := func(ev Event) {
+		switch ev := ev.(type) {
+		case cursorPositionEvent:
+			e.deliverCursorPosition(ev)
+			return
+		case cursorColorEvent:
+			e.deliverCursorColor(ev)
+			return
+		}
 		if ge, ok := isKittyStoreReply(ev); ok {
 			e.queueGraphicsReply(ge)
 			return
@@ -1052,7 +1092,7 @@ func (e *Root) processQueuedEvents(budget time.Duration) (urgent bool) {
 				urgent = true
 			}
 			e.flushDiscreteUpdates()
-			e.handleEvent(ev)
+			e.dispatchFiltered(ev)
 			if budget > 0 && e.events.pending() > 0 && !time.Now().Before(deadline) {
 				e.events.signal()
 				return
@@ -1069,7 +1109,7 @@ func (e *Root) processEvents(batch []Event) {
 	e.reconciler.RunWithUrgentLane(func() {
 		for _, ev := range batch {
 			e.flushDiscreteUpdates()
-			e.handleEvent(ev)
+			e.dispatchFiltered(ev)
 		}
 	})
 }
@@ -1148,6 +1188,12 @@ func (e *Root) autoThemeFor(isDark bool) Theme {
 }
 
 func (e *Root) applyProbedCapabilities(caps Capabilities, scheduleRefresh bool) {
+	if e.opts.HasColorProfile {
+		caps.ColorProfile = e.opts.ColorProfile
+		if e.opts.ColorProfile == ProfilePlain {
+			caps.OSC8 = false
+		}
+	}
 	e.mu.Lock()
 	prevCaps := e.caps
 	e.caps = caps

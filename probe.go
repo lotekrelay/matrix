@@ -20,6 +20,8 @@ const (
 	seqQueryXTVersion         = "\x1b[>0q"
 	seqQueryCellSize          = "\x1b[16t"
 	seqQueryDA1               = "\x1b[c"
+	seqQueryCursorPosition    = "\x1b[6n"
+	seqQueryOSC12Cursor       = "\x1b]12;?\x07"
 )
 
 type da1Event struct {
@@ -87,6 +89,18 @@ type colorSchemeEvent struct {
 }
 
 func (colorSchemeEvent) isInputEvent() {}
+
+type cursorPositionEvent struct {
+	X, Y int
+}
+
+func (cursorPositionEvent) isInputEvent() {}
+
+type cursorColorEvent struct {
+	Color Color
+}
+
+func (cursorColorEvent) isInputEvent() {}
 
 func isKittyStoreReply(ev Event) (kittyGraphicsEvent, bool) {
 	ge, ok := ev.(kittyGraphicsEvent)
@@ -268,7 +282,7 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 	case xtermVersion(lower) > 0, strings.Contains(lower, "kitty"), strings.Contains(lower, "ghostty"), strings.Contains(lower, "foot"):
 		caps.MouseShapes = true
 	}
-	if caps.ColorProfile != ProfileNone {
+	if caps.ColorProfile != ProfileNone && caps.ColorProfile != ProfilePlain {
 		if containsAny(lower, roundedCapVersionNames...) {
 			caps.RoundedCaps = true
 		}

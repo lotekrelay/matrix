@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +18,10 @@ import (
 // ErrInterrupted is returned by [Run], [RunContext], and [Root.Run] when the application exits
 // due to an unhandled Ctrl+C interrupt or a termination signal (SIGINT, SIGTERM or SIGHUP).
 var ErrInterrupted = errors.New("matrix: program interrupted")
+
+// ErrPanic is wrapped in the error returned by [Run], [RunContext], and [Root.Run] when the
+// main loop recovers from an uncaught panic after cleanly restoring the terminal.
+var ErrPanic = errors.New("matrix: program panicked")
 
 // Clock abstracts wall-clock time and scheduled timers so time-dependent UI logic can be
 // driven deterministically in tests.
@@ -56,6 +62,12 @@ type options struct {
 	OnFrameStats         func(FrameStats)
 	RenderMode           SurfaceRenderMode
 	HasRenderMode        bool
+	ColorProfile         ColorProfile
+	HasColorProfile      bool
+	WindowWidth          int
+	WindowHeight         int
+	EventFilter          func(Event) Event
+	WithoutCatchPanics   bool
 }
 
 // FrameStats reports per-frame timing, layout, paint, and terminal flush telemetry.
@@ -219,6 +231,53 @@ func WithRenderMode(mode SurfaceRenderMode) Option {
 	}
 }
 
+// WithColorProfile overrides the detected terminal [ColorProfile] for rendering and survives
+// startup capability probing.
+func WithColorProfile(p ColorProfile) Option {
+	return func(o *options) {
+		o.ColorProfile = p
+		o.HasColorProfile = true
+	}
+}
+
+// WithWindowSize sets the initial viewport width and height in terminal cells.
+func WithWindowSize(w, h int) Option {
+	return func(o *options) {
+		if w > 0 && h > 0 {
+			o.WindowWidth = w
+			o.WindowHeight = h
+		}
+	}
+}
+
+// WithEventFilter registers a middleware callback invoked before each input [Event]
+// ([KeyEvent], [MouseEvent], [PasteEvent], or [ResizeEvent]) is dispatched. Returning nil
+// drops the event; returning a modified event dispatches the replacement.
+func WithEventFilter(fn func(Event) Event) Option {
+	return func(o *options) { o.EventFilter = fn }
+}
+
+// WithoutCatchPanics disables default panic-to-[ErrPanic] conversion in [Root.Run]. The terminal
+// is still restored cleanly before the original panic is re-raised.
+func WithoutCatchPanics() Option {
+	return func(o *options) { o.WithoutCatchPanics = true }
+}
+
+// LogToFile opens path for appending and routes Go's standard [log] package to it with prefix,
+// keeping debug logs out of the live terminal viewport. The caller owns closing the returned file.
+func LogToFile(path, prefix string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	log.SetOutput(f)
+	if prefix != "" && !strings.HasSuffix(prefix, " ") {
+		prefix += " "
+	}
+	log.SetPrefix(prefix)
+	return f, nil
+}
+
 func buildOptions(opts []Option) options {
 	o := defaultOptions()
 	for _, fn := range opts {
@@ -232,7 +291,7 @@ func buildOptions(opts []Option) options {
 type focusMove struct{ prev, next string }
 
 type execRequest struct {
-	cmd  *exec.Cmd
+	cmd  ExecCommand
 	fn   func(error)
 	done chan error
 }
@@ -250,6 +309,25 @@ type appliedWindowState struct {
 	hasProgress  bool
 	status       ProgramStatus
 	hasStatus    bool
+	resume       ProgramResume
+	hasResume    bool
+}
+
+func (a appliedWindowState) equal(b appliedWindowState) bool {
+	return a.title == b.title &&
+		a.hasTitle == b.hasTitle &&
+		a.inline == b.inline &&
+		a.mouse == b.mouse &&
+		a.bracketPaste == b.bracketPaste &&
+		a.kittyFlags == b.kittyFlags &&
+		a.termFG == b.termFG &&
+		a.termBG == b.termBG &&
+		a.progress == b.progress &&
+		a.hasProgress == b.hasProgress &&
+		a.status == b.status &&
+		a.hasStatus == b.hasStatus &&
+		a.hasResume == b.hasResume &&
+		(!a.hasResume || a.resume.equal(b.resume))
 }
 
 // Root coordinates terminal input, fiber reconciliation, layout, painting and VT output.
@@ -297,6 +375,12 @@ type Root struct {
 	hasPrimary       bool
 	abovePending     []string
 	terminalReleased bool
+	osc7577Token     string
+
+	queryMu            sync.Mutex
+	cursorPosWaiters   []chan cursorPositionEvent
+	cursorPosCount     atomic.Int32
+	cursorColorWaiters []chan cursorColorEvent
 
 	keySubs           subList[func(*KeyEvent)]
 	sizeSubs          subList[func(Rect)]
@@ -491,8 +575,32 @@ func newRoot(opts options) (*Root, error) {
 	if err != nil || w <= 0 || h <= 0 {
 		w, h = 80, 24
 	}
+	if opts.WindowWidth > 0 && opts.WindowHeight > 0 {
+		w, h = opts.WindowWidth, opts.WindowHeight
+		if iot, ok := t.(*ioTerminal); ok {
+			iot.mu.Lock()
+			iot.w, iot.h = w, h
+			iot.mu.Unlock()
+		}
+	}
 	if capProvider, ok := t.(CapabilityProvider); ok {
 		initialCaps = capProvider.Capabilities()
+	}
+	if opts.HasColorProfile {
+		initialCaps.ColorProfile = opts.ColorProfile
+		if opts.ColorProfile == ProfilePlain {
+			initialCaps.OSC8 = false
+		}
+		if ca, ok := t.(CapabilityApplier); ok {
+			ca.ApplyCapabilities(initialCaps)
+		}
+	}
+
+	osc7577Token := ""
+	if opts.HasEnv {
+		osc7577Token = envLookup(opts.Env)(osc7577TokenEnv)
+	} else {
+		osc7577Token = os.Getenv(osc7577TokenEnv)
 	}
 
 	initialTheme := opts.Theme
@@ -514,6 +622,7 @@ func newRoot(opts options) (*Root, error) {
 		theme:         initialTheme,
 		manualTheme:   opts.HasTheme && !opts.AutoTheme,
 		caps:          initialCaps,
+		osc7577Token:  osc7577Token,
 		windowFocused: true,
 		winState: appliedWindowState{
 			title:        opts.Title,
@@ -763,12 +872,21 @@ func (e *Root) Clock() Clock {
 
 // Capabilities returns the negotiated or simulated terminal [Capabilities].
 func (e *Root) Capabilities() Capabilities {
+	var caps Capabilities
 	if cp, ok := e.term.(CapabilityProvider); ok {
-		return cp.Capabilities()
+		caps = cp.Capabilities()
+	} else {
+		e.mu.Lock()
+		caps = e.caps
+		e.mu.Unlock()
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.caps
+	if e.opts.HasColorProfile {
+		caps.ColorProfile = e.opts.ColorProfile
+		if e.opts.ColorProfile == ProfilePlain {
+			caps.OSC8 = false
+		}
+	}
+	return caps
 }
 
 // SetTitle updates the host terminal window title immediately.
@@ -801,6 +919,30 @@ func (e *Root) PrintAbove(lines ...string) {
 // PrintfAbove formats a line and inserts it above the live inline UI block via [Root.PrintAbove].
 func (e *Root) PrintfAbove(format string, args ...any) {
 	e.PrintAbove(fmt.Sprintf(format, args...))
+}
+
+// PrintAboveNode renders node once at the root's live width, theme, and color profile and inserts
+// the resulting styled lines above the live inline UI block via [Root.PrintAbove].
+// On the alternate screen, PrintAboveNode is a safe no-op.
+func (e *Root) PrintAboveNode(node Node) {
+	if node == nil {
+		return
+	}
+	e.mu.Lock()
+	w := e.width
+	th := e.theme
+	e.mu.Unlock()
+	if w <= 0 {
+		w = defaultStaticWidth
+	}
+	rendered := RenderString(node,
+		WithRenderWidth(w),
+		WithRenderTheme(th),
+		WithRenderCapabilities(e.Capabilities()),
+	)
+	if rendered != "" {
+		e.PrintAbove(rendered)
+	}
 }
 
 // Suspend hands control back to the parent shell via POSIX job control (Ctrl+Z / SIGTSTP) and
@@ -896,8 +1038,18 @@ func (e *Root) RestoreTerminal() error {
 }
 
 // Exec suspends the TUI via [Root.ReleaseTerminal], attaches the active TTY to cmd's nil standard
-// streams, executes cmd.Run(), restores the TUI via [Root.RestoreTerminal], and calls fn(err) if non-nil.
+// streams, strips OSC7577_TOKEN from the child environment, executes cmd.Run(), restores the TUI
+// via [Root.RestoreTerminal], and calls fn(err) if non-nil.
 func (e *Root) Exec(cmd *exec.Cmd, fn func(error)) error {
+	if cmd == nil {
+		return nil
+	}
+	return e.ExecCommand(execCmdAdapter{cmd: cmd}, fn)
+}
+
+// ExecCommand suspends the TUI via [Root.ReleaseTerminal], binds the active TTY streams to cmd,
+// executes cmd.Run(), restores the TUI via [Root.RestoreTerminal], and invokes fn(err) if non-nil.
+func (e *Root) ExecCommand(cmd ExecCommand, fn func(error)) error {
 	if cmd == nil {
 		return nil
 	}
@@ -919,7 +1071,7 @@ func (e *Root) Exec(cmd *exec.Cmd, fn func(error)) error {
 	return e.runExecImmediate(cmd, fn)
 }
 
-func (e *Root) runExecImmediate(cmd *exec.Cmd, fn func(error)) error {
+func (e *Root) runExecImmediate(cmd ExecCommand, fn func(error)) error {
 	if err := e.ReleaseTerminal(); err != nil {
 		if fn != nil {
 			fn(err)
@@ -930,26 +1082,21 @@ func (e *Root) runExecImmediate(cmd *exec.Cmd, fn func(error)) error {
 	if fp, ok := e.term.(ttyFilesProvider); ok {
 		ttyIn, ttyOut = fp.TTYFiles()
 	}
-	if cmd.Stdin == nil {
-		if ttyIn != nil {
-			cmd.Stdin = ttyIn
-		} else {
-			cmd.Stdin = os.Stdin
-		}
+	var inR io.Reader = os.Stdin
+	if ttyIn != nil {
+		inR = ttyIn
 	}
-	if cmd.Stdout == nil {
-		if ttyOut != nil {
-			cmd.Stdout = ttyOut
-		} else {
-			cmd.Stdout = os.Stdout
-		}
+	var outW io.Writer = os.Stdout
+	var errW io.Writer = os.Stderr
+	if ttyOut != nil {
+		outW = ttyOut
+		errW = ttyOut
 	}
-	if cmd.Stderr == nil {
-		if ttyOut != nil {
-			cmd.Stderr = ttyOut
-		} else {
-			cmd.Stderr = os.Stderr
-		}
+	cmd.SetStdin(inR)
+	cmd.SetStdout(outW)
+	cmd.SetStderr(errW)
+	if scrubber, ok := cmd.(envScrubber); ok {
+		scrubber.scrubEnv()
 	}
 	runErr := cmd.Run()
 	restoreErr := e.RestoreTerminal()
@@ -963,6 +1110,169 @@ func (e *Root) runExecImmediate(cmd *exec.Cmd, fn func(error)) error {
 		})
 	}
 	return finalErr
+}
+
+// QueryCursorPosition queries the terminal's current 0-based cursor column and row via DSR (CSI 6 n).
+func (e *Root) QueryCursorPosition(ctx context.Context) (x, y int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if e.Capabilities().NoInput {
+		return 0, 0, errors.New("matrix: terminal input unavailable")
+	}
+	if !e.loopActive.Load() {
+		return 0, 0, errors.New("matrix: root is not running")
+	}
+	e.mu.Lock()
+	released := e.terminalReleased
+	e.mu.Unlock()
+	if released {
+		return 0, 0, errors.New("matrix: terminal is released")
+	}
+
+	ch := make(chan cursorPositionEvent, 1)
+	e.queryMu.Lock()
+	e.cursorPosWaiters = append(e.cursorPosWaiters, ch)
+	e.cursorPosCount.Add(1)
+	e.queryMu.Unlock()
+
+	if !e.lockTermWrite() {
+		e.cancelCursorPosWaiter(ch)
+		return 0, 0, errors.New("matrix: terminal output unavailable")
+	}
+	_, wErr := io.WriteString(e.term, seqQueryCursorPosition)
+	e.termWriteMu.Unlock()
+	if wErr != nil {
+		e.cancelCursorPosWaiter(ch)
+		return 0, 0, wErr
+	}
+	e.queryPending.Store(true)
+
+	select {
+	case ev := <-ch:
+		return ev.X, ev.Y, nil
+	case <-ctx.Done():
+		e.cancelCursorPosWaiter(ch)
+		return 0, 0, ctx.Err()
+	case <-e.quitCh:
+		e.cancelCursorPosWaiter(ch)
+		return 0, 0, context.Canceled
+	}
+}
+
+// QueryCursorColor queries the terminal's current hardware cursor color via OSC 12.
+func (e *Root) QueryCursorColor(ctx context.Context) (Color, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return NoColor, err
+	}
+	if e.Capabilities().NoInput {
+		return NoColor, errors.New("matrix: terminal input unavailable")
+	}
+	if !e.loopActive.Load() {
+		return NoColor, errors.New("matrix: root is not running")
+	}
+	e.mu.Lock()
+	released := e.terminalReleased
+	e.mu.Unlock()
+	if released {
+		return NoColor, errors.New("matrix: terminal is released")
+	}
+
+	ch := make(chan cursorColorEvent, 1)
+	e.queryMu.Lock()
+	e.cursorColorWaiters = append(e.cursorColorWaiters, ch)
+	e.queryMu.Unlock()
+
+	if !e.lockTermWrite() {
+		e.cancelCursorColorWaiter(ch)
+		return NoColor, errors.New("matrix: terminal output unavailable")
+	}
+	_, wErr := io.WriteString(e.term, seqQueryOSC12Cursor)
+	e.termWriteMu.Unlock()
+	if wErr != nil {
+		e.cancelCursorColorWaiter(ch)
+		return NoColor, wErr
+	}
+	e.queryPending.Store(true)
+
+	select {
+	case ev := <-ch:
+		return ev.Color, nil
+	case <-ctx.Done():
+		e.cancelCursorColorWaiter(ch)
+		return NoColor, ctx.Err()
+	case <-e.quitCh:
+		e.cancelCursorColorWaiter(ch)
+		return NoColor, context.Canceled
+	}
+}
+
+func (e *Root) expectingCursorPosition() bool {
+	return e.cursorPosCount.Load() > 0
+}
+
+func (e *Root) deliverCursorPosition(ev cursorPositionEvent) bool {
+	e.queryMu.Lock()
+	if len(e.cursorPosWaiters) == 0 {
+		e.queryMu.Unlock()
+		return false
+	}
+	ch := e.cursorPosWaiters[0]
+	copy(e.cursorPosWaiters, e.cursorPosWaiters[1:])
+	e.cursorPosWaiters[len(e.cursorPosWaiters)-1] = nil
+	e.cursorPosWaiters = e.cursorPosWaiters[:len(e.cursorPosWaiters)-1]
+	e.cursorPosCount.Add(-1)
+	e.queryMu.Unlock()
+	ch <- ev
+	return true
+}
+
+func (e *Root) cancelCursorPosWaiter(target chan cursorPositionEvent) {
+	e.queryMu.Lock()
+	for i, ch := range e.cursorPosWaiters {
+		if ch == target {
+			copy(e.cursorPosWaiters[i:], e.cursorPosWaiters[i+1:])
+			e.cursorPosWaiters[len(e.cursorPosWaiters)-1] = nil
+			e.cursorPosWaiters = e.cursorPosWaiters[:len(e.cursorPosWaiters)-1]
+			e.cursorPosCount.Add(-1)
+			break
+		}
+	}
+	e.queryMu.Unlock()
+}
+
+func (e *Root) deliverCursorColor(ev cursorColorEvent) bool {
+	e.queryMu.Lock()
+	if len(e.cursorColorWaiters) == 0 {
+		e.queryMu.Unlock()
+		return false
+	}
+	ch := e.cursorColorWaiters[0]
+	copy(e.cursorColorWaiters, e.cursorColorWaiters[1:])
+	e.cursorColorWaiters[len(e.cursorColorWaiters)-1] = nil
+	e.cursorColorWaiters = e.cursorColorWaiters[:len(e.cursorColorWaiters)-1]
+	e.queryMu.Unlock()
+	ch <- ev
+	return true
+}
+
+func (e *Root) cancelCursorColorWaiter(target chan cursorColorEvent) {
+	e.queryMu.Lock()
+	for i, ch := range e.cursorColorWaiters {
+		if ch == target {
+			copy(e.cursorColorWaiters[i:], e.cursorColorWaiters[i+1:])
+			e.cursorColorWaiters[len(e.cursorColorWaiters)-1] = nil
+			e.cursorColorWaiters = e.cursorColorWaiters[:len(e.cursorColorWaiters)-1]
+			break
+		}
+	}
+	e.queryMu.Unlock()
 }
 
 // LastFrameStats returns a thread-safe snapshot of the most recently completed frame's [FrameStats].
@@ -1234,6 +1544,15 @@ func (e *Root) computeWindowState() appliedWindowState {
 			st.status = *wp.Status
 			st.hasStatus = wp.Status.State != "" && wp.Status.State != StatusClear
 		}
+		if wp.Resume != nil {
+			st.resume = ProgramResume{
+				Command: wp.Resume.Command,
+				Args:    slices.Clone(wp.Resume.Args),
+				Dir:     wp.Resume.Dir,
+				Label:   wp.Resume.Label,
+			}
+			st.hasResume = st.resume.active()
+		}
 		if wp.Keyboard.Set {
 			st.kittyFlags = kittyFlagsForEnhancements(wp.Keyboard)
 		}
@@ -1246,7 +1565,7 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 
 	e.mu.Lock()
 	prev := e.winState
-	if next == prev {
+	if next.equal(prev) {
 		e.mu.Unlock()
 		return false
 	}
@@ -1348,6 +1667,15 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 			oscOut = append(oscOut, seqResetProgramStatus...)
 		}
 	}
+	if e.osc7577Token != "" && (next.hasResume != prev.hasResume || (next.hasResume && !next.resume.equal(prev.resume))) {
+		if next.hasResume {
+			if seq := formatProgramResume(e.osc7577Token, next.resume); seq != "" {
+				oscOut = append(oscOut, seq...)
+			}
+		} else if prev.hasResume {
+			oscOut = append(oscOut, seqClearProgramResume(e.osc7577Token)...)
+		}
+	}
 	if len(oscOut) > 0 {
 		if e.lockTermWrite() {
 			_, _ = e.term.Write(oscOut)
@@ -1366,6 +1694,8 @@ func (e *Root) resetWindowOverridesLocked() {
 	e.winState.progress = ProgressBar{}
 	e.winState.hasStatus = false
 	e.winState.status = ProgramStatus{}
+	e.winState.hasResume = false
+	e.winState.resume = ProgramResume{}
 	e.mu.Unlock()
 
 	var oscOut []byte
@@ -1380,6 +1710,9 @@ func (e *Root) resetWindowOverridesLocked() {
 	}
 	if prev.hasStatus {
 		oscOut = append(oscOut, seqResetProgramStatus...)
+	}
+	if prev.hasResume && e.osc7577Token != "" {
+		oscOut = append(oscOut, seqClearProgramResume(e.osc7577Token)...)
 	}
 	if len(oscOut) > 0 {
 		_, _ = e.term.Write(oscOut)

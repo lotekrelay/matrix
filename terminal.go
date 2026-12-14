@@ -1,13 +1,16 @@
 package matrix
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -24,6 +27,7 @@ const (
 	ProfileANSI256
 	ProfileANSI16
 	ProfileNone
+	ProfilePlain
 )
 
 // Capabilities describes modern terminal features, cell pixel geometry, background appearance,
@@ -198,10 +202,24 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	isKonsole := hasKonsole && tp == "" && !inTmux && !inScreen && !inVSCode &&
 		!isKitty && !isGhostty && !isWezTerm && !isAlacritty && !isFoot && !isWT
 
+	noColor := getenv("NO_COLOR") != ""
+	cliColor := strings.TrimSpace(getenv("CLICOLOR"))
+	cliForce := false
+	if v := strings.TrimSpace(getenv("CLICOLOR_FORCE")); v != "" && v != "0" {
+		cliForce = true
+	}
+	fc := strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR")))
+	forceOff := fc == "0" || fc == "false"
+	forceOn := fc != "" && !forceOff
+
 	profile := ProfileANSI256
 	ct := strings.ToLower(getenv("COLORTERM"))
 	switch {
-	case getenv("NO_COLOR") != "":
+	case t == "dumb" && !cliForce && !forceOn:
+		profile = ProfilePlain
+	case noColor:
+		profile = ProfileNone
+	case (cliColor == "0" || forceOff) && !cliForce && !forceOn:
 		profile = ProfileNone
 	case strings.Contains(ct, "truecolor") || strings.Contains(ct, "24bit"),
 		strings.Contains(t, "direct") || containsAny(t, trueColorTermNames...):
@@ -212,10 +230,20 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	case strings.Contains(t, "256color"):
 		profile = ProfileANSI256
 	case t == "dumb":
-		profile = ProfileNone
+		profile = ProfileANSI16
 	case t == "", t == "linux", t == "ansi", t == "cygwin", t == "screen", t == "tmux", t == "eterm",
 		strings.HasPrefix(t, "vt"), strings.HasPrefix(t, "cons"):
 		profile = ProfileANSI16
+	}
+	if !noColor && forceOn {
+		switch fc {
+		case "3", "truecolor", "24bit":
+			profile = ProfileTrueColor
+		case "2", "256":
+			if profile > ProfileANSI256 {
+				profile = ProfileANSI256
+			}
+		}
 	}
 
 	caps := Capabilities{
@@ -244,6 +272,19 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	}
 	pinGraphics(&caps, getenv("MATRIX_GRAPHICS"))
 	return caps
+}
+
+func envColorForced(getenv func(string) string) bool {
+	if getenv == nil || getenv("NO_COLOR") != "" {
+		return false
+	}
+	if v := strings.TrimSpace(getenv("CLICOLOR_FORCE")); v != "" && v != "0" {
+		return true
+	}
+	if v := strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR"))); v != "" && v != "0" && v != "false" {
+		return true
+	}
+	return false
 }
 
 func pinGraphics(caps *Capabilities, value string) {
@@ -538,6 +579,99 @@ func formatProgramStatus(ps *ProgramStatus) string {
 	return sb.String()
 }
 
+// ProgramResume describes how a supporting terminal emulator can relaunch or resume the
+// application after a terminal restart via the Program Resume Protocol (OSC 7577).
+type ProgramResume struct {
+	Command string
+	Args    []string
+	Dir     string
+	Label   string
+}
+
+func (r ProgramResume) equal(o ProgramResume) bool {
+	if r.Command != o.Command || r.Dir != o.Dir || r.Label != o.Label || len(r.Args) != len(o.Args) {
+		return false
+	}
+	for i := range r.Args {
+		if r.Args[i] != o.Args[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (r ProgramResume) active() bool {
+	return r.Command != "" || len(r.Args) > 0
+}
+
+const (
+	osc7577TokenEnv = "OSC7577_TOKEN"
+	maxOSC7577Bytes = 2048
+	maxOSC7577Args  = 64
+)
+
+func signOSC7577(body, token string) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, body)
+	_, _ = io.WriteString(h, ":")
+	_, _ = io.WriteString(h, token)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func formatProgramResume(token string, r ProgramResume) string {
+	if token == "" {
+		return ""
+	}
+	var argv []string
+	if r.Command != "" {
+		argv = make([]string, 0, 1+len(r.Args))
+		argv = append(argv, r.Command)
+		argv = append(argv, r.Args...)
+	} else if len(r.Args) > 0 {
+		argv = r.Args
+	}
+	if len(argv) == 0 {
+		return seqClearProgramResume(token)
+	}
+	if len(argv) > maxOSC7577Args {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(128)
+	sb.WriteString("pid=")
+	sb.WriteString(strconv.Itoa(os.Getpid()))
+	sb.WriteString(":time=")
+	sb.WriteString(strconv.FormatInt(time.Now().Unix(), 10))
+	sb.WriteString(":argv=")
+	for i, arg := range argv {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(arg)))
+	}
+	if r.Dir != "" {
+		sb.WriteString(":cwd=")
+		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(r.Dir)))
+	}
+	if label := sanitizeOSCString(r.Label); label != "" {
+		sb.WriteString(":label=")
+		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(label)))
+	}
+	body := sb.String()
+	if len(body)+len(":mac=")+64 > maxOSC7577Bytes {
+		return ""
+	}
+	return "\x1b]7577;" + body + ":mac=" + signOSC7577(body, token) + "\x1b\\"
+}
+
+func seqClearProgramResume(token string) string {
+	if token == "" {
+		return ""
+	}
+	body := "pid=" + strconv.Itoa(os.Getpid()) + ":time=" + strconv.FormatInt(time.Now().Unix(), 10) + ":clear=1"
+	return "\x1b]7577;" + body + ":mac=" + signOSC7577(body, token) + "\x1b\\"
+}
+
 type modeTracker struct {
 	Raw              bool
 	AltScreen        bool
@@ -607,7 +741,7 @@ func syncBoolMode(sb *strings.Builder, on *bool, want bool, enableSeq, disableSe
 }
 
 func (m *modeTracker) syncModes(sb *strings.Builder, caps Capabilities) {
-	syncBoolMode(sb, &m.UnicodeCoreOn, caps.UnicodeCore && caps.ColorProfile != ProfileNone, seqEnableUnicodeCore, seqDisableUnicodeCore)
+	syncBoolMode(sb, &m.UnicodeCoreOn, caps.UnicodeCore && caps.ColorProfile != ProfileNone && caps.ColorProfile != ProfilePlain, seqEnableUnicodeCore, seqDisableUnicodeCore)
 	syncBoolMode(sb, &m.BracketedPasteOn, m.BracketedPaste && !caps.NoInput, seqEnableBracketPaste, seqDisableBracketPaste)
 	syncBoolMode(sb, &m.FocusReportingOn, m.FocusReporting && !caps.NoInput, seqEnableFocus, seqDisableFocus)
 

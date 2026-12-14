@@ -268,6 +268,7 @@ type WindowProps struct {
 	TerminalBG            Color
 	Progress              *ProgressBar
 	Status                *ProgramStatus
+	Resume                *ProgramResume
 	Keyboard              KeyboardEnhancements
 }
 

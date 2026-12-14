@@ -511,7 +511,7 @@ func (c Color) Downgrade(profile ColorProfile) Color {
 		return c
 	}
 	switch profile {
-	case ProfileNone:
+	case ProfileNone, ProfilePlain:
 		return NoColor
 	case ProfileANSI16:
 		if c.kind == colorANSI16 {

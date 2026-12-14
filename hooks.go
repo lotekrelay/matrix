@@ -260,8 +260,10 @@ type runtimeServices interface {
 	SetTheme(th Theme)
 	Theme() Theme
 	PrintAbove(lines ...string)
+	PrintAboveNode(node Node)
 	Suspend() error
 	Exec(cmd *exec.Cmd, fn func(error)) error
+	ExecCommand(cmd ExecCommand, fn func(error)) error
 	quit()
 	appHandle() AppHandle
 }
@@ -1143,45 +1145,51 @@ func UseResume(c *Ctx, fn func()) {
 
 // AppHandle provides access to application-level runtime controls from any component via [UseApp].
 type AppHandle struct {
-	Quit         func()
-	Suspend      func() error
-	Exec         func(cmd *exec.Cmd, fn func(error)) error
-	PrintAbove   func(lines ...string)
-	PrintfAbove  func(format string, args ...any)
-	SetTheme     func(Theme)
-	Theme        func() Theme
-	Capabilities func() Capabilities
-	MoveFocus    func(dir FocusDirection) bool
-	SetFocus     func(id string)
-	Blur         func()
-	Clock        func() Clock
+	Quit           func()
+	Suspend        func() error
+	Exec           func(cmd *exec.Cmd, fn func(error)) error
+	ExecCommand    func(cmd ExecCommand, fn func(error)) error
+	PrintAbove     func(lines ...string)
+	PrintfAbove    func(format string, args ...any)
+	PrintAboveNode func(node Node)
+	SetTheme       func(Theme)
+	Theme          func() Theme
+	Capabilities   func() Capabilities
+	MoveFocus      func(dir FocusDirection) bool
+	SetFocus       func(id string)
+	Blur           func()
+	Clock          func() Clock
 }
 
 var noopAppHandle = AppHandle{
-	Quit:         func() {},
-	Suspend:      func() error { return nil },
-	Exec:         func(*exec.Cmd, func(error)) error { return nil },
-	PrintAbove:   func(...string) {},
-	PrintfAbove:  func(string, ...any) {},
-	SetTheme:     func(Theme) {},
-	Theme:        DefaultDarkTheme,
-	Capabilities: func() Capabilities { return Capabilities{} },
-	MoveFocus:    func(FocusDirection) bool { return false },
-	SetFocus:     func(string) {},
-	Blur:         func() {},
-	Clock:        func() Clock { return nil },
+	Quit:           func() {},
+	Suspend:        func() error { return nil },
+	Exec:           func(*exec.Cmd, func(error)) error { return nil },
+	ExecCommand:    func(ExecCommand, func(error)) error { return nil },
+	PrintAbove:     func(...string) {},
+	PrintfAbove:    func(string, ...any) {},
+	PrintAboveNode: func(Node) {},
+	SetTheme:       func(Theme) {},
+	Theme:          DefaultDarkTheme,
+	Capabilities:   func() Capabilities { return Capabilities{} },
+	MoveFocus:      func(FocusDirection) bool { return false },
+	SetFocus:       func(string) {},
+	Blur:           func() {},
+	Clock:          func() Clock { return nil },
 }
 
 func newAppHandle(s runtimeServices) AppHandle {
 	return AppHandle{
-		Quit:       s.quit,
-		Suspend:    s.Suspend,
-		Exec:       s.Exec,
-		PrintAbove: s.PrintAbove,
+		Quit:        s.quit,
+		Suspend:     s.Suspend,
+		Exec:        s.Exec,
+		ExecCommand: s.ExecCommand,
+		PrintAbove:  s.PrintAbove,
 		PrintfAbove: func(format string, args ...any) {
 			s.PrintAbove(fmt.Sprintf(format, args...))
 		},
-		SetTheme: s.SetTheme,
+		PrintAboveNode: s.PrintAboveNode,
+		SetTheme:       s.SetTheme,
 		Theme: func() Theme {
 			if th := s.Theme(); th.initialized {
 				return th

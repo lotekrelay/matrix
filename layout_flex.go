@@ -1,9 +1,7 @@
 package matrix
 
 import (
-	"cmp"
 	"math"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -459,46 +457,9 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 		}
 	}
 
-	total := 0.0
-	floors := 0
+	rounder := trackRounder{unit: 1}
 	for i := range items {
-		it := &items[i]
-		f := int(math.Floor(it.target + eps))
-		it.mainSize = max(0, f)
-		floors += it.mainSize
-		total += it.target
-	}
-	leftover := int(math.Round(total)) - floors
-	if leftover <= 0 {
-		return
-	}
-	rem := func(i int) int64 {
-		return int64(math.Round((items[i].target - float64(items[i].mainSize)) * 1e6))
-	}
-	if leftover <= 8 {
-		for ; leftover > 0; leftover-- {
-			best, bestR := -1, int64(0)
-			for i := range items {
-				if r := rem(i); r > bestR {
-					best, bestR = i, r
-				}
-			}
-			if best < 0 {
-				return
-			}
-			items[best].mainSize++
-		}
-		return
-	}
-	order := make([]int, 0, len(items))
-	for i := range items {
-		if rem(i) > 0 {
-			order = append(order, i)
-		}
-	}
-	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(rem(b), rem(a)) })
-	for _, i := range order[:min(leftover, len(order))] {
-		items[i].mainSize++
+		items[i].mainSize = rounder.take(items[i].target)
 	}
 }
 
@@ -1422,6 +1383,7 @@ func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, b
 		frac *= sumShrink
 	}
 	sum := 0
+	rounder := trackRounder{unit: 1}
 	for _, it := range items {
 		size := float64(it.base)
 		if frac > 0 {
@@ -1429,7 +1391,7 @@ func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, b
 		} else {
 			size += it.scaledShrink * frac
 		}
-		sum += clampIntBounds(max(0, int(math.Round(size))), it.minH, it.maxH) + it.outer
+		sum += rounder.take(clampFloat(size, it.minH, it.maxH)) + it.outer
 	}
 	return sum, dependsH
 }

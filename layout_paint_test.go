@@ -2,6 +2,7 @@ package matrix_test
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -27,9 +28,9 @@ func TestFlexboxCSSGridStickyAndMeasure(t *testing.T) {
 	h.ExpectText("Left")
 	h.ExpectText("Mid")
 	h.ExpectText("Right")
-	// 40 total - 10 fixed - 2 gaps = 28 remaining split 1fr:2fr => Mid width = 10, Right width = 18.
-	if measured.W != 10 || measured.H != 3 {
-		t.Fatalf("expected measured 1fr Grid item 10x3, got %+v", measured)
+	// 40 total - 10 fixed - 2 gaps = 28 remaining split 1fr:2fr => Mid width = 9, Right width = 19.
+	if measured.W != 9 || measured.H != 3 {
+		t.Fatalf("expected measured 1fr Grid item 9x3, got %+v", measured)
 	}
 
 	// Sticky header inside an uncontrolled OverflowScroll container stays pinned at row 0 on wheel scroll.
@@ -914,4 +915,71 @@ func TestTextAreaFlexExpansionHonorsRowsMinimum(t *testing.T) {
 	if got := autoCard.Bounds().H; got != 6 {
 		t.Fatalf("expected Flex(1) TextArea with Rows=4 in auto-height container to keep min height 6, got H=%d", got)
 	}
+}
+
+func TestSharedFlexGridEdges(t *testing.T) {
+	for _, weights := range [][]float64{{1, 2}, {1, 1, 1}, {1, 2, 5, 1, 2, 3}, {.25, .5, .25}, {.25, .25}} {
+		flexRefs := make([]matrix.Ref[*matrix.HostNode], len(weights))
+		gridRefs := make([]matrix.Ref[*matrix.HostNode], len(weights))
+		var flex, grid []matrix.Node
+		var tracks []matrix.GridTrack
+		sumW := 0.0
+		for i, w := range weights {
+			sumW += w
+			flex = append(flex, matrix.Box(matrix.Props{Ref: &flexRefs[i], Style: matrix.NewStyle().Flex(w)}))
+			grid = append(grid, matrix.Box(matrix.Props{Ref: &gridRefs[i]}))
+			tracks = append(tracks, matrix.Fr(w))
+		}
+		div := max(sumW, 1.0)
+		st := matrix.NewStyle().WPct(100).H(1).PadXY(1, 0).GapAll(1)
+		h := matrixtest.Render(t, matrix.VStack(
+			matrix.Row(matrix.Props{Style: st}, flex...),
+			matrix.Grid(matrix.Props{Style: st.Grid(tracks...)}, grid...),
+		), matrixtest.WithSize(82, 2))
+		for width := len(weights) + 1; width <= 240; width++ {
+			h.Resize(width, 2)
+			avail := max(0, width-2-(len(weights)-1))
+			cumWeight := 0.0
+			cursor := 1
+			for i, w := range weights {
+				f, g := flexRefs[i].Current.Bounds(), gridRefs[i].Current.Bounds()
+				if f.X != g.X || f.W != g.W {
+					t.Fatalf("width %d weights %v track %d: flex %+v != grid %+v", width, weights, i, f, g)
+				}
+				if f.X != cursor {
+					t.Fatalf("width %d weights %v track %d: expected X=%d, got %d", width, weights, i, cursor, f.X)
+				}
+				cumWeight += w
+				idealEdge := float64(avail) * cumWeight / div
+				actualEdge := float64((f.X - 1 - i) + f.W)
+				if math.Abs(actualEdge-idealEdge) > 0.5+1e-6 {
+					t.Fatalf("width %d weights %v track %d: cumulative edge %.0f drifted >0.5 from ideal %.3f", width, weights, i, actualEdge, idealEdge)
+				}
+				cursor = f.X + f.W + 1
+			}
+		}
+	}
+}
+
+func TestGridEdgesRespectFixedTracksMinimaAndPercentages(t *testing.T) {
+	var cells [4]matrix.Ref[*matrix.HostNode]
+	makeRow := func(tracks ...matrix.GridTrack) matrix.Node {
+		children := make([]matrix.Node, len(tracks))
+		for i := range tracks {
+			children[i] = matrix.Box(matrix.Props{Ref: &cells[i]})
+		}
+		return matrix.Grid(matrix.Props{Style: matrix.NewStyle().WPct(100).H(1).Grid(tracks...)}, children...)
+	}
+	h := matrixtest.Render(t, makeRow(matrix.TrackCells(5), matrix.MinMax(matrix.TrackCells(8), matrix.Fr(1)), matrix.Fr(1), matrix.Fr(2)), matrixtest.WithSize(23, 1))
+	check := func(want ...int) {
+		t.Helper()
+		for i, size := range want {
+			if got := cells[i].Current.Bounds().W; got != size {
+				t.Fatalf("track %d has width %d, want %d", i, got, size)
+			}
+		}
+	}
+	check(5, 8, 3, 7)
+	h.ReRender(makeRow(matrix.TrackPct(25), matrix.TrackPct(25), matrix.TrackPct(50)))
+	check(6, 6, 11)
 }

@@ -431,6 +431,7 @@ func resolveTrackLen(kind trackKind, val float64, avail int) int {
 
 func initTracks(count int, templates []GridTrack, autoDef GridTrack, avail int, definite bool) []resolvedTrack {
 	tracks := make([]resolvedTrack, count)
+	percent := makeTrackRounder(avail, 100)
 	for i := 0; i < count; i++ {
 		def := trackDefAt(templates, autoDef, i)
 		rt := resolvedTrack{maxLimit: -1}
@@ -439,7 +440,10 @@ func initTracks(count int, templates []GridTrack, autoDef GridTrack, avail int, 
 			kind = trackKindAuto
 		}
 		switch kind {
-		case trackKindCells, trackKindPct:
+		case trackKindPct:
+			sz := percent.take(def.value)
+			rt.base, rt.maxLimit = sz, sz
+		case trackKindCells:
 			sz := resolveTrackLen(kind, def.value, avail)
 			rt.base, rt.maxLimit = sz, sz
 		case trackKindFr:
@@ -544,7 +548,7 @@ func resolveTracks(
 			if growable == 0 {
 				break
 			}
-			per := max(1, extra/growable)
+			rounder := makeTrackRounder(extra, float64(growable))
 			for i := sc.start; i < sc.start+sc.span && extra > 0; i++ {
 				if tracks[i].collapsed || !tracks[i].intrinsic {
 					continue
@@ -552,7 +556,7 @@ func resolveTracks(
 				if tracks[i].maxLimit >= 0 && tracks[i].base >= tracks[i].maxLimit {
 					continue
 				}
-				add := min(per, extra)
+				add := rounder.take(1)
 				if tracks[i].maxLimit >= 0 {
 					add = min(add, tracks[i].maxLimit-tracks[i].base)
 				}
@@ -615,13 +619,13 @@ func growTracks(sizes []int, free int, limit func(i int) int) {
 		if growable == 0 {
 			return
 		}
-		per := max(1, free/growable)
+		rounder := makeTrackRounder(free, float64(growable))
 		for i := range sizes {
 			if free == 0 {
 				return
 			}
 			if lim := limit(i); sizes[i] < lim {
-				add := min(per, lim-sizes[i], free)
+				add := min(rounder.take(1), lim-sizes[i], free)
 				sizes[i] += add
 				free -= add
 			}
@@ -737,28 +741,10 @@ func expandFlexibleTracks(tracks []resolvedTrack, sizes []int, gap, avail int) {
 			}
 		}
 		if !violated {
-			distributed := 0
+			rounder := makeTrackRounder(leftoverSpace, div)
 			for i, rt := range tracks {
-				if frozen[i] {
-					continue
-				}
-				alloc := int(math.Floor(unit * rt.frWeight))
-				if alloc < rt.base {
-					alloc = rt.base
-				}
-				sizes[i] = alloc
-				distributed += alloc
-			}
-			if totalFr >= 1.0 {
-				rem := leftoverSpace - distributed
-				for i := range tracks {
-					if rem <= 0 {
-						break
-					}
-					if !frozen[i] {
-						sizes[i]++
-						rem--
-					}
+				if !frozen[i] {
+					sizes[i] = rounder.take(rt.frWeight)
 				}
 			}
 			break

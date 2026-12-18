@@ -741,6 +741,7 @@ type placement struct {
 	zIndex   int32
 	src      pixelRect
 	opaque   bool
+	control  *HostNode
 }
 
 func (p placement) sourceRect() pixelRect {

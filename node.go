@@ -287,7 +287,21 @@ func (n *HostNode) displayText() string {
 // An unwrapped row can be measured and painted directly from its spans.
 // Measure each span separately since graphemes cannot span style boundaries.
 func (p *hostTextPayload) unwrappedSpanWidth() (int, bool) {
-	if len(p.spans) == 0 || p.props.Style.TextWrap != WrapNone || strings.ContainsAny(p.text, "\t\r\n") {
+	if len(p.spans) == 0 {
+		return 0, false
+	}
+	if p.props.Style.TextWrap == WrapTruncate {
+		width := 0
+		for i := range p.spans {
+			cells, ok := narrowWidth(p.spans[i].Text)
+			if !ok {
+				return 0, false
+			}
+			width += cells
+		}
+		return width, true
+	}
+	if p.props.Style.TextWrap != WrapNone || strings.ContainsAny(p.text, "\t\r\n") {
 		return 0, false
 	}
 	width := 0

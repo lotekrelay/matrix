@@ -950,6 +950,13 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 		if len(n.spans) > 0 {
 			if n.singleLineSpans {
 				w, h, cr = n.spanWidth+extraW, 1+extraH, anyWidth
+				if s.TextWrap == WrapTruncate {
+					if n.spanWidth <= availTextW {
+						cr = widthRange{n.spanWidth, math.MaxInt}
+					} else {
+						w, cr = availTextW+extraW, onlyWidth(innerMaxW)
+					}
+				}
 				break
 			}
 			lines := wrapStyledSpans(n.spans, n.style, availTextW, s.TextWrap)

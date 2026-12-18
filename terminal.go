@@ -260,7 +260,7 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	caps := Capabilities{
 		ColorProfile:   profile,
 		SyncOutput:     !isLegacy,
-		UnicodeCore:    !inTmux && !inScreen && (isKitty || isGhostty || isWezTerm || isFoot),
+		UnicodeCore:    !inTmux && !inScreen && (isGhostty || isWezTerm || isFoot),
 		SyncHold:       isKonsole && !isLegacy,
 		MouseSGR:       t != "dumb",
 		MouseShapes:    !inTmux && !inScreen && (isKitty || isGhostty || isFoot),

@@ -174,7 +174,7 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 				return nil
 			}
 			return make([]listLabel, count)
-		}, count, p.RenderItem != nil, itemH, th.FG, th.Primary, th.FGHighlightBG)
+		}, count, p.RenderItem != nil, itemH, filtered.active, activeQuery, th.FG, th.Primary, th.FGHighlight, th.FGHighlightBG)
 		rows := make([]Node, count)
 		stRow := NewStyle().WPct(100).H(itemH).Fixed().Clip()
 		for i := range rows {
@@ -188,35 +188,32 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 				continue
 			}
 			label := toLabel(it)
-			if filtered.active {
-				var positions []int
-				if _, pos, ok := FuzzyMatch(activeQuery, label); ok {
-					positions = pos
-				}
-				rowSt := stRow.Truncate().FGColor(th.FG)
-				baseSt := NewStyle().FGColor(th.FG)
-				matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
-				if selected {
-					rowSt = rowSt.FGColor(th.Primary).BGColor(th.FGHighlightBG).Bold()
-					baseSt = NewStyle().FGColor(th.Primary).Bold()
-					matchSt = NewStyle().FGColor(th.FGHighlight).Bold().Underline()
-				}
-				if len(positions) > 0 {
-					rows[i] = RichText(Props{Key: key, Style: rowSt}, styleRuneIndices(label, positions, matchSt, baseSt)...)
-				} else {
-					rows[i] = Text(label, rowSt).Key(key)
-				}
+			slot := &cache[idx%count]
+			if slot.node != nil && slot.key == key && slot.text == label && slot.selected == selected {
+				rows[i] = slot.node
 				continue
 			}
-			slot := &cache[idx%count]
-			if slot.node == nil || slot.key != key || slot.text != label || slot.selected != selected {
-				style := stRow.Truncate().FGColor(th.FG)
-				if selected {
-					style = style.FGColor(th.Primary).BGColor(th.FGHighlightBG).Bold()
-				}
-				*slot = listLabel{text: label, key: key, selected: selected, node: Text(label, style).Key(key)}
+			rowSt := stRow.Truncate().FGColor(th.FG)
+			if selected {
+				rowSt = rowSt.FGColor(th.Primary).BGColor(th.FGHighlightBG).Bold()
 			}
-			rows[i] = slot.node
+			var node *Element
+			if filtered.active {
+				if _, positions, ok := FuzzyMatch(activeQuery, label); ok && len(positions) > 0 {
+					baseSt := NewStyle().FGColor(th.FG)
+					matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
+					if selected {
+						baseSt = NewStyle().FGColor(th.Primary).Bold()
+						matchSt = NewStyle().FGColor(th.FGHighlight).Bold().Underline()
+					}
+					node = RichText(Props{Key: key, Style: rowSt}, styleRuneIndices(label, positions, matchSt, baseSt)...)
+				}
+			}
+			if node == nil {
+				node = Text(label, rowSt).Key(key)
+			}
+			*slot = listLabel{text: label, key: key, selected: selected, node: node}
+			rows[i] = node
 		}
 
 		if !hasFilterFeature {
@@ -503,17 +500,17 @@ func Table[T any](props TableProps[T]) *Element {
 
 		titles := make([]Node, len(p.Columns))
 		for i, col := range p.Columns {
-			title := col.Title
+			title, suffix := col.Title, ""
 			var onSort func(*MouseEvent)
 			if col.Compare != nil {
-				mark := " ↕"
 				if i == sortCol {
-					mark = " ↑"
+					suffix = " ↑"
 					if sortDesc {
-						mark = " ↓"
+						suffix = " ↓"
 					}
+				} else {
+					title += " ↕"
 				}
-				title += mark
 				colIdx := i
 				onSort = func(ev *MouseEvent) {
 					ev.StopPropagation()
@@ -521,21 +518,28 @@ func Table[T any](props TableProps[T]) *Element {
 					setSortCol(colIdx)
 				}
 			}
-			textProps := Props{Style: NewStyle().WPct(100).AlignText(col.Align).FGColor(th.FGSecondary).Bold().Truncate()}
-			if p.Bordered {
-				cellProps := Props{Style: NewStyle().W(colW[i]).H(1).Fixed().PadXY(borderedCellPad(colW[i]), 0).Clip()}
-				if onSort != nil {
-					cellProps.Style.MouseShape = MouseShapePointer
-					cellProps.OnClick = onSort
-				}
-				titles[i] = Box(cellProps, RichText(textProps, S(title)))
-			} else {
-				if onSort != nil {
-					textProps.Style.MouseShape = MouseShapePointer
-					textProps.OnClick = onSort
-				}
-				titles[i] = RichText(textProps, S(title))
+			textSt := NewStyle().FGColor(th.FGSecondary).Bold()
+			// Preserve active sort direction even when the column title is clipped.
+			var status Node
+			if suffix != "" {
+				status = Text(suffix, textSt.Fixed().NoWrapText())
 			}
+			rowSt := NewStyle().WPct(100).H(1).Clip()
+			switch col.Align {
+			case TextRight:
+				rowSt.JustifyContent = JustifyEnd
+			case TextCenter:
+				rowSt.JustifyContent = JustifyCenter
+			}
+			if p.Bordered {
+				rowSt = rowSt.W(colW[i]).Fixed().PadXY(borderedCellPad(colW[i]), 0)
+			}
+			cellProps := Props{Style: rowSt}
+			if onSort != nil {
+				cellProps.Style.MouseShape = MouseShapePointer
+				cellProps.OnClick = onSort
+			}
+			titles[i] = Row(cellProps, Text(title, textSt.Truncate()), status)
 		}
 		header := wrapRow("", NoColor, true, -1, titles)
 
@@ -1052,8 +1056,14 @@ func useScrollbar(c *Ctx, height, page, total, top int, scroll func(int)) Node {
 	if hover {
 		thumb = "▌"
 	}
-	return RichText(Props{
-		Style:        NewStyle().W(1).HPct(100).Fixed().CursorShape(MouseShapeGrab).FGColor(th.BorderDisabled).WrapMode(WrapChar),
+	// Two plain runs keep the thumb independent of the track without
+	// allocating wrapped Span slices for every screen row on scroll.
+	column := func(mark string, rows int) string {
+		return strings.Repeat(mark+"\n", rows-1) + mark
+	}
+	run := NewStyle().W(1).NoWrapText().IgnorePointer().Fixed()
+	return Box(Props{
+		Style:        NewStyle().W(1).HPct(100).Fixed().CursorShape(MouseShapeGrab).Clip(),
 		OnMouseEnter: func(*MouseEvent) { setHover(true) },
 		OnMouseLeave: func(*MouseEvent) { setHover(false) },
 		OnMouseDown: func(ev *MouseEvent) {
@@ -1076,9 +1086,8 @@ func useScrollbar(c *Ctx, height, page, total, top int, scroll func(int)) Node {
 		},
 		OnWheel: wheelRows(func(delta int) { scroll(max(0, min(limit, top+delta))) }),
 	},
-		S(strings.Repeat("▎", start)),
-		S(strings.Repeat(thumb, size), NewStyle().FGColor(th.Primary)),
-		S(strings.Repeat("▎", travel-start)),
+		Text(column("▎", height), run.H(height).FGColor(th.BorderDisabled)),
+		Text(column(thumb, size), run.H(size).Absolute().TopOffset(start).LeftOffset(0).FGColor(th.Primary)),
 	)
 }
 
@@ -1151,7 +1160,7 @@ func usePositionedRowWindow(c *Ctx, count, page, itemHeight int, selected *int, 
 	if selected == nil || pos.selected >= 0 {
 		pos.selected = clamp(pos.selected)
 	}
-	pos.top = min(pos.top, maxTop)
+	pos.top = max(0, min(pos.top, maxTop))
 	if !pos.manual && pos.selected >= 0 {
 		pos.top = reveal(pos.top, pos.selected)
 	}
@@ -1219,10 +1228,12 @@ func usePositionedRowWindow(c *Ctx, count, page, itemHeight int, selected *int, 
 			i = 0
 		case ev.Key == KeyEnd:
 			i = last
-		case ev.Key == KeyEnter && i >= 0 && i <= last && onActivate != nil:
+		case ev.Key == KeyEnter && onActivate != nil:
 			ev.StopPropagation()
 			ev.PreventDefault()
-			onActivate(i)
+			if i >= 0 && i <= last {
+				onActivate(i)
+			}
 			return
 		default:
 			return
@@ -1243,10 +1254,8 @@ func usePositionedRowWindow(c *Ctx, count, page, itemHeight int, selected *int, 
 	// number of cells, so scrolling never needs to rebind per-row closures.
 	end := min(count, pos.top+page)
 	click := func(ev *MouseEvent) {
-		curTop := posRef.Current.top
-		curEnd := min(count, curTop+page)
-		i := curTop + ev.LocalY/itemHeight
-		if ev.LocalY < 0 || i >= curEnd {
+		i := pos.top + ev.LocalY/itemHeight
+		if ev.LocalY < 0 || i >= end {
 			return
 		}
 		ev.StopPropagation()

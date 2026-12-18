@@ -206,7 +206,9 @@ func (d *diffRenderer) demoteRejectedImages(now time.Time) {
 	for i := range d.Back.images {
 		img := d.Back.images[i]
 		if kittyValidPlacement(&img) && d.kitty.rejected(kittyPlanUpload(&img).Key, now) {
-			d.Back.blitPlacementCells(img, img.rect)
+			if img.zIndex >= 0 {
+				d.Back.recoverPlacement(img)
+			}
 			continue
 		}
 		kept = append(kept, img)

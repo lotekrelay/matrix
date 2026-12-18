@@ -289,6 +289,12 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 		hover, setHover := UseState(c, -1)
 		accent := th.accentOr(p.Role, th.Primary)
 		items := make([]Node, 0, len(p.Options))
+		labelWidth := 0
+		if p.Horizontal {
+			for _, o := range p.Options {
+				labelWidth = max(labelWidth, StringWidth(o.Label))
+			}
+		}
 		for i, o := range p.Options {
 			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
 			focused := selected && focus.Visible && !disabled
@@ -329,7 +335,7 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 			}
 			var orb Node
 			if p.Horizontal {
-				item.Style = st.Grow(1).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
+				item.Style = st.Grow(1).Basis(Cells(labelWidth+6)).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
 				item.Rounded = RadiusPill
 			} else {
 				// The orb's raster is wider than one cell, so it takes the gap
@@ -516,25 +522,26 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			setCurVal(p.Options[origIdx].Value)
 		}
 
+		compact := p.Compact || th.Density == DensityCompact
 		st := p.Style
 		if st.Width.IsAuto() {
 			st.Width = Cells(24)
 		}
 		if st.Height.IsAuto() {
-			if p.Compact {
+			if compact {
 				st.Height = Cells(1)
 			} else {
 				st.Height = Cells(3)
 			}
 		}
 		if st.Padding == (Edges{}) {
-			if p.Compact {
+			if compact {
 				st.Padding = PadXY(2, 0)
 			} else {
 				st.Padding = PadXY(1, 0)
 			}
 		}
-		if p.Compact && !st.BG.IsSet() {
+		if compact && !st.BG.IsSet() {
 			st.BG = Mix(th.BGInset, th.BGSecondary, .42)
 			if hovered && !p.Disabled {
 				st.BG = Mix(th.BGInset, th.BGSecondary, .72)

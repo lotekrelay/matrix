@@ -597,7 +597,11 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		n.pixelsDirty = false
 	}
 	placementID := sanitizePlacementID(uint32(n.id*16777619) ^ 0x504958)
+	prevImages := len(buf.images)
 	buf.drawImage(placementID, cr, n.pixelsFB, n.pixelsHash, n.pixelsOpaque, resolved)
+	if native != nil && len(buf.images) > prevImages {
+		buf.images[len(buf.images)-1].control = n
+	}
 }
 
 const maxKittyDynamicPixels = 640_000
@@ -647,6 +651,10 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 	if len(n.spans) > 0 {
 		if n.singleLineSpans {
 			n.truncated = n.spanWidth > cr.W
+			if n.truncated && n.style.TextWrap == WrapTruncate {
+				buf.drawTruncatedNarrowSpans(cr.X, cr.Y, cr.W, n.spans, &n.style, fg, "…")
+				return
+			}
 			buf.drawSpansLine(lineX(n.spanWidth), cr.Y, cr.W, n.spans, &n.style, fg, NoColor)
 			return
 		}

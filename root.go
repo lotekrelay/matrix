@@ -521,9 +521,11 @@ func (e *Root) Clock() Clock {
 func (e *Root) Capabilities() Capabilities {
 	var caps Capabilities
 	_, hasApplier := e.term.(CapabilityApplier)
-	if cp, ok := e.term.(CapabilityProvider); ok && (!e.opts.HasCaps || hasApplier) {
+	if cp, ok := e.term.(CapabilityProvider); ok && hasApplier {
 		caps = cp.Capabilities()
 	} else {
+		// A read-only provider still describes the initial terminal after a
+		// probe; its stale snapshot must not supersede negotiated capabilities.
 		e.mu.Lock()
 		caps = e.caps
 		e.mu.Unlock()

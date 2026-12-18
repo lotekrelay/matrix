@@ -1887,6 +1887,32 @@ func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 	return col
 }
 
+// drawTruncatedNarrowSpans paints a known-overflowing single-line span run
+// where every rune occupies one cell, attaching mark to the last visible span
+// so it inherits attributes, OKLab gradients, and OSC 8 links without mutating
+// the caller's spans.
+func (b *Buffer) drawTruncatedNarrowSpans(x, y, maxW int, spans []Span, base *Style, fg Color, mark string) {
+	if maxW <= 1 {
+		b.drawSpansLine(x, y, maxW, []Span{{Text: mark}}, base, fg, NoColor)
+		return
+	}
+	left := maxW - 1
+	for i := range spans {
+		text := spans[i].Text
+		for end := 0; end < len(text); {
+			_, size := utf8.DecodeRuneInString(text[end:])
+			end += size
+			left--
+			if left == 0 {
+				col := b.drawSpansLine(x, y, maxW, spans[:i], base, fg, NoColor)
+				tail := Span{Text: text[:end] + mark, Style: spans[i].Style}
+				b.drawSpansLine(x+col, y, maxW-col, []Span{tail}, base, fg, NoColor)
+				return
+			}
+		}
+	}
+}
+
 func (b *Buffer) drawSpansLine(x, y, maxW int, spans []Span, base *Style, fallbackFG, fallbackBG Color) int {
 	col := 0
 	var baseFG, baseBG, baseGradFrom, baseGradTo, baseUL Color
@@ -2643,6 +2669,21 @@ func (b *Buffer) blitPlacementCells(img placement, cells Rect) {
 	b.clip = savedClip
 }
 
+// recoverPlacement restores the surviving region of a rejected protocol
+// placement, redrawing semantic cell controls directly rather than half-block
+// blitting their native raster.
+func (b *Buffer) recoverPlacement(img placement) {
+	if n := img.control; n != nil {
+		if art, ok := n.pixelsData.(cellGraphic); ok {
+			b.pushClip(img.rect)
+			art.paintCells(b, n.contentRect, &n.theme)
+			b.popClip()
+			return
+		}
+	}
+	b.blitPlacementCells(img, img.rect)
+}
+
 func (b *Buffer) occludeImagesInRect(r Rect) {
 	b.occludeImagesMasked(r, Rect{}, GraphicsAuto)
 }
@@ -2730,16 +2771,10 @@ func (b *Buffer) occludeImagesMasked(r, opaqueFill Rect, proto GraphicsMode) {
 			}
 			subID := deriveSubPlacementID(img.id, uint32(pi+1), sub)
 			subID = ensureUniqueImageID(subID, next, b.images[idx+1:])
-			next = append(next, placement{
-				id:       subID,
-				rect:     sub,
-				protocol: img.protocol,
-				pixels:   img.pixels,
-				hash:     img.hash,
-				zIndex:   img.zIndex,
-				src:      normalizeSourceRect(img.pixels, subSourceRect(src, orig, sub)),
-				opaque:   img.opaque,
-			})
+			part := img
+			part.id, part.rect = subID, sub
+			part.src = normalizeSourceRect(img.pixels, subSourceRect(src, orig, sub))
+			next = append(next, part)
 		}
 	}
 	if next != nil {

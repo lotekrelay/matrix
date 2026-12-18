@@ -128,7 +128,7 @@ func Heading(text string) *Element { return Text(text, NewStyle().Bold().Truncat
 // can be passed straight to [HelpBar] or [CommandPalette].
 func UseCommands(c *Ctx, commands ...CommandItem) []CommandItem {
 	UseKey(c, func(ev *KeyEvent) {
-		if ev == nil || ev.Release || ev.PropagationStopped() {
+		if ev == nil || ev.Release || ev.PropagationStopped() || ev.DefaultPrevented() {
 			return
 		}
 		for i := range commands {

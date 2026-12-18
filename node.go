@@ -8,45 +8,9 @@ import (
 	"sync/atomic"
 )
 
-var nextNodeID atomic.Uint64
-
-type nodeKind uint8
-
-const (
-	kindBox nodeKind = iota
-	kindText
-	kindPixels
-)
-
-type eventHandlers struct {
-	OnClick            func(*MouseEvent)
-	OnClickCapture     func(*MouseEvent)
-	OnMouseDown        func(*MouseEvent)
-	OnMouseDownCapture func(*MouseEvent)
-	OnMouseUp          func(*MouseEvent)
-	OnMouseUpCapture   func(*MouseEvent)
-	OnMouseMove        func(*MouseEvent)
-	OnMouseMoveCapture func(*MouseEvent)
-	OnMouseEnter       func(*MouseEvent)
-	OnMouseLeave       func(*MouseEvent)
-	OnWheel            func(*MouseEvent)
-	OnWheelCapture     func(*MouseEvent)
-	OnKeyDown          func(*KeyEvent)
-	OnKeyDownCapture   func(*KeyEvent)
-	OnKeyUp            func(*KeyEvent)
-	OnKeyUpCapture     func(*KeyEvent)
-	OnFocus            func(*FocusEvent)
-	OnFocusCapture     func(*FocusEvent)
-	OnBlur             func(*FocusEvent)
-	OnBlurCapture      func(*FocusEvent)
-	OnPaste            func(*PasteEvent)
-	OnPasteCapture     func(*PasteEvent)
-	OnScroll           func(ScrollOffset)
-}
-
 // HostNode is a read-only handle to a mounted host element's computed layout geometry,
 // scroll metrics, and truncation state (obtained via [Props.Ref] or synthetic event Target fields).
-// All UI mutations must flow through React VDOM state updates — HostNode exposes no imperative mutation methods.
+// All UI mutations flow through VDOM state updates; HostNode exposes no mutation methods.
 type HostNode struct {
 	id               uint64
 	kind             nodeKind
@@ -63,14 +27,17 @@ type HostNode struct {
 	handlers         eventHandlers
 	cursor           Cursor
 
-	// Declarative Pixels[D] state
-	pixelsMode  GraphicsMode
-	pixelsData  any
-	pixelsDraw  func(fb *Framebuffer, data any)
-	pixelsFB    *Framebuffer
-	pixelsHash  uint64
-	pixelsBG    Color
-	pixelsDirty bool
+	// Declarative Pixels[D] state.
+
+	pixelsMode   GraphicsMode
+	pixelsData   any
+	pixelsDraw   func(fb *Framebuffer, data any)
+	pixelsFB     *Framebuffer
+	pixelsHash   uint64
+	pixelsOpaque bool
+	pixelsStatic bool
+	pixelsBG     Color
+	pixelsDirty  bool
 
 	focusID       string
 	focusable     bool
@@ -182,7 +149,7 @@ func (n *HostNode) ScrollOffset() (scrollX, scrollY int) {
 	return n.scrollX, n.scrollY
 }
 
-// ScrollBounds returns the maximum scrollable horizontal and vertical offsets (`ContentSize - ContentRect`).
+// ScrollBounds returns the maximum scrollable horizontal and vertical offsets (content size minus content rect).
 func (n *HostNode) ScrollBounds() (maxX, maxY int) {
 	if n == nil {
 		return 0, 0
@@ -204,6 +171,42 @@ func (n *HostNode) Parent() *HostNode {
 		return nil
 	}
 	return n.parent
+}
+
+var nextNodeID atomic.Uint64
+
+type nodeKind uint8
+
+const (
+	kindBox nodeKind = iota
+	kindText
+	kindPixels
+)
+
+type eventHandlers struct {
+	OnClick            func(*MouseEvent)
+	OnClickCapture     func(*MouseEvent)
+	OnMouseDown        func(*MouseEvent)
+	OnMouseDownCapture func(*MouseEvent)
+	OnMouseUp          func(*MouseEvent)
+	OnMouseUpCapture   func(*MouseEvent)
+	OnMouseMove        func(*MouseEvent)
+	OnMouseMoveCapture func(*MouseEvent)
+	OnMouseEnter       func(*MouseEvent)
+	OnMouseLeave       func(*MouseEvent)
+	OnWheel            func(*MouseEvent)
+	OnWheelCapture     func(*MouseEvent)
+	OnKeyDown          func(*KeyEvent)
+	OnKeyDownCapture   func(*KeyEvent)
+	OnKeyUp            func(*KeyEvent)
+	OnKeyUpCapture     func(*KeyEvent)
+	OnFocus            func(*FocusEvent)
+	OnFocusCapture     func(*FocusEvent)
+	OnBlur             func(*FocusEvent)
+	OnBlurCapture      func(*FocusEvent)
+	OnPaste            func(*PasteEvent)
+	OnPasteCapture     func(*PasteEvent)
+	OnScroll           func(ScrollOffset)
 }
 
 func (n *HostNode) observeLayout(fn func(Rect)) Cleanup {
@@ -508,6 +511,7 @@ func (h *hostTree) createPixels(tag string, payload hostPixelsPayload, th Theme)
 	n.pixelsMode = payload.mode
 	n.pixelsData = payload.data
 	n.pixelsDraw = payload.draw
+	n.pixelsStatic = payload.static
 	n.pixelsDirty = true
 	return n
 }
@@ -546,8 +550,9 @@ func (h *hostTree) commitProps(n *HostNode, prev, next *Props, th Theme, flags f
 	}
 	h.focusTargetsChanged = h.focusTargetsChanged || n.focusID != next.ID || n.focusable != next.Focusable ||
 		n.focusTrap != next.FocusTrap || n.focusTabIndex != next.TabIndex
-	layout := contentResized || prev == nil || !sameScroll(prev.Scroll, next.Scroll) || !n.style.sameGeometry(&next.Style) ||
+	layout := contentResized || prev == nil || !sameScroll(prev.Scroll, next.Scroll) || !sameStyleGeometry(&n.style, &next.Style) ||
 		n.style.borderInsets() != next.Style.borderInsets() || n.style.Shadow != next.Style.Shadow ||
+		n.style.SurfaceShadow != next.Style.SurfaceShadow ||
 		n.style.Layer != next.Style.Layer || n.style.Morph != next.Style.Morph
 	move := layout && prev != nil && n.theme == th && n.style.Layer && next.Style.Layer &&
 		n.kind == kindBox && hostPropsOnlyPositionChanged(prev, next)
@@ -600,7 +605,7 @@ func (h *hostTree) commitPixelsUpdate(n *HostNode, prev, next *hostPixelsPayload
 	if prev != nil {
 		before = &prev.props
 	}
-	n.pixelsDraw, n.pixelsMode, n.pixelsData = next.draw, next.mode, next.data
+	n.pixelsDraw, n.pixelsMode, n.pixelsData, n.pixelsStatic = next.draw, next.mode, next.data, next.static
 	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0 || (next.draw == nil && n.theme != th)
 	h.commitProps(n, before, &next.props, th, flags, notify, false)
 }
@@ -623,6 +628,9 @@ func (h *hostTree) createPortal(props PortalProps) *HostNode {
 }
 
 func (h *hostTree) updatePortal(node *HostNode, props PortalProps) {
+	if node.focusTrap != props.FocusTrap {
+		h.focusTargetsChanged = true
+	}
 	applyPortalProps(node, props)
 	node.markDirty()
 }

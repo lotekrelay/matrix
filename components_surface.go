@@ -7,6 +7,339 @@ import (
 	"time"
 )
 
+// ThemeControls exposes live Neo theme state and mutators supplied by [Root] or a scoped [ThemeProvider].
+type ThemeControls struct {
+	Theme           Theme             // Resolved perceptual theme for the current scope.
+	Mode            ThemeMode         // Active light or dark theme mode.
+	Light           LightSource       // Active directional light source for morphonic relief.
+	RenderMode      SurfaceRenderMode // Active surface rendering protocol mode.
+	Density         Density           // Active spacing and padding density preset.
+	ShadowIntensity float64           // Resolved shadow contrast multiplier for the theme.
+
+	SetMode         func(ThemeMode)         // Sets the light or dark theme mode.
+	ToggleMode      func()                  // Toggles between light and dark theme modes.
+	SetLight        func(LightSource)       // Sets the directional light source.
+	CycleLight      func()                  // Advances to the next directional light source.
+	SetRenderMode   func(SurfaceRenderMode) // Sets the surface rendering protocol mode.
+	CycleRenderMode func()                  // Advances to the next surface rendering mode.
+	SetDensity      func(Density)           // Overrides the spacing density preset.
+	SetBackground   func(Color)             // Overrides the background seed color for the active mode.
+	SetText         func(Color)             // Overrides the foreground text seed color for the active mode.
+	ResetOverrides  func()                  // Clears background and text color overrides for the active mode.
+
+	active bool
+}
+
+// UseThemeControls returns the nearest ancestor [ThemeControls] from [Root] or a scoped [ThemeProvider].
+func UseThemeControls(c *Ctx) ThemeControls {
+	tc := UseContext(c, themeControlsContext)
+	th := UseTheme(c)
+	if !tc.active {
+		tc = defaultThemeControls()
+	}
+	if !tc.active || (th.initialized && tc.Theme != th) {
+		tc.Theme = th
+		tc.Mode = th.Mode
+		tc.Light = th.Light
+		tc.RenderMode = th.RenderMode
+		tc.Density = th.Density
+		tc.ShadowIntensity = th.ShadowIntensity
+	}
+	return tc
+}
+
+// ThemeProviderProps configures a scoped [ThemeProvider].
+type ThemeProviderProps struct {
+	Density            Density                 // Spacing and padding density preset; defaults to inheriting from the parent theme.
+	DefaultMode        ThemeMode               // Initial uncontrolled theme mode when Mode is nil.
+	Mode               *ThemeMode              // Controlled light or dark theme mode owned by the parent.
+	DefaultLight       LightSource             // Initial uncontrolled directional light source when Light is nil.
+	Light              *LightSource            // Controlled directional light source owned by the parent.
+	DefaultRenderMode  SurfaceRenderMode       // Initial uncontrolled surface render mode when RenderMode is nil.
+	RenderMode         *SurfaceRenderMode      // Controlled surface render mode owned by the parent.
+	ShadowIntensity    float64                 // Shadow contrast multiplier passed to [BuildTheme].
+	Background         Color                   // Optional seed background color for theme generation.
+	Text               Color                   // Optional seed text color for theme generation.
+	Primary            Color                   // Optional seed primary accent color for theme generation.
+	DisableMotion      bool                    // Disables animations for descendants in this scope.
+	OnModeChange       func(ThemeMode)         // Invoked when the resolved theme mode changes.
+	OnLightChange      func(LightSource)       // Invoked when the directional light source changes.
+	OnRenderModeChange func(SurfaceRenderMode) // Invoked when the surface render mode changes.
+	Style              Style                   // Outer container layout and appearance overrides.
+	ID                 string                  // Element identifier for the provider container box.
+}
+
+// ThemeProvider creates a scoped theme island for its subtree without mutating the [Root] theme.
+// For root-level theme switching, use [UseThemeControls] directly with [WithTheme] or [WithAutoTheme].
+func ThemeProvider(props ThemeProviderProps, children ...Node) *Element {
+	return themeProviderComp(props, children...)
+}
+
+// SurfaceProps configures a declarative Neo morphonic [Surface] container with state transitions.
+type SurfaceProps struct {
+	Elevation    int       // Resting elevation level between [MinElevation] and [MaxElevation]; positive is raised, negative is inset.
+	Hover        int       // Elevation delta applied while Hovered is true.
+	Active       int       // Elevation override applied while IsActive is true (when non-zero).
+	Pressed      bool      // Renders pressed recessed relief styling.
+	Convex       bool      // Enables dome-lit convex relief shading.
+	Glass        bool      // Enables translucent frosted-glass material with a lit-edge hairline.
+	Filled       bool      // Enables solid high-contrast accent or foreground fill.
+	Opaque       bool      // Enables opaque filled-border hairline lighting on elevated panels.
+	Tinted       bool      // Mixes a subtle accent tint into the surface background.
+	Borderless   bool      // Hides the 1px border hairline while keeping directional shadow relief.
+	Shadow       bool      // Casts a directional outer drop shadow without changing layout geometry.
+	Rounded      Radius    // Corner rounding preset (zero uses [RadiusAuto]).
+	Role         ColorRole // Semantic color role for accent tinting, fill, and focus highlights.
+	Skeleton     bool      // Renders an animated pulsing placeholder skeleton instead of normal relief.
+	Hovered      bool      // Marks the surface as hovered for elevation and lighting transitions.
+	Focused      bool      // Marks the surface as focused for accent highlight styling.
+	IsActive     bool      // Marks the surface as actively pressed or engaged.
+	Wave         float64   // Normalized shadow-ripple animation phase; values above zero draw pulsing shadow waves.
+	WaveCoalesce bool      // Contracts shadow waves inward instead of expanding outward when Wave is positive.
+
+	Style        Style             // Layout and visual style overrides applied to the surface box.
+	ID           string            // Element and focus identifier.
+	Focusable    bool              // Allows the surface to receive keyboard focus.
+	AutoFocus    bool              // Focuses the surface when mounted.
+	TabIndex     int               // Explicit tab order offset for keyboard focus traversal.
+	FocusTrap    bool              // Constrains Tab focus traversal within this surface subtree.
+	Cursor       Cursor            // Hardware terminal cursor position and style inside this surface.
+	Ref          any               // Host node handle receiver ([*Ref] to [*HostNode], func(*HostNode), or func(*HostNode) [Cleanup]).
+	OnClick      func(*MouseEvent) // Invoked on mouse click inside the surface.
+	OnKeyDown    func(*KeyEvent)   // Invoked on key press while focused or bubbling from descendants.
+	OnMouseEnter func(*MouseEvent) // Invoked when the pointer enters the surface bounds.
+	OnMouseLeave func(*MouseEvent) // Invoked when the pointer leaves the surface bounds.
+	OnPaste      func(*PasteEvent) // Invoked on bracketed paste while focused or bubbling from descendants.
+	OnLayout     func(Rect)        // Invoked with the committed layout rectangle after layout changes.
+}
+
+// Surface renders a declarative Neo morphonic container with cubic-bezier elevation and lighting transitions.
+func Surface(props SurfaceProps, children ...Node) *Element {
+	return surfaceComp(props, children...)
+}
+
+// CardProps configures a morphonic Neo [Card] panel.
+type CardProps struct {
+	Title      string    // Primary heading text shown when Header is nil.
+	Subtitle   string    // Secondary text rendered beneath Title.
+	Header     Node      // Custom header node replacing Title and Subtitle.
+	Footer     Node      // Optional left-aligned footer content.
+	Action     Node      // Optional right-aligned footer action element.
+	Closable   bool      // Renders a top-right close button in the header row.
+	OnClose    func()    // Invoked when the close button is clicked.
+	Elevation  int       // Surface elevation level (defaults to [DefaultElevation] unless Flat is true).
+	Flat       bool      // Keeps elevation at zero when Elevation is unset.
+	Glass      bool      // Enables translucent frosted-glass surface material.
+	Tinted     bool      // Mixes a subtle accent tint into the card surface.
+	Opaque     bool      // Enables opaque filled-border hairline lighting.
+	Borderless bool      // Hides the 1px border hairline while keeping shadow relief.
+	Shadow     bool      // Casts a directional outer drop shadow around the card.
+	Rounded    Radius    // Corner rounding preset for the card surface.
+	Role       ColorRole // Semantic color role for the title accent and surface styling.
+	Skeleton   bool      // Renders the card surface as a pulsing skeleton placeholder.
+	Style      Style     // Layout and visual style overrides applied to the card surface.
+	ID         string    // Element identifier; also prefixes the close button ID.
+}
+
+// Card renders an elevated Neo morphonic panel with optional header, subtitle, close affordance, and footer.
+func Card(props CardProps, children ...Node) *Element {
+	return cardComp(props, children...)
+}
+
+// DividerProps configures a tactile morphonic groove [Divider].
+type DividerProps struct {
+	Label     string // Optional centered label splitting a horizontal divider.
+	Vertical  bool   // Renders a 1-column vertical divider instead of a horizontal rule.
+	Elevation int    // Relief elevation; positive raises the rule, negative insets it, zero draws flat.
+	Glass     bool   // Uses the frosted-glass flat border ink instead of directional relief.
+	Style     Style  // Layout and size overrides for the divider container.
+}
+
+// Divider renders a horizontal or vertical Neo morphonic groove separator.
+func Divider(props ...DividerProps) *Element {
+	var p DividerProps
+	if len(props) > 0 {
+		p = props[0]
+	}
+	return dividerComp(p)
+}
+
+// PillProps configures a compact Neo capsule [Pill].
+type PillProps struct {
+	Label     string    // Text displayed inside the capsule.
+	Icon      string    // Optional leading icon glyph separated from Label by a space.
+	Role      ColorRole // Semantic color role for capsule styling.
+	Elevation int       // Surface elevation level for the capsule.
+	Filled    bool      // Renders a solid high-contrast accent fill.
+	Tinted    bool      // Mixes a subtle accent tint into the capsule background.
+	Glass     bool      // Enables translucent frosted-glass capsule material.
+	Style     Style     // Layout and visual style overrides for the capsule surface.
+}
+
+// Pill renders a compact 1-row semicircular Neo morphonic capsule tag.
+func Pill(props PillProps) *Element {
+	text := props.Label
+	if props.Icon != "" && text != "" {
+		text = props.Icon + " " + text
+	} else if props.Icon != "" {
+		text = props.Icon
+	}
+	st := props.Style
+	st.Height = Cells(1)
+	if st.Padding == (Edges{}) {
+		st.Padding = PadXY(1, 0)
+	}
+	st.NoShrink = true
+	st.FlexDirection = FlexRow
+	st.JustifyContent = JustifyCenter
+	st.AlignItems = AlignCenter
+	return Surface(SurfaceProps{
+		Elevation: props.Elevation,
+		Filled:    props.Filled,
+		Tinted:    props.Tinted,
+		Glass:     props.Glass,
+		Rounded:   RadiusPill,
+		Role:      props.Role,
+		Style:     st,
+	}, Text(text, NewStyle().Bold().NoWrapText()))
+}
+
+// BadgeProps configures a compact status or counter [Badge].
+type BadgeProps struct {
+	Label  string    // Explicit text label overriding the formatted Count.
+	Count  int       // Numeric counter rendered when Label is empty.
+	Max    int       // Upper display cap; counts above Max format as "Max+" (for example, "99+").
+	Role   ColorRole // Semantic color role (defaults to [RolePrimary] when Filled is true).
+	Filled bool      // Renders a solid high-contrast accent fill instead of a tinted capsule.
+	Glass  bool      // Enables translucent frosted-glass badge material.
+	Style  Style     // Layout and visual style overrides for the badge capsule.
+}
+
+// Badge renders a status counter or label capsule (for example, "99+" when Count exceeds Max).
+func Badge(props BadgeProps) *Element {
+	lbl := props.Label
+	if lbl == "" {
+		if props.Max > 0 && props.Count > props.Max {
+			lbl = fmt.Sprintf("%d+", props.Max)
+		} else {
+			lbl = fmt.Sprintf("%d", props.Count)
+		}
+	}
+	role := props.Role
+	if role == RoleDefault && props.Filled {
+		role = RolePrimary
+	}
+	return Pill(PillProps{
+		Label:     lbl,
+		Role:      role,
+		Filled:    props.Filled,
+		Tinted:    !props.Filled && !props.Glass,
+		Glass:     props.Glass,
+		Elevation: 1,
+		Style:     props.Style,
+	})
+}
+
+// ProgressProps configures a morphonic Neo [Progress] bar.
+type ProgressProps struct {
+	Value         float64   // Current value between Min and Max (defaults to 0..1 when Max <= Min).
+	Buffer        float64   // Optional secondary buffer value ahead of Value.
+	Min           float64   // Lower bound of the value range.
+	Max           float64   // Upper bound of the value range (defaults to 1 when <= Min).
+	Indeterminate bool      // Animates an indeterminate sliding bar instead of a fixed fraction.
+	Elevation     int       // Track elevation level (defaults to inset depth -2 when zero).
+	Role          ColorRole // Semantic color role for the progress fill and percentage text.
+	ShowPercent   bool      // Displays the rounded percentage after the track when determinate.
+	Label         string    // Optional leading text label rendered before the track.
+	SyncWindow    bool      // Synchronizes progress state with the terminal tab indicator (OSC 9;4).
+	Style         Style     // Outer row layout and appearance overrides.
+	ID            string    // Element identifier for the progress row.
+}
+
+// Progress renders a Neo morphonic progress bar with fractional coverage and optional OSC 9;4 sync.
+func Progress(props ProgressProps) *Element {
+	return progressComp(props)
+}
+
+// SpinnerKind selects a built-in frame animation preset for [Spinner].
+type SpinnerKind uint8
+
+// SpinnerKind constants enumerate built-in [Spinner] frame presets.
+const (
+	SpinnerDot      SpinnerKind = iota // Rotating braille dot pattern.
+	SpinnerLine                        // Rotating ASCII line segments.
+	SpinnerMiniDot                     // Compact braille dot pattern.
+	SpinnerPulse                       // Pulsing block shade sequence.
+	SpinnerPoints                      // Traveling three-point sequence.
+	SpinnerMeter                       // Oscillating three-bar meter.
+	SpinnerEllipsis                    // Expanding dot ellipsis.
+	SpinnerGlobe                       // Rotating globe emoji sequence.
+	SpinnerMoon                        // Cycling moon phase emoji sequence.
+	SpinnerJump                        // Bouncing braille dot pattern.
+)
+
+// SpinnerProps configures an animated [Spinner].
+type SpinnerProps struct {
+	Label    string        // Optional status text displayed beside the spinner glyph.
+	Kind     SpinnerKind   // Built-in animation preset (defaults to [SpinnerDot]).
+	Frames   []string      // Optional custom frame sequence overriding Kind when non-empty.
+	Role     ColorRole     // Semantic color role for the spinner glyph.
+	Interval time.Duration // Duration between frames (defaults to 80ms).
+	Style    Style         // Container layout and appearance overrides.
+}
+
+// Spinner renders an animated spinner with optional frame preset and status label.
+func Spinner(props ...SpinnerProps) *Element {
+	var p SpinnerProps
+	if len(props) > 0 {
+		p = props[0]
+	}
+	return spinnerComp(p)
+}
+
+// LoadingMatrixProps configures a diagonal block-wave [LoadingMatrix] loader.
+type LoadingMatrixProps struct {
+	Size     int           // Grid dimension in tiles per side (defaults to 3).
+	Label    string        // Optional status label rendered below the grid.
+	Role     ColorRole     // Semantic color role for the tile accent color.
+	Interval time.Duration // Duration between animation phases (defaults to 50ms).
+	Style    Style         // Outer column layout and appearance overrides.
+}
+
+// LoadingMatrix renders a diagonal block-wave morphonic loader grid.
+func LoadingMatrix(props ...LoadingMatrixProps) *Element {
+	var p LoadingMatrixProps
+	if len(props) > 0 {
+		p = props[0]
+	}
+	return loadingMatrixComp(p)
+}
+
+// UseCountdown counts down from duration while running, ticking on the active [Clock] at
+// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
+// countdown has reached zero, and a reset callback restoring remaining to duration.
+func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
+	dur := max(0, duration)
+	rem, resetFn := useClockTicker(c, dur, running, interval,
+		func(cur time.Duration) bool { return cur > 0 },
+		func(prev, dt time.Duration) time.Duration {
+			if prev <= dt {
+				return 0
+			}
+			return prev - dt
+		},
+	)
+	return rem, rem <= 0, resetFn
+}
+
+// UseStopwatch tracks elapsed time while running, ticking on the active [Clock] at interval
+// (default 100ms). It returns the elapsed duration and a reset callback zeroing the stopwatch.
+func UseStopwatch(c *Ctx, running bool, interval ...time.Duration) (elapsed time.Duration, reset func()) {
+	return useClockTicker(c, 0, running, interval, nil,
+		func(prev, dt time.Duration) time.Duration { return prev + dt },
+	)
+}
+
 const (
 	refLinePx            = 24.0
 	progressBarPx        = 8.0
@@ -17,29 +350,6 @@ const (
 	loadingMatrixPhases  = 24
 	progressIndetPhases  = 60
 )
-
-// ThemeControls exposes live Neo theme state and mutators supplied by [Root] or a scoped [ThemeProvider].
-type ThemeControls struct {
-	Theme           Theme
-	Mode            ThemeMode
-	Light           LightSource
-	RenderMode      SurfaceRenderMode
-	Density         Density
-	ShadowIntensity float64
-
-	SetMode         func(ThemeMode)
-	ToggleMode      func()
-	SetLight        func(LightSource)
-	CycleLight      func()
-	SetRenderMode   func(SurfaceRenderMode)
-	CycleRenderMode func()
-	SetDensity      func(Density)
-	SetBackground   func(Color)
-	SetText         func(Color)
-	ResetOverrides  func()
-
-	active bool
-}
 
 func defaultThemeControls() ThemeControls {
 	th := DefaultDarkTheme()
@@ -65,45 +375,6 @@ func defaultThemeControls() ThemeControls {
 
 // themeControlsContext carries interactive [ThemeControls] down the VDOM tree.
 var themeControlsContext = NewContext(defaultThemeControls())
-
-// UseThemeControls returns the nearest ancestor [ThemeControls] (from [Root] or a scoped [ThemeProvider]).
-func UseThemeControls(c *Ctx) ThemeControls {
-	tc := UseContext(c, themeControlsContext)
-	th := UseTheme(c)
-	if !tc.active {
-		tc = defaultThemeControls()
-	}
-	if !tc.active || (th.initialized && tc.Theme != th) {
-		tc.Theme = th
-		tc.Mode = th.Mode
-		tc.Light = th.Light
-		tc.RenderMode = th.RenderMode
-		tc.Density = th.Density
-		tc.ShadowIntensity = th.ShadowIntensity
-	}
-	return tc
-}
-
-// ThemeProviderProps configures a [ThemeProvider].
-type ThemeProviderProps struct {
-	Density            Density
-	DefaultMode        ThemeMode
-	Mode               *ThemeMode
-	DefaultLight       LightSource
-	Light              *LightSource
-	DefaultRenderMode  SurfaceRenderMode
-	RenderMode         *SurfaceRenderMode
-	ShadowIntensity    float64
-	Background         Color
-	Text               Color
-	Primary            Color
-	DisableMotion      bool
-	OnModeChange       func(ThemeMode)
-	OnLightChange      func(LightSource)
-	OnRenderModeChange func(SurfaceRenderMode)
-	Style              Style
-	ID                 string
-}
 
 type themeModeOverrides struct {
 	bg, text [2]Color
@@ -280,12 +551,6 @@ var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
 	return themeControlsContext.Provider(controls, ThemeContext.Provider(th, rootBox))
 })
 
-// ThemeProvider creates a scoped theme island for its subtree without mutating the [Root] theme.
-// For root-level theme switching, use [UseThemeControls] directly with [WithTheme] or [WithAutoTheme].
-func ThemeProvider(props ThemeProviderProps, children ...Node) *Element {
-	return themeProviderComp(props, children...)
-}
-
 // Visual animations share the root frame clock. Quantize elapsed time so a
 // slow terminal skips intermediate steps without accumulating timer work.
 func useAnimationSteps(c *Ctx, active bool, interval time.Duration, advance func(func(int) int)) {
@@ -339,44 +604,6 @@ func controlWell(base Color, tone float64, lightElev, depth, def int, th *Theme,
 		lightElev = coerceElevation(lightElev-(depth-def), MinElevation, -1)
 	}
 	return resolveMorphLighting(lightElev, Mix(base, th.ShadowDark, depthTone(tone, depth, def)), th, src)
-}
-
-// SurfaceProps configures a declarative Neo morphonic [Surface] container with smooth state transitions.
-type SurfaceProps struct {
-	Elevation    int
-	Hover        int
-	Active       int
-	Pressed      bool
-	Convex       bool
-	Glass        bool
-	Filled       bool
-	Opaque       bool
-	Tinted       bool
-	Borderless   bool
-	Shadow       bool
-	Rounded      Radius
-	Role         ColorRole
-	Skeleton     bool
-	Hovered      bool
-	Focused      bool
-	IsActive     bool
-	Wave         float64
-	WaveCoalesce bool
-
-	Style        Style
-	ID           string
-	Focusable    bool
-	AutoFocus    bool
-	TabIndex     int
-	FocusTrap    bool
-	Cursor       Cursor
-	Ref          any
-	OnClick      func(*MouseEvent)
-	OnKeyDown    func(*KeyEvent)
-	OnMouseEnter func(*MouseEvent)
-	OnMouseLeave func(*MouseEvent)
-	OnPaste      func(*PasteEvent)
-	OnLayout     func(Rect)
 }
 
 var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
@@ -455,34 +682,6 @@ var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	}, c.Children()...)
 })
 
-// Surface renders a declarative Neo morphonic container with cubic-bezier elevation & lighting transitions.
-func Surface(props SurfaceProps, children ...Node) *Element {
-	return surfaceComp(props, children...)
-}
-
-// CardProps configures a morphonic Neo [Card] panel.
-type CardProps struct {
-	Title      string
-	Subtitle   string
-	Header     Node
-	Footer     Node
-	Action     Node
-	Closable   bool
-	OnClose    func()
-	Elevation  int
-	Flat       bool
-	Glass      bool
-	Tinted     bool
-	Opaque     bool
-	Borderless bool
-	Shadow     bool
-	Rounded    Radius
-	Role       ColorRole
-	Skeleton   bool
-	Style      Style
-	ID         string
-}
-
 var cardComp = Component(func(c *Ctx, p CardProps) Node {
 	th := UseTheme(c)
 
@@ -539,7 +738,7 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 
 	_, usePixels := isNativePixelProto(th.RenderMode, UseApp(c).Capabilities())
 	st := p.Style
-	if !st.BG.IsSet() && !p.Glass && !p.Skeleton && elev >= 0 && usePixels {
+	if !st.BG.IsSet() && !p.Glass && !p.Skeleton && elev >= 0 && usePixels && p.Shadow {
 		st.BG = th.BG
 		if p.Tinted {
 			st.BG = th.BGTinted
@@ -571,20 +770,6 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 		Style:      st,
 	}, headerRow, body, footerRow)
 })
-
-// Card renders an elevated Neo morphonic panel with optional header, subtitle, close affordance, and footer.
-func Card(props CardProps, children ...Node) *Element {
-	return cardComp(props, children...)
-}
-
-// DividerProps configures a tactile morphonic groove [Divider].
-type DividerProps struct {
-	Label     string
-	Vertical  bool
-	Elevation int
-	Glass     bool
-	Style     Style
-}
 
 type dividerGraphic struct {
 	Elev     int
@@ -668,107 +853,6 @@ var dividerComp = Component(func(c *Ctx, p DividerProps) Node {
 		Text(p.Label, NewStyle().FGColor(th.FGSecondary).Truncate()),
 		graphic(data, part))
 })
-
-// Divider renders a horizontal or vertical Neo morphonic groove separator.
-func Divider(props ...DividerProps) *Element {
-	var p DividerProps
-	if len(props) > 0 {
-		p = props[0]
-	}
-	return dividerComp(p)
-}
-
-// PillProps configures a compact Neo capsule [Pill].
-type PillProps struct {
-	Label     string
-	Icon      string
-	Role      ColorRole
-	Elevation int
-	Filled    bool
-	Tinted    bool
-	Glass     bool
-	Style     Style
-}
-
-// Pill renders a compact 1-row semicircular Neo morphonic capsule tag.
-func Pill(props PillProps) *Element {
-	text := props.Label
-	if props.Icon != "" && text != "" {
-		text = props.Icon + " " + text
-	} else if props.Icon != "" {
-		text = props.Icon
-	}
-	st := props.Style
-	st.Height = Cells(1)
-	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
-	}
-	st.NoShrink = true
-	st.FlexDirection = FlexRow
-	st.JustifyContent = JustifyCenter
-	st.AlignItems = AlignCenter
-	return Surface(SurfaceProps{
-		Elevation: props.Elevation,
-		Filled:    props.Filled,
-		Tinted:    props.Tinted,
-		Glass:     props.Glass,
-		Rounded:   RadiusPill,
-		Role:      props.Role,
-		Style:     st,
-	}, Text(text, NewStyle().Bold().NoWrapText()))
-}
-
-// BadgeProps configures a compact status or counter [Badge].
-type BadgeProps struct {
-	Label  string
-	Count  int
-	Max    int
-	Role   ColorRole
-	Filled bool
-	Glass  bool
-	Style  Style
-}
-
-// Badge renders a status counter or label capsule (e.g. "99+" when Count exceeds Max).
-func Badge(props BadgeProps) *Element {
-	lbl := props.Label
-	if lbl == "" {
-		if props.Max > 0 && props.Count > props.Max {
-			lbl = fmt.Sprintf("%d+", props.Max)
-		} else {
-			lbl = fmt.Sprintf("%d", props.Count)
-		}
-	}
-	role := props.Role
-	if role == RoleDefault && props.Filled {
-		role = RolePrimary
-	}
-	return Pill(PillProps{
-		Label:     lbl,
-		Role:      role,
-		Filled:    props.Filled,
-		Tinted:    !props.Filled && !props.Glass,
-		Glass:     props.Glass,
-		Elevation: 1,
-		Style:     props.Style,
-	})
-}
-
-// ProgressProps configures a morphonic Neo [Progress] bar.
-type ProgressProps struct {
-	Value         float64 // Current value between Min and Max (default 0..1 when Max == 0)
-	Buffer        float64 // Optional secondary buffer value ahead of Value
-	Min           float64
-	Max           float64
-	Indeterminate bool
-	Elevation     int
-	Role          ColorRole
-	ShowPercent   bool
-	Label         string
-	SyncWindow    bool // Synchronize with native terminal tab progress indicator (OSC 9;4)
-	Style         Style
-	ID            string
-}
 
 type progressSeg struct {
 	lo, hi float64
@@ -1024,28 +1108,6 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	return Row(Props{ID: p.ID, Style: st}, winNode, beforeNode, trackNode, afterNode)
 })
 
-// Progress renders a Neo morphonic progress bar with fractional coverage and optional OSC 9;4 sync.
-func Progress(props ProgressProps) *Element {
-	return progressComp(props)
-}
-
-// SpinnerKind selects a built-in frame animation preset for [Spinner].
-type SpinnerKind uint8
-
-// SpinnerKind constants enumerate built-in [Spinner] frame presets.
-const (
-	SpinnerDot SpinnerKind = iota
-	SpinnerLine
-	SpinnerMiniDot
-	SpinnerPulse
-	SpinnerPoints
-	SpinnerMeter
-	SpinnerEllipsis
-	SpinnerGlobe
-	SpinnerMoon
-	SpinnerJump
-)
-
 var spinnerPresets = [...][]string{
 	SpinnerDot:      {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"},
 	SpinnerLine:     {"|", "/", "-", "\\"},
@@ -1067,16 +1129,6 @@ func spinnerPresetFrames(k SpinnerKind) []string {
 }
 
 var spinnerFrames = spinnerPresetFrames(SpinnerDot)
-
-// SpinnerProps configures an animated [Spinner].
-type SpinnerProps struct {
-	Label    string
-	Kind     SpinnerKind // Built-in preset (defaults to [SpinnerDot]).
-	Frames   []string    // Optional custom frame sequence overriding Kind when non-empty.
-	Role     ColorRole
-	Interval time.Duration
-	Style    Style
-}
 
 var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 	th := UseTheme(c)
@@ -1105,15 +1157,6 @@ var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
 	)
 })
-
-// Spinner renders an animated spinner with optional frame preset and status label.
-func Spinner(props ...SpinnerProps) *Element {
-	var p SpinnerProps
-	if len(props) > 0 {
-		p = props[0]
-	}
-	return spinnerComp(p)
-}
 
 type clockAnchor struct {
 	mu   sync.Mutex
@@ -1203,40 +1246,6 @@ func useClockTicker(
 		}
 	})
 	return val, resetFn
-}
-
-// UseCountdown counts down from duration while running, ticking on the active [Clock] at
-// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
-// countdown has reached zero, and a reset callback restoring remaining to duration.
-func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
-	dur := max(0, duration)
-	rem, resetFn := useClockTicker(c, dur, running, interval,
-		func(cur time.Duration) bool { return cur > 0 },
-		func(prev, dt time.Duration) time.Duration {
-			if prev <= dt {
-				return 0
-			}
-			return prev - dt
-		},
-	)
-	return rem, rem <= 0, resetFn
-}
-
-// UseStopwatch tracks elapsed time while running, ticking on the active [Clock] at interval
-// (default 100ms). It returns the elapsed duration and a reset callback zeroing the stopwatch.
-func UseStopwatch(c *Ctx, running bool, interval ...time.Duration) (elapsed time.Duration, reset func()) {
-	return useClockTicker(c, 0, running, interval, nil,
-		func(prev, dt time.Duration) time.Duration { return prev + dt },
-	)
-}
-
-// LoadingMatrixProps configures Neo's signature 3x3 block-wave [LoadingMatrix].
-type LoadingMatrixProps struct {
-	Size     int
-	Label    string
-	Role     ColorRole
-	Interval time.Duration
-	Style    Style
 }
 
 func loadingMatrixScale(phase, r, c int) float64 {
@@ -1365,15 +1374,6 @@ var loadingMatrixComp = Component(func(c *Ctx, p LoadingMatrixProps) Node {
 	st.NoShrink = true
 	return Col(Props{Style: st}, gridNode, lblNode)
 })
-
-// LoadingMatrix renders Neo's signature 3x3 diagonal block-wave morphonic loader.
-func LoadingMatrix(props ...LoadingMatrixProps) *Element {
-	var p LoadingMatrixProps
-	if len(props) > 0 {
-		p = props[0]
-	}
-	return loadingMatrixComp(p)
-}
 
 func suffixID(base, suffix string) string {
 	if base == "" {

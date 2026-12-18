@@ -13,11 +13,9 @@ lint:
 FUZZTIME ?= 5s
 
 fuzz:
-	@for pkg in tests markdown; do \
-		for target in $$(grep -ho '^func Fuzz[A-Za-z0-9_]*' $$pkg/*_test.go 2>/dev/null | cut -d' ' -f2); do \
-			echo "fuzzing $$pkg/$$target for $(FUZZTIME)"; \
-			go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) ./$$pkg || exit 1; \
-		done; \
+	@for target in $$(grep -ho '^func Fuzz[A-Za-z0-9_]*' *_test.go 2>/dev/null | cut -d' ' -f2); do \
+		echo "fuzzing $$target for $(FUZZTIME)"; \
+		go test -run '^$$' -fuzz "^$$target\$$" -fuzztime $(FUZZTIME) . || exit 1; \
 	done
 
 check: vet lint test examples

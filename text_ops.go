@@ -9,42 +9,12 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-// FuzzyMatch matches query as a case-insensitive subsequence of candidate, returning a relevance
-// score (favoring word-start and consecutive hits), the matched 0-based rune indices, and whether
-// every rune in query matched.
-func FuzzyMatch(query, candidate string) (score int, positions []int, ok bool) {
-	if query == "" {
-		return 1, nil, true
-	}
-	qr := []rune(strings.ToLower(query))
-	cr := []rune(candidate)
-	qi := 0
-	prevMatch := -2
-	for ci, r := range cr {
-		if qi < len(qr) && unicode.ToLower(r) == qr[qi] {
-			positions = append(positions, ci)
-			score += 10
-			if ci == 0 || cr[ci-1] == ' ' || cr[ci-1] == ':' || cr[ci-1] == '-' {
-				score += 15
-			}
-			if ci == prevMatch+1 {
-				score += 12
-			}
-			prevMatch = ci
-			qi++
-		}
-	}
-	if qi != len(qr) {
-		return 0, nil, false
-	}
-	return score, positions, true
-}
-
 // StyleRange styles the UTF-8 byte interval [Start, End) of a string, matching offsets returned
 // by [regexp.Regexp.FindAllStringIndex] and [strings.Index].
 type StyleRange struct {
-	Start, End int
-	Style      Style
+	Start int   // Inclusive UTF-8 byte offset where Style begins
+	End   int   // Exclusive UTF-8 byte offset where Style ends
+	Style Style // Style merged onto the [Start, End) byte range
 }
 
 // StyleRanges splits s into non-overlapping styled [Span] runs starting from base and applying
@@ -146,6 +116,154 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 		spans = append(spans, Span{Text: s[runStart:runEnd], Style: runStyle})
 	}
 	return spans
+}
+
+// FuzzyMatch matches query as a case-insensitive subsequence of candidate, returning a relevance
+// score (favoring word-start and consecutive hits), the matched 0-based rune indices, and whether
+// every rune in query matched.
+func FuzzyMatch(query, candidate string) (score int, positions []int, ok bool) {
+	if query == "" {
+		return 1, nil, true
+	}
+	if isASCIIString(query) && isASCIIString(candidate) {
+		var stackBuf [64]byte
+		qLower := stackBuf[:0]
+		if len(query) > len(stackBuf) {
+			qLower = make([]byte, 0, len(query))
+		}
+		for i := range len(query) {
+			qLower = append(qLower, lowerASCIIByte(query[i]))
+		}
+		return fuzzyMatchASCII(qLower, candidate, true)
+	}
+	return fuzzyMatchRunes([]rune(strings.ToLower(query)), candidate, true)
+}
+
+type fuzzyMatcher struct {
+	empty  bool
+	ascii  bool
+	qASCII []byte
+	qRunes []rune
+}
+
+func newFuzzyMatcher(query string) fuzzyMatcher {
+	if query == "" {
+		return fuzzyMatcher{empty: true}
+	}
+	if isASCIIString(query) {
+		qa := make([]byte, len(query))
+		qr := make([]rune, len(query))
+		for i := range len(query) {
+			b := lowerASCIIByte(query[i])
+			qa[i], qr[i] = b, rune(b)
+		}
+		return fuzzyMatcher{ascii: true, qASCII: qa, qRunes: qr}
+	}
+	return fuzzyMatcher{qRunes: []rune(strings.ToLower(query))}
+}
+
+func (m fuzzyMatcher) match(candidate string) (score int, ok bool) {
+	if m.empty {
+		return 1, true
+	}
+	if m.ascii && isASCIIString(candidate) {
+		score, _, ok = fuzzyMatchASCII(m.qASCII, candidate, false)
+		return score, ok
+	}
+	score, _, ok = fuzzyMatchRunes(m.qRunes, candidate, false)
+	return score, ok
+}
+
+func (m fuzzyMatcher) narrows(prev fuzzyMatcher) bool {
+	if prev.empty || m.empty || len(prev.qRunes) > len(m.qRunes) {
+		return false
+	}
+	pi := 0
+	for _, r := range m.qRunes {
+		if r == prev.qRunes[pi] {
+			if pi++; pi == len(prev.qRunes) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fuzzyMatchASCII(qLower []byte, candidate string, wantPos bool) (score int, positions []int, ok bool) {
+	qn, cn := len(qLower), len(candidate)
+	if cn < qn {
+		return 0, nil, false
+	}
+	qi, prevMatch := 0, -2
+	for ci := range cn {
+		if lowerASCIIByte(candidate[ci]) == qLower[qi] {
+			score += 10
+			if ci == 0 || candidate[ci-1] == ' ' || candidate[ci-1] == ':' || candidate[ci-1] == '-' {
+				score += 15
+			}
+			if ci == prevMatch+1 {
+				score += 12
+			}
+			prevMatch = ci
+			if qi++; qi == qn {
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok || !wantPos {
+		return score, nil, ok
+	}
+	positions = make([]int, qn)
+	for ci, pi := 0, 0; ci < cn && pi < qn; ci++ {
+		if lowerASCIIByte(candidate[ci]) == qLower[pi] {
+			positions[pi] = ci
+			pi++
+		}
+	}
+	return score, positions, true
+}
+
+func fuzzyMatchRunes(qr []rune, candidate string, wantPos bool) (score int, positions []int, ok bool) {
+	qn := len(qr)
+	if qn == 0 {
+		return 1, nil, true
+	}
+	qi, prevMatch, ci := 0, -2, 0
+	var prevRune rune
+	for _, r := range candidate {
+		if unicode.ToLower(r) == qr[qi] {
+			score += 10
+			if ci == 0 || prevRune == ' ' || prevRune == ':' || prevRune == '-' {
+				score += 15
+			}
+			if ci == prevMatch+1 {
+				score += 12
+			}
+			prevMatch = ci
+			if qi++; qi == qn {
+				ok = true
+				break
+			}
+		}
+		prevRune = r
+		ci++
+	}
+	if !ok || !wantPos {
+		return score, nil, ok
+	}
+	positions = make([]int, qn)
+	pi, ci := 0, 0
+	for _, r := range candidate {
+		if unicode.ToLower(r) == qr[pi] {
+			positions[pi] = ci
+			if pi++; pi == qn {
+				break
+			}
+		}
+		ci++
+	}
+	return score, positions, true
 }
 
 // styleRuneIndices splits s into minimal [Span] runs applying matched to grapheme clusters

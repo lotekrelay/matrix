@@ -18,6 +18,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
+func OpenTTY(in, out *os.File) (Terminal, error) {
+	return newWindowsTerminal(in, out), nil
+}
+
 type windowsTerminal struct {
 	terminalBase
 	in             *os.File
@@ -74,7 +79,7 @@ const (
 
 const (
 	// winVTEscPrefixTimeout is slightly longer than loop.go's 25ms escape timer so
-	// standalone Esc / Alt+[ prefixes flush cleanly before queued aux events are emitted.
+	// standalone Esc / Alt+[ prefixes flush before queued aux events are emitted.
 	winVTEscPrefixTimeout  = 35 * time.Millisecond
 	winVTSequenceTimeout   = 250 * time.Millisecond
 	winVTPasteStallTimeout = 1100 * time.Millisecond
@@ -422,11 +427,6 @@ func openDefaultTTY() (Terminal, error) {
 	in, ownsIn := openTTYInput()
 	out, ownsOut := openTTYStreamFallback(os.Stdout, "CONOUT$", os.O_RDWR)
 	return openOwnedTTY(in, out, ownsIn, ownsOut)
-}
-
-// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
-func OpenTTY(in, out *os.File) (Terminal, error) {
-	return newWindowsTerminal(in, out), nil
 }
 
 func newWindowsTerminal(in, out *os.File) *windowsTerminal {

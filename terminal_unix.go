@@ -16,6 +16,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
+func OpenTTY(in, out *os.File) (Terminal, error) {
+	return newUnixTerminal(in, out)
+}
+
 type unixTerminal struct {
 	terminalBase
 	in             *os.File
@@ -94,11 +99,6 @@ func openDefaultTTY() (Terminal, error) {
 	return openOwnedTTY(in, out, ownsIn, ownsOut)
 }
 
-// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
-func OpenTTY(in, out *os.File) (Terminal, error) {
-	return newUnixTerminal(in, out)
-}
-
 func newUnixTerminal(in, out *os.File) (*unixTerminal, error) {
 	wakeR, wakeW, err := os.Pipe()
 	if err != nil {
@@ -133,12 +133,12 @@ func (t *unixTerminal) SetWithoutSignals(without bool) {
 }
 
 func (t *unixTerminal) writeControl(seq string) (int, error) {
-	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.held.Load() {
+	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() {
 		return 0, nil
 	}
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
-	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.held.Load() || t.out == nil {
+	if !t.rawActive.Load() || t.ended.Load() || t.closed.Load() || t.out == nil {
 		return 0, nil
 	}
 	return t.out.WriteString(seq)
@@ -606,6 +606,26 @@ func (t *unixTerminal) Size() (int, int, error) {
 	return w, h, nil
 }
 
+func waitTTYReadablePoll(inFd, wakeFd int) (inReady, wakeReady, inInvalid bool, err error) {
+	fds := []unix.PollFd{
+		{Fd: int32(inFd), Events: unix.POLLIN},
+		{Fd: int32(wakeFd), Events: unix.POLLIN},
+	}
+	for {
+		_, err = unix.Poll(fds, -1)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return false, false, false, err
+		}
+		wakeReady = fds[1].Revents != 0
+		inInvalid = fds[0].Revents&unix.POLLNVAL != 0
+		inReady = fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0
+		return inReady, wakeReady, inInvalid, nil
+	}
+}
+
 func (t *unixTerminal) Read(p []byte) (int, error) {
 	t.mu.Lock()
 	if t.closed.Load() {
@@ -614,9 +634,9 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 	}
 	t.readWG.Add(1)
 	wakeR := t.wakeR
-	wakeFd := int32(-1)
+	wakeFd := -1
 	if wakeR != nil {
-		wakeFd = int32(wakeR.Fd())
+		wakeFd = int(wakeR.Fd())
 	}
 	inFile := t.in
 	t.mu.Unlock()
@@ -628,19 +648,16 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 		return inFile.Read(p)
 	}
 
-	fds := []unix.PollFd{
-		{Fd: int32(inFile.Fd()), Events: unix.POLLIN},
-		{Fd: wakeFd, Events: unix.POLLIN},
+	inFd := -1
+	if inFile != nil {
+		inFd = int(inFile.Fd())
 	}
 	for {
-		_, err := unix.Poll(fds, -1)
-		if err == unix.EINTR {
-			continue
-		}
+		inReady, wakeReady, inInvalid, err := waitTTYReadable(inFd, wakeFd)
 		if err != nil {
 			return 0, err
 		}
-		if fds[1].Revents != 0 {
+		if wakeReady {
 			var cmd [8]byte
 			n, _ := wakeR.Read(cmd[:])
 			for i := range n {
@@ -676,9 +693,9 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			}
 			continue
 		}
-		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+		if inReady {
 			n, err := inFile.Read(p)
-			if n == 0 && err == nil && fds[0].Revents&unix.POLLNVAL != 0 {
+			if n == 0 && err == nil && inInvalid {
 				err = unix.EBADF
 			}
 			return n, err

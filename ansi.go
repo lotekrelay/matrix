@@ -7,6 +7,109 @@ import (
 	"github.com/rivo/uniseg"
 )
 
+// ParseANSI parses an ANSI-styled string containing SGR escape sequences and OSC 8 hyperlinks
+// into [Span] runs in a single pass. It drops non-styling CSI, OSC, DCS, APC, SOS, PM, and ESC
+// sequences and C0/C1 control characters other than '\n' and '\t'.
+func ParseANSI(s string) []Span {
+	if s == "" {
+		return nil
+	}
+	if isCleanPlainText(s, true) {
+		return []Span{{Text: s}}
+	}
+
+	var spans []Span
+	var buf strings.Builder
+	var cur, spanSt ansiState
+
+	flush := func() {
+		if buf.Len() == 0 {
+			return
+		}
+		spans = append(spans, Span{Text: buf.String(), Style: spanSt.toStyle()})
+		buf.Reset()
+	}
+
+	for i := 0; i < len(s); {
+		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
+			switch seq.kind {
+			case ansiSeqSGR:
+				applySGR(&cur, s[seq.pStart:seq.pEnd])
+			case ansiSeqOSC8:
+				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
+					cur.link = uri
+				}
+			}
+			i = seq.end
+			continue
+		}
+
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b != '\n' && b != '\t' && (b < 0x20 || b == 0x7f) {
+				i++
+				continue
+			}
+			if buf.Len() == 0 {
+				spanSt = cur
+			} else if cur != spanSt {
+				flush()
+				spanSt = cur
+			}
+			buf.WriteByte(b)
+			i++
+			continue
+		}
+
+		if _, size, ok := decodeC1(s, i); ok {
+			i += size
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if buf.Len() == 0 {
+			spanSt = cur
+		} else if cur != spanSt {
+			flush()
+			spanSt = cur
+		}
+		buf.WriteString(s[i : i+size])
+		i += size
+	}
+	flush()
+	return spans
+}
+
+// StripANSI removes all ANSI escape sequences (CSI, OSC, DCS, APC, SOS, PM, and 2-byte/nF ESC)
+// from s, returning s directly with zero allocations when no ESC or C1 introducer is present.
+func StripANSI(s string) string {
+	if !hasESCOrC1(s) {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	textStart := 0
+	for i := 0; i < len(s); {
+		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
+			if i > textStart {
+				sb.WriteString(s[textStart:i])
+			}
+			i = seq.end
+			textStart = i
+			continue
+		}
+		if s[i] < utf8.RuneSelf {
+			i++
+		} else {
+			_, size := utf8.DecodeRuneInString(s[i:])
+			i += size
+		}
+	}
+	if textStart < len(s) {
+		sb.WriteString(s[textStart:])
+	}
+	return sb.String()
+}
+
 type ansiSeqKind uint8
 
 const (
@@ -201,8 +304,9 @@ func scanOSC(s string, pStart int, sevenBit bool) ansiSeq {
 		}
 		if c1, size, ok := decodeC1(s, j); ok {
 			if c1 == 0x9c {
-				return finishOSC(s, pStart, j, j+size, sevenBit)
+				return finishOSC(s, pStart, j, j+size, false)
 			}
+			sevenBit = false
 			j += size
 			continue
 		}
@@ -252,8 +356,9 @@ func scanStringSeq(s string, pStart int, sevenBit bool) ansiSeq {
 		}
 		if c1, size, ok := decodeC1(s, j); ok {
 			if c1 == 0x9c {
-				return ansiSeq{kind: ansiSeqOther, end: j + size, sevenBit: sevenBit}
+				return ansiSeq{kind: ansiSeqOther, end: j + size, sevenBit: false}
 			}
+			sevenBit = false
 			j += size
 			continue
 		}
@@ -585,109 +690,6 @@ func isCleanPlainText(s string, keepNewline bool) bool {
 		i += size
 	}
 	return true
-}
-
-// ParseANSI parses an ANSI-styled string containing SGR escape sequences and OSC 8 hyperlinks
-// into Matrix [Span] runs in a single pass. Non-styling CSI/OSC/DCS/APC/SOS/PM/ESC sequences
-// and C0/C1 control characters (other than '\n' and '\t') are safely dropped.
-func ParseANSI(s string) []Span {
-	if s == "" {
-		return nil
-	}
-	if isCleanPlainText(s, true) {
-		return []Span{{Text: s}}
-	}
-
-	var spans []Span
-	var buf strings.Builder
-	var cur, spanSt ansiState
-
-	flush := func() {
-		if buf.Len() == 0 {
-			return
-		}
-		spans = append(spans, Span{Text: buf.String(), Style: spanSt.toStyle()})
-		buf.Reset()
-	}
-
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			switch seq.kind {
-			case ansiSeqSGR:
-				applySGR(&cur, s[seq.pStart:seq.pEnd])
-			case ansiSeqOSC8:
-				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
-					cur.link = uri
-				}
-			}
-			i = seq.end
-			continue
-		}
-
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b != '\n' && b != '\t' && (b < 0x20 || b == 0x7f) {
-				i++
-				continue
-			}
-			if buf.Len() == 0 {
-				spanSt = cur
-			} else if cur != spanSt {
-				flush()
-				spanSt = cur
-			}
-			buf.WriteByte(b)
-			i++
-			continue
-		}
-
-		if _, size, ok := decodeC1(s, i); ok {
-			i += size
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if buf.Len() == 0 {
-			spanSt = cur
-		} else if cur != spanSt {
-			flush()
-			spanSt = cur
-		}
-		buf.WriteString(s[i : i+size])
-		i += size
-	}
-	flush()
-	return spans
-}
-
-// StripANSI removes all ANSI escape sequences (CSI, OSC, DCS, APC, SOS, PM, and 2-byte/nF ESC)
-// from s, returning s directly with zero allocations when no ESC or C1 introducer is present.
-func StripANSI(s string) string {
-	if !hasESCOrC1(s) {
-		return s
-	}
-	var sb strings.Builder
-	sb.Grow(len(s))
-	textStart := 0
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			if i > textStart {
-				sb.WriteString(s[textStart:i])
-			}
-			i = seq.end
-			textStart = i
-			continue
-		}
-		if s[i] < utf8.RuneSelf {
-			i++
-		} else {
-			_, size := utf8.DecodeRuneInString(s[i:])
-			i += size
-		}
-	}
-	if textStart < len(s) {
-		sb.WriteString(s[textStart:])
-	}
-	return sb.String()
 }
 
 func scanANSIState(s string, st *ansiState) {

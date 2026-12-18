@@ -8,17 +8,20 @@ import (
 	"strings"
 )
 
-// InspectorProps configures an explorer for Go structs, maps, arrays and slices.
+// InspectorProps configures an [Inspector] for Go structs, maps, arrays, and slices.
 type InspectorProps struct {
-	Value     any
-	Label     string
-	MaxDepth  int // Defaults to 8.
-	MaxItems  int // Total node budget, defaults to 4096.
-	ID        string
-	AutoFocus bool
-	Style     Style
-	OnSelect  func(TreeNode)
+	Value     any            // Go value to inspect via reflection.
+	Label     string         // Root node label (defaults to "root").
+	MaxDepth  int            // Maximum expansion depth (defaults to 8).
+	MaxItems  int            // Total node budget across the tree (defaults to 4096).
+	ID        string         // Focus identifier for the underlying tree.
+	AutoFocus bool           // Focus the inspector tree when mounted.
+	Style     Style          // Container layout and appearance overrides.
+	OnSelect  func(TreeNode) // Invoked when a tree node is selected.
 }
+
+// Inspector renders the exported fields of a value as an expandable, windowed tree.
+func Inspector(props InspectorProps) *Element { return inspectorComp(props) }
 
 var inspectorComp = Component(func(c *Ctx, p InspectorProps) Node {
 	roots := UseMemo(c, func() []TreeNode {
@@ -35,9 +38,6 @@ var inspectorComp = Component(func(c *Ctx, p InspectorProps) Node {
 	}, p.Value, p.Label, p.MaxDepth, p.MaxItems)
 	return Tree(TreeProps{Roots: roots, ID: p.ID, AutoFocus: p.AutoFocus, Style: p.Style, OnSelect: p.OnSelect})
 })
-
-// Inspector renders the exported fields of a value as an expandable, windowed tree.
-func Inspector(props InspectorProps) *Element { return inspectorComp(props) }
 
 func inspectValue(v reflect.Value, label, id string, depth int, left *int) TreeNode {
 	*left--

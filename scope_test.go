@@ -1,31 +1,63 @@
-package matrix
+package matrix_test
 
-import "testing"
+import (
+	"slices"
+	"testing"
 
+	m "github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix/matrixtest"
+)
+
+// An update takes its priority from the scope its own goroutine dispatches it in: the innermost
+// one wins, leaving a scope restores the one around it, and a worker started inside a scope
+// inherits none of them.
 func TestLaneOwnership(t *testing.T) {
-	r := new(reconciler)
-	check := func(want laneMask) {
-		t.Helper()
-		if got := r.RequestUpdateLane(); got != want {
-			t.Fatalf("lane %v, want %v", got, want)
+	// Lanes render in separate passes, most urgent first, so the pass a state cell first shows
+	// up in is the lane its update was dispatched on.
+	const urgent, normal, transition = 1, 2, 3
+	want := []int{transition, urgent, normal, transition, urgent, transition, normal}
+
+	var ctx *m.Ctx
+	set := make([]func(bool), len(want))
+	var passes [][]bool
+	app := m.View(func(c *m.Ctx) m.Node {
+		ctx = c
+		seen := make([]bool, len(set))
+		for i := range set {
+			seen[i], set[i] = m.UseState(c, false)
+		}
+		passes = append(passes, seen)
+		return m.Text("lanes")
+	})
+	h := matrixtest.Render(t, app())
+
+	h.Root().StartTransition(func() {
+		set[0](true)
+		m.FlushSync(ctx, func() {
+			set[1](true)
+			worker := make(chan struct{})
+			go func() {
+				defer close(worker)
+				set[2](true)
+			}()
+			<-worker
+			h.Root().StartTransition(func() { set[3](true) })
+			set[4](true)
+		})
+		set[5](true)
+	})
+	set[6](true)
+	h.Flush()
+
+	got := make([]int, len(want))
+	for pass, seen := range passes[1:] {
+		for i, on := range seen {
+			if on && got[i] == 0 {
+				got[i] = pass + 1
+			}
 		}
 	}
-	r.StartTransition(func() {
-		outer := r.RequestUpdateLane()
-		if !includesSomeLane(outer, transitionLane) {
-			t.Fatal("missing transition")
-		}
-		r.RunWithUrgentLane(func() {
-			check(syncLane)
-			worker := make(chan laneMask, 1)
-			go func() { worker <- r.RequestUpdateLane() }()
-			if got := <-worker; got != defaultLane {
-				t.Fatalf("worker got lane %v", got)
-			}
-			r.StartTransition(func() { check(outer) })
-			check(syncLane)
-		})
-		check(outer)
-	})
-	check(defaultLane)
+	if len(passes) != 1+transition || !slices.Equal(got, want) {
+		t.Fatalf("updates first rendered in passes %v of %d, want %v of %d", got, len(passes)-1, want, transition)
+	}
 }

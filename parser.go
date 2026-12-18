@@ -730,6 +730,9 @@ func parseSS3(b []byte, flush bool) (Event, int, bool) {
 		}
 		return nil, 0, true
 	}
+	if b[i] < 0x20 || b[i] >= 0x7f {
+		return KeyEvent{Key: KeyRune, Rune: 'O', Mod: ModAlt}, 2, false
+	}
 	mod := 0
 	for _, c := range b[2:i] {
 		mod = mod*10 + int(c-'0')
@@ -803,13 +806,20 @@ func decodeXtermMods(modParam int) ModMask {
 
 func parseCSIKey(params string, final byte) Event {
 	var p1, p2, p3 int
+	repeat, release := false, false
 	nParams := 0
 	if params != "" {
 		parts := strings.Split(params, ";")
 		nParams = len(parts)
 		p1, _ = strconv.Atoi(strings.Split(parts[0], ":")[0])
 		if len(parts) > 1 {
-			p2, _ = strconv.Atoi(strings.Split(parts[1], ":")[0])
+			sub := strings.Split(parts[1], ":")
+			p2, _ = strconv.Atoi(sub[0])
+			if len(sub) > 1 {
+				evType, _ := strconv.Atoi(sub[1])
+				repeat = evType == 2
+				release = evType == 3
+			}
 		}
 		if len(parts) > 2 {
 			p3, _ = strconv.Atoi(strings.Split(parts[2], ":")[0])
@@ -817,40 +827,41 @@ func parseCSIKey(params string, final byte) Event {
 	}
 	mod := decodeXtermMods(p2)
 
+	ev := KeyEvent{Key: KeyUnknown, Mod: mod}
 	switch final {
 	case 'A':
-		return KeyEvent{Key: KeyUp, Mod: mod}
+		ev = KeyEvent{Key: KeyUp, Mod: mod}
 	case 'B':
-		return KeyEvent{Key: KeyDown, Mod: mod}
+		ev = KeyEvent{Key: KeyDown, Mod: mod}
 	case 'C':
-		return KeyEvent{Key: KeyRight, Mod: mod}
+		ev = KeyEvent{Key: KeyRight, Mod: mod}
 	case 'D':
-		return KeyEvent{Key: KeyLeft, Mod: mod}
+		ev = KeyEvent{Key: KeyLeft, Mod: mod}
 	case 'H':
-		return KeyEvent{Key: KeyHome, Mod: mod}
+		ev = KeyEvent{Key: KeyHome, Mod: mod}
 	case 'F':
-		return KeyEvent{Key: KeyEnd, Mod: mod}
+		ev = KeyEvent{Key: KeyEnd, Mod: mod}
 	case 'Z':
-		return KeyEvent{Key: KeyBackTab, Mod: mod | ModShift}
+		ev = KeyEvent{Key: KeyBackTab, Mod: mod | ModShift}
 	case 'P':
-		return KeyEvent{Key: KeyF1, Mod: mod}
+		ev = KeyEvent{Key: KeyF1, Mod: mod}
 	case 'Q':
-		return KeyEvent{Key: KeyF2, Mod: mod}
+		ev = KeyEvent{Key: KeyF2, Mod: mod}
 	case 'R':
 		if p1 > 1 {
 			return nil
 		}
-		return KeyEvent{Key: KeyF3, Mod: mod}
+		ev = KeyEvent{Key: KeyF3, Mod: mod}
 	case 'S':
-		return KeyEvent{Key: KeyF4, Mod: mod}
+		ev = KeyEvent{Key: KeyF4, Mod: mod}
 	case 'a':
-		return KeyEvent{Key: KeyUp, Mod: mod | ModShift}
+		ev = KeyEvent{Key: KeyUp, Mod: mod | ModShift}
 	case 'b':
-		return KeyEvent{Key: KeyDown, Mod: mod | ModShift}
+		ev = KeyEvent{Key: KeyDown, Mod: mod | ModShift}
 	case 'c':
-		return KeyEvent{Key: KeyRight, Mod: mod | ModShift}
+		ev = KeyEvent{Key: KeyRight, Mod: mod | ModShift}
 	case 'd':
-		return KeyEvent{Key: KeyLeft, Mod: mod | ModShift}
+		ev = KeyEvent{Key: KeyLeft, Mod: mod | ModShift}
 	case '~', '^', '$', '@':
 		switch final {
 		case '^':
@@ -860,14 +871,22 @@ func parseCSIKey(params string, final byte) Event {
 		case '@':
 			mod |= ModCtrl | ModShift
 		}
+		ev.Mod = mod
 		if p1 == 27 && nParams == 3 && final == '~' {
-			return kittyKeyEvent(p3, mod, false)
+			ke := kittyKeyEvent(p3, mod, repeat)
+			if k, ok := ke.(KeyEvent); ok {
+				ev = k
+				break
+			}
+			return ke
 		}
 		if k, ok := tildeKeys[p1]; ok {
-			return KeyEvent{Key: k, Mod: mod}
+			ev = KeyEvent{Key: k, Mod: mod}
 		}
 	}
-	return KeyEvent{Key: KeyUnknown, Mod: mod}
+	ev.Repeat = repeat
+	ev.Release = release
+	return ev
 }
 
 var tildeKeys = map[int]Key{

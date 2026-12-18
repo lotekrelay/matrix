@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // Node is any virtual DOM node returned by a component: an [*Element], a [Stack], or nil.
@@ -19,8 +18,8 @@ type Node interface {
 
 // Span is an inline styled text segment inside [RichText].
 type Span struct {
-	Text  string
-	Style Style
+	Text  string // Text content of the segment.
+	Style Style  // Inline style overriding the parent [RichText] style.
 }
 
 // S constructs an inline [Span] with optional [Style].
@@ -45,123 +44,67 @@ const (
 // Cursor configures the hardware terminal cursor relative to a host element's content box,
 // supporting shape, blink state (DECSCUSR 1..6), and custom cursor color (OSC 12).
 type Cursor struct {
-	Active bool
-	X, Y   int
-	Shape  CursorShape
-	Blink  bool
-	Color  Color
+	Active bool        // Whether the hardware cursor is shown inside this element.
+	X, Y   int         // 0-based cell coordinates relative to the element's content origin.
+	Shape  CursorShape // Cursor glyph shape (DECSCUSR).
+	Blink  bool        // Whether the hardware cursor blinks.
+	Color  Color       // Optional custom cursor color (OSC 12).
 }
 
 // ScrollOffset is a scroll position in cells relative to the content origin.
 type ScrollOffset struct {
-	X, Y int
+	X, Y int // Horizontal and vertical scroll offsets in cells.
 }
 
 // Props configures a host virtual DOM element ([Box], [Row], [Col], [Grid], [RichText], [Pixels]).
 type Props struct {
 	// Key identifies the element among siblings across renders.
-	Key   string
-	ID    string
+	Key string
+	// ID identifies the element for focus targeting and queries.
+	ID string
+	// Style configures layout, borders, colors, and typography.
 	Style Style
 
-	// Ref receives the read-only [*HostNode] geometry handle on commit:
-	// *Ref[*HostNode], func(*HostNode), or func(*HostNode) Cleanup.
+	// Ref receives the read-only [*HostNode] geometry handle on commit as a
+	// [Ref] pointer, func(*HostNode), or func(*HostNode) [Cleanup].
 	Ref any
 
-	Focusable bool
-	AutoFocus bool
-	TabIndex  int
-	FocusTrap bool
+	Focusable bool // Whether the element can receive keyboard focus.
+	AutoFocus bool // Whether the element claims focus automatically on mount.
+	TabIndex  int  // Keyboard Tab traversal order offset.
+	FocusTrap bool // Whether Tab focus traversal wraps inside this subtree.
 
-	// Scroll is parent-owned when set. DefaultScroll is read only on mount.
-	Scroll        *ScrollOffset
-	DefaultScroll ScrollOffset
+	Scroll        *ScrollOffset // Parent-controlled scroll offset; nil uses internal scroll state.
+	DefaultScroll ScrollOffset  // Initial scroll offset applied once on mount when Scroll is nil.
 
 	// Cursor positions and styles the hardware terminal cursor inside this element.
 	Cursor Cursor
 
-	OnLayout func(Rect)
-	OnScroll func(ScrollOffset)
+	OnLayout func(Rect)         // Invoked when the element's committed border-box [Rect] changes.
+	OnScroll func(ScrollOffset) // Invoked when user input requests a scroll offset change.
 
-	// DOM-style Capture and Bubble event handlers.
-	OnClick            func(*MouseEvent)
-	OnClickCapture     func(*MouseEvent)
-	OnMouseDown        func(*MouseEvent)
-	OnMouseDownCapture func(*MouseEvent)
-	OnMouseUp          func(*MouseEvent)
-	OnMouseUpCapture   func(*MouseEvent)
-	OnMouseMove        func(*MouseEvent)
-	OnMouseMoveCapture func(*MouseEvent)
-	OnMouseEnter       func(*MouseEvent)
-	OnMouseLeave       func(*MouseEvent)
-	OnWheel            func(*MouseEvent)
-	OnWheelCapture     func(*MouseEvent)
-	OnKeyDown          func(*KeyEvent)
-	OnKeyDownCapture   func(*KeyEvent)
-	OnKeyUp            func(*KeyEvent)
-	OnKeyUpCapture     func(*KeyEvent)
-	OnFocus            func(*FocusEvent)
-	OnFocusCapture     func(*FocusEvent)
-	OnBlur             func(*FocusEvent)
-	OnBlurCapture      func(*FocusEvent)
-	OnPaste            func(*PasteEvent)
-	OnPasteCapture     func(*PasteEvent)
-}
-
-func (p *Props) eventHandlers() eventHandlers {
-	return eventHandlers{
-		OnClick:            p.OnClick,
-		OnClickCapture:     p.OnClickCapture,
-		OnMouseDown:        p.OnMouseDown,
-		OnMouseDownCapture: p.OnMouseDownCapture,
-		OnMouseUp:          p.OnMouseUp,
-		OnMouseUpCapture:   p.OnMouseUpCapture,
-		OnMouseMove:        p.OnMouseMove,
-		OnMouseMoveCapture: p.OnMouseMoveCapture,
-		OnMouseEnter:       p.OnMouseEnter,
-		OnMouseLeave:       p.OnMouseLeave,
-		OnWheel:            p.OnWheel,
-		OnWheelCapture:     p.OnWheelCapture,
-		OnKeyDown:          p.OnKeyDown,
-		OnKeyDownCapture:   p.OnKeyDownCapture,
-		OnKeyUp:            p.OnKeyUp,
-		OnKeyUpCapture:     p.OnKeyUpCapture,
-		OnFocus:            p.OnFocus,
-		OnFocusCapture:     p.OnFocusCapture,
-		OnBlur:             p.OnBlur,
-		OnBlurCapture:      p.OnBlurCapture,
-		OnPaste:            p.OnPaste,
-		OnPasteCapture:     p.OnPasteCapture,
-		OnScroll:           p.OnScroll,
-	}
-}
-
-func (p *Props) hasHandlers() bool {
-	return p.OnClick != nil || p.OnClickCapture != nil ||
-		p.OnMouseDown != nil || p.OnMouseDownCapture != nil ||
-		p.OnMouseUp != nil || p.OnMouseUpCapture != nil ||
-		p.OnMouseMove != nil || p.OnMouseMoveCapture != nil ||
-		p.OnMouseEnter != nil || p.OnMouseLeave != nil ||
-		p.OnWheel != nil || p.OnWheelCapture != nil ||
-		p.OnKeyDown != nil || p.OnKeyDownCapture != nil ||
-		p.OnKeyUp != nil || p.OnKeyUpCapture != nil ||
-		p.OnFocus != nil || p.OnFocusCapture != nil ||
-		p.OnBlur != nil || p.OnBlurCapture != nil ||
-		p.OnPaste != nil || p.OnPasteCapture != nil ||
-		p.OnScroll != nil
-}
-
-type hostTextPayload struct {
-	props Props
-	text  string
-	spans []Span
-}
-
-type hostPixelsPayload struct {
-	props Props
-	mode  GraphicsMode
-	data  any
-	draw  func(fb *Framebuffer, data any)
+	OnClick            func(*MouseEvent) // Handles primary clicks in the bubble phase.
+	OnClickCapture     func(*MouseEvent) // Handles primary clicks in the capture phase.
+	OnMouseDown        func(*MouseEvent) // Handles pointer presses in the bubble phase.
+	OnMouseDownCapture func(*MouseEvent) // Handles pointer presses in the capture phase.
+	OnMouseUp          func(*MouseEvent) // Handles pointer releases in the bubble phase.
+	OnMouseUpCapture   func(*MouseEvent) // Handles pointer releases in the capture phase.
+	OnMouseMove        func(*MouseEvent) // Handles pointer motion in the bubble phase.
+	OnMouseMoveCapture func(*MouseEvent) // Handles pointer motion in the capture phase.
+	OnMouseEnter       func(*MouseEvent) // Handles pointer entry onto this node without bubbling.
+	OnMouseLeave       func(*MouseEvent) // Handles pointer exit from this node without bubbling.
+	OnWheel            func(*MouseEvent) // Handles mouse wheel gestures in the bubble phase.
+	OnWheelCapture     func(*MouseEvent) // Handles mouse wheel gestures in the capture phase.
+	OnKeyDown          func(*KeyEvent)   // Handles key presses and repeats in the bubble phase.
+	OnKeyDownCapture   func(*KeyEvent)   // Handles key presses and repeats in the capture phase.
+	OnKeyUp            func(*KeyEvent)   // Handles key releases in the bubble phase.
+	OnKeyUpCapture     func(*KeyEvent)   // Handles key releases in the capture phase.
+	OnFocus            func(*FocusEvent) // Handles focus arrival in the bubble phase.
+	OnFocusCapture     func(*FocusEvent) // Handles focus arrival in the capture phase.
+	OnBlur             func(*FocusEvent) // Handles focus departure in the bubble phase.
+	OnBlurCapture      func(*FocusEvent) // Handles focus departure in the capture phase.
+	OnPaste            func(*PasteEvent) // Handles bracketed paste events in the bubble phase.
+	OnPasteCapture     func(*PasteEvent) // Handles bracketed paste events in the capture phase.
 }
 
 // ScreenMode controls whether the application renders inline below the shell prompt or on the
@@ -200,8 +143,8 @@ const (
 
 // ProgressBar configures the terminal emulator's native tab/window progress indicator (OSC 9;4).
 type ProgressBar struct {
-	State ProgressBarState
-	Value int // Clamped to [0, 100]
+	State ProgressBarState // Visual progress indicator state.
+	Value int              // Completion percentage clamped to [0, 100].
 }
 
 // NewProgressBar constructs a [ProgressBar] with value clamped to [0, 100].
@@ -235,11 +178,11 @@ const (
 
 // ProgramStatus reports live CLI/agent activity to supporting terminals and multiplexers via OSC 7501.
 type ProgramStatus struct {
-	ID      string
-	State   ProgramState
-	Kind    ProgramBlockKind
-	Message string
-	Percent int // Optional 0..100 when >= 0; -1 omits percentage
+	ID      string           // Optional identifier distinguishing concurrent status reports.
+	State   ProgramState     // Operational state reported to the terminal.
+	Kind    ProgramBlockKind // Wait reason when State is [StatusBlocked].
+	Message string           // Short human-readable status message.
+	Percent int              // Optional 0..100 when >= 0; -1 omits percentage.
 }
 
 // NewProgramStatus creates a [ProgramStatus] report (Percent defaults to -1).
@@ -249,27 +192,27 @@ func NewProgramStatus(state ProgramState, message string) *ProgramStatus {
 
 // KeyboardEnhancements specifies Kitty keyboard protocol flags requested via [WindowProps.Keyboard].
 type KeyboardEnhancements struct {
-	Set                        bool
-	ReportEventTypes           bool
-	ReportAlternateKeys        bool
-	ReportAllKeysAsEscapeCodes bool
-	ReportAssociatedText       bool
+	Set                        bool // Whether these flags override inherited keyboard settings.
+	ReportEventTypes           bool // Report key repeat and release events.
+	ReportAlternateKeys        bool // Report shifted and base-layout alternate keys.
+	ReportAllKeysAsEscapeCodes bool // Encode all keys using Kitty escape sequences.
+	ReportAssociatedText       bool // Include UTF-8 text associated with key events.
 }
 
 // WindowProps declaratively configures host terminal state from anywhere in the tree via [Window].
 // When a [Window] unmounts, the terminal automatically reverts to enclosing Window settings or root defaults.
 type WindowProps struct {
-	Title                 string
-	HasTitle              bool
-	Screen                ScreenMode
-	Mouse                 MouseMode
-	DisableBracketedPaste bool
-	TerminalFG            Color
-	TerminalBG            Color
-	Progress              *ProgressBar
-	Status                *ProgramStatus
-	Resume                *ProgramResume
-	Keyboard              KeyboardEnhancements
+	Title                 string               // Terminal window or tab title.
+	HasTitle              bool                 // Apply Title even when empty to clear an inherited title.
+	Screen                ScreenMode           // Alternate screen or inline buffer selection.
+	Mouse                 MouseMode            // Terminal pointer tracking mode.
+	DisableBracketedPaste bool                 // Disable DEC mode 2004 bracketed paste while mounted.
+	TerminalFG            Color                // Foreground color override (OSC 10).
+	TerminalBG            Color                // Background color override (OSC 11).
+	Progress              *ProgressBar         // Native terminal progress bar state (OSC 9;4).
+	Status                *ProgramStatus       // Terminal program status report (OSC 7501).
+	Resume                *ProgramResume       // Terminal session resume metadata (OSC 7577).
+	Keyboard              KeyboardEnhancements // Kitty keyboard protocol flags.
 }
 
 // Element is an immutable virtual DOM descriptor of a component, boundary, or host node.
@@ -284,8 +227,6 @@ type Element struct {
 	children []Node
 }
 
-func (*Element) isVNode() {}
-
 // Key returns a shallow copy of e with its reconciliation key set to key, preserving VNode immutability.
 func (e *Element) Key(key string) *Element {
 	if e == nil {
@@ -298,8 +239,6 @@ func (e *Element) Key(key string) *Element {
 	cp.key = key
 	return &cp
 }
-
-var nextID atomic.Uint64
 
 // Context propagates typed values down the component tree (including across [Portal] boundaries)
 // without threading props through intermediate components.
@@ -327,28 +266,14 @@ func (k Context[T]) Provider(value T, children ...Node) *Element {
 	}
 }
 
-type contextProviderProps struct {
-	ContextID uint64
-	Value     any
-}
-
 // PortalProps configures a [PortalWith] overlay layer.
 type PortalProps struct {
-	ZIndex    int
-	FocusTrap bool
+	ZIndex    int  // Stacking order above the root layer; defaults to 100 when zero.
+	FocusTrap bool // Confine keyboard Tab focus traversal inside the portal.
 }
 
 // ErrorBoundaryFallback renders recovery UI when an [ErrorBoundary] catches a panic in render or effects.
 type ErrorBoundaryFallback func(err error, stack string, reset func()) Node
-
-type errorBoundaryProps struct {
-	Fallback ErrorBoundaryFallback
-	OnError  func(err error, stack string)
-}
-
-type suspenseProps struct {
-	Fallback Node
-}
 
 // RevealOrder specifies how a [SuspenseList] coordinates revealing direct [Suspense] boundaries.
 type RevealOrder uint8
@@ -360,50 +285,43 @@ const (
 	RevealBackwards
 )
 
-type activityProps struct {
-	Visible bool
+// Resource is an asynchronous value read with [Use] inside [Suspense].
+type Resource[T any] struct {
+	mu          sync.Mutex
+	done        bool
+	data        T
+	err         error
+	listeners   []resourceListener
+	listenerIdx map[any]int
 }
 
-// ProfilerCallback receives render timing metrics from a [Profiler] boundary.
-type ProfilerCallback func(id, phase string, actualDuration, baseDuration time.Duration)
-
-type profilerProps struct {
-	ID       string
-	OnRender ProfilerCallback
+// NewResource runs load in a background goroutine and returns a Suspense-ready [*Resource].
+func NewResource[T any](ctx context.Context, load func(context.Context) (T, error)) *Resource[T] {
+	r := &Resource[T]{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if load == nil {
+		var zero T
+		r.resolve(zero, errNilResourceLoader)
+		return r
+	}
+	go func() {
+		r.resolve(runResourceLoader(ctx, load))
+	}()
+	return r
 }
 
-var nextComponentID atomic.Uint64
-
-func makeComponent[P any](tag workTag, name string, fn func(c *Ctx, props P) Node, compare func(prev, next any) bool) func(P, []Node) *Element {
-	id := nextComponentID.Add(1)
-	render := func(ctx any, p any) Node {
-		pp, _ := p.(P)
-		return fn(ctx.(*Ctx), pp)
-	}
-	return func(props P, children []Node) *Element {
-		return &Element{
-			tag:      tag,
-			typeID:   id,
-			name:     name,
-			props:    props,
-			render:   render,
-			compare:  compare,
-			children: normalizeChildren(children),
-		}
-	}
+// Read polls the resource without suspending, returning (data, ready, err).
+func (r *Resource[T]) Read() (T, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.data, r.done, r.err
 }
 
-func genericComponent[P any](name string, props P, fn func(c *Ctx, props P) Node) *Element {
-	return &Element{
-		tag:    tagFunction,
-		typeID: reflect.TypeFor[P](),
-		name:   name,
-		props:  props,
-		render: func(ctx any, p any) Node {
-			pp, _ := p.(P)
-			return fn(ctx.(*Ctx), pp)
-		},
-	}
+// Readable is any value that [Use] can read during render: a [Context] or a [*Resource].
+type Readable[T any] interface {
+	readIn(c *Ctx) T
 }
 
 // Component defines a typed functional component taking props P and optional children:
@@ -427,30 +345,19 @@ func View(fn func(c *Ctx) Node) func(children ...Node) *Element {
 	return func(children ...Node) *Element { return mk(struct{}{}, children) }
 }
 
-func exactEqualProps(prev, next any) bool { return prev == next }
-
 // Memo wraps a typed functional component in React.memo, skipping re-renders while props and children remain equal.
 func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bool) func(props P, children ...Node) *Element {
 	var cmp func(prev, next any) bool
 	if len(compare) > 0 && compare[0] != nil {
 		eq := compare[0]
 		cmp = func(prev, next any) bool {
-			p1, ok1 := prev.(P)
-			p2, ok2 := next.(P)
-			return ok1 && ok2 && eq(p1, p2)
+			return eq(stateAs[P](prev), stateAs[P](next))
 		}
 	} else if plainKindOf(reflect.TypeFor[P]()) == plainExact {
 		cmp = exactEqualProps
 	}
 	mk := makeComponent(tagMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", fn, cmp)
 	return func(props P, children ...Node) *Element { return mk(props, children) }
-}
-
-// children is already normalized by the constructor.
-// All layout containers share typeID "box" so switching between Box, Row, Col, Grid,
-// VStack, and HStack preserves descendant component state instead of remounting.
-func hostBox(name string, props Props, children []Node) *Element {
-	return &Element{tag: tagHostBox, key: props.Key, typeID: "box", name: name, props: props, children: children}
 }
 
 // Box lays out children with CSS Flexbox (vertical column by default) and optional Neo morphonic relief.
@@ -476,7 +383,7 @@ func Grid(props Props, children ...Node) *Element {
 	return hostBox("Grid", props, normalizeChildren(children))
 }
 
-// Spacer expands (`FlexGrow: 1`) to fill remaining main-axis space inside a [Row] or [Col].
+// Spacer expands ([Style.FlexGrow] = 1) to fill remaining main-axis space inside a [Row] or [Col].
 func Spacer() *Element {
 	return Box(Props{Style: Style{FlexGrow: 1}})
 }
@@ -495,7 +402,7 @@ func Text(content string, st ...Style) *Element {
 	}
 }
 
-// Textf renders `fmt.Sprintf`-formatted plain text.
+// Textf renders [fmt.Sprintf]-formatted plain text.
 func Textf(format string, args ...any) *Element {
 	return Text(fmt.Sprintf(format, args...))
 }
@@ -566,11 +473,16 @@ func Image(fb *Framebuffer, mode GraphicsMode, props ...Props) *Element {
 		hash uint64
 		w, h int
 	}
-	return PixelsMode(mode, imgKey{ptr: fb, hash: hash, w: w, h: h}, p, func(dst *Framebuffer, _ imgKey) {
+	el := PixelsMode(mode, imgKey{ptr: fb, hash: hash, w: w, h: h}, p, func(dst *Framebuffer, _ imgKey) {
 		if fb != nil && dst != nil {
 			dst.BlitScaled(fb)
 		}
 	})
+	if pay, ok := el.props.(hostPixelsPayload); ok {
+		pay.static = true
+		el.props = pay
+	}
+	return el
 }
 
 // Fragment groups children without adding a host layout box.
@@ -676,25 +588,138 @@ func StrictMode(children ...Node) *Element {
 	}
 }
 
-// Profiler measures render timing for its subtree and reports commits to onRender.
-func Profiler(id string, onRender ProfilerCallback, children ...Node) *Element {
-	return &Element{
-		tag:      tagProfiler,
-		typeID:   "profiler",
-		name:     "Profiler(" + id + ")",
-		props:    profilerProps{ID: id, OnRender: onRender},
-		children: normalizeChildren(children),
+// Use reads a [Context] (returning the nearest Provider's value) or a [*Resource] (suspending
+// while pending and throwing any load error to the nearest [ErrorBoundary]).
+// Unlike standard hooks, Use consumes no hook slot and may be called conditionally.
+func Use[T any](c *Ctx, r Readable[T]) T {
+	if r == nil {
+		panic("matrix: Use called with nil Readable")
+	}
+	return r.readIn(c)
+}
+
+func (p *Props) eventHandlers() eventHandlers {
+	return eventHandlers{
+		OnClick:            p.OnClick,
+		OnClickCapture:     p.OnClickCapture,
+		OnMouseDown:        p.OnMouseDown,
+		OnMouseDownCapture: p.OnMouseDownCapture,
+		OnMouseUp:          p.OnMouseUp,
+		OnMouseUpCapture:   p.OnMouseUpCapture,
+		OnMouseMove:        p.OnMouseMove,
+		OnMouseMoveCapture: p.OnMouseMoveCapture,
+		OnMouseEnter:       p.OnMouseEnter,
+		OnMouseLeave:       p.OnMouseLeave,
+		OnWheel:            p.OnWheel,
+		OnWheelCapture:     p.OnWheelCapture,
+		OnKeyDown:          p.OnKeyDown,
+		OnKeyDownCapture:   p.OnKeyDownCapture,
+		OnKeyUp:            p.OnKeyUp,
+		OnKeyUpCapture:     p.OnKeyUpCapture,
+		OnFocus:            p.OnFocus,
+		OnFocusCapture:     p.OnFocusCapture,
+		OnBlur:             p.OnBlur,
+		OnBlurCapture:      p.OnBlurCapture,
+		OnPaste:            p.OnPaste,
+		OnPasteCapture:     p.OnPasteCapture,
+		OnScroll:           p.OnScroll,
 	}
 }
 
-// Resource is an asynchronous value read with [Use] inside [Suspense].
-type Resource[T any] struct {
-	mu          sync.Mutex
-	done        bool
-	data        T
-	err         error
-	listeners   []resourceListener
-	listenerIdx map[any]int
+func (p *Props) hasHandlers() bool {
+	return p.OnClick != nil || p.OnClickCapture != nil ||
+		p.OnMouseDown != nil || p.OnMouseDownCapture != nil ||
+		p.OnMouseUp != nil || p.OnMouseUpCapture != nil ||
+		p.OnMouseMove != nil || p.OnMouseMoveCapture != nil ||
+		p.OnMouseEnter != nil || p.OnMouseLeave != nil ||
+		p.OnWheel != nil || p.OnWheelCapture != nil ||
+		p.OnKeyDown != nil || p.OnKeyDownCapture != nil ||
+		p.OnKeyUp != nil || p.OnKeyUpCapture != nil ||
+		p.OnFocus != nil || p.OnFocusCapture != nil ||
+		p.OnBlur != nil || p.OnBlurCapture != nil ||
+		p.OnPaste != nil || p.OnPasteCapture != nil ||
+		p.OnScroll != nil
+}
+
+type hostTextPayload struct {
+	props Props
+	text  string
+	spans []Span
+}
+
+type hostPixelsPayload struct {
+	props  Props
+	mode   GraphicsMode
+	data   any
+	draw   func(fb *Framebuffer, data any)
+	static bool
+}
+
+func (e *Element) isVNode() {}
+
+var nextID atomic.Uint64
+
+type contextProviderProps struct {
+	ContextID uint64
+	Value     any
+}
+
+func (k Context[T]) readIn(c *Ctx) T { return UseContext(c, k) }
+
+type errorBoundaryProps struct {
+	Fallback ErrorBoundaryFallback
+	OnError  func(err error, stack string)
+}
+
+type suspenseProps struct {
+	Fallback Node
+}
+
+type activityProps struct {
+	Visible bool
+}
+
+var nextComponentID atomic.Uint64
+
+func makeComponent[P any](tag workTag, name string, fn func(c *Ctx, props P) Node, compare func(prev, next any) bool) func(P, []Node) *Element {
+	id := nextComponentID.Add(1)
+	render := func(ctx any, p any) Node {
+		pp, _ := p.(P)
+		return fn(ctx.(*Ctx), pp)
+	}
+	return func(props P, children []Node) *Element {
+		return &Element{
+			tag:      tag,
+			typeID:   id,
+			name:     name,
+			props:    props,
+			render:   render,
+			compare:  compare,
+			children: normalizeChildren(children),
+		}
+	}
+}
+
+func genericComponent[P any](name string, props P, fn func(c *Ctx, props P) Node) *Element {
+	return &Element{
+		tag:    tagFunction,
+		typeID: reflect.TypeFor[P](),
+		name:   name,
+		props:  props,
+		render: func(ctx any, p any) Node {
+			pp, _ := p.(P)
+			return fn(ctx.(*Ctx), pp)
+		},
+	}
+}
+
+func exactEqualProps(prev, next any) bool { return prev == next }
+
+// children is already normalized by the constructor.
+// All layout containers share typeID "box" so switching between Box, Row, Col, Grid,
+// VStack, and HStack preserves descendant component state instead of remounting.
+func hostBox(name string, props Props, children []Node) *Element {
+	return &Element{tag: tagHostBox, key: props.Key, typeID: "box", name: name, props: props, children: children}
 }
 
 type resourceListener struct {
@@ -703,23 +728,6 @@ type resourceListener struct {
 }
 
 var errNilResourceLoader = errors.New("matrix: NewResource called with a nil loader")
-
-// NewResource runs load in a background goroutine and returns a Suspense-ready [*Resource].
-func NewResource[T any](ctx context.Context, load func(context.Context) (T, error)) *Resource[T] {
-	r := &Resource[T]{}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if load == nil {
-		var zero T
-		r.resolve(zero, errNilResourceLoader)
-		return r
-	}
-	go func() {
-		r.resolve(runResourceLoader(ctx, load))
-	}()
-	return r
-}
 
 func runResourceLoader[T any](ctx context.Context, load func(context.Context) (T, error)) (data T, err error) {
 	defer func() {
@@ -770,11 +778,15 @@ func (r *Resource[T]) subscribe(key any, wake func()) {
 	r.mu.Unlock()
 }
 
-// Read polls the resource without suspending, returning (data, err, ready).
-func (r *Resource[T]) Read() (T, error, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.data, r.err, r.done
+func (r *Resource[T]) readIn(_ *Ctx) T {
+	data, ready, err := r.Read()
+	if !ready {
+		panic(suspenseSignal{subscribe: r.subscribe})
+	}
+	if err != nil {
+		panic(err)
+	}
+	return data
 }
 
 type suspenseSignal struct {
@@ -793,34 +805,6 @@ const (
 	waitBoundary
 	waitComponent
 )
-
-// Readable is any value that [Use] can read during render: a [Context] or a [*Resource].
-type Readable[T any] interface {
-	readIn(c *Ctx) T
-}
-
-func (k Context[T]) readIn(c *Ctx) T { return UseContext(c, k) }
-
-func (r *Resource[T]) readIn(_ *Ctx) T {
-	data, err, ready := r.Read()
-	if !ready {
-		panic(suspenseSignal{subscribe: r.subscribe})
-	}
-	if err != nil {
-		panic(err)
-	}
-	return data
-}
-
-// Use reads a [Context] (returning the nearest Provider's value) or a [*Resource] (suspending
-// while pending and throwing any load error to the nearest [ErrorBoundary]).
-// Unlike standard hooks, Use consumes no hook slot and may be called conditionally.
-func Use[T any](c *Ctx, r Readable[T]) T {
-	if r == nil {
-		panic("matrix: Use called with nil Readable")
-	}
-	return r.readIn(c)
-}
 
 var funcNameCache sync.Map
 

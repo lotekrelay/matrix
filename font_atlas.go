@@ -297,6 +297,9 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 			}
 		}
 	}
+	if len(a.glyphs) >= 4096 {
+		clear(a.glyphs)
+	}
 	if !ok || mask == nil || dr.Empty() {
 		cg := cachedGlyph{fm: fm, ok: false}
 		a.glyphs[gk] = cg
@@ -312,9 +315,6 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 		oy:    dr.Min.Y,
 		fm:    fm,
 		ok:    true,
-	}
-	if len(a.glyphs) > 4096 {
-		clear(a.glyphs)
 	}
 	a.glyphs[gk] = cg
 	return cg, fm

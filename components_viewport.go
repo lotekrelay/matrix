@@ -9,65 +9,17 @@ import (
 	"unicode/utf8"
 )
 
-// VirtualViewportProps describes immutable items measured in terminal rows.
-// ItemKey enables scroll anchoring across insertion, deletion and reordering.
-// Group supplies the sticky heading for the first visible item.
+// VirtualViewportProps configures a [VirtualViewport] over immutable items measured in terminal rows.
 type VirtualViewportProps[T any] struct {
-	Items      []T
-	ItemKey    func(T) string
-	ItemHeight func(T) int
-	Group      func(T) string
-	RenderItem func(T, int) Node
-	ID         string
-	AutoFocus  bool
-	Style      Style
-	OnScroll   func(first, offset int)
-}
-
-type rowIndex struct {
-	offsets []int
-	keys    []string
-	byKey   map[string]int
-}
-
-func indexRows[T any](p VirtualViewportProps[T]) *rowIndex {
-	ix := &rowIndex{offsets: make([]int, len(p.Items)+1)}
-	if p.ItemKey != nil {
-		ix.byKey = make(map[string]int, len(p.Items))
-		ix.keys = make([]string, len(p.Items))
-	}
-	for i, item := range p.Items {
-		h := 1
-		if p.ItemHeight != nil {
-			h = max(1, p.ItemHeight(item))
-		}
-		ix.offsets[i+1] = ix.offsets[i] + h
-		if p.ItemKey != nil {
-			k := p.ItemKey(item)
-			ix.keys[i] = k
-			ix.byKey[k] = i
-		}
-	}
-	return ix
-}
-
-func (ix *rowIndex) at(top int) int {
-	return sort.Search(len(ix.offsets)-1, func(i int) bool { return ix.offsets[i+1] > top })
-}
-
-type viewportAnchor struct {
-	index *rowIndex
-	top   int
-}
-
-func (a viewportAnchor) resolve(ix *rowIndex) int {
-	if old := a.index; old != nil && old != ix && len(old.keys) > 0 {
-		i := old.at(a.top)
-		if j, ok := ix.byKey[old.keys[i]]; ok {
-			return min(ix.offsets[j]+a.top-old.offsets[i], ix.offsets[j+1]-1)
-		}
-	}
-	return a.top
+	Items      []T                     // Immutable slice of items to render.
+	ItemKey    func(T) string          // Stable identity key enabling scroll anchoring across updates.
+	ItemHeight func(T) int             // Row height per item in terminal cells (defaults to 1).
+	Group      func(T) string          // Optional sticky heading label for the first visible item.
+	RenderItem func(T, int) Node       // Renders the item at index; defaults to formatted text when nil.
+	ID         string                  // Focus identifier for the viewport.
+	AutoFocus  bool                    // Focus the viewport when mounted.
+	Style      Style                   // Container layout and appearance overrides.
+	OnScroll   func(first, offset int) // Invoked on scroll with the first visible item index and row offset within it.
 }
 
 // VirtualViewport renders variable-height rows. Indexing costs O(n) when
@@ -79,7 +31,12 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 		ref, r := UseMeasure(c)
 		ix := UseMemo(c, func() *rowIndex { return indexRows(p) }, p.Items, p.ItemKey, p.ItemHeight)
 		anchor, setAnchor := UseState(c, viewportAnchor{})
-		page := max(1, r.H)
+		boxStyle := fillStyle(p.Style)
+		innerH := r.H
+		if !r.Empty() {
+			innerH = r.Inset(boxStyle.borderInsetsAt(r.W, r.H)).Inset(boxStyle.Padding).H
+		}
+		page := max(1, innerH)
 		grouped := p.Group != nil && page > 1 && len(p.Items) > 0
 		if grouped {
 			page--
@@ -141,29 +98,80 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			st := NewStyle().Absolute().TopOffset(ix.offsets[i] - top).H(ix.offsets[i+1] - ix.offsets[i]).WPct(100).Clip()
 			rows = append(rows, Box(Props{Style: st, Key: rowKey(p.ItemKey, val, i)}, child))
 		}
-		return Col(Props{Style: fillStyle(p.Style), ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnKeyDown: keys,
+		return Col(Props{Style: boxStyle, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnKeyDown: keys,
 			OnWheel: wheelRows(func(delta int) { move(top + delta) })}, heading,
 			Row(Props{Style: NewStyle().WPct(100).Grow(1).Clip()}, rowBody(rows, nil), useScrollbar(c, page, page, total, top, move)))
 	})
 }
 
-// StreamProps describes an append-only sequence of records with optional ANSI styling,
+// StreamProps configures a [Stream] log viewer with optional ANSI styling,
 // soft-wrapping, gutter columns, built-in search, and custom range highlighting.
 type StreamProps struct {
-	Lines              []string
-	ANSI               bool                                     // Parse ANSI SGR/OSC8 escape sequences into styled spans.
+	Lines              []string                                 // Append-only sequence of logical lines to display.
+	ANSI               bool                                     // Parse ANSI SGR and OSC 8 escape sequences into styled spans.
 	SoftWrap           bool                                     // Wrap long lines across multiple visual rows.
-	LeftGutter         func(line int) Node                      // Optional left gutter column per logical line.
-	Searchable         bool                                     // Enables '/' inline search bar and n/N match navigation.
+	LeftGutter         func(line int) Node                      // Optional left gutter column rendered per logical line.
+	Searchable         bool                                     // Enable the '/' inline search bar and n/N match navigation.
 	SearchQuery        *string                                  // Controlled search query owned by the parent.
 	DefaultSearchQuery string                                   // Initial uncontrolled search query.
-	OnSearchChange     func(string)                             // Called whenever the search query changes.
+	OnSearchChange     func(string)                             // Invoked whenever the search query changes.
 	Highlights         func(line int, text string) []StyleRange // Custom byte-range highlights per logical line.
-	ID                 string
-	AutoFocus          bool
-	Style              Style
-	OnSelect           func(first, last int)
-	OnCopy             func(text string)
+	ID                 string                                   // Focus identifier for the stream container.
+	AutoFocus          bool                                     // Focus the stream container when mounted.
+	Style              Style                                    // Container layout and appearance overrides.
+	OnSelect           func(first, last int)                    // Invoked with the inclusive selected line range on selection change.
+	OnCopy             func(text string)                        // Invoked with the copied text when the user presses y.
+}
+
+// Stream follows new lines until the user scrolls back. Select with the
+// mouse or arrows, extend with Shift, copy with y, search with / and n/N,
+// and resume following with End.
+func Stream(props StreamProps) *Element { return streamComp(props) }
+
+type rowIndex struct {
+	offsets []int
+	keys    []string
+	byKey   map[string]int
+}
+
+func indexRows[T any](p VirtualViewportProps[T]) *rowIndex {
+	ix := &rowIndex{offsets: make([]int, len(p.Items)+1)}
+	if p.ItemKey != nil {
+		ix.byKey = make(map[string]int, len(p.Items))
+		ix.keys = make([]string, len(p.Items))
+	}
+	for i, item := range p.Items {
+		h := 1
+		if p.ItemHeight != nil {
+			h = max(1, p.ItemHeight(item))
+		}
+		ix.offsets[i+1] = ix.offsets[i] + h
+		if p.ItemKey != nil {
+			k := p.ItemKey(item)
+			ix.keys[i] = k
+			ix.byKey[k] = i
+		}
+	}
+	return ix
+}
+
+func (ix *rowIndex) at(top int) int {
+	return sort.Search(len(ix.offsets)-1, func(i int) bool { return ix.offsets[i+1] > top })
+}
+
+type viewportAnchor struct {
+	index *rowIndex
+	top   int
+}
+
+func (a viewportAnchor) resolve(ix *rowIndex) int {
+	if old := a.index; old != nil && old != ix && len(old.keys) > 0 {
+		i := old.at(a.top)
+		if j, ok := ix.byKey[old.keys[i]]; ok {
+			return min(ix.offsets[j]+a.top-old.offsets[i], ix.offsets[j+1]-1)
+		}
+	}
+	return a.top
 }
 
 func isASCIIString(s string) bool {
@@ -333,11 +341,6 @@ type streamWrapMap struct {
 	rows      []streamVisualRow
 	lineStart []int
 }
-
-// Stream follows new lines until the user scrolls back. Select with the
-// mouse or arrows, extend with Shift, copy with y, search with / and n/N,
-// and resume following with End.
-func Stream(props StreamProps) *Element { return streamComp(props) }
 
 var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	th := UseTheme(c)
@@ -777,7 +780,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			if subRow == 0 {
 				gSt := NewStyle().Row().H(1).Fixed().Clip()
 				if gutterW > 0 {
-					gSt.MinWidth = gutterW
+					gSt.MinWidth = Cells(gutterW)
 				}
 				gutterContent := gutterNodes[i]
 				if i == lastGutterRow {

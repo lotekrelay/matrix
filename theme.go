@@ -2,6 +2,12 @@ package matrix
 
 import "math"
 
+// DefaultShadowIntensity is the canonical Neo morphonic OKLCH shadow lightness delta (0.06).
+const DefaultShadowIntensity = 0.06
+
+// ThemeContext propagates the active perceptual Neo [Theme] down the VDOM tree (and across [Portal] layers).
+var ThemeContext = NewContext(defaultDarkThemeVal)
+
 // ThemeMode selects light or dark perceptual theme polarity.
 type ThemeMode uint8
 
@@ -13,7 +19,7 @@ const (
 	ModeLight
 )
 
-// String returns `"auto"`, `"dark"`, or `"light"`.
+// String returns "auto", "dark", or "light".
 func (m ThemeMode) String() string {
 	switch m {
 	case ModeLight:
@@ -45,7 +51,7 @@ const (
 	LightBottomLeft
 )
 
-// String returns the CSS light-source name (`"top-left"`, `"top-right"`, `"bottom-right"`, `"bottom-left"`).
+// String returns the CSS light-source name ("top-left", "top-right", "bottom-right", or "bottom-left").
 func (s LightSource) String() string {
 	switch s {
 	case LightTopRight:
@@ -69,7 +75,7 @@ func (s LightSource) Angle() int { return int(s) * 90 }
 type SurfaceRenderMode uint8
 
 // SurfaceRenderMode constants select between automatic negotiation, pixel rendering,
-// and first-class text rendering.
+// and text rendering.
 const (
 	// RenderAuto draws surfaces in pixels where the terminal can place them under its own
 	// text (Kitty graphics, or Sixel when a cell is a whole number of sixel rows tall) and
@@ -81,11 +87,11 @@ const (
 	// screen reader, and every frame sends a full image. On a terminal with no graphics it
 	// falls back to text.
 	RenderPixels
-	// RenderText forces the first-class text renderer across every terminal.
+	// RenderText forces the text renderer across every terminal.
 	RenderText
 )
 
-// String returns `"auto"`, `"pixels"`, or `"text"`.
+// String returns "auto", "pixels", or "text".
 func (m SurfaceRenderMode) String() string {
 	switch m {
 	case RenderPixels:
@@ -97,7 +103,7 @@ func (m SurfaceRenderMode) String() string {
 	}
 }
 
-// Next cycles `auto -> pixels -> text -> auto`.
+// Next cycles from [RenderAuto] to [RenderPixels] to [RenderText] and back to [RenderAuto].
 func (m SurfaceRenderMode) Next() SurfaceRenderMode { return SurfaceRenderMode((uint8(m) + 1) % 3) }
 
 // ColorRole selects a semantic Neo accent role for surfaces and components.
@@ -131,14 +137,6 @@ func (r ColorRole) String() string {
 	}
 }
 
-// DefaultShadowIntensity is the canonical Neo morphonic OKLCH shadow lightness delta (0.06).
-const DefaultShadowIntensity = 0.06
-
-const (
-	backdropFogLight = 0.46
-	backdropFogDark  = 0.76
-)
-
 // Density controls the default spacing of cards and buttons.
 type Density uint8
 
@@ -149,17 +147,6 @@ const (
 	DensitySpacious
 )
 
-func (d Density) padding() int {
-	switch d {
-	case DensityCompact:
-		return 1
-	case DensitySpacious:
-		return 3
-	default:
-		return 2
-	}
-}
-
 // ThemeOpts configures perceptual Neo [Theme] generation via [BuildTheme].
 //
 // Mode decides whether the theme is dark or light ([ModeAuto], the zero value, resolves to
@@ -167,107 +154,115 @@ func (d Density) padding() int {
 // A seed from the other side, such as a dark background in [ModeLight], keeps its hue and takes
 // the matching lightness on Mode's side, so one seed gives a readable theme in both modes.
 type ThemeOpts struct {
-	Density         Density
-	Name            string
-	Mode            ThemeMode
-	Background      Color // Optional custom seed background
-	Text            Color // Optional custom seed text
-	Primary         Color // Optional custom seed primary accent
-	Light           LightSource
-	RenderMode      SurfaceRenderMode
-	ShadowIntensity float64
-	DisableMotion   bool
+	Density         Density           // Default spacing density for cards and buttons.
+	Name            string            // Optional display name overriding the mode default.
+	Mode            ThemeMode         // Dark or light polarity; [ModeAuto] resolves to [ModeDark].
+	Background      Color             // Optional custom seed background.
+	Text            Color             // Optional custom seed text.
+	Primary         Color             // Optional custom seed primary accent.
+	Light           LightSource       // Directional light origin for surface bevels and shadows.
+	RenderMode      SurfaceRenderMode // Surface rendering backend selection.
+	ShadowIntensity float64           // OKLCH shadow lightness delta; defaults to [DefaultShadowIntensity].
+	DisableMotion   bool              // Disables transitions and spring animations when true.
 }
 
 // Theme holds the complete perceptual Neo OKLCH semantic token system, directional light source,
 // and morphonic surface rendering configuration.
 type Theme struct {
-	Density     Density
+	Density     Density // Default spacing density for cards and buttons.
 	initialized bool
 	seedName    string
 	seedBG      Color
 	seedFG      Color
 	seedPrimary Color
 
-	Name            string
-	Mode            ThemeMode
-	Light           LightSource
-	RenderMode      SurfaceRenderMode
-	ShadowIntensity float64
-	Animations      bool
+	Name            string            // Theme display name.
+	Mode            ThemeMode         // Resolved dark or light polarity.
+	Light           LightSource       // Directional light origin for surface bevels and shadows.
+	RenderMode      SurfaceRenderMode // Active surface rendering mode.
+	ShadowIntensity float64           // OKLCH shadow lightness delta.
+	Animations      bool              // Enables transitions and spring animations when true.
 
 	// Surfaces & Backgrounds
-	BG               Color
-	BGHover          Color
-	BGTinted         Color
-	BGTintedHover    Color
-	BGSecondary      Color
-	BGSecondaryHover Color
-	BGInset          Color
-	Backdrop         Color
-	BackdropFilled   Color
+
+	BG               Color // Base canvas and surface background.
+	BGHover          Color // Surface background on pointer hover.
+	BGTinted         Color // Lightly tinted surface background.
+	BGTintedHover    Color // Tinted surface background on pointer hover.
+	BGSecondary      Color // Secondary panel background.
+	BGSecondaryHover Color // Secondary background on pointer hover.
+	BGInset          Color // Recessed well and input background.
+	Backdrop         Color // Translucent modal overlay backdrop.
+	BackdropFilled   Color // Opaque filled backdrop variant.
 
 	// Morphonic Directional Lighting Shadows
-	ShadowLight Color
-	ShadowDark  Color
+
+	ShadowLight Color // Highlight shadow cast on the lit edge.
+	ShadowDark  Color // Shade shadow cast on the unlit edge.
 
 	// Typography
-	FG                   Color
-	FGInverse            Color
-	FGHighlight          Color
-	FGHighlightStrong    Color
-	FGSecondary          Color
-	FGSecondaryHover     Color
-	FGSecondaryHighlight Color
-	FGHover              Color
-	FGHoverActive        Color
-	FGActive             Color
-	FGDisabled           Color
-	FGHighlightBG        Color
+
+	FG                   Color // Primary foreground ink.
+	FGInverse            Color // Inverted foreground ink matching BG.
+	FGHighlight          Color // Emphasized foreground ink.
+	FGHighlightStrong    Color // High-contrast foreground ink.
+	FGSecondary          Color // Secondary muted foreground ink.
+	FGSecondaryHover     Color // Secondary foreground ink on hover.
+	FGSecondaryHighlight Color // Emphasized secondary foreground ink.
+	FGHover              Color // Primary foreground ink on hover.
+	FGHoverActive        Color // Primary foreground ink while hovered and active.
+	FGActive             Color // Primary foreground ink in active state.
+	FGDisabled           Color // Dimmed foreground ink for disabled controls.
+	FGHighlightBG        Color // Tinted background behind highlighted text or selections.
 
 	// Borders
-	Border          Color
-	BorderFocused   Color
-	BorderHighlight Color
-	BorderDisabled  Color
-	FilledBorder    Color
+
+	Border          Color // Default hairline border.
+	BorderFocused   Color // Border for focused controls.
+	BorderHighlight Color // Emphasized border.
+	BorderDisabled  Color // Border for disabled controls.
+	FilledBorder    Color // Border for filled surfaces.
 
 	// Glass Tokens
-	GlassBG                  Color
-	GlassBGHover             Color
-	GlassBGTinted            Color
-	GlassBGTintedHover       Color
-	GlassShadowLight         Color
-	GlassShadowDark          Color
-	GlassBorder              Color
-	GlassBorderFlat          Color
-	GlassBorderFlatHighlight Color
+
+	GlassBG                  Color // Translucent glass surface fill.
+	GlassBGHover             Color // Glass surface fill on hover.
+	GlassBGTinted            Color // Primary-tinted glass surface fill.
+	GlassBGTintedHover       Color // Tinted glass surface fill on hover.
+	GlassShadowLight         Color // Highlight shadow for glass surfaces.
+	GlassShadowDark          Color // Shade shadow for glass surfaces.
+	GlassBorder              Color // Border for raised glass surfaces.
+	GlassBorderFlat          Color // Border for flat glass surfaces.
+	GlassBorderFlatHighlight Color // Emphasized border for flat glass surfaces.
 
 	// Semantic Brand & Status
-	Primary          Color
-	Primary50        Color
-	Secondary        Color
-	Error            Color
-	Error50          Color
-	Error75          Color
-	ErrorHighlight   Color
-	Warning          Color
-	Success          Color
-	Success50        Color
-	SuccessHighlight Color
-	Default          Color
+
+	Primary          Color // Primary brand accent.
+	Primary50        Color // Primary accent at 50% opacity.
+	Secondary        Color // Secondary brand accent.
+	Error            Color // Error and danger status color.
+	Error50          Color // Error color at 50% opacity.
+	Error75          Color // Error color at 75% opacity.
+	ErrorHighlight   Color // Emphasized error color.
+	Warning          Color // Warning status color.
+	Success          Color // Success status color.
+	Success50        Color // Success color at 50% opacity.
+	SuccessHighlight Color // Emphasized success color.
+	Default          Color // Default neutral role color.
 
 	// Close Affordance
-	Close          Color
-	CloseHover     Color
-	CloseFocused   Color
-	CloseBGHover   Color
-	CloseBGFocused Color
+
+	Close          Color // Close button foreground.
+	CloseHover     Color // Close button foreground on hover.
+	CloseFocused   Color // Close button foreground when focused.
+	CloseBGHover   Color // Close button background on hover.
+	CloseBGFocused Color // Close button background when focused.
 
 	// Skeleton & Scrollbar
-	Skeleton      Color
-	GlassSkeleton Color
-	Scrollbar     Color
+
+	Skeleton      Color // Loading skeleton placeholder fill.
+	GlassSkeleton Color // Loading skeleton fill on glass surfaces.
+	Scrollbar     Color // Scrollbar thumb fill.
 }
 
 // DefaultDarkTheme returns the canonical perceptual Neo dark [Theme].
@@ -425,6 +420,34 @@ func BuildTheme(opts ThemeOpts) Theme {
 	return t
 }
 
+// RoleColor returns the semantic [Color] token corresponding to role.
+func (t Theme) RoleColor(role ColorRole) Color {
+	return t.accentOr(role, t.FG)
+}
+
+// WithLight returns a copy of t with its directional [LightSource] set to src.
+func (t Theme) WithLight(src LightSource) Theme {
+	t.Light = src
+	return t
+}
+
+// WithRenderMode returns a copy of t with its [SurfaceRenderMode] set to rm.
+func (t Theme) WithRenderMode(rm SurfaceRenderMode) Theme {
+	t.RenderMode = rm
+	return t
+}
+
+// WithDensity returns a copy of t with its [Density] set to d.
+func (t Theme) WithDensity(d Density) Theme {
+	t.Density = d
+	return t
+}
+
+const (
+	backdropFogLight = 0.46
+	backdropFogDark  = 0.76
+)
+
 // lightSeedChroma is how much of a dark background's chroma its light counterpart keeps. A
 // light surface reads as tinted with about half the chroma of a dark one. Seeds between the
 // two default backgrounds keep more, up to all of it at the midpoint, which does not move.
@@ -433,6 +456,59 @@ const lightSeedChroma = 0.55
 // minPrimaryContrast is the WCAG contrast a primary accent needs against the background to
 // show as a rule, ring or large label.
 const minPrimaryContrast = 3.0
+
+var (
+	defaultDarkThemeVal   = BuildTheme(ThemeOpts{Mode: ModeDark})
+	defaultLightThemeVal  = BuildTheme(ThemeOpts{Mode: ModeLight})
+	themeContextDepsSlice = []uint64{ThemeContext.id}
+)
+
+func (d Density) padding() int {
+	switch d {
+	case DensityCompact:
+		return 1
+	case DensitySpacious:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func (t Theme) accentOr(role ColorRole, fallback Color) Color {
+	switch role {
+	case RolePrimary:
+		return t.Primary
+	case RoleSecondary:
+		return t.Secondary
+	case RoleSuccess:
+		return t.Success
+	case RoleWarning:
+		return t.Warning
+	case RoleDanger:
+		return t.Error
+	default:
+		return fallback
+	}
+}
+
+func (t Theme) disabledInk() Color {
+	return t.FGDisabled.BlendOver(t.BG)
+}
+
+func (t Theme) rebuildOpts() ThemeOpts {
+	return ThemeOpts{
+		Density:         t.Density,
+		Name:            t.seedName,
+		Mode:            t.Mode,
+		Background:      t.seedBG,
+		Text:            t.seedFG,
+		Primary:         t.seedPrimary,
+		Light:           t.Light,
+		RenderMode:      t.RenderMode,
+		ShadowIntensity: t.ShadowIntensity,
+		DisableMotion:   !t.Animations,
+	}
+}
 
 // mirrorLightness maps a lightness onto the opposite side of a dark/light pair of anchors:
 // the dark anchor becomes the light one, black becomes white, and the point halfway between
@@ -501,72 +577,3 @@ func contrastRatio(a, b Color) float64 {
 	la, lb := a.Luminance(), b.Luminance()
 	return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
 }
-
-// RoleColor returns the semantic [Color] token corresponding to role.
-func (t Theme) RoleColor(role ColorRole) Color {
-	return t.accentOr(role, t.FG)
-}
-
-func (t Theme) accentOr(role ColorRole, fallback Color) Color {
-	switch role {
-	case RolePrimary:
-		return t.Primary
-	case RoleSecondary:
-		return t.Secondary
-	case RoleSuccess:
-		return t.Success
-	case RoleWarning:
-		return t.Warning
-	case RoleDanger:
-		return t.Error
-	default:
-		return fallback
-	}
-}
-
-func (t Theme) disabledInk() Color {
-	return t.FGDisabled.BlendOver(t.BG)
-}
-
-// WithLight returns a copy of t with its directional [LightSource] set to src.
-func (t Theme) WithLight(src LightSource) Theme {
-	t.Light = src
-	return t
-}
-
-// WithRenderMode returns a copy of t with its [SurfaceRenderMode] set to rm.
-func (t Theme) WithRenderMode(rm SurfaceRenderMode) Theme {
-	t.RenderMode = rm
-	return t
-}
-
-// WithDensity returns a copy of t with its [Density] set to d.
-func (t Theme) WithDensity(d Density) Theme {
-	t.Density = d
-	return t
-}
-
-func (t Theme) rebuildOpts() ThemeOpts {
-	return ThemeOpts{
-		Density:         t.Density,
-		Name:            t.seedName,
-		Mode:            t.Mode,
-		Background:      t.seedBG,
-		Text:            t.seedFG,
-		Primary:         t.seedPrimary,
-		Light:           t.Light,
-		RenderMode:      t.RenderMode,
-		ShadowIntensity: t.ShadowIntensity,
-		DisableMotion:   !t.Animations,
-	}
-}
-
-var (
-	defaultDarkThemeVal  = BuildTheme(ThemeOpts{Mode: ModeDark})
-	defaultLightThemeVal = BuildTheme(ThemeOpts{Mode: ModeLight})
-
-	// ThemeContext propagates the active perceptual Neo [Theme] down the VDOM tree (and across [Portal] layers).
-	ThemeContext = NewContext(defaultDarkThemeVal)
-
-	themeContextDepsSlice = []uint64{ThemeContext.id}
-)

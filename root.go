@@ -18,7 +18,7 @@ import (
 var ErrInterrupted = errors.New("matrix: program interrupted")
 
 // ErrPanic is wrapped in the error returned by [Run], [RunContext], and [Root.Run] when the
-// main loop recovers from an uncaught panic after cleanly restoring the terminal.
+// main loop recovers from an uncaught panic after restoring the terminal.
 var ErrPanic = errors.New("matrix: program panicked")
 
 // Clock abstracts wall-clock time and scheduled timers so time-dependent UI logic can be
@@ -27,83 +27,6 @@ type Clock interface {
 	Now() time.Time
 	AfterFunc(d time.Duration, fn func()) Cleanup
 	Every(d time.Duration, fn func()) Cleanup
-}
-
-type options struct {
-	Terminal             Terminal
-	CustomIO             bool
-	Input                io.Reader
-	Output               io.Writer
-	Env                  []string
-	HasEnv               bool
-	Clock                Clock
-	TargetFPS            int
-	TimeSlice            time.Duration
-	Theme                Theme
-	HasTheme             bool
-	AutoTheme            bool
-	DarkTheme            Theme
-	LightTheme           Theme
-	Title                string
-	Inline               bool
-	Mouse                MouseMode
-	SyncOutput           bool
-	DisableProbe         bool
-	ProbeTimeout         time.Duration
-	WithoutSignals       bool
-	DisableBracketPaste  bool
-	DisableFocusReport   bool
-	DisableScrollRegions bool
-	SpatialNavigation    bool
-	StrictMode           bool
-	DebugHighlight       bool
-	OnFrameStats         func(FrameStats)
-	RenderMode           SurfaceRenderMode
-	HasRenderMode        bool
-	ColorProfile         ColorProfile
-	HasColorProfile      bool
-	Caps                 Capabilities
-	HasCaps              bool
-	WindowWidth          int
-	WindowHeight         int
-	EventFilter          func(Event) Event
-	WithoutCatchPanics   bool
-}
-
-// FrameStats reports per-frame timing, layout, paint, and terminal flush telemetry.
-type FrameStats struct {
-	ReconcileDuration time.Duration
-	LayoutDuration    time.Duration
-	PaintDuration     time.Duration
-	DiffDuration      time.Duration
-	FlushDuration     time.Duration
-	BytesWritten      int
-	LayoutVisited     int
-	CellsPainted      int
-	CellsChanged      int
-	RowsScrolled      int
-	IncrementalPaint  bool
-	WriteError        error
-	PixelsOnlyPaint   bool
-	SkippedFrames     int
-	Frames            uint64
-	TotalSkipped      uint64
-	FPS               float64
-}
-
-func defaultOptions() options {
-	dark := DefaultDarkTheme()
-	light := DefaultLightTheme()
-	return options{
-		TargetFPS:    60,
-		TimeSlice:    4 * time.Millisecond,
-		Theme:        dark,
-		DarkTheme:    dark,
-		LightTheme:   light,
-		Mouse:        MouseModeInherit,
-		SyncOutput:   true,
-		ProbeTimeout: defaultProbeTimeout,
-	}
 }
 
 // Option configures a [Root] passed to [Run], [RunContext], or [CreateRoot],
@@ -174,7 +97,7 @@ func WithOutput(out io.Writer) Option {
 	}
 }
 
-// WithEnv supplies explicit `KEY=VALUE` environment variables for capability detection (such as
+// WithEnv supplies explicit KEY=VALUE environment variables for capability detection (such as
 // per-session SSH environments) instead of reading process-global [os.Getenv].
 func WithEnv(env []string) Option {
 	return func(o *options) {
@@ -191,14 +114,6 @@ func WithSpatialNavigation() Option { return func(o *options) { o.SpatialNavigat
 
 // WithStrictMode double-invokes render functions and effects to expose impure components.
 func WithStrictMode() Option { return func(o *options) { o.StrictMode = true } }
-
-// WithDebugHighlight outlines repainted damage rectangles on each frame for visual performance debugging.
-func WithDebugHighlight() Option { return func(o *options) { o.DebugHighlight = true } }
-
-// WithFrameStats registers a callback invoked on the render loop after each frame finishes writing.
-func WithFrameStats(fn func(FrameStats)) Option {
-	return func(o *options) { o.OnFrameStats = fn }
-}
 
 // WithProbeTimeout bounds the startup terminal capability probe duration.
 func WithProbeTimeout(d time.Duration) Option { return func(o *options) { o.ProbeTimeout = d } }
@@ -224,10 +139,10 @@ func WithoutFocusReporting() Option { return func(o *options) { o.DisableFocusRe
 
 // WithRenderMode selects how Matrix renders surfaces and controls:
 //   - [RenderAuto] (default): pixels where the terminal can place them under its own text,
-//     and first-class text rendering otherwise. Text is always the terminal's own.
+//     and text rendering otherwise. Text is always the terminal's own.
 //   - [RenderPixels]: pixels wherever the terminal can show them, drawing the whole screen as
 //     one image where that is the only way, and falling back to text when unavailable.
-//   - [RenderText]: forces the first-class text renderer across every terminal.
+//   - [RenderText]: forces the text renderer across every terminal.
 func WithRenderMode(mode SurfaceRenderMode) Option {
 	return func(o *options) {
 		o.RenderMode = mode
@@ -275,9 +190,533 @@ func WithEventFilter(fn func(Event) Event) Option {
 }
 
 // WithoutCatchPanics disables default panic-to-[ErrPanic] conversion in [Root.Run]. The terminal
-// is still restored cleanly before the original panic is re-raised.
+// is still restored before the original panic is re-raised.
 func WithoutCatchPanics() Option {
 	return func(o *options) { o.WithoutCatchPanics = true }
+}
+
+// Root coordinates terminal input, fiber reconciliation, layout, painting and VT output.
+type Root struct {
+	opts         options
+	term         Terminal
+	clock        Clock
+	renderer     *diffRenderer
+	compositor   *pixelCompositor
+	wasFullPixel bool
+	pixelSeq     uint32
+	pixelOut     []byte
+	host         *hostTree
+	reconciler   *reconciler
+	focus        *focusManager
+	overlay      overlayState
+	app          AppHandle
+	themeFuncs   ThemeControls
+
+	rootEl Node
+
+	mu                sync.Mutex
+	width, height     int
+	theme             Theme
+	themeBase         Theme
+	themeOverrides    themeModeOverrides
+	useAutoPair       bool
+	manualTheme       bool
+	hasUserLight      bool
+	userLight         LightSource
+	hasUserRenderMode bool
+	userRenderMode    SurfaceRenderMode
+	hasUserDensity    bool
+	userDensity       Density
+	caps              Capabilities
+	probeState        *probeState
+	winState          appliedWindowState
+	windowFocused     bool
+	hoveredNode       *HostNode
+	hoverPath         []*HostNode
+	mouseShape        MouseShape
+	capturedNode      *HostNode
+	hoverScratch      []*HostNode
+	flushing          bool
+	forceFull         bool
+	needFrame         bool
+	committed         bool
+	gfxErrIDs         []uint32
+	gfxHealDue        bool
+	gfxHealArmed      bool
+	gfxHealed         bool
+	gfxHealAt         time.Time
+	lastClipboard     string
+	hasClipboard      bool
+	lastPrimary       string
+	hasPrimary        bool
+	abovePending      []string
+	releaseMu         sync.Mutex
+	terminalReleased  atomic.Bool
+	releasedFromRaw   bool
+	osc7577Token      string
+
+	cursorPosQ          queryQueue[cursorPositionEvent]
+	cursorPosLateCount  int
+	cursorPosGraceUntil time.Time
+	cursorColorQ        queryQueue[cursorColorEvent]
+	clipboardInFlight   atomic.Int32
+	queryPendingCount   atomic.Int32
+
+	keySubs           subList[func(*KeyEvent)]
+	sizeSubs          subList[func(Rect)]
+	winFocusSubs      subList[func(bool)]
+	clipboardSubs     subList[func(string, bool)]
+	quitGuards        subList[func() bool]
+	resumeSubs        subList[func()]
+	frameSubs         subList[func(time.Duration)]
+	frameSubSnap      []func(time.Duration)
+	frameClockActive  bool
+	lastHeadlessFrame time.Time
+	hasFrameSubs      atomic.Bool
+	focusQ            []focusMove
+	lastWriteDur      atomic.Int64
+	interrupted       atomic.Bool
+	lastFilteredCtrlC time.Time
+
+	events        *eventQueue
+	execCh        chan execRequest
+	wakeCh        chan struct{}
+	flushCh       chan []byte
+	writeErr      error
+	freeBufCh     chan []byte
+	flushDoneCh   chan struct{}
+	flushInFlight atomic.Int32
+	flushWG       sync.WaitGroup
+	termWriteMu   sync.Mutex
+	termRestored  atomic.Bool
+	rawEntered    atomic.Bool
+	quitOnce      sync.Once
+	quitCh        chan struct{}
+	inputStopOnce sync.Once
+	inputStopCh   chan struct{}
+	inputDone     chan struct{}
+	workerWG      sync.WaitGroup
+	workerMu      sync.Mutex
+	workersClosed bool
+	baseDoneOnce  sync.Once
+	baseDone      chan struct{}
+
+	loopActive         atomic.Bool
+	loopGID            atomic.Uint64
+	pointerPressGID    atomic.Uint64
+	lastLoopBeat       atomic.Int64
+	loopBusySince      atomic.Int64
+	resetTickAfterExec atomic.Bool
+	runDone            chan struct{}
+	runDoneOnce        sync.Once
+	abandoned          atomic.Bool
+	shuttingDown       atomic.Bool
+	tornDown           bool
+	teardownByRun      bool
+	emergencyOnce      sync.Once
+}
+
+// CreateRoot opens (or wraps) the configured terminal and returns a [Root] ready to render into.
+func CreateRoot(opts ...Option) (*Root, error) {
+	return newRoot(buildOptions(opts))
+}
+
+// Render sets the root element tree, replacing any previous one. It may be called before [Root.Run]
+// and safely from any goroutine while the application is running.
+func (e *Root) Render(element Node) {
+	e.mu.Lock()
+	e.rootEl = element
+	e.mu.Unlock()
+	e.reconciler.Render(e.buildRootElement())
+}
+
+// Run starts the terminal event and render loop and blocks until [Root.Quit], [Root.Unmount],
+// Ctrl+C ([ErrInterrupted]), or ctx cancellation.
+func (e *Root) Run(ctx context.Context) error {
+	if ctx == nil {
+		return e.run()
+	}
+	if err := ctx.Err(); err != nil {
+		e.abortStart(true)
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			e.forceQuit()
+		case <-done:
+		}
+	}()
+	err := e.run()
+	if err == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// Quit requests a graceful application exit, consulting any mounted [UseBeforeQuit] guards first.
+func (e *Root) Quit() {
+	e.quit()
+}
+
+// Unmount unconditionally stops the root, runs effect cleanups, detaches refs, and restores the terminal.
+func (e *Root) Unmount() {
+	e.forceQuit()
+	e.mu.Lock()
+	if !e.loopActive.Load() {
+		e.shuttingDown.Store(true)
+		already := e.tornDown
+		e.tornDown = true
+		waitForRun := already && e.teardownByRun
+		gid := e.loopGID.Load()
+		e.mu.Unlock()
+		if !already {
+			if e.rawEntered.Load() {
+				e.restoreTerm()
+			}
+			e.stopWorkersAndUnmount(false)
+			return
+		}
+		if waitForRun && currentGoroutineID() != gid {
+			e.waitRunDone()
+		}
+		return
+	}
+	// The loop goroutine runs the cleanups and restores the terminal; wait for it
+	// unless it is the one asking, which tears down as soon as it returns.
+	gid := e.loopGID.Load()
+	e.mu.Unlock()
+	if currentGoroutineID() != gid {
+		e.waitRunDone()
+	}
+}
+
+// FlushSync runs fn (when non-nil) on the urgent priority lane. In headless mode (when [Root.Run]
+// is not active), it drives reconciliation, layout, paint, and passive effects synchronously.
+func (e *Root) FlushSync(fn func()) {
+	if fn != nil {
+		e.reconciler.RunWithUrgentLane(fn)
+	}
+	if e.loopActive.Load() {
+		e.wake()
+		return
+	}
+	e.flushSync()
+}
+
+// StartTransition schedules every state update inside fn on an interruptible transition lane.
+func (e *Root) StartTransition(fn func()) {
+	if fn != nil {
+		e.reconciler.StartTransition(fn)
+	}
+}
+
+// Dispatch delivers an input [Event] ([KeyEvent], [MouseEvent], [PasteEvent], or [ResizeEvent])
+// to the root.
+func (e *Root) Dispatch(ev Event) {
+	if ev == nil {
+		return
+	}
+	if e.loopActive.Load() {
+		e.events.push(ev)
+		return
+	}
+	e.injectEvent(ev)
+	e.flushSync()
+}
+
+// Screen returns the front [Buffer] containing the cells most recently flushed by the renderer.
+func (e *Root) Screen() *Buffer {
+	return e.renderer.Front
+}
+
+// SetTheme dynamically switches the application Neo [Theme] at runtime and locks out automatic
+// OSC 11 / DEC mode 2031 theme overrides.
+func (e *Root) SetTheme(th Theme) {
+	if !th.initialized {
+		return
+	}
+	e.mu.Lock()
+	if e.theme == th && e.manualTheme && !e.useAutoPair && e.themeBase == th &&
+		e.themeOverrides == (themeModeOverrides{}) &&
+		!e.hasUserLight && !e.hasUserRenderMode && !e.hasUserDensity {
+		e.mu.Unlock()
+		return
+	}
+	e.theme = th
+	e.themeBase = th
+	e.themeOverrides = themeModeOverrides{}
+	e.hasUserLight = false
+	e.hasUserRenderMode = false
+	e.hasUserDensity = false
+	e.useAutoPair = false
+	e.manualTheme = true
+	e.forceFull = true
+	e.mu.Unlock()
+	e.scheduleRootRefresh()
+}
+
+// Theme returns the currently active Neo [Theme].
+func (e *Root) Theme() Theme {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.theme
+}
+
+// WindowSize returns the current terminal viewport rectangle.
+func (e *Root) WindowSize() Rect {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return Rect{W: e.width, H: e.height}
+}
+
+// WindowFocused reports whether the terminal emulator window currently has OS focus (DECSET 1004).
+func (e *Root) WindowFocused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.windowFocused
+}
+
+// ActiveFocusID returns the ID of the currently focused element, or "" when nothing is focused.
+func (e *Root) ActiveFocusID() string {
+	return e.focus.Active()
+}
+
+// FocusVisible reports whether the focused element should draw a focus indicator
+// (:focus-visible): always, except after a pointer press put focus there and before the
+// keyboard is used again.
+func (e *Root) FocusVisible() bool {
+	return e.focus.FocusVisible()
+}
+
+// SetFocus moves keyboard focus to the element identified by id and marks it as focused. Called
+// from a handler answering a pointer press, it places focus the way the press itself does:
+// without a focus indicator until the keyboard is used.
+func (e *Root) SetFocus(id string) {
+	if gid := e.pointerPressGID.Load(); gid != 0 && gid == currentGoroutineID() {
+		e.focus.SetPointerFocus(id)
+		return
+	}
+	e.focus.SetFocus(id)
+}
+
+// Blur clears active keyboard focus so no element is focused.
+func (e *Root) Blur() {
+	e.focus.Blur()
+}
+
+// MoveFocus moves keyboard focus geometrically in dir using computed host layout rectangles.
+func (e *Root) MoveFocus(dir FocusDirection) bool {
+	return e.focus.MoveSpatial(e.host.Root, e.host.Portals, dir)
+}
+
+// Clock returns the active [Clock] used by timers and time-based hooks.
+func (e *Root) Clock() Clock {
+	return e.clock
+}
+
+// Capabilities returns the negotiated or simulated terminal [Capabilities].
+func (e *Root) Capabilities() Capabilities {
+	var caps Capabilities
+	_, hasApplier := e.term.(CapabilityApplier)
+	if cp, ok := e.term.(CapabilityProvider); ok && (!e.opts.HasCaps || hasApplier) {
+		caps = cp.Capabilities()
+	} else {
+		e.mu.Lock()
+		caps = e.caps
+		e.mu.Unlock()
+	}
+	if e.opts.HasColorProfile {
+		caps.ColorProfile = e.opts.ColorProfile
+	}
+	sanitizePlainCapabilities(&caps)
+	return caps
+}
+
+// PrintAbove renders each non-nil node once at the root's live width, theme, and capabilities
+// and inserts the resulting styled output above the live inline UI block.
+// On the alternate screen, PrintAbove is a safe no-op.
+func (e *Root) PrintAbove(nodes ...Node) {
+	if len(nodes) == 0 {
+		return
+	}
+	e.mu.Lock()
+	w := e.width
+	th := e.theme
+	e.mu.Unlock()
+	if w <= 0 {
+		w = 80
+	}
+	opts := options{
+		WindowWidth: w,
+		Theme:       th,
+		HasTheme:    true,
+		Caps:        e.Capabilities(),
+		HasCaps:     true,
+	}
+	var lines []string
+	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		lines = append(lines, renderNodeString(node, opts))
+	}
+	if len(lines) == 0 {
+		return
+	}
+	e.mu.Lock()
+	e.abovePending = append(e.abovePending, lines...)
+	e.needFrame = true
+	e.mu.Unlock()
+	if e.loopActive.Load() {
+		e.wake()
+	}
+}
+
+// Suspend hands control back to the parent shell via POSIX job control (Ctrl+Z / SIGTSTP) and
+// automatically restores raw rendering and invokes [UseResume] callbacks on fg (SIGCONT).
+func (e *Root) Suspend() error {
+	if _, ok := e.term.(suspendController); !ok {
+		return nil
+	}
+	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
+		return e.marshalCtrl(execRequest{kind: ctrlSuspend})
+	}
+	return e.suspendImmediate()
+}
+
+// ReleaseTerminal temporarily parks Matrix's input reader and flusher, clears graphics/window
+// overrides, and restores normal cooked terminal modes so external interactive commands can run.
+func (e *Root) ReleaseTerminal() error {
+	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
+		return e.marshalCtrl(execRequest{kind: ctrlRelease})
+	}
+	return e.releaseTerminalImmediate()
+}
+
+// RestoreTerminal re-enters raw terminal mode after [Root.ReleaseTerminal], refreshes viewport
+// dimensions, reapplies declarative [Window] state, forces a clean full redraw, and notifies [UseResume].
+func (e *Root) RestoreTerminal() error {
+	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
+		return e.marshalCtrl(execRequest{kind: ctrlRestore})
+	}
+	return e.restoreTerminalImmediate()
+}
+
+// Exec suspends the TUI via [Root.ReleaseTerminal], attaches the active TTY to cmd's nil standard
+// streams, scrubs OSC7577_TOKEN from the child environment, executes cmd.Run(), and restores the
+// TUI via [Root.RestoreTerminal].
+func (e *Root) Exec(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return nil
+	}
+	if e.isStopping() {
+		return context.Canceled
+	}
+	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
+		return e.marshalCtrl(execRequest{kind: ctrlExec, cmd: cmd})
+	}
+	return e.runExecImmediate(cmd)
+}
+
+// QueryCursorPosition queries the terminal's current 0-based cursor column and row via DSR (CSI 6 n).
+func (e *Root) QueryCursorPosition(ctx context.Context) (x, y int, err error) {
+	ev, err := queryTerminal(ctx, e, &e.cursorPosQ, seqQueryCursorPosition, e.noteCursorPosCancelLocked)
+	if err != nil {
+		return 0, 0, err
+	}
+	return ev.X, ev.Y, nil
+}
+
+// QueryCursorColor queries the terminal's current hardware cursor color via OSC 12.
+func (e *Root) QueryCursorColor(ctx context.Context) (Color, error) {
+	ev, err := queryTerminal(ctx, e, &e.cursorColorQ, seqQueryOSC12Cursor, nil)
+	if err != nil {
+		return NoColor, err
+	}
+	return ev.Color, nil
+}
+
+// Run mounts element, renders it on the terminal, and blocks until the application quits.
+// If the user exits via an unhandled Ctrl+C, Run returns [ErrInterrupted].
+func Run(element Node, opts ...Option) error {
+	return RunContext(context.Background(), element, opts...)
+}
+
+// RunContext mounts element like [Run] and stops when ctx is canceled.
+func RunContext(ctx context.Context, element Node, opts ...Option) error {
+	root, err := CreateRoot(opts...)
+	if err != nil {
+		return err
+	}
+	root.Render(element)
+	return root.Run(ctx)
+}
+
+var _ runtimeServices = (*Root)(nil)
+
+const (
+	defaultWorkerGrace        = 250 * time.Millisecond
+	defaultFlushGrace         = 500 * time.Millisecond
+	defaultUnmountGrace       = time.Second
+	defaultEmergencyGrace     = 2 * time.Second
+	defaultInputStallPatience = 2 * time.Second
+)
+
+type options struct {
+	Terminal             Terminal
+	CustomIO             bool
+	Input                io.Reader
+	Output               io.Writer
+	Env                  []string
+	HasEnv               bool
+	Clock                Clock
+	TargetFPS            int
+	TimeSlice            time.Duration
+	Theme                Theme
+	HasTheme             bool
+	AutoTheme            bool
+	DarkTheme            Theme
+	LightTheme           Theme
+	Title                string
+	Inline               bool
+	Mouse                MouseMode
+	SyncOutput           bool
+	DisableProbe         bool
+	ProbeTimeout         time.Duration
+	WithoutSignals       bool
+	DisableBracketPaste  bool
+	DisableFocusReport   bool
+	DisableScrollRegions bool
+	SpatialNavigation    bool
+	StrictMode           bool
+	RenderMode           SurfaceRenderMode
+	HasRenderMode        bool
+	ColorProfile         ColorProfile
+	HasColorProfile      bool
+	Caps                 Capabilities
+	HasCaps              bool
+	WindowWidth          int
+	WindowHeight         int
+	EventFilter          func(Event) Event
+	WithoutCatchPanics   bool
+}
+
+func defaultOptions() options {
+	dark := DefaultDarkTheme()
+	light := DefaultLightTheme()
+	return options{
+		TargetFPS:    60,
+		TimeSlice:    4 * time.Millisecond,
+		Theme:        dark,
+		DarkTheme:    dark,
+		LightTheme:   light,
+		Mouse:        MouseModeInherit,
+		SyncOutput:   true,
+		ProbeTimeout: defaultProbeTimeout,
+	}
 }
 
 func buildOptions(opts []Option) options {
@@ -312,12 +751,6 @@ type execRequest struct {
 	kind ctrlKind
 	cmd  *exec.Cmd
 	done chan error
-}
-
-type frameStatsSub struct {
-	interval time.Duration
-	lastPush time.Time
-	fn       func(FrameStats)
 }
 
 type queryQueue[T any] struct {
@@ -431,165 +864,6 @@ func (a appliedWindowState) equal(b appliedWindowState) bool {
 		(!a.hasResume || a.resume.equal(b.resume))
 }
 
-// Root coordinates terminal input, fiber reconciliation, layout, painting and VT output.
-type Root struct {
-	opts         options
-	term         Terminal
-	clock        Clock
-	renderer     *diffRenderer
-	compositor   *pixelCompositor
-	wasFullPixel bool
-	pixelSeq     uint32
-	pixelOut     []byte
-	host         *hostTree
-	reconciler   *reconciler
-	focus        *focusManager
-	app          AppHandle
-	themeFuncs   ThemeControls
-
-	rootEl Node
-
-	mu                sync.Mutex
-	width, height     int
-	theme             Theme
-	themeBase         Theme
-	themeOverrides    themeModeOverrides
-	useAutoPair       bool
-	manualTheme       bool
-	hasUserLight      bool
-	userLight         LightSource
-	hasUserRenderMode bool
-	userRenderMode    SurfaceRenderMode
-	hasUserDensity    bool
-	userDensity       Density
-	caps              Capabilities
-	probeState        *probeState
-	winState          appliedWindowState
-	windowFocused     bool
-	hoveredNode       *HostNode
-	hoverPath         []*HostNode
-	mouseShape        MouseShape
-	capturedNode      *HostNode
-	hoverScratch      []*HostNode
-	flushing          bool
-	forceFull         bool
-	needFrame         bool
-	work              frameWork
-	gfxErrIDs         []uint32
-	gfxHealDue        bool
-	gfxHealArmed      bool
-	gfxHealed         bool
-	gfxHealAt         time.Time
-	lastClipboard     string
-	hasClipboard      bool
-	lastPrimary       string
-	hasPrimary        bool
-	abovePending      []string
-	releaseMu         sync.Mutex
-	terminalReleased  atomic.Bool
-	releasedFromRaw   bool
-	osc7577Token      string
-
-	cursorPosQ          queryQueue[cursorPositionEvent]
-	cursorPosLateCount  int
-	cursorPosGraceUntil time.Time
-	cursorColorQ        queryQueue[cursorColorEvent]
-	clipboardInFlight   atomic.Int32
-	queryPendingCount   atomic.Int32
-
-	keySubs           subList[func(*KeyEvent)]
-	sizeSubs          subList[func(Rect)]
-	winFocusSubs      subList[func(bool)]
-	clipboardSubs     subList[func(string, bool)]
-	quitGuards        subList[func() bool]
-	resumeSubs        subList[func()]
-	frameSubs         subList[func(time.Duration)]
-	frameStatsSubs    subList[*frameStatsSub]
-	frameSubSnap      []func(time.Duration)
-	frameClockActive  bool
-	lastHeadlessFrame time.Time
-	hasFrameSubs      atomic.Bool
-	focusQ            []focusMove
-	lastStats         FrameStats
-	totalFrames       uint64
-	totalSkipped      uint64
-	fpsWinStart       time.Time
-	fpsWinFrames      int
-	fpsEWMA           float64
-	lastWriteDur      atomic.Int64
-	skippedFrames     atomic.Int64
-	interrupted       atomic.Bool
-	lastFilteredCtrlC time.Time
-
-	events        *eventQueue
-	execCh        chan execRequest
-	wakeCh        chan struct{}
-	flushCh       chan outputFrame
-	completed     chan FrameStats
-	writeErr      error
-	freeBufCh     chan []byte
-	flushDoneCh   chan struct{}
-	flushInFlight atomic.Int32
-	flushWG       sync.WaitGroup
-	termWriteMu   sync.Mutex
-	termRestored  atomic.Bool
-	rawEntered    atomic.Bool
-	quitOnce      sync.Once
-	quitCh        chan struct{}
-	inputStopOnce sync.Once
-	inputStopCh   chan struct{}
-	inputDone     chan struct{}
-	workerWG      sync.WaitGroup
-	workerMu      sync.Mutex
-	workersClosed bool
-	baseCtx       context.Context
-	cancel        context.CancelFunc
-
-	loopActive         atomic.Bool
-	loopGID            atomic.Uint64
-	pointerPressGID    atomic.Uint64
-	lastLoopBeat       atomic.Int64
-	loopBusySince      atomic.Int64
-	resetTickAfterExec atomic.Bool
-	runDone            chan struct{}
-	runDoneOnce        sync.Once
-	abandoned          atomic.Bool
-	shuttingDown       atomic.Bool
-	tornDown           bool
-	emergencyOnce      sync.Once
-}
-
-var _ runtimeServices = (*Root)(nil)
-
-const (
-	defaultWorkerGrace        = 250 * time.Millisecond
-	defaultFlushGrace         = 500 * time.Millisecond
-	defaultUnmountGrace       = time.Second
-	defaultEmergencyGrace     = 2 * time.Second
-	defaultInputStallPatience = 2 * time.Second
-)
-
-// Run mounts element, renders it on the terminal, and blocks until the application quits.
-// If the user exits via an unhandled Ctrl+C, Run returns [ErrInterrupted].
-func Run(element Node, opts ...Option) error {
-	return RunContext(context.Background(), element, opts...)
-}
-
-// RunContext mounts element like [Run] and also stops cleanly when ctx is canceled.
-func RunContext(ctx context.Context, element Node, opts ...Option) error {
-	root, err := CreateRoot(opts...)
-	if err != nil {
-		return err
-	}
-	root.Render(element)
-	return root.Run(ctx)
-}
-
-// CreateRoot opens (or wraps) the configured terminal and returns a [Root] ready to render into.
-func CreateRoot(opts ...Option) (*Root, error) {
-	return newRoot(buildOptions(opts))
-}
-
 func openConfiguredTerminal(opts options) (Terminal, error) {
 	if opts.Terminal != nil {
 		return opts.Terminal, nil
@@ -646,8 +920,11 @@ func openConfiguredTerminal(opts options) (Terminal, error) {
 }
 
 func newRoot(opts options) (*Root, error) {
+	const maxTargetFPS = int(time.Second / time.Microsecond)
 	if opts.TargetFPS <= 0 {
 		opts.TargetFPS = 60
+	} else if opts.TargetFPS > maxTargetFPS {
+		opts.TargetFPS = maxTargetFPS
 	}
 	if opts.TimeSlice <= 0 {
 		opts.TimeSlice = 4 * time.Millisecond
@@ -759,8 +1036,6 @@ func newRoot(opts options) (*Root, error) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-
 	e := &Root{
 		opts:          opts,
 		term:          t,
@@ -786,8 +1061,7 @@ func newRoot(opts options) (*Root, error) {
 		wakeCh:      make(chan struct{}, 1),
 		quitCh:      make(chan struct{}),
 		inputStopCh: make(chan struct{}),
-		baseCtx:     ctx,
-		cancel:      cancel,
+		baseDone:    make(chan struct{}),
 		runDone:     make(chan struct{}),
 	}
 	e.termRestored.Store(true)
@@ -840,6 +1114,8 @@ func newRoot(opts options) (*Root, error) {
 
 func (e *Root) appHandle() AppHandle { return e.app }
 
+func (e *Root) overlays() *overlayState { return &e.overlay }
+
 var rootShell = Component(rootShellComponent)
 
 func (e *Root) buildRootElement() Node {
@@ -864,138 +1140,18 @@ func (e *Root) themeControls(th Theme) ThemeControls {
 	return tc
 }
 
-// Render sets the root element tree, replacing any previous one. It may be called before [Root.Run]
-// and safely from any goroutine while the application is running.
-func (e *Root) Render(element Node) {
-	e.mu.Lock()
-	e.rootEl = element
-	e.mu.Unlock()
-	e.reconciler.Render(e.buildRootElement())
-}
-
-// Run starts the terminal event and render loop and blocks until [Root.Quit], [Root.Unmount],
-// Ctrl+C ([ErrInterrupted]), or ctx cancellation.
-func (e *Root) Run(ctx context.Context) error {
-	if ctx == nil {
-		return e.run()
-	}
-	if err := ctx.Err(); err != nil {
-		e.abortStart()
-		return err
-	}
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.forceQuit()
-		case <-done:
-		}
-	}()
-	err := e.run()
-	if err == nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
-}
-
-// Quit requests a graceful application exit, consulting any mounted [UseBeforeQuit] guards first.
-func (e *Root) Quit() {
-	e.quit()
-}
-
-// Unmount unconditionally stops the root, runs effect cleanups, detaches refs, and restores the terminal.
-func (e *Root) Unmount() {
-	e.forceQuit()
-	if !e.loopActive.Load() {
-		e.shuttingDown.Store(true)
-		e.mu.Lock()
-		already := e.tornDown
-		e.tornDown = true
-		e.mu.Unlock()
-		if !already {
-			if e.rawEntered.Load() {
-				e.restoreTerm()
-			}
-			e.stopWorkersAndUnmount(false)
-		}
+func (e *Root) waitRunDone() {
+	select {
+	case <-e.runDone:
 		return
+	default:
 	}
-	// The loop goroutine runs the cleanups and restores the terminal; wait for it
-	// unless it is the one asking, which tears down as soon as it returns.
-	if currentGoroutineID() != e.loopGID.Load() {
-		timer := time.NewTimer(defaultEmergencyGrace + defaultUnmountGrace)
-		defer timer.Stop()
-		select {
-		case <-e.runDone:
-		case <-timer.C:
-		}
+	timer := time.NewTimer(defaultEmergencyGrace + defaultUnmountGrace)
+	defer timer.Stop()
+	select {
+	case <-e.runDone:
+	case <-timer.C:
 	}
-}
-
-// FlushSync runs fn (when non-nil) on the urgent priority lane. In headless mode (when [Root.Run]
-// is not active), it drives reconciliation, layout, paint, and passive effects synchronously.
-func (e *Root) FlushSync(fn func()) {
-	if fn != nil {
-		e.reconciler.RunWithUrgentLane(fn)
-	}
-	if e.loopActive.Load() {
-		e.wake()
-		return
-	}
-	e.flushSync()
-}
-
-// StartTransition schedules every state update inside fn on an interruptible transition lane.
-func (e *Root) StartTransition(fn func()) {
-	if fn != nil {
-		e.reconciler.StartTransition(fn)
-	}
-}
-
-// Dispatch delivers an input [Event] ([KeyEvent], [MouseEvent], [PasteEvent], or [ResizeEvent])
-// to the root.
-func (e *Root) Dispatch(ev Event) {
-	if ev == nil {
-		return
-	}
-	if e.loopActive.Load() {
-		e.events.push(ev)
-		return
-	}
-	e.injectEvent(ev)
-	e.flushSync()
-}
-
-// Screen returns the front [Buffer] containing the cells most recently flushed by the renderer.
-func (e *Root) Screen() *Buffer {
-	return e.renderer.Front
-}
-
-// SetTheme dynamically switches the application Neo [Theme] at runtime and locks out automatic
-// OSC 11 / DEC mode 2031 theme overrides.
-func (e *Root) SetTheme(th Theme) {
-	if !th.initialized {
-		return
-	}
-	e.mu.Lock()
-	if e.theme == th && e.manualTheme && !e.useAutoPair && e.themeBase == th &&
-		e.themeOverrides == (themeModeOverrides{}) &&
-		!e.hasUserLight && !e.hasUserRenderMode && !e.hasUserDensity {
-		e.mu.Unlock()
-		return
-	}
-	e.theme = th
-	e.themeBase = th
-	e.themeOverrides = themeModeOverrides{}
-	e.hasUserLight = false
-	e.hasUserRenderMode = false
-	e.hasUserDensity = false
-	e.useAutoPair = false
-	e.manualTheme = true
-	e.forceFull = true
-	e.mu.Unlock()
-	e.scheduleRootRefresh()
 }
 
 func (e *Root) applyThemeAdjustmentsLocked(base Theme) Theme {
@@ -1125,60 +1281,6 @@ func (e *Root) resetThemeOverrides() {
 	})
 }
 
-// Theme returns the currently active Neo [Theme].
-func (e *Root) Theme() Theme {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.theme
-}
-
-// WindowSize returns the current terminal viewport rectangle.
-func (e *Root) WindowSize() Rect {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return Rect{W: e.width, H: e.height}
-}
-
-// WindowFocused reports whether the terminal emulator window currently has OS focus (DECSET 1004).
-func (e *Root) WindowFocused() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.windowFocused
-}
-
-// ActiveFocusID returns the ID of the currently focused element, or "" when nothing is focused.
-func (e *Root) ActiveFocusID() string {
-	return e.focus.Active()
-}
-
-// FocusVisible reports whether the focused element should draw a focus indicator
-// (:focus-visible): always, except after a pointer press put focus there and before the
-// keyboard is used again.
-func (e *Root) FocusVisible() bool {
-	return e.focus.FocusVisible()
-}
-
-// SetFocus moves keyboard focus to the element identified by id and marks it as focused. Called
-// from a handler answering a pointer press, it places focus the way the press itself does:
-// without a focus indicator until the keyboard is used.
-func (e *Root) SetFocus(id string) {
-	if gid := e.pointerPressGID.Load(); gid != 0 && gid == currentGoroutineID() {
-		e.focus.SetPointerFocus(id)
-		return
-	}
-	e.focus.SetFocus(id)
-}
-
-// Blur clears active keyboard focus so no element is focused.
-func (e *Root) Blur() {
-	e.focus.Blur()
-}
-
-// MoveFocus moves keyboard focus geometrically in dir using computed host layout rectangles.
-func (e *Root) MoveFocus(dir FocusDirection) bool {
-	return e.focus.MoveSpatial(e.host.Root, e.host.Portals, dir)
-}
-
 func (e *Root) hasOtherFocusable(id string) bool {
 	scope, trapped := focusScope(e.host.Root, e.host.Portals)
 	candidates := focusableIDs(scope)
@@ -1195,81 +1297,6 @@ func (e *Root) hasOtherFocusable(id string) bool {
 		}
 	}
 	return false
-}
-
-// Clock returns the active [Clock] used by timers and time-based hooks.
-func (e *Root) Clock() Clock {
-	return e.clock
-}
-
-// Capabilities returns the negotiated or simulated terminal [Capabilities].
-func (e *Root) Capabilities() Capabilities {
-	var caps Capabilities
-	_, hasApplier := e.term.(CapabilityApplier)
-	if cp, ok := e.term.(CapabilityProvider); ok && (!e.opts.HasCaps || hasApplier) {
-		caps = cp.Capabilities()
-	} else {
-		e.mu.Lock()
-		caps = e.caps
-		e.mu.Unlock()
-	}
-	if e.opts.HasColorProfile {
-		caps.ColorProfile = e.opts.ColorProfile
-	}
-	sanitizePlainCapabilities(&caps)
-	return caps
-}
-
-// PrintAbove renders each non-nil node once at the root's live width, theme, and capabilities
-// and inserts the resulting styled output above the live inline UI block.
-// On the alternate screen, PrintAbove is a safe no-op.
-func (e *Root) PrintAbove(nodes ...Node) {
-	if len(nodes) == 0 {
-		return
-	}
-	e.mu.Lock()
-	w := e.width
-	th := e.theme
-	e.mu.Unlock()
-	if w <= 0 {
-		w = 80
-	}
-	opts := options{
-		WindowWidth: w,
-		Theme:       th,
-		HasTheme:    true,
-		Caps:        e.Capabilities(),
-		HasCaps:     true,
-	}
-	var lines []string
-	for _, node := range nodes {
-		if node == nil {
-			continue
-		}
-		lines = append(lines, renderNodeString(node, opts))
-	}
-	if len(lines) == 0 {
-		return
-	}
-	e.mu.Lock()
-	e.abovePending = append(e.abovePending, lines...)
-	e.needFrame = true
-	e.mu.Unlock()
-	if e.loopActive.Load() {
-		e.wake()
-	}
-}
-
-// Suspend hands control back to the parent shell via POSIX job control (Ctrl+Z / SIGTSTP) and
-// automatically restores raw rendering and invokes [UseResume] callbacks on `fg` (SIGCONT).
-func (e *Root) Suspend() error {
-	if _, ok := e.term.(suspendController); !ok {
-		return nil
-	}
-	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
-		return e.marshalCtrl(execRequest{kind: ctrlSuspend})
-	}
-	return e.suspendImmediate()
 }
 
 func (e *Root) suspendImmediate() error {
@@ -1335,15 +1362,6 @@ func (e *Root) marshalCtrl(req execRequest) error {
 	}
 }
 
-// ReleaseTerminal temporarily parks Matrix's input reader and flusher, clears graphics/window
-// overrides, and restores normal cooked terminal modes so external interactive commands can run.
-func (e *Root) ReleaseTerminal() error {
-	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
-		return e.marshalCtrl(execRequest{kind: ctrlRelease})
-	}
-	return e.releaseTerminalImmediate()
-}
-
 func (e *Root) releaseTerminalImmediate() error {
 	e.releaseMu.Lock()
 	defer e.releaseMu.Unlock()
@@ -1384,15 +1402,6 @@ func (e *Root) releaseTerminalImmediate() error {
 	}
 	e.releasedFromRaw = wasRaw
 	return nil
-}
-
-// RestoreTerminal re-enters raw terminal mode after [Root.ReleaseTerminal], refreshes viewport
-// dimensions, reapplies declarative [Window] state, forces a clean full redraw, and notifies [UseResume].
-func (e *Root) RestoreTerminal() error {
-	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
-		return e.marshalCtrl(execRequest{kind: ctrlRestore})
-	}
-	return e.restoreTerminalImmediate()
 }
 
 func (e *Root) restoreTerminalImmediate() error {
@@ -1438,9 +1447,9 @@ func (e *Root) restoreTerminalImmediate() error {
 	e.mu.Lock()
 	e.winState = appliedWindowState{
 		inline:       e.renderer.Inline,
-		mouse:        e.opts.Mouse,
-		bracketPaste: !e.opts.DisableBracketPaste,
-		kittyFlags:   defaultKittyKeyboardFlags,
+		mouse:        e.winState.mouse,
+		bracketPaste: e.winState.bracketPaste,
+		kittyFlags:   e.winState.kittyFlags,
 	}
 	e.forceFull = true
 	e.needFrame = true
@@ -1458,22 +1467,6 @@ func (e *Root) restoreTerminalImmediate() error {
 	}
 	e.wake()
 	return nil
-}
-
-// Exec suspends the TUI via [Root.ReleaseTerminal], attaches the active TTY to cmd's nil standard
-// streams, scrubs OSC7577_TOKEN from the child environment, executes cmd.Run(), and restores the
-// TUI via [Root.RestoreTerminal].
-func (e *Root) Exec(cmd *exec.Cmd) error {
-	if cmd == nil {
-		return nil
-	}
-	if e.isStopping() {
-		return context.Canceled
-	}
-	if e.loopActive.Load() && currentGoroutineID() != e.loopGID.Load() {
-		return e.marshalCtrl(execRequest{kind: ctrlExec, cmd: cmd})
-	}
-	return e.runExecImmediate(cmd)
 }
 
 func (e *Root) runExecImmediate(cmd *exec.Cmd) error {
@@ -1549,7 +1542,7 @@ func stripEnvKey(env []string, key string) []string {
 
 const cursorPosCancelGrace = 200 * time.Millisecond
 
-func queryTerminal[T any](e *Root, ctx context.Context, q *queryQueue[T], seq string, onCancelLocked func()) (T, error) {
+func queryTerminal[T any](ctx context.Context, e *Root, q *queryQueue[T], seq string, onCancelLocked func()) (T, error) {
 	var zero T
 	if ctx == nil {
 		ctx = context.Background()
@@ -1625,24 +1618,6 @@ func (e *Root) noteCursorPosCancelLocked() {
 	e.cursorPosGraceUntil = now.Add(cursorPosCancelGrace)
 }
 
-// QueryCursorPosition queries the terminal's current 0-based cursor column and row via DSR (CSI 6 n).
-func (e *Root) QueryCursorPosition(ctx context.Context) (x, y int, err error) {
-	ev, err := queryTerminal(e, ctx, &e.cursorPosQ, seqQueryCursorPosition, e.noteCursorPosCancelLocked)
-	if err != nil {
-		return 0, 0, err
-	}
-	return ev.X, ev.Y, nil
-}
-
-// QueryCursorColor queries the terminal's current hardware cursor color via OSC 12.
-func (e *Root) QueryCursorColor(ctx context.Context) (Color, error) {
-	ev, err := queryTerminal(e, ctx, &e.cursorColorQ, seqQueryOSC12Cursor, nil)
-	if err != nil {
-		return NoColor, err
-	}
-	return ev.Color, nil
-}
-
 func (e *Root) expectingCursorPosition() bool {
 	return e.cursorPosPending() > 0
 }
@@ -1691,23 +1666,6 @@ func (e *Root) deliverCursorPosition(ev cursorPositionEvent) bool {
 func (e *Root) deliverCursorColor(ev cursorColorEvent) bool {
 	decPositive(&e.queryPendingCount)
 	return e.cursorColorQ.deliver(ev)
-}
-
-// LastFrameStats returns a thread-safe snapshot of the most recently completed frame's [FrameStats].
-func (e *Root) LastFrameStats() FrameStats {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.lastStats
-}
-
-func (e *Root) subscribeFrameStats(interval time.Duration, fn func(FrameStats)) Cleanup {
-	if fn == nil {
-		return func() {}
-	}
-	if interval <= 0 {
-		interval = 250 * time.Millisecond
-	}
-	return subscribeLocked(&e.mu, &e.frameStatsSubs, &frameStatsSub{interval: interval, fn: fn})
 }
 
 func (e *Root) setWindowFocused(focused bool) {
@@ -1891,14 +1849,46 @@ func (e *Root) spawnWorker(ctx context.Context, fn func(context.Context)) {
 		defer func() {
 			_ = recover()
 		}()
-		merged, cancel := context.WithCancel(e.baseCtx)
+		parent := ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		merged, cancel := context.WithCancel(parent)
 		defer cancel()
-		if ctx != nil {
-			stop := context.AfterFunc(ctx, cancel)
-			defer stop()
+		if e.baseStopped() {
+			cancel()
+		} else if merged.Err() == nil {
+			watchDone := make(chan struct{})
+			defer func() {
+				cancel()
+				<-watchDone
+			}()
+			go func() {
+				defer close(watchDone)
+				select {
+				case <-e.baseDone:
+					cancel()
+				case <-merged.Done():
+				}
+			}()
 		}
 		fn(merged)
 	}()
+}
+
+func (e *Root) stopBase() {
+	e.baseDoneOnce.Do(func() {
+		close(e.baseDone)
+	})
+}
+
+func (e *Root) baseStopped() bool {
+	select {
+	case <-e.baseDone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Root) wake() {
@@ -2018,9 +2008,16 @@ func (e *Root) computeWindowState() appliedWindowState {
 }
 
 func (e *Root) syncWindows() (screenSwitched bool) {
+	if e.terminalReleased.Load() {
+		return false
+	}
 	next := e.computeWindowState()
 
 	e.mu.Lock()
+	if e.terminalReleased.Load() {
+		e.mu.Unlock()
+		return false
+	}
 	prev := e.winState
 	if next.equal(prev) {
 		e.mu.Unlock()
@@ -2029,10 +2026,6 @@ func (e *Root) syncWindows() (screenSwitched bool) {
 	e.winState = next
 	w, h := e.width, e.height
 	e.mu.Unlock()
-
-	if e.terminalReleased.Load() {
-		return false
-	}
 
 	if next.inline != prev.inline {
 		screenSwitched = true

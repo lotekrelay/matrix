@@ -5,13 +5,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestCounter(t *testing.T) {
-	h := utils.Render(t, appView(),
-		utils.WithSize(80, 24),
-		utils.WithRootOptions(m.WithAutoTheme(darkTheme, lightTheme)),
+	h := matrixtest.Render(t, appView(),
+		matrixtest.WithSize(80, 24),
+		matrixtest.WithRootOptions(m.WithAutoTheme(darkTheme, lightTheme)),
 	)
 	h.ExpectText("Counter")
 	h.ExpectText("50%")
@@ -20,7 +20,7 @@ func TestCounter(t *testing.T) {
 		h.Press("+")
 	}
 	h.Advance(600 * time.Millisecond)
-	h.ExpectText("80%")
+	h.ExpectText("56%")
 
 	h.Press("r")
 	h.Advance(600 * time.Millisecond)

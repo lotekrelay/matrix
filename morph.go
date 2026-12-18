@@ -531,8 +531,10 @@ type morphPixelGeometry struct {
 	alpha            bool
 }
 
-func surfaceWidenSides(cfg morphVisual, rect, body Rect, physCW int) bool {
-	return cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Shadow && body.X-rect.X >= 1 && rect.W*physCW >= 120
+func surfaceWidenSides(cfg morphVisual, rect, body Rect, physCW int, proto GraphicsMode) bool {
+	halo := body.X - rect.X
+	return proto == GraphicsKitty && cfg.Opaque && cfg.CustomBG.IsSet() && cfg.Shadow &&
+		halo >= 1 && rect.W >= 2*(halo+2)+1 && rect.W*physCW >= 120
 }
 
 func computeMorphPixelGeometry(rect, body Rect, cfg morphVisual, physCW, physCH int, proto GraphicsMode) morphPixelGeometry {
@@ -576,10 +578,10 @@ func computeMorphPixelGeometry(rect, body Rect, cfg morphVisual, physCW, physCH 
 	} else {
 		g.padX = math.Round((float64(halo) + 0.5) * fcw)
 		g.padY = math.Round((float64(halo) + 0.5) * fch)
-		// Modern elevated Opaque+CustomBG cards inset horizontally to ringX so even-width
-		// centered cards hit exact web dimensions (e.g. 36 cols -> 320px) with generous
+		// Elevated Opaque+CustomBG cards inset horizontally to ringX so even-width
+		// centered cards hit exact target dimensions (e.g. 36 cols -> 320px) with
 		// drop-shadow room and zero corner clipping (paintNativePixelPerimeter widens side strips).
-		if surfaceWidenSides(cfg, rect, body, physCW) {
+		if surfaceWidenSides(cfg, rect, body, physCW, proto) {
 			g.padX = ringX
 		}
 		if g.padX*2 >= pixW-2 {
@@ -765,7 +767,7 @@ func resolveSurfaceRim(cfg morphVisual, th *Theme) (uint8, Color) {
 		return rimAll, slateInk.Alpha(0.075)
 	case cfg.Opaque && cfg.Elevation > 0 && !cfg.Convex:
 		return rimLit, th.FilledBorder
-	case cfg.Elevation == 0:
+	case cfg.Elevation == 0 || (cfg.Elevation > 0 && !cfg.Shadow && !cfg.Convex && !cfg.Filled):
 		cur := th.FG
 		if cfg.Role != RoleDefault && !cfg.Filled {
 			cur = th.RoleColor(cfg.Role)
@@ -785,7 +787,10 @@ func surfaceShadows(cfg morphVisual, topLeft bool, th *Theme, scale, cellW, cell
 	}
 	resolve := func(v morphVisual) morphShadows {
 		if v.Opaque && v.CustomBG.IsSet() && v.Elevation > 0 && !v.Convex && !v.Glass {
-			// Modern flat-elevated card with distinct CustomBG: cast a clean dark ambient
+			if !v.Shadow {
+				return morphShadows{}
+			}
+			// Flat-elevated card with distinct CustomBG: cast a dark ambient
 			// drop shadow instead of a bright top-left neumorphic outer glow.
 			var s morphShadows
 			shd := NeoBlack.Alpha(0.50)
@@ -801,7 +806,14 @@ func surfaceShadows(cfg morphVisual, topLeft bool, th *Theme, scale, cellW, cell
 			}
 			return s
 		}
-		return resolveMorphShadows(v.Elevation, v.Pressed, v.Convex, v.Glass, topLeft, th, scale, cellW, cellH)
+		if v.Elevation > 0 && !v.Convex && !v.Shadow {
+			return morphShadows{}
+		}
+		elev := v.Elevation
+		if elev == 0 && v.Shadow {
+			elev = 1
+		}
+		return resolveMorphShadows(elev, v.Pressed, v.Convex, v.Glass, topLeft, th, scale, cellW, cellH)
 	}
 	to := resolve(cfg)
 	from, ok := cfg.fromVisual()
@@ -1156,46 +1168,59 @@ func surfacePixelInterior(rect, body Rect, cfg morphVisual) (inner Rect, ok bool
 	return Rect{X: body.X + 1, Y: body.Y + 1, W: body.W - 2, H: body.H - 2}, true
 }
 
-func surfaceBodyRect(rect Rect, cfg morphVisual) Rect {
-	halo := 0
-	minDim := morphMinDim(cfg.Borderless)
-	if cfg.Shadow && rect.W >= minDim && rect.H >= minDim {
-		halo = 1
+func surfacePaintRect(body Rect, cfg morphVisual, native bool) Rect {
+	if !native || !cfg.Shadow || cfg.Skeleton || body.W < 3 || body.H < 3 {
+		return body
 	}
 	return Rect{
-		X: rect.X + halo,
-		Y: rect.Y + halo,
-		W: rect.W - 2*halo,
-		H: rect.H - 2*halo,
+		X: body.X - 1,
+		Y: body.Y - 1,
+		W: body.W + 2,
+		H: body.H + 2,
 	}
 }
 
-// morphOcclusionRect returns the opaque terminal cell interior of a floating morphonic surface
-// so lower Kitty/Sixel placements are split cleanly around crisp text while straight-alpha
-// Kitty perimeter shadow strips blend translucently over whatever lies behind them.
-func morphOcclusionRect(buf *Buffer, rect Rect, st Style, th Theme) Rect {
+// morphOcclusionRect returns the Kitty placement cut-out interior of a floating morphonic surface
+// along with the sub-rect opaqueFill guaranteed to be overwritten by an opaque interior fillRect.
+func morphOcclusionRect(buf *Buffer, rect Rect, st Style, th Theme) (inner, opaqueFill Rect) {
 	if buf == nil || rect.Empty() || !st.Morph {
-		return rect
+		return rect, Rect{}
 	}
 	cfg := morphVisualFromStyle(st, th)
 	proto, native := isNativePixelProto(cfg.RenderMode, buf.Caps)
 	if !native || proto != GraphicsKitty {
-		return rect
+		return rect, Rect{}
 	}
-	body := surfaceBodyRect(rect, cfg)
-	if body.Empty() {
-		return Rect{}
-	}
+	body := rect
 	if cfg.Borderless && surfaceIsPlain(cfg) {
 		switch {
 		case !surfaceHasRelief(cfg), body.H == 2:
-			return Rect{}
+			return Rect{}, Rect{}
 		case body.H == 1 && !surfaceHasRecess(cfg):
-			return Rect{}
+			return Rect{}, Rect{}
 		}
 	}
-	inner, _ := surfacePixelInterior(rect, body, cfg)
-	return inner
+	paintRect := surfacePaintRect(body, cfg, true)
+	inner, ok := surfacePixelInterior(paintRect, body, cfg)
+	if !ok || inner.Empty() {
+		return inner, Rect{}
+	}
+	if !cfg.Glass && !cfg.Skeleton {
+		bgOK := surfaceInteriorBG(cfg, &th)
+		if from, ok := cfg.fromVisual(); ok {
+			bgOK = Mix(surfaceInteriorBG(from, &th), bgOK, surfaceTweenEase(cfg.TweenT))
+		}
+		if bgOK.IsSet() && bgOK.IsOpaque() {
+			fill := inner
+			physCW, _ := cellPixels(buf.Caps)
+			if surfaceWidenSides(cfg, paintRect, body, physCW, proto) && fill.W > 2 {
+				fill.X++
+				fill.W -= 2
+			}
+			opaqueFill = fill
+		}
+	}
+	return inner, opaqueFill
 }
 
 func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight bool) {
@@ -1204,15 +1229,13 @@ func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight boo
 	}
 	cfg := morphVisualFromStyle(st, th)
 	cfg.AsymRight = asymRight
-	body := surfaceBodyRect(rect, cfg)
-	if body.Empty() {
-		return
-	}
+	body := rect
 	proto, native := isNativePixelProto(cfg.RenderMode, buf.Caps)
 	if !native || cfg.TweenT <= 0 || cfg.TweenT >= 1 {
 		cfg.Tween = surfaceTweenFrom{}
 		cfg.TweenT = 0
 	}
+	paintRect := surfacePaintRect(body, cfg, native)
 
 	if cfg.Borderless && surfaceIsPlain(cfg) && !surfaceDrawsPerimeter(body, cfg) {
 		return
@@ -1223,7 +1246,7 @@ func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight boo
 	}
 
 	fill := body
-	if inner, ok := surfacePixelInterior(rect, body, cfg); ok {
+	if inner, ok := surfacePixelInterior(paintRect, body, cfg); ok {
 		fill = inner
 		if native {
 			if cfg.Glass && body.H >= 3 {
@@ -1232,17 +1255,19 @@ func paintMorphSurface(buf *Buffer, rect Rect, st Style, th Theme, asymRight boo
 			physCW, _ := cellPixels(buf.Caps)
 			var snap bgSnapshot
 			if proto == GraphicsSixel {
-				snap = capturePerimeterSnapshot(buf, rect, body, cfg, physCW)
+				snap = capturePerimeterSnapshot(buf, paintRect, body, cfg, physCW, proto)
 			}
-			paintNativePixelPerimeter(buf, rect, body, cfg, bgOK, &th, th.Light, &snap, proto)
+			paintNativePixelPerimeter(buf, paintRect, body, cfg, bgOK, &th, th.Light, &snap, proto)
 			// When left/right strips were widened by 1 col to cover large corner radii at padX == ringX,
 			// keep those 2 outermost interior columns unpainted so transparent curve shadows don't expose cell BG.
-			if surfaceWidenSides(cfg, rect, body, physCW) && fill.W > 2 {
+			if surfaceWidenSides(cfg, paintRect, body, physCW, proto) && fill.W > 2 {
+				clearColumnGlyphs(buf, fill.X, fill.Y, fill.Y+fill.H)
+				clearColumnGlyphs(buf, fill.X+fill.W-1, fill.Y, fill.Y+fill.H)
 				fill.X++
 				fill.W -= 2
 			}
 		} else {
-			paintCellPerimeter(buf, rect, body, cfg, bgOK, &th)
+			paintCellPerimeter(buf, body, cfg, bgOK, &th)
 		}
 	}
 	if fill.Empty() {
@@ -1314,6 +1339,19 @@ func clearPerimeterGlyphs(buf *Buffer, body Rect) {
 	for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
 		clearCell(x0, y)
 		clearCell(x1, y)
+	}
+}
+
+func clearColumnGlyphs(buf *Buffer, x, y0, y1 int) {
+	clip := buf.clipRect()
+	if x < clip.X || x >= clip.X+clip.W {
+		return
+	}
+	for y := max(y0, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
+		cur := buf.At(x, y)
+		if cur.Rune != ' ' || cur.Grapheme != "" || cur.Width != 1 || cur.Attrs != 0 {
+			buf.setCell(x, y, blankCell(cur.BG))
+		}
 	}
 }
 
@@ -1430,7 +1468,7 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 	var uniformBGRGB [3]float64
 	uniformBG := true
 	if !alpha {
-		bgBytes, uniformBGRGB, uniformBG = isUniformPerimeterBG(rect, body, cfg, physCW, snapshotBG, th.BG)
+		bgBytes, uniformBGRGB, uniformBG = isUniformPerimeterBG(rect, body, cfg, physCW, proto, snapshotBG, th.BG)
 	}
 
 	cacheKey := surfaceStripCacheKey{
@@ -1454,7 +1492,7 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 	case uniformBG:
 		cacheKey.bgRGB = bgBytes
 	default:
-		cacheKey.bgHash = hashPerimeterBG(rect, body, cfg, physCW, snapshotBG, th.BG)
+		cacheKey.bgHash = hashPerimeterBG(rect, body, cfg, physCW, proto, snapshotBG, th.BG)
 	}
 
 	if body.H == 1 {
@@ -1470,10 +1508,10 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 			putCachedSurfaceStrips(cacheKey, set)
 		}
 		if set.strips[0].pb != nil {
-			buf.drawImage(surfaceStripID(rect, 10), leftRect, set.strips[0].pb, set.strips[0].hash, proto)
+			buf.drawImage(surfaceStripID(rect, 10), leftRect, set.strips[0].pb, set.strips[0].hash, set.strips[0].opaque, proto)
 		}
 		if set.strips[1].pb != nil {
-			buf.drawImage(surfaceStripID(rect, 11), rightRect, set.strips[1].pb, set.strips[1].hash, proto)
+			buf.drawImage(surfaceStripID(rect, 11), rightRect, set.strips[1].pb, set.strips[1].hash, set.strips[1].opaque, proto)
 		}
 		return
 	}
@@ -1485,7 +1523,8 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 	// When Opaque+CustomBG sets padX == ringX, the vertical rim and rounded corner curve
 	// extend into the outermost column of inner; widen left/right strips by 1 cell (z < 0,
 	// painting over cell BG and under text/children) so large radii never show a square step.
-	if surfaceWidenSides(cfg, rect, body, physCW) {
+	widenSides := surfaceWidenSides(cfg, rect, body, physCW, proto)
+	if widenSides {
 		leftCols = halo + 2
 		rightCols = halo + 2
 	}
@@ -1515,17 +1554,25 @@ func paintNativePixelPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg
 		putCachedSurfaceStrips(cacheKey, set)
 	}
 	if set.strips[0].pb != nil {
-		buf.drawImage(surfaceStripID(rect, 0), topStrip, set.strips[0].pb, set.strips[0].hash, proto)
+		buf.drawImage(surfaceStripID(rect, 0), topStrip, set.strips[0].pb, set.strips[0].hash, set.strips[0].opaque, proto)
 	}
 	if set.strips[1].pb != nil {
-		buf.drawImage(surfaceStripID(rect, 1), botStrip, set.strips[1].pb, set.strips[1].hash, proto)
+		buf.drawImage(surfaceStripID(rect, 1), botStrip, set.strips[1].pb, set.strips[1].hash, set.strips[1].opaque, proto)
 	}
 	if midH > 0 {
 		if set.strips[2].pb != nil {
-			buf.drawImage(surfaceStripID(rect, 2), leftStrip, set.strips[2].pb, set.strips[2].hash, proto)
+			if widenSides {
+				buf.drawImageUnderlay(surfaceStripID(rect, 2), leftStrip, set.strips[2].pb, set.strips[2].hash, set.strips[2].opaque, proto)
+			} else {
+				buf.drawImage(surfaceStripID(rect, 2), leftStrip, set.strips[2].pb, set.strips[2].hash, set.strips[2].opaque, proto)
+			}
 		}
 		if set.strips[3].pb != nil {
-			buf.drawImage(surfaceStripID(rect, 3), rightStrip, set.strips[3].pb, set.strips[3].hash, proto)
+			if widenSides {
+				buf.drawImageUnderlay(surfaceStripID(rect, 3), rightStrip, set.strips[3].pb, set.strips[3].hash, set.strips[3].opaque, proto)
+			} else {
+				buf.drawImage(surfaceStripID(rect, 3), rightStrip, set.strips[3].pb, set.strips[3].hash, set.strips[3].opaque, proto)
+			}
 		}
 	}
 }
@@ -1734,10 +1781,10 @@ func colorsNearEqual(a, b Color) bool {
 		absInt(int(ab)-int(bb)) <= 2
 }
 
-// paintCellPerimeter renders seamless elevated half-block surfaces with directional
-// flush drop shadows, crisp focus accents, curved outlines for flat cards, and smooth
-// parent-blended pill end-caps for first-class text rendering across every terminal.
-func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color, th *Theme) {
+// paintCellPerimeter renders continuous elevated half-block surfaces with directional
+// flush drop shadows, focus accents, curved outlines for flat cards, and
+// parent-blended pill end-caps for text rendering across terminals.
+func paintCellPerimeter(buf *Buffer, body Rect, cfg morphVisual, bg Color, th *Theme) {
 	x0, y0 := body.X, body.Y
 	x1, y1 := x0+body.W-1, y0+body.H-1
 	clip := buf.clipRect()
@@ -1807,7 +1854,7 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 
 	// Flat outlined cards (where interior matches the backdrop) use a curved 1px outline
 	// with zero floating gap; every elevated, recessed, shadowed, glass, filled, tinted,
-	// or focused surface renders as a seamless half-block surface contour with flush shadow.
+	// or focused surface renders as a continuous half-block surface contour with flush shadow.
 	outerSample := outerBGAt(x0, y0)
 	isFlatOutline := !cfg.Glass && !cfg.Filled && !cfg.Shadow && !cfg.Borderless && !cfg.Skeleton &&
 		cfg.Elevation == 0 && colorsNearEqual(bg, outerSample)
@@ -1815,7 +1862,7 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 	if !isFlatOutline {
 		// Subtle directional micro-shading preserves light-source cues without creating
 		// chunky half-cell stripes.
-		microLit, microDark := 0.04, 0.04
+		microLit, microDark := 0.055, 0.055
 		if cfg.Filled && !cfg.Glass {
 			microLit, microDark = 0.07, 0.09
 		} else if cfg.Skeleton || cfg.Elevation == 0 {
@@ -1837,20 +1884,14 @@ func paintCellPerimeter(buf *Buffer, rect, body Rect, cfg morphVisual, bg Color,
 			return out
 		}
 
-		castShadow := (cfg.Elevation > 0 || cfg.Shadow) && !cfg.Skeleton
+		castShadow := cfg.Shadow && cfg.Elevation >= 0 && !cfg.Skeleton
 		shadowAlpha := 0.0
 		if castShadow {
 			elevNorm := clamp01(float64(max(1, cfg.Elevation)) / float64(MaxElevation))
 			if th.Mode == ModeLight {
-				shadowAlpha = 0.11 + 0.08*elevNorm
-				if cfg.Shadow {
-					shadowAlpha = max(shadowAlpha, 0.17)
-				}
+				shadowAlpha = 0.34 + 0.24*elevNorm
 			} else {
-				shadowAlpha = 0.24 + 0.14*elevNorm
-				if cfg.Shadow {
-					shadowAlpha = max(shadowAlpha, 0.34)
-				}
+				shadowAlpha = 0.54 + 0.26*elevNorm
 			}
 			if th.ShadowIntensity > 0 {
 				scale := min(1.6, th.ShadowIntensity/DefaultShadowIntensity)
@@ -2000,15 +2041,17 @@ const (
 )
 
 type cachedPixelStrip struct {
-	pb   *Framebuffer
-	hash uint64
+	pb     *Framebuffer
+	hash   uint64
+	opaque bool
 }
 
 func newCachedPixelStrip(pb *Framebuffer) cachedPixelStrip {
 	if pb == nil {
 		return cachedPixelStrip{}
 	}
-	return cachedPixelStrip{pb: pb, hash: pb.ContentHash()}
+	hash, opaque := pb.contentHashAndOpacity()
+	return cachedPixelStrip{pb: pb, hash: hash, opaque: opaque}
 }
 
 type surfaceStripSet struct {
@@ -2236,10 +2279,10 @@ func (s *bgSnapshot) at(cx, cy int) Color {
 	return NoColor
 }
 
-func capturePerimeterSnapshot(buf *Buffer, rect, body Rect, cfg morphVisual, physCW int) bgSnapshot {
+func capturePerimeterSnapshot(buf *Buffer, rect, body Rect, cfg morphVisual, physCW int, proto GraphicsMode) bgSnapshot {
 	if body.H != 1 {
 		ring := body.X - rect.X + 1
-		if surfaceWidenSides(cfg, rect, body, physCW) {
+		if surfaceWidenSides(cfg, rect, body, physCW, proto) {
 			ring++
 		}
 		return sampleRingSnapshot(buf, rect, ring)
@@ -2278,10 +2321,10 @@ func forEachRingCell(rect Rect, ringX, ringY int, fn func(x, y int) bool) bool {
 	return true
 }
 
-func perimeterRingWidths(rect, body Rect, cfg morphVisual, physCW int) (ringX, ringY int) {
+func perimeterRingWidths(rect, body Rect, cfg morphVisual, physCW int, proto GraphicsMode) (ringX, ringY int) {
 	ring := body.X - rect.X + 1
 	ringX, ringY = ring, ring
-	if surfaceWidenSides(cfg, rect, body, physCW) {
+	if surfaceWidenSides(cfg, rect, body, physCW, proto) {
 		ringX++
 	}
 	return ringX, ringY
@@ -2317,7 +2360,7 @@ func fallbackRGBBytes(fallback Color) [3]uint8 {
 	return [3]uint8{r, g, b}
 }
 
-func hashPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, snapshotBG *bgSnapshot, fallback Color) uint64 {
+func hashPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, proto GraphicsMode, snapshotBG *bgSnapshot, fallback Color) uint64 {
 	fb := fallbackRGBBytes(fallback)
 	h := fnv64Offset
 	add := func(x, y int) bool {
@@ -2333,12 +2376,12 @@ func hashPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, snapshotBG *b
 		add(body.X+body.W-1, body.Y)
 		return h
 	}
-	ringX, ringY := perimeterRingWidths(rect, body, cfg, physCW)
+	ringX, ringY := perimeterRingWidths(rect, body, cfg, physCW, proto)
 	forEachRingCell(rect, ringX, ringY, add)
 	return h
 }
 
-func isUniformPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, snapshotBG *bgSnapshot, fallback Color) ([3]uint8, [3]float64, bool) {
+func isUniformPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, proto GraphicsMode, snapshotBG *bgSnapshot, fallback Color) ([3]uint8, [3]float64, bool) {
 	fb := fallbackRGBBytes(fallback)
 	toSRGB := func(c [3]uint8) [3]float64 {
 		return [3]float64{float64(c[0]) / 255.0, float64(c[1]) / 255.0, float64(c[2]) / 255.0}
@@ -2357,7 +2400,7 @@ func isUniformPerimeterBG(rect, body Rect, cfg morphVisual, physCW int, snapshot
 		return first, toSRGB(first), true
 	}
 
-	ringX, ringY := perimeterRingWidths(rect, body, cfg, physCW)
+	ringX, ringY := perimeterRingWidths(rect, body, cfg, physCW, proto)
 	if ringY*2 > rect.H || ringX*2 > rect.W {
 		return fb, [3]float64{}, false
 	}

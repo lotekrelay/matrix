@@ -29,11 +29,13 @@ type focusManager struct {
 	order    []string
 	activeID string
 	// pointer records that a pointer press was the last thing to place focus.
-	pointer   bool
-	unchecked bool
-	onChange  func(prev, next string)
-	notified  string
-	subs      subList[func(activeID string)]
+	pointer    bool
+	unchecked  bool
+	hasRemoved bool
+	removedIdx int
+	onChange   func(prev, next string)
+	notified   string
+	subs       subList[func(activeID string)]
 
 	// Only the commit loop changes the stack of modal return targets.
 	traps []focusReturn
@@ -45,7 +47,7 @@ type focusReturn struct {
 }
 
 func newFocusManager(onChange func(prev, next string)) *focusManager {
-	return &focusManager{onChange: onChange}
+	return &focusManager{onChange: onChange, removedIdx: -1}
 }
 
 func (fm *focusManager) Subscribe(fn func(activeID string)) func() {
@@ -90,6 +92,10 @@ func (fm *focusManager) Register(id string, autoFocus bool) bool {
 		fm.activeID = id
 		changed = true
 	}
+	if changed || fm.activeID == id {
+		fm.hasRemoved = false
+		fm.removedIdx = -1
+	}
 	focused := fm.activeID == id
 	fm.mu.Unlock()
 	if changed {
@@ -103,24 +109,18 @@ func (fm *focusManager) Unregister(id string) {
 	idx := slices.Index(fm.order, id)
 	if idx >= 0 {
 		fm.order = append(fm.order[:idx], fm.order[idx+1:]...)
-	}
-	changed := false
-	if fm.activeID == id {
-		if len(fm.order) > 0 {
-			nextIdx := idx
-			if nextIdx < 0 || nextIdx >= len(fm.order) {
-				nextIdx = 0
-			}
-			fm.activeID = fm.order[nextIdx]
-		} else {
-			fm.activeID = ""
+		if fm.hasRemoved && idx < fm.removedIdx {
+			fm.removedIdx--
 		}
-		changed = true
+	}
+	if fm.activeID == id {
+		fm.unchecked = true
+		if idx >= 0 {
+			fm.hasRemoved = true
+			fm.removedIdx = idx
+		}
 	}
 	fm.mu.Unlock()
-	if changed {
-		fm.notify()
-	}
 }
 
 func (fm *focusManager) Active() string {
@@ -138,6 +138,8 @@ func (fm *focusManager) FocusVisible() bool {
 func (fm *focusManager) setFocus(id string, updatePointer, pointer bool) {
 	fm.mu.Lock()
 	if fm.activeID == id && (!updatePointer || fm.pointer == pointer) {
+		fm.hasRemoved = false
+		fm.removedIdx = -1
 		fm.mu.Unlock()
 		return
 	}
@@ -145,6 +147,8 @@ func (fm *focusManager) setFocus(id string, updatePointer, pointer bool) {
 	if updatePointer {
 		fm.pointer = pointer
 	}
+	fm.hasRemoved = false
+	fm.removedIdx = -1
 	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
 	fm.mu.Unlock()
 	fm.notify()
@@ -209,42 +213,62 @@ func (fm *focusManager) repair(root *HostNode, portals []*HostNode, autoFocusIDs
 	for i := len(autoFocusIDs) - 1; i >= 0; i-- {
 		cand := autoFocusIDs[i]
 		if slices.Contains(candidates, cand) {
+			fm.mu.Lock()
+			fm.unchecked = false
+			fm.hasRemoved = false
+			fm.removedIdx = -1
+			fm.mu.Unlock()
 			fm.SetFocus(cand)
 			return
 		}
 	}
 
 	if restore != "" && slices.Contains(candidates, restore) {
+		fm.mu.Lock()
+		fm.unchecked = false
+		fm.hasRemoved = false
+		fm.removedIdx = -1
+		fm.mu.Unlock()
 		fm.moveFocus(restore)
 		return
 	}
 
 	fm.mu.Lock()
 	id := fm.activeID
+	hasRemoved, removedIdx := fm.hasRemoved, fm.removedIdx
 	fm.unchecked = false
+	fm.hasRemoved = false
+	fm.removedIdx = -1
 	exists := id == "" && !trapped
 	if id != "" {
 		if trapped {
 			exists = slices.Contains(candidates, id)
-		} else {
-			exists = slices.Contains(fm.order, id) || slices.Contains(candidates, id) || findFocusedNode(root, portals, id) != nil
+		} else if slices.Contains(fm.order, id) || slices.Contains(candidates, id) {
+			exists = true
+		} else if n := findFocusedNode(root, portals, id); n != nil && n.focusable {
+			exists = true
 		}
 	}
-	fm.mu.Unlock()
 	if exists {
-		return
-	}
-
-	fm.mu.Lock()
-	if fm.activeID != id {
 		fm.mu.Unlock()
 		return
 	}
+
 	switch {
+	case trapped:
+		if len(candidates) > 0 {
+			fm.activeID = candidates[0]
+		} else {
+			fm.activeID = ""
+		}
+	case hasRemoved && len(fm.order) > 0:
+		nextIdx := removedIdx
+		if nextIdx < 0 || nextIdx >= len(fm.order) {
+			nextIdx = 0
+		}
+		fm.activeID = fm.order[nextIdx]
 	case len(candidates) > 0:
 		fm.activeID = candidates[0]
-	case trapped:
-		fm.activeID = ""
 	case len(fm.order) > 0:
 		fm.activeID = fm.order[0]
 	default:
@@ -281,6 +305,8 @@ func (fm *focusManager) Cycle(root *HostNode, portals []*HostNode, delta int) {
 	changed := fm.activeID != candidates[nextIdx] || fm.pointer
 	fm.activeID = candidates[nextIdx]
 	fm.pointer = false
+	fm.hasRemoved = false
+	fm.removedIdx = -1
 	fm.mu.Unlock()
 	if changed {
 		fm.notify()

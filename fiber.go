@@ -73,9 +73,7 @@ const (
 	flagWindowStatic  fiberFlags = 1 << 8
 	flagInsertion     fiberFlags = 1 << 9
 	flagRef           fiberFlags = 1 << 10
-	flagProfile       fiberFlags = 1 << 11
-	flagProfileMount  fiberFlags = 1 << 12
-	flagRaster        fiberFlags = 1 << 13
+	flagRaster        fiberFlags = 1 << 11
 
 	flagStaticMask fiberFlags = flagPortalStatic | flagWindowStatic
 )
@@ -99,15 +97,13 @@ const (
 	tagSuspense
 	tagOffscreen
 	tagStrictMode
-	tagProfiler
 	tagSuspenseList
 )
 
 type fiberMode uint8
 
 const (
-	modeStrict  fiberMode = 1 << 0
-	modeProfile fiberMode = 1 << 1
+	modeStrict fiberMode = 1 << 0
 )
 
 // fiber is a unit of work in the double-buffered Virtual DOM tree.
@@ -161,11 +157,6 @@ type fiber struct {
 
 	Flags        fiberFlags
 	SubtreeFlags fiberFlags
-
-	ActualDuration   time.Duration
-	TreeBaseDuration time.Duration
-	passDuration     time.Duration
-	LastCommitSeq    uint64
 }
 
 func newFiber(tag workTag, pendingProps any, key string) *fiber {
@@ -241,9 +232,6 @@ func createWorkInProgress(current *fiber, pendingProps any) *fiber {
 	wip.Hidden = current.Hidden
 	wip.Mode = current.Mode
 	wip.Index = current.Index
-	wip.ActualDuration = current.ActualDuration
-	wip.TreeBaseDuration = current.TreeBaseDuration
-	wip.LastCommitSeq = current.LastCommitSeq
 	return wip
 }
 
@@ -494,9 +482,6 @@ func inheritMode(child, parent *fiber) {
 	child.Mode = parent.Mode
 	if child.Tag == tagStrictMode {
 		child.Mode |= modeStrict
-	}
-	if child.Tag == tagProfiler {
-		child.Mode |= modeProfile
 	}
 }
 

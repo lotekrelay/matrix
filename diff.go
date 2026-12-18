@@ -12,12 +12,6 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-type diffStats struct {
-	CellsChanged int
-	DiffDuration time.Duration
-	RowsScrolled int
-}
-
 type prevSixelState struct {
 	ID   uint32
 	Rect Rect
@@ -27,6 +21,10 @@ type prevSixelState struct {
 
 type dirtyRun struct {
 	x0, x1 int
+}
+
+type gfxRowSpan struct {
+	minX, maxX int
 }
 
 type diffRenderer struct {
@@ -60,12 +58,19 @@ type diffRenderer struct {
 
 	runs     []dirtyRun
 	rowStart []int
+	gfxSpans []gfxRowSpan
 
 	scrollVotes []uint8
 	scrollCost  []int32
 	skipScroll  bool
 
 	binds [1024]uint32
+
+	// eraseBlanks is set while encoding for a terminal whose glyph cache is keyed by cell
+	// colors; see [Capabilities.ColorKeyedGlyphs]. glyphs rations the cells that cache has
+	// yet to draw.
+	eraseBlanks bool
+	glyphs      glyphBudget
 
 	ansi16Cache map[ansi16PairKey]ansi16PairColors
 
@@ -292,7 +297,7 @@ func appendDECSCUSR(buf []byte, shape CursorShape, blink bool) []byte {
 	}
 }
 
-func (d *diffRenderer) diffEncodePlain(forceFull bool, start time.Time) ([]byte, diffStats) {
+func (d *diffRenderer) diffEncodePlain(forceFull bool) []byte {
 	width := d.Back.Width
 	height := d.Back.Height
 	changed := 0
@@ -349,10 +354,7 @@ func (d *diffRenderer) diffEncodePlain(forceFull bool, start time.Time) ([]byte,
 	if len(buf) > 0 {
 		out = buf
 	}
-	return out, diffStats{
-		CellsChanged: changed,
-		DiffDuration: time.Since(start),
-	}
+	return out
 }
 
 func (d *diffRenderer) appendAboveRaw(buf []byte, raw string) []byte {
@@ -426,10 +428,9 @@ func (d *diffRenderer) appendAboveRaw(buf []byte, raw string) []byte {
 	return buf
 }
 
-func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
+func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, bool) {
 	skipScroll := d.skipScroll
 	d.skipScroll = false
-	start := time.Now()
 	if !d.hasRender {
 		forceFull = true
 	}
@@ -437,12 +438,13 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	d.syncFrontLinks()
 
 	if d.Profile == ProfilePlain {
-		return d.diffEncodePlain(forceFull, start)
+		return d.diffEncodePlain(forceFull), false
 	}
 
 	buf := d.out[:0]
 	width := d.Back.Width
 	height := d.Back.Height
+	d.eraseBlanks = d.Back.Caps.ColorKeyedGlyphs && !d.Back.Caps.InScreen
 
 	hold := d.SyncOutput && d.SyncHold
 	if d.SyncOutput && !hold {
@@ -537,6 +539,15 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	if !forceFull && !d.Inline && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
 		buf, rowsScrolled = d.appendScrolls(buf)
 	}
+	if hasGraphics {
+		d.buildGfxSpans(width, height)
+	}
+
+	ration := d.eraseBlanks && d.Profile == ProfileTrueColor
+	if ration {
+		d.glyphs.begin(now)
+	}
+	deferred := 0
 
 	dc := diffCursor{termX: -1, termY: -1}
 	if !d.Inline && forceFull {
@@ -555,6 +566,11 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		rowBase := y * width
 		back := d.Back.Cells[rowBase : rowBase+width]
 		front := d.Front.Cells[rowBase : rowBase+width]
+		rowGfxMaxX := 0
+		if hasGraphics {
+			rowGfxMaxX = d.gfxSpans[y].maxX
+		}
+		rowDeferred := false
 		for x := 0; x < width; x++ {
 			nc := &back[x]
 			if !forceFull && sameCell(nc, &front[x]) {
@@ -564,17 +580,46 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 				front[x] = *nc
 				continue
 			}
-			if !d.Inline && !hasGraphics && width-x >= 4 && isELBlank(nc) &&
+			if !d.Inline && width-x >= 4 && x >= rowGfxMaxX && isELBlank(nc) &&
 				(!d.Back.Caps.InScreen || !isPaletteOrRGB(nc.BG)) {
 				if diffN := trailingELRun(back[x:], front[x:], forceFull, nc.BG); diffN >= 4 {
-					buf = dc.emitEraseToEOL(d, buf, y, x, width, back, nc.BG, diffN)
+					buf = dc.emitEraseToEOL(d, buf, y, x, width, back, nc.BG, diffN, hasGraphics)
 					copy(front[x:width], back[x:width])
 					break
 				}
 			}
+			if d.eraseBlanks && isELBlank(nc) {
+				n := 1
+				for x+n < width && isELBlank(&back[x+n]) && back[x+n].BG == nc.BG &&
+					(forceFull || !sameCell(&back[x+n], &front[x+n])) {
+					n++
+				}
+				buf = dc.emitEraseRun(d, buf, y, x, n, width, back, nc.BG, hasGraphics)
+				copy(front[x:x+n], back[x:x+n])
+				x += n - 1
+				continue
+			}
+			if ration {
+				if key, ok := rationed(nc); ok && !d.glyphs.known(key) {
+					if alt, exact := d.glyphs.place(nc, key, x, y); !exact {
+						switch {
+						case !forceFull && sameCell(&alt, &front[x]):
+						case isELBlank(&alt):
+							buf = dc.emitEraseRun(d, buf, y, x, 1, width, back, alt.BG, hasGraphics)
+							front[x] = alt
+						default:
+							buf = dc.emitCell(d, buf, y, x, rowBase+x, back, &alt, hasGraphics)
+						}
+						rowDeferred = true
+						deferred++
+						continue
+					}
+				}
+			}
 			buf = dc.emitCell(d, buf, y, x, rowBase+x, back, nc, hasGraphics)
 		}
-		d.Back.dirtyRows[y] = false
+		// A row with cells still to send stays dirty so the next frame returns to it.
+		d.Back.dirtyRows[y] = rowDeferred
 	}
 	changed := dc.changed
 
@@ -689,12 +734,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		d.inlineRow, d.inlineRows, d.inlineErase = inlineRowBefore, inlineRowsBefore, inlineEraseBefore
 	}
 
-	stats := diffStats{
-		CellsChanged: changed,
-		DiffDuration: time.Since(start),
-		RowsScrolled: rowsScrolled,
-	}
-	return out, stats
+	return out, deferred > 0
 }
 
 func isPaletteOrRGB(c Color) bool {
@@ -702,11 +742,20 @@ func isPaletteOrRGB(c Color) bool {
 }
 
 func graphemePrintable(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == 0x7f || (c == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f) {
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 || b == 0x7f {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
 			return false
 		}
+		i += size
 	}
 	return true
 }
@@ -923,7 +972,9 @@ func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back 
 		dc.termX, dc.termY = x, y
 	}
 
-	buf, emitRune := dc.appendCellStyle(d, buf, d.Back, nc, true)
+	// Swapping the half block trades its colors, which a color-keyed glyph cache counts as
+	// a second glyph.
+	buf, emitRune := dc.appendCellStyle(d, buf, d.Back, nc, !d.eraseBlanks)
 
 	substituted := false
 	if nc.Grapheme != "" {
@@ -1010,7 +1061,9 @@ const maxBridgedGap = 3
 
 const fgVisibleOnBlank = underlineAttrs | AttrStrikethrough | AttrReverse
 
-func bridgeable(gap []Cell, attrs TextAttr, fg, bg, ul Color, link uint32) bool {
+// bridgeable reports whether reprinting gap in the current style leaves it as it is drawn.
+// keepErased refuses a gap that holds blanks, which were erased rather than printed.
+func bridgeable(gap []Cell, attrs TextAttr, fg, bg, ul Color, link uint32, keepErased bool) bool {
 	for i := range gap {
 		c := &gap[i]
 		if c.Width != 1 || c.Grapheme != "" || c.Attrs != attrs || c.BG != bg || c.UnderlineColor != ul || c.linkID != link {
@@ -1018,7 +1071,7 @@ func bridgeable(gap []Cell, attrs TextAttr, fg, bg, ul Color, link uint32) bool 
 		}
 		switch {
 		case c.Rune == ' ' || c.Rune == 0:
-			if c.FG != fg && attrs&fgVisibleOnBlank != 0 {
+			if keepErased || (c.FG != fg && attrs&fgVisibleOnBlank != 0) {
 				return false
 			}
 		case c.Rune > ' ' && c.Rune < 0x7f:
@@ -1045,7 +1098,7 @@ func (d *diffRenderer) bridgeKeepsPalette(gap []Cell, dc *diffCursor) bool {
 		if blank && c.Attrs&fgVisibleOnBlank == 0 {
 			continue
 		}
-		fg, _, plain := d.ansi16Pair(c.FG, c.BG, !blank, c.Attrs.Has(AttrBold))
+		fg, _, plain := d.ansi16Pair(c.FG, c.BG, true, c.Attrs.Has(AttrBold))
 		attrs := c.Attrs
 		if plain {
 			attrs &^= AttrBold
@@ -1134,14 +1187,94 @@ func appendCursorPos(buf []byte, row, col int) []byte {
 	}
 }
 
+func (d *diffRenderer) buildGfxSpans(width, height int) {
+	if cap(d.gfxSpans) < height {
+		d.gfxSpans = make([]gfxRowSpan, height)
+	} else {
+		d.gfxSpans = d.gfxSpans[:height]
+	}
+	for y := range d.gfxSpans {
+		d.gfxSpans[y] = gfxRowSpan{minX: width, maxX: 0}
+	}
+	mark := func(r Rect) {
+		x0 := max(0, r.X)
+		x1 := min(width, r.X+r.W)
+		if x0 >= x1 {
+			return
+		}
+		y0 := max(0, r.Y)
+		y1 := min(height, r.Y+r.H)
+		for y := y0; y < y1; y++ {
+			sp := &d.gfxSpans[y]
+			if x0 < sp.minX {
+				sp.minX = x0
+			}
+			if x1 > sp.maxX {
+				sp.maxX = x1
+			}
+		}
+	}
+	for i := range d.Back.images {
+		mark(d.Back.images[i].rect)
+	}
+	for i := range d.Front.images {
+		mark(d.Front.images[i].rect)
+	}
+	for _, old := range d.prevSixel {
+		mark(old.Rect)
+	}
+	for _, slot := range d.kitty.order {
+		mark(slot.rect)
+	}
+}
+
+func (d *diffRenderer) spanOverlapsGraphics(y, x0, x1 int) bool {
+	if y < 0 || y >= len(d.gfxSpans) || x0 >= x1 {
+		return false
+	}
+	sp := d.gfxSpans[y]
+	if x1 <= sp.minX || x0 >= sp.maxX {
+		return false
+	}
+	if idx := d.Back.imageIndex(); y < len(idx.rows) {
+		for _, i := range idx.rows[y] {
+			r := d.Back.images[i].rect
+			if r.X < x1 && r.X+r.W > x0 {
+				return true
+			}
+		}
+	}
+	if len(d.Front.images) > 0 {
+		if idx := d.Front.imageIndex(); y < len(idx.rows) {
+			for _, i := range idx.rows[y] {
+				r := d.Front.images[i].rect
+				if r.X < x1 && r.X+r.W > x0 {
+					return true
+				}
+			}
+		}
+	}
+	for _, old := range d.prevSixel {
+		if y >= old.Rect.Y && y < old.Rect.Y+old.Rect.H && old.Rect.X < x1 && old.Rect.X+old.Rect.W > x0 {
+			return true
+		}
+	}
+	for _, slot := range d.kitty.order {
+		if y >= slot.rect.Y && y < slot.rect.Y+slot.rect.H && slot.rect.X < x1 && slot.rect.X+slot.rect.W > x0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (dc *diffCursor) appendOptimalMove(d *diffRenderer, buf []byte, y, x, width int, back []Cell, hasGraphics, bound bool) []byte {
 	if bound || dc.termX < 0 || dc.termY < 0 {
 		return d.appendMove(buf, y+1, x+1)
 	}
 	if dc.termY == y && dc.termX < x {
 		gap := back[dc.termX:x]
-		if !hasGraphics && len(gap) <= maxBridgedGap &&
-			dc.sgrKnown && bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) && d.bridgeKeepsPalette(gap, dc) {
+		if len(gap) <= maxBridgedGap && (!hasGraphics || !d.spanOverlapsGraphics(y, dc.termX, x)) &&
+			dc.sgrKnown && bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink, d.eraseBlanks) && d.bridgeKeepsPalette(gap, dc) {
 			return appendBridge(buf, gap)
 		}
 		return appendCursorForward(buf, len(gap))
@@ -1194,13 +1327,39 @@ func trailingELRun(backTail, frontTail []Cell, forceFull bool, bg Color) int {
 	return diffN
 }
 
-func (dc *diffCursor) emitEraseToEOL(d *diffRenderer, buf []byte, y, x, width int, back []Cell, bg Color, diffN int) []byte {
+func (dc *diffCursor) emitEraseToEOL(d *diffRenderer, buf []byte, y, x, width int, back []Cell, bg Color, diffN int, hasGraphics bool) []byte {
 	if d.Profile == ProfilePlain {
 		return buf
 	}
 	dc.changed += diffN
+	buf = dc.appendEraseStyle(d, buf, y, x, width, back, bg, hasGraphics)
+	return append(buf, "\x1b[K"...)
+}
+
+// emitEraseRun blanks n cells from column x with ECH instead of printing spaces. A terminal
+// whose glyph cache is keyed by cell colors looks up a printed space under its background
+// and whichever foreground was current, so a field of blanks that changes color costs one
+// lookup per cell and a rasterization for every pair not seen before. An erased cell holds
+// no character and skips the cache. ECH leaves the cursor at x.
+func (dc *diffCursor) emitEraseRun(d *diffRenderer, buf []byte, y, x, n, width int, back []Cell, bg Color, hasGraphics bool) []byte {
+	dc.changed += n
+	buf = dc.appendEraseStyle(d, buf, y, x, width, back, bg, hasGraphics)
+	buf = appendCSISingle(buf, n, 'X')
+	if hasGraphics {
+		if last := len(d.runs); last > d.rowStart[y] && d.runs[last-1].x1 == x {
+			d.runs[last-1].x1 = x + n
+		} else {
+			d.runs = append(d.runs, dirtyRun{x0: x, x1: x + n})
+		}
+	}
+	return buf
+}
+
+// appendEraseStyle moves to (x, y) and selects the background an erase sequence fills with,
+// keeping the foreground and, where a blank would not show them, the attributes.
+func (dc *diffCursor) appendEraseStyle(d *diffRenderer, buf []byte, y, x, width int, back []Cell, bg Color, hasGraphics bool) []byte {
 	if dc.termX != x || dc.termY != y {
-		buf = dc.appendOptimalMove(d, buf, y, x, width, back, false, false)
+		buf = dc.appendOptimalMove(d, buf, y, x, width, back, hasGraphics, false)
 		dc.termX, dc.termY = x, y
 	}
 	buf = appendOSC8Transition(buf, d.Back, &dc.curLink, 0)
@@ -1228,7 +1387,7 @@ func (dc *diffCursor) emitEraseToEOL(d *diffRenderer, buf []byte, y, x, width in
 		dc.curUL = ul
 		dc.sgrKnown = true
 	}
-	return append(buf, "\x1b[K"...)
+	return buf
 }
 
 func (d *diffRenderer) invalidateFrontRect(r Rect) {

@@ -83,11 +83,64 @@ func kittyAppendChunks(dst, header, payload []byte) []byte {
 	}
 }
 
+var kittyRGB24Pool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256*1024)
+		return &b
+	},
+}
+
+func kittyPackRGB24(pb *Framebuffer) (*[]byte, []byte) {
+	nPix := pb.Width * pb.Height
+	rgbLen := nPix * 3
+	bp := kittyRGB24Pool.Get().(*[]byte)
+	var dst []byte
+	if cap(*bp) >= rgbLen {
+		dst = (*bp)[:rgbLen]
+	} else {
+		dst = make([]byte, rgbLen)
+		*bp = dst
+	}
+	src := pb.Pix[:nPix*4]
+	si, di := 0, 0
+	for limit := (nPix / 4) * 16; si < limit; si, di = si+16, di+12 {
+		s := src[si : si+16 : si+16]
+		d := dst[di : di+12 : di+12]
+		d[0], d[1], d[2] = s[0], s[1], s[2]
+		d[3], d[4], d[5] = s[4], s[5], s[6]
+		d[6], d[7], d[8] = s[8], s[9], s[10]
+		d[9], d[10], d[11] = s[12], s[13], s[14]
+	}
+	for ; si < len(src); si, di = si+4, di+3 {
+		dst[di], dst[di+1], dst[di+2] = src[si], src[si+1], src[si+2]
+	}
+	return bp, dst
+}
+
+func kittyReleaseRGB24(bp *[]byte) {
+	if bp != nil && cap(*bp) <= 4<<20 {
+		*bp = (*bp)[:0]
+		kittyRGB24Pool.Put(bp)
+	}
+}
+
 func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) []byte {
+	return kittyAppendTransmitFormat(dst, pb, id, compress, false)
+}
+
+func kittyAppendTransmitFormat(dst []byte, pb *Framebuffer, id uint32, compress, opaque bool) []byte {
 	if id == 0 || !pb.valid() {
 		return dst
 	}
-	raw := pb.Pix[:pb.Width*pb.Height*4]
+	var rgbBuf *[]byte
+	var raw []byte
+	fmtPrefix := "a=t,f=32,s="
+	if opaque {
+		rgbBuf, raw = kittyPackRGB24(pb)
+		fmtPrefix = "a=t,f=24,s="
+	} else {
+		raw = pb.Pix[:pb.Width*pb.Height*4]
+	}
 	compressed := false
 	var zenc *kittyPooledZlibEncoder
 	if compress {
@@ -95,7 +148,7 @@ func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) 
 	}
 
 	var hdrBuf [96]byte
-	hdr := append(hdrBuf[:0], "a=t,f=32,s="...)
+	hdr := append(hdrBuf[:0], fmtPrefix...)
 	hdr = strconv.AppendInt(hdr, int64(pb.Width), 10)
 	hdr = append(hdr, ",v="...)
 	hdr = strconv.AppendInt(hdr, int64(pb.Height), 10)
@@ -108,6 +161,7 @@ func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) 
 
 	dst = kittyAppendChunks(dst, hdr, raw)
 	kittyReleaseZlib(zenc)
+	kittyReleaseRGB24(rgbBuf)
 	return dst
 }
 
@@ -173,10 +227,11 @@ const (
 	kittyImageIDBase uint32 = 0x4D580000
 	kittyImageIDSpan uint32 = 1 << 24
 
-	kittyDefaultStoreBudget = 48 << 20
-	kittyMaxStoreBudget     = 128 << 20
-	kittyStoreMaxImages     = 4096
-	kittyMaxImageDimension  = 10000
+	kittyDefaultStoreBudget   = 48 << 20
+	kittyMaxStoreBudget       = 128 << 20
+	kittyStoreMaxImages       = 4096
+	kittyMaxImageDimension    = 10000
+	kittyStreamingEvictThresh = 256 << 10
 
 	kittyRejectWindow  = 3 * time.Second
 	kittyRejectStrikes = 2
@@ -184,6 +239,7 @@ const (
 	kittyStrikeDecay   = 30 * time.Second
 	kittyIDQuarantine  = 2 * time.Second
 	kittyQuarantineMax = 512
+	kittyMaxRejects    = 256
 )
 
 func isKittyStoreImageID(id uint32) bool {
@@ -204,6 +260,7 @@ type kittyStoredImage struct {
 	uploadedAt time.Time
 	stale      bool
 	struck     bool
+	reused     bool
 }
 
 type kittySlotState struct {
@@ -378,6 +435,12 @@ func (k *kittyStore) reportError(termID uint32, now time.Time) bool {
 		}
 		r := k.rejects[im.key]
 		if r == nil {
+			if len(k.rejects) >= kittyMaxRejects {
+				k.pruneRejects(now)
+				if len(k.rejects) >= kittyMaxRejects {
+					k.evictOldestRejects(len(k.rejects) - kittyMaxRejects + 1)
+				}
+			}
 			r = &kittyRejectState{}
 			k.rejects[im.key] = r
 		}
@@ -392,6 +455,54 @@ func (k *kittyStore) reportError(termID uint32, now time.Time) bool {
 		}
 	}
 	return true
+}
+
+func (k *kittyStore) pruneRejects(now time.Time) {
+	for key, r := range k.rejects {
+		if !now.Before(r.poisonedUntil) && (r.strikes == 0 || now.Sub(r.lastStrike) > kittyStrikeDecay) {
+			delete(k.rejects, key)
+		}
+	}
+	if len(k.rejects) > kittyMaxRejects {
+		k.evictOldestRejects(len(k.rejects) - kittyMaxRejects)
+	}
+}
+
+func (k *kittyStore) evictOldestRejects(drop int) {
+	if drop <= 0 || len(k.rejects) == 0 {
+		return
+	}
+	if drop >= len(k.rejects) {
+		clear(k.rejects)
+		return
+	}
+	type rejectEntry struct {
+		key kittyImageKey
+		at  time.Time
+	}
+	entries := make([]rejectEntry, 0, len(k.rejects))
+	for key, r := range k.rejects {
+		at := r.lastStrike
+		if r.poisonedUntil.After(at) {
+			at = r.poisonedUntil
+		}
+		entries = append(entries, rejectEntry{key: key, at: at})
+	}
+	slices.SortFunc(entries, func(a, b rejectEntry) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.key.Hash, b.key.Hash); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.key.W, b.key.W); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.H, b.key.H)
+	})
+	for _, e := range entries[:drop] {
+		delete(k.rejects, e.key)
+	}
 }
 
 func (k *kittyStore) rejected(key kittyImageKey, now time.Time) bool {
@@ -428,6 +539,9 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 		}
 		k.quarantine = kept
 	}
+	if len(k.rejects) > 0 {
+		k.pruneRejects(now)
+	}
 
 	for i := range images {
 		img := &images[i]
@@ -440,19 +554,29 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 		stored := k.images[plan.Key]
 		if stored == nil {
 			pixels := pb
+			opaque := img.opaque
 			if plan.Resolved {
 				pixels = img.resolvePixels(plan.Key.W, plan.Key.H)
 				if !pixels.valid() {
 					continue
 				}
+				opaque = false
 			}
-			stored = &kittyStoredImage{id: k.allocID(), key: plan.Key, size: plan.Key.W * plan.Key.H * 4, uploadedAt: now}
+			bpp := 4
+			if opaque {
+				bpp = 3
+			}
+			stored = &kittyStoredImage{id: k.allocID(), key: plan.Key, size: plan.Key.W * plan.Key.H * bpp, uploadedAt: now, lastUse: k.frame}
 			k.images[plan.Key] = stored
 			k.bytes += stored.size
-			buf = kittyAppendTransmit(buf, pixels, kittyImageIDBase+stored.id, true)
+			buf = kittyAppendTransmitFormat(buf, pixels, kittyImageIDBase+stored.id, true, opaque)
 			emitted = true
+		} else {
+			if stored.lastUse != k.frame {
+				stored.reused = true
+				stored.lastUse = k.frame
+			}
 		}
-		stored.lastUse = k.frame
 
 		slotID := sanitizePlacementID(img.id)
 		slot := k.slots[slotID]
@@ -542,6 +666,30 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 	for _, del := range deletes {
 		buf = kittyAppendDeletePlacement(buf, kittyImageIDBase+del.image, del.placement)
 		emitted = true
+	}
+
+	// Immediately free single-frame large streaming rasters (such as 60fps Pixels animations)
+	// once their last placement is replaced so dead historical frames don't accumulate up to 48MB
+	// in the terminal emulator's texture store.
+	if len(deletes) > 0 {
+		victims := k.victims[:0]
+		for _, im := range k.images {
+			if im.refs == 0 && !im.stale && !im.reused && im.size >= kittyStreamingEvictThresh {
+				victims = append(victims, im)
+			}
+		}
+		if len(victims) > 1 {
+			slices.SortFunc(victims, func(a, b *kittyStoredImage) int { return cmp.Compare(a.id, b.id) })
+		}
+		for _, im := range victims {
+			buf = kittyAppendDelete(buf, kittyImageIDBase+im.id)
+			emitted = true
+			delete(k.images, im.key)
+			k.bytes -= im.size
+			k.releaseID(im.id)
+		}
+		clear(victims)
+		k.victims = victims[:0]
 	}
 
 	if len(k.stale) > 0 {

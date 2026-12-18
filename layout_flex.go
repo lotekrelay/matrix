@@ -7,23 +7,21 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 )
 
-type layoutStats struct {
-	NodesVisited int
-	NodesSkipped int
-}
-
-func (r *reconciler) computeLayout(root *HostNode, width, height int) layoutStats {
+func (r *reconciler) computeLayout(root *HostNode, width, height int) {
 	if root == nil || width <= 0 || height <= 0 {
-		return layoutStats{}
+		return
 	}
 	lp := layoutPass{gen: layoutGen.Add(1), pending: root.pendingOnLayout[:0]}
 	root.pendingOnLayout = nil
 	viewport := Rect{X: 0, Y: 0, W: width, H: height}
-	layoutNode(root, 0, 0, width, height, viewport, &lp)
+	rootW := clampDim(width, root.style.Width, root.style.MinWidth, root.style.MaxWidth, width)
+	rootH := clampDim(height, root.style.Height, root.style.MinHeight, root.style.MaxHeight, height)
+	layoutNode(root, 0, 0, rootW, rootH, viewport, &lp)
 	if len(lp.pending) > 0 {
 		r.RunWithUrgentLane(func() {
 			for i, n := range lp.pending {
@@ -33,13 +31,11 @@ func (r *reconciler) computeLayout(root *HostNode, width, height int) layoutStat
 		})
 	}
 	root.pendingOnLayout = lp.pending[:0]
-	return lp.stats
 }
 
 var layoutGen atomic.Uint64
 
 type layoutPass struct {
-	stats   layoutStats
 	gen     uint64
 	pending []*HostNode
 }
@@ -60,20 +56,11 @@ func layoutNode(n *HostNode, x, y, availW, availH int, parentClip Rect, lp *layo
 		n.rect.X-n.stickyOffX == x && n.rect.Y-n.stickyOffY == y &&
 		n.lastClip == parentClip &&
 		n.lastScrollX == n.scrollX && n.lastScrollY == n.scrollY {
-		lp.stats.NodesSkipped++
 		return
 	}
 
-	lp.stats.NodesVisited++
-
-	w := clampSize(availW, n.style.MinWidth, n.style.MaxWidth)
-	h := clampSize(availH, n.style.MinHeight, n.style.MaxHeight)
-	if w < 0 {
-		w = 0
-	}
-	if h < 0 {
-		h = 0
-	}
+	w := max(0, availW)
+	h := max(0, availH)
 
 	n.rect = Rect{X: x, Y: y, W: w, H: h}
 	n.clipRect = n.rect.Intersect(parentClip)
@@ -197,10 +184,11 @@ func newFlexItem(parent, ch *HostNode, isRow, wrap bool, mainAvail, crossAvail i
 	m := ch.style.Margin
 	if isRow {
 		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Left, m.Right, m.Top, m.Bottom
-		it.minMain, it.maxMain = rowItemMinWidth(ch, mainAvail), ch.style.MaxWidth
+		it.minMain = rowItemMinWidth(ch, mainAvail)
+		it.maxMain = resolveAxisMax(ch.style.Width, ch.style.MaxWidth, mainAvail)
 	} else {
 		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Top, m.Bottom, m.Left, m.Right
-		it.minMain, it.maxMain = ch.style.MinHeight, ch.style.MaxHeight
+		it.minMain, it.maxMain = resolveAxisBounds(ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, mainAvail)
 	}
 	availM := max(0, mainAvail-it.marginM0-it.marginM1)
 	availC := max(0, crossAvail-it.marginC0-it.marginC1)
@@ -218,25 +206,40 @@ func newFlexItem(parent, ch *HostNode, isRow, wrap bool, mainAvail, crossAvail i
 	} else {
 		it.flexBase = columnItemHeight(ch, crossAvail, availC, availM, !wrap && isStretched(parent, ch))
 	}
-	it.hypMain = clampSize(it.flexBase, it.minMain, it.maxMain)
+	it.hypMain = clampIntBounds(it.flexBase, it.minMain, it.maxMain)
 }
 
-// rowItemMinWidth is a row item's minimum width: MinWidth when set, otherwise
-// its automatic minimum (CSS min-width: auto), so shrinking does not break a
-// word in two. Clipping items keep no automatic minimum.
+// rowItemMinWidth is a row item's minimum width: MinWidth when set (including
+// explicit Cells(0) to opt out of automatic sizing), otherwise its automatic
+// minimum (CSS min-width: auto), so shrinking does not break a word in two.
+// Clipping items keep no automatic minimum.
 func rowItemMinWidth(ch *HostNode, mainAvail int) int {
 	s := &ch.style
-	if s.MinWidth > 0 || s.Overflow != OverflowVisible {
-		return s.MinWidth
+	if mw, ok := s.MinWidth.Resolve(mainAvail); ok {
+		return mw
+	}
+	loBound := 0
+	if s.Width.unit == unitClamp && s.Width.prefU == unitAuto {
+		if lo, ok := resolveDimAtom(s.Width.loU, s.Width.loVal, mainAvail); ok {
+			loBound = lo
+		}
+	}
+	if s.Overflow != OverflowVisible {
+		return loBound
 	}
 	auto := minContentWidth(ch)
 	if rw, ok := s.Width.Resolve(mainAvail); ok {
 		auto = min(auto, rw)
 	}
-	if s.MaxWidth > 0 {
-		auto = min(auto, s.MaxWidth)
+	if mw, ok := s.MaxWidth.Resolve(mainAvail); ok {
+		auto = min(auto, mw)
 	}
-	return auto
+	if s.Width.unit == unitClamp && s.Width.prefU == unitAuto {
+		if hi, ok := resolveDimAtom(s.Width.hiU, s.Width.hiVal, mainAvail); ok {
+			auto = min(auto, hi)
+		}
+	}
+	return max(loBound, auto)
 }
 
 // minContentWidth is the narrowest border-box width at which n's text needs no
@@ -290,17 +293,20 @@ func minContentWidth(n *HostNode) int {
 // a fixed width as given, otherwise its min-content width, plus margins.
 func minContentContribution(ch *HostNode) int {
 	w := 0
-	if ch.style.Width.unit == unitCells {
-		w = int(ch.style.Width.value)
+	if fw, ok := ch.style.Width.isFixedCells(); ok {
+		w = fw
 	} else {
 		w = minContentWidth(ch)
 	}
-	return clampSize(max(0, w), ch.style.MinWidth, ch.style.MaxWidth) + ch.style.Margin.Horizontal()
+	return clampDim(max(0, w), ch.style.Width.indefiniteAuto(), ch.style.MinWidth.indefiniteAuto(), ch.style.MaxWidth.indefiniteAuto(), 0) + ch.style.Margin.Horizontal()
 }
 
-// widestUnbreakable is the widest word (or, for character wrapping, the widest
-// grapheme) in text.
+// widestUnbreakable is the widest unbreakable segment (or, for character
+// wrapping, the widest grapheme) in text, matching WrapText's UAX #14 breaks.
 func widestUnbreakable(text string, chars bool) int {
+	if hasESCOrC1(text) {
+		text = StripANSI(text)
+	}
 	widest := 0
 	if chars {
 		gr := uniseg.NewGraphemes(text)
@@ -309,34 +315,51 @@ func widestUnbreakable(text string, chars bool) int {
 		}
 		return widest
 	}
-	start := -1
-	for i, r := range text {
-		if r == '\n' || isBreakingSpace(r) {
-			if start >= 0 {
-				widest = max(widest, StringWidth(text[start:i]))
-				start = -1
-			}
-		} else if start < 0 {
-			start = i
+	curW := 0
+	var prevR rune
+	hasPrev := false
+	hasContent := false
+	gr := uniseg.NewGraphemes(text)
+	for gr.Next() {
+		s := gr.Str()
+		r, rLen := utf8.DecodeRuneInString(s)
+		if r == '\n' || r == '\r' || (len(s) == rLen && isBreakingSpace(r)) {
+			widest = max(widest, curW)
+			curW = 0
+			hasPrev = false
+			hasContent = false
+			continue
 		}
+		gw := gr.Width()
+		if gw <= 0 && r != '\u200b' {
+			continue
+		}
+		if hasPrev && canBreakBetween(prevR, r, hasContent) {
+			widest = max(widest, curW)
+			curW = 0
+			hasContent = false
+		}
+		if !isBreakAfterChar(r) && !isBreakAfterProhibited(r) {
+			hasContent = true
+		}
+		curW += gw
+		prevR = r
+		hasPrev = true
 	}
-	if start >= 0 {
-		widest = max(widest, StringWidth(text[start:]))
-	}
-	return widest
+	return max(widest, curW)
 }
 
 func columnItemHeight(ch *HostNode, crossAvail, availC, availM int, stretched bool) int {
 	if rw, ok := ch.style.Width.Resolve(crossAvail); ok {
-		_, h, _, _ := cachedMeasure(ch, clampSize(rw, ch.style.MinWidth, ch.style.MaxWidth), availM, true)
+		_, h, _, _ := cachedMeasure(ch, clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail), availM, true)
 		return h
 	}
 	if stretched {
-		_, h, _, _ := cachedMeasure(ch, clampSize(availC, ch.style.MinWidth, ch.style.MaxWidth), availM, true)
+		_, h, _, _ := cachedMeasure(ch, clampDim(availC, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail), availM, true)
 		return h
 	}
 	w, h, _ := measureContent(ch, availC, availM)
-	if w = clampSize(w, ch.style.MinWidth, ch.style.MaxWidth); w > availC {
+	if w = clampDim(w, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail); w > availC {
 		_, h, _, _ = cachedMeasure(ch, w, availM, true)
 	}
 	return h
@@ -480,7 +503,7 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 }
 
 func clampFloat(v float64, minV, maxV int) float64 {
-	if maxV > 0 {
+	if maxV >= 0 {
 		v = min(v, float64(maxV))
 	}
 	return max(0, max(float64(minV), v))
@@ -623,25 +646,25 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 
 			if isRow {
 				if rh, ok := ch.style.Height.Resolve(crossAvail); ok {
-					it.crossSize = clampSize(rh, ch.style.MinHeight, ch.style.MaxHeight)
+					it.crossSize = clampDim(rh, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
 					it.fixedCros = true
 				} else if stretch {
-					it.crossSize = clampSize(availC, ch.style.MinHeight, ch.style.MaxHeight)
+					it.crossSize = clampDim(availC, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
 					it.fixedCros = true
 				} else {
 					_, ih, _, _ := flexedItemSize(it, max(0, mainAvail-it.marginM0-it.marginM1), availC)
-					it.crossSize = clampSize(ih, ch.style.MinHeight, ch.style.MaxHeight)
+					it.crossSize = clampDim(ih, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
 				}
 			} else {
 				if rw, ok := ch.style.Width.Resolve(crossAvail); ok {
-					it.crossSize = clampSize(rw, ch.style.MinWidth, ch.style.MaxWidth)
+					it.crossSize = clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
 					it.fixedCros = true
 				} else if stretch {
-					it.crossSize = clampSize(availC, ch.style.MinWidth, ch.style.MaxWidth)
+					it.crossSize = clampDim(availC, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
 					it.fixedCros = true
 				} else {
 					iw, _ := measureIntrinsic(ch, availC, it.mainSize)
-					it.crossSize = clampSize(iw, ch.style.MinWidth, ch.style.MaxWidth)
+					it.crossSize = clampDim(iw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
 				}
 			}
 			if spanC := it.crossSize + it.marginC0 + it.marginC1; spanC > maxLineCross {
@@ -695,7 +718,12 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 
 			itemCross := it.crossSize
 			if align == AlignStretch && !it.fixedCros {
-				itemCross = max(0, line.crossSize-it.marginC0-it.marginC1)
+				stretched := max(0, line.crossSize-it.marginC0-it.marginC1)
+				if isRow {
+					itemCross = clampDim(stretched, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
+				} else {
+					itemCross = clampDim(stretched, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
+				}
 			}
 
 			crossOffset := alignOffset(align, line.crossSize, itemCross, it.marginC0, it.marginC1)
@@ -767,7 +795,7 @@ func layoutAbsoluteChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 		if !hasW || !hasH {
 			var ih int
 			if hasW {
-				_, ih, _ = measureAtWidth(abs, clampSize(w, abs.style.MinWidth, abs.style.MaxWidth), box.H)
+				_, ih, _ = measureAtWidth(abs, clampDim(w, abs.style.Width, abs.style.MinWidth, abs.style.MaxWidth, box.W), box.H)
 			} else if w, ih = measureIntrinsic(abs, box.W, box.H); w > box.W {
 				_, ih, _ = measureAtWidth(abs, w, box.H)
 			}
@@ -775,8 +803,8 @@ func layoutAbsoluteChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 				h = ih
 			}
 		}
-		w = clampSize(w, abs.style.MinWidth, abs.style.MaxWidth)
-		h = clampSize(h, abs.style.MinHeight, abs.style.MaxHeight)
+		w = clampDim(w, abs.style.Width, abs.style.MinWidth, abs.style.MaxWidth, box.W)
+		h = clampDim(h, abs.style.Height, abs.style.MinHeight, abs.style.MaxHeight, box.H)
 
 		ax := box.X
 		ay := box.Y
@@ -807,7 +835,9 @@ func measure(n *HostNode, maxW, maxH int) (int, int, bool) {
 
 func measureR(n *HostNode, maxW, maxH int) (int, int, bool, widthRange) {
 	w, h, d, r := cachedMeasure(n, maxW, maxH, false)
-	return clampSize(w, n.style.MinWidth, n.style.MaxWidth), clampSize(h, n.style.MinHeight, n.style.MaxHeight), d, r
+	return clampDim(w, n.style.Width, n.style.MinWidth, n.style.MaxWidth, maxW),
+		clampDim(h, n.style.Height, n.style.MinHeight, n.style.MaxHeight, maxH),
+		d, r
 }
 
 func measureContent(n *HostNode, maxW, maxH int) (int, int, bool) {
@@ -817,7 +847,7 @@ func measureContent(n *HostNode, maxW, maxH int) (int, int, bool) {
 
 func measureAtWidth(n *HostNode, w, maxH int) (int, int, bool) {
 	_, h, d, _ := cachedMeasure(n, w, maxH, true)
-	return w, clampSize(h, n.style.MinHeight, n.style.MaxHeight), d
+	return w, clampDim(h, n.style.Height, n.style.MinHeight, n.style.MaxHeight, maxH), d
 }
 
 type widthRange struct{ lo, hi int }
@@ -926,21 +956,21 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	rng := onlyWidth(maxW)
 	if !exactW {
 		if rw, ok := s.Width.Resolve(maxW); ok {
-			boundW = clampSize(rw, s.MinWidth, s.MaxWidth)
+			boundW = clampDim(rw, s.Width, s.MinWidth, s.MaxWidth, maxW)
 			hasW = true
-			if s.Width.unit == unitCells {
+			if _, fixed := s.Width.isFixedCells(); fixed && !s.MinWidth.dependsOnParent() && !s.MaxWidth.dependsOnParent() {
 				rng = anyWidth
 			}
 		} else {
-			boundW = clampSize(maxW, s.MinWidth, s.MaxWidth)
+			boundW = clampDim(maxW, s.Width, s.MinWidth, s.MaxWidth, maxW)
 		}
 	}
-	boundH := clampSize(maxH, s.MinHeight, s.MaxHeight)
+	boundH := clampDim(maxH, s.Height, s.MinHeight, s.MaxHeight, maxH)
 	rh, hasH := s.Height.Resolve(maxH)
 	if hasH {
-		boundH = clampSize(rh, s.MinHeight, s.MaxHeight)
+		boundH = clampDim(rh, s.Height, s.MinHeight, s.MaxHeight, maxH)
 	}
-	dependsH := s.Height.unit == unitPercent
+	dependsH := s.Height.dependsOnParent() || s.MinHeight.dependsOnParent() || s.MaxHeight.dependsOnParent()
 	innerDependsH := !hasH || dependsH
 	innerMaxW := max(0, boundW-extraW)
 	innerMaxH := max(0, boundH-extraH)
@@ -1029,7 +1059,7 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 
 	if hasW {
 		w = boundW
-	} else if s.MinWidth == 0 && s.MaxWidth == 0 && maxW >= extraW {
+	} else if s.Width.IsAuto() && s.MinWidth.IsAuto() && s.MaxWidth.IsAuto() && maxW >= extraW {
 		rng = cr.shift(extraW).intersect(widthRange{extraW, math.MaxInt})
 	}
 	if hasH {
@@ -1039,9 +1069,10 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 }
 
 type percentStash struct {
-	node                *HostNode
-	width, height, base Dimension
-	cache               measureCacheState
+	node                   *HostNode
+	width, height, base    Dimension
+	minW, maxW, minH, maxH Dimension
+	cache                  measureCacheState
 }
 
 // percentsAsAuto makes n's children's percentage sizes auto, with fresh
@@ -1056,10 +1087,14 @@ func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
 	}
 	var stash *[]percentStash
 	for _, ch := range n.children {
-		autoW := indefW && ch.style.Width.unit == unitPercent
-		autoH := indefH && ch.style.Height.unit == unitPercent
-		autoB := indefMain && ch.style.FlexBasis.unit == unitPercent
-		if !autoW && !autoH && !autoB {
+		autoW := indefW && ch.style.Width.dependsOnParent()
+		autoMinW := indefW && ch.style.MinWidth.dependsOnParent()
+		autoMaxW := indefW && ch.style.MaxWidth.dependsOnParent()
+		autoH := indefH && ch.style.Height.dependsOnParent()
+		autoMinH := indefH && ch.style.MinHeight.dependsOnParent()
+		autoMaxH := indefH && ch.style.MaxHeight.dependsOnParent()
+		autoB := indefMain && ch.style.FlexBasis.dependsOnParent()
+		if !autoW && !autoMinW && !autoMaxW && !autoH && !autoMinH && !autoMaxH && !autoB {
 			continue
 		}
 		if stash == nil {
@@ -1067,16 +1102,29 @@ func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
 		}
 		*stash = append(*stash, percentStash{
 			node: ch, width: ch.style.Width, height: ch.style.Height, base: ch.style.FlexBasis,
+			minW: ch.style.MinWidth, maxW: ch.style.MaxWidth, minH: ch.style.MinHeight, maxH: ch.style.MaxHeight,
 			cache: ch.measureCacheState,
 		})
 		if autoW {
-			ch.style.Width = Auto()
+			ch.style.Width = ch.style.Width.indefiniteAuto()
+		}
+		if autoMinW {
+			ch.style.MinWidth = ch.style.MinWidth.indefiniteAuto()
+		}
+		if autoMaxW {
+			ch.style.MaxWidth = ch.style.MaxWidth.indefiniteAuto()
 		}
 		if autoH {
-			ch.style.Height = Auto()
+			ch.style.Height = ch.style.Height.indefiniteAuto()
+		}
+		if autoMinH {
+			ch.style.MinHeight = ch.style.MinHeight.indefiniteAuto()
+		}
+		if autoMaxH {
+			ch.style.MaxHeight = ch.style.MaxHeight.indefiniteAuto()
 		}
 		if autoB {
-			ch.style.FlexBasis = Auto()
+			ch.style.FlexBasis = ch.style.FlexBasis.indefiniteAuto()
 		}
 		ch.measureCacheState = measureCacheState{}
 	}
@@ -1091,6 +1139,7 @@ func restorePercents(stash *[]percentStash) {
 		s := &(*stash)[i]
 		ch := s.node
 		ch.style.Width, ch.style.Height, ch.style.FlexBasis = s.width, s.height, s.base
+		ch.style.MinWidth, ch.style.MaxWidth, ch.style.MinHeight, ch.style.MaxHeight = s.minW, s.maxW, s.minH, s.maxH
 		ch.measureCacheState = s.cache
 	}
 	clear(*stash)
@@ -1153,12 +1202,12 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		var r widthRange
 		var hyp int
 		if rw, ok := ch.style.Width.Resolve(innerMaxW); ok {
-			cw, chH, d = measureAtWidth(ch, clampSize(rw, ch.style.MinWidth, ch.style.MaxWidth), availH)
-			if ch.style.Width.unit == unitPercent {
+			cw, chH, d = measureAtWidth(ch, clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW), availH)
+			if ch.style.Width.dependsOnParent() || ch.style.MinWidth.dependsOnParent() || ch.style.MaxWidth.dependsOnParent() {
 				cr = onlyWidth(innerMaxW)
 			}
 		} else if !isRow && definiteW && !wrap && isStretched(n, ch) {
-			cw, chH, d = measureAtWidth(ch, clampSize(availW, ch.style.MinWidth, ch.style.MaxWidth), availH)
+			cw, chH, d = measureAtWidth(ch, clampDim(availW, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW), availH)
 		} else {
 			cw, chH, d, r = measureR(ch, availW, availH)
 			cr = cr.intersect(r.shift(mH))
@@ -1189,19 +1238,20 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 			if b, ok := ch.style.FlexBasis.Resolve(innerMaxW); ok {
 				base = b
 				anyFlexBase = true
-				if ch.style.FlexBasis.unit == unitPercent {
+				if ch.style.FlexBasis.dependsOnParent() {
 					cr = onlyWidth(innerMaxW)
 				}
 			}
-			hyp = clampSize(base, rowItemMinWidth(ch, innerMaxW), ch.style.MaxWidth)
+			hyp = clampIntBounds(base, rowItemMinWidth(ch, innerMaxW), resolveAxisMax(ch.style.Width, ch.style.MaxWidth, innerMaxW))
 		} else {
 			base := chH
 			if b, ok := ch.style.FlexBasis.Resolve(innerMaxH); ok {
 				base = b
 				anyFlexBase = true
-				d = d || ch.style.FlexBasis.unit == unitPercent
+				d = d || ch.style.FlexBasis.dependsOnParent()
 			}
-			hyp = clampSize(base, ch.style.MinHeight, ch.style.MaxHeight)
+			minH, maxH := resolveAxisBounds(ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, innerMaxH)
+			hyp = clampIntBounds(base, minH, maxH)
 		}
 		dependsH = dependsH || d
 		anyGrow = anyGrow || ch.style.FlexGrow > 0
@@ -1244,7 +1294,7 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 	if !isRow && !wrap {
 		lineW := innerMaxW
 		if !definiteW {
-			lineW = clampSize(maxCross+extraW, n.style.MinWidth, n.style.MaxWidth) - extraW
+			lineW = max(0, clampDim(maxCross+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
 			d, varies := false, false
 			if sumMain, d, varies = stretchColumnItems(n, lineW, innerMaxW, innerMaxH, sumMain); varies {
 				cr = cr.side(innerMaxW, lineW)
@@ -1265,7 +1315,7 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		crossSize = stackedCross + lineCross
 		lineW := innerMaxW
 		if isRow && !definiteW {
-			lineW = clampSize(mainSize+extraW, n.style.MinWidth, n.style.MaxWidth) - extraW
+			lineW = max(0, clampDim(mainSize+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
 		}
 		if isRow && lineW <= innerMaxW && (anyGrow || anyFlexBase || widestLineW > lineW || lineMain > lineW) {
 			var flexedDependsH bool
@@ -1279,7 +1329,7 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		crossSize = maxCross
 		lineW := innerMaxW
 		if !definiteW {
-			lineW = clampSize(mainSize+extraW, n.style.MinWidth, n.style.MaxWidth) - extraW
+			lineW = max(0, clampDim(mainSize+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
 		}
 		free := lineW - sumHyp - gaps
 		if anyFlexBase || free < 0 && n.style.Overflow != OverflowScroll || free > 0 && anyGrow {
@@ -1323,12 +1373,12 @@ func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, b
 		var d bool
 		hasBase := false
 		if rh, ok := cs.Height.Resolve(innerMaxH); ok {
-			h, hasBase = clampSize(rh, cs.MinHeight, cs.MaxHeight), true
-			d = cs.Height.unit == unitPercent
+			h, hasBase = clampDim(rh, cs.Height, cs.MinHeight, cs.MaxHeight, innerMaxH), true
+			d = cs.Height.dependsOnParent() || cs.MinHeight.dependsOnParent() || cs.MaxHeight.dependsOnParent()
 		} else if rw, ok := cs.Width.Resolve(innerMaxW); ok {
-			_, h, d = measureAtWidth(ch, clampSize(rw, cs.MinWidth, cs.MaxWidth), availH)
+			_, h, d = measureAtWidth(ch, clampDim(rw, cs.Width, cs.MinWidth, cs.MaxWidth, innerMaxW), availH)
 		} else if isStretched(n, ch) {
-			_, h, d = measureAtWidth(ch, clampSize(max(0, lineW-mH), cs.MinWidth, cs.MaxWidth), availH)
+			_, h, d = measureAtWidth(ch, clampDim(max(0, lineW-mH), cs.Width, cs.MinWidth, cs.MaxWidth, innerMaxW), availH)
 		} else {
 			var cw int
 			if cw, h, d = measure(ch, availW, availH); cw > availW {
@@ -1341,10 +1391,11 @@ func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, b
 		}
 		if b, ok := cs.FlexBasis.Resolve(innerMaxH); ok {
 			base = b
-			d = d || cs.FlexBasis.unit == unitPercent
+			d = d || cs.FlexBasis.dependsOnParent()
 		}
 		dependsH = dependsH || d
-		it := colItem{base: base, outer: mV, minH: cs.MinHeight, maxH: cs.MaxHeight,
+		minH, maxH := resolveAxisBounds(cs.Height, cs.MinHeight, cs.MaxHeight, innerMaxH)
+		it := colItem{base: base, outer: mV, minH: minH, maxH: maxH,
 			grow: cs.FlexGrow, scaledShrink: cs.effectiveShrink() * float64(base)}
 		var f float64
 		switch diff := float64(h - base); {
@@ -1378,7 +1429,7 @@ func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, b
 		} else {
 			size += it.scaledShrink * frac
 		}
-		sum += clampSize(max(0, int(math.Round(size))), it.minH, it.maxH) + it.outer
+		sum += clampIntBounds(max(0, int(math.Round(size))), it.minH, it.maxH) + it.outer
 	}
 	return sum, dependsH
 }
@@ -1393,7 +1444,7 @@ func stretchColumnItems(n *HostNode, lineW, innerMaxW, innerMaxH, sumMain int) (
 		}
 		mH, mV := ch.style.Margin.Horizontal(), ch.style.Margin.Vertical()
 		availW, availH := max(0, innerMaxW-mH), max(0, innerMaxH-mV)
-		sw := clampSize(max(0, lineW-mH), ch.style.MinWidth, ch.style.MaxWidth)
+		sw := clampDim(max(0, lineW-mH), ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW)
 		cw, chH, _ := measure(ch, availW, availH)
 		if sw == cw && (cw <= availW || !fits) {
 			continue
@@ -1462,12 +1513,51 @@ func flexedItemSize(it *flexItem, availM, availC int) (int, int, bool, widthRang
 	return w, h, d, rng
 }
 
-func clampSize(val, minV, maxV int) int {
-	if maxV > 0 && val > maxV {
+func clampIntBounds(val, minV, maxV int) int {
+	if maxV >= 0 && val > maxV {
 		val = maxV
 	}
-	if minV > 0 && val < minV {
+	if val < minV {
 		val = minV
 	}
-	return val
+	return max(0, val)
+}
+
+func clampDim(val int, dim, minD, maxD Dimension, avail int) int {
+	val = dim.clampIntrinsic(val, avail)
+	if maxV, ok := maxD.Resolve(avail); ok && val > maxV {
+		val = maxV
+	}
+	if minV, ok := minD.Resolve(avail); ok && val < minV {
+		val = minV
+	}
+	return max(0, val)
+}
+
+func resolveAxisMax(dim, maxD Dimension, avail int) int {
+	maxV := -1
+	if dim.unit == unitClamp && dim.prefU == unitAuto {
+		if hi, ok := resolveDimAtom(dim.hiU, dim.hiVal, avail); ok {
+			maxV = hi
+		}
+	}
+	if hi, ok := maxD.Resolve(avail); ok {
+		if maxV < 0 || hi < maxV {
+			maxV = hi
+		}
+	}
+	return maxV
+}
+
+func resolveAxisBounds(dim, minD, maxD Dimension, avail int) (minV, maxV int) {
+	maxV = resolveAxisMax(dim, maxD, avail)
+	if dim.unit == unitClamp && dim.prefU == unitAuto {
+		if lo, ok := resolveDimAtom(dim.loU, dim.loVal, avail); ok {
+			minV = lo
+		}
+	}
+	if lo, ok := minD.Resolve(avail); ok {
+		minV = max(minV, lo)
+	}
+	return minV, maxV
 }

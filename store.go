@@ -3,7 +3,7 @@ package matrix
 import "sync"
 
 // Store holds a goroutine-safe state snapshot and notifies subscribed components whenever it
-// changes, allowing shared application state to live outside the component tree with zero boilerplate.
+// changes, allowing shared application state to live outside the component tree.
 type Store[T any] struct {
 	mu   sync.RWMutex
 	val  T
@@ -30,17 +30,21 @@ func (s *Store[T]) Set(v T) {
 
 // Update atomically transforms the current snapshot with fn, stores the result, and wakes subscribers.
 func (s *Store[T]) Update(fn func(T) T) T {
-	s.mu.Lock()
-	next := fn(s.val)
-	if identicalState(s.val, next) {
-		s.mu.Unlock()
-		return next
+	if fn == nil {
+		return s.Get()
 	}
-	s.val = next
-	fns := s.subs.clone()
-	s.mu.Unlock()
-	for _, fn := range fns {
-		fn()
+	next, fns := func() (T, []func()) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		next := fn(s.val)
+		if identicalState(s.val, next) {
+			return next, nil
+		}
+		s.val = next
+		return next, s.subs.clone()
+	}()
+	for _, sub := range fns {
+		sub()
 	}
 	return next
 }
@@ -63,8 +67,6 @@ func (s *Store[T]) Subscribe(fn func()) Cleanup {
 	}
 }
 
-func noopSubscribe(func()) Cleanup { return func() {} }
-
 // UseStore subscribes the component to store and re-renders whenever its value changes.
 func UseStore[T any](c *Ctx, store *Store[T]) T {
 	sub := noopSubscribe
@@ -84,5 +86,7 @@ func UseStoreSelect[T, R any](c *Ctx, store *Store[T], selector func(T) R) R {
 		sub = store.Subscribe
 		get = func() R { return selector(store.Get()) }
 	}
-	return UseSyncExternalStore(c, sub, get, store)
+	return UseSyncExternalStore(c, sub, get, store, selector != nil)
 }
+
+func noopSubscribe(func()) Cleanup { return func() {} }

@@ -1,6 +1,3 @@
-// Counter is the 60-second Matrix starter: React 19 state + damped harmonic
-// spring physics, OKLCH morphonic card, live OSC 9;4 terminal tab progress,
-// shared Commands across buttons and keyboard shortcuts, and live Dark/Light switching.
 package main
 
 import (
@@ -10,6 +7,8 @@ import (
 
 	m "github.com/nickheyer/matrix"
 )
+
+// The "simple" matrix example. It's intentionally basic.
 
 var appView = m.View(func(c *m.Ctx) m.Node {
 	tc := m.UseThemeControls(c)
@@ -24,8 +23,8 @@ var appView = m.View(func(c *m.Ctx) m.Node {
 		role = m.RoleWarning
 	}
 
-	up := m.Command("inc", "+5", func() { set(min(100, count+5)) }, "up", "k", "+", "=")
-	down := m.Command("dec", "−5", func() { set(max(0, count-5)) }, "down", "j", "-")
+	up := m.Command("inc", "+", func() { set(min(100, count+1)) }, "up", "k", "+", "=")
+	down := m.Command("dec", "-", func() { set(max(0, count-1)) }, "down", "j", "-")
 	reset := m.Command("reset", "Reset", func() { set(50) }, "r")
 	mode := m.Command("theme", "Theme", tc.ToggleMode, "m")
 	quit := m.Command("quit", "Quit", m.UseApp(c).Quit, "q", "esc")
@@ -50,7 +49,7 @@ var appView = m.View(func(c *m.Ctx) m.Node {
 			Shadow:    true,
 			Rounded:   m.RadiusLG,
 			Role:      role,
-			Style:     m.NewStyle().WPct(100).MaxW(46).PadXY(2, 1).GapAll(1),
+			Style:     m.NewStyle().WClamp(m.Cells(28), m.Pct(60), m.Cells(46)).PadXY(2, 1).GapAll(1),
 		},
 			m.Progress(m.ProgressProps{
 				Value:      smooth / 100,

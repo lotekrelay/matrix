@@ -35,6 +35,8 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 
 	r.contextStack = r.contextStack[:0]
 	r.hostSync = r.hostSync[:0]
+	clear(r.suspenseLists)
+	r.suspenseLists = r.suspenseLists[:0]
 	r.commitMutationEffects(finishedWork, false)
 	r.contextStack = r.contextStack[:0]
 	for _, hp := range r.hostSync {
@@ -50,7 +52,6 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	collectWindows(finishedWork, &r.windowScratch)
 
 	r.mu.Lock()
-	r.commitSeq = r.renderSeq
 	r.root.current = finishedWork
 	r.root.host.setPortals(r.portalScratch)
 	r.root.host.setWindows(r.windowScratch)
@@ -74,9 +75,17 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	clear(r.portalScratch)
 	clear(r.windowScratch)
 
-	if len(r.root.host.layoutNotify) > 0 || len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 || len(r.profiled) > 0 {
-		// Updates scheduled from layout observers, layout effects, refs and profiler
-		// callbacks are urgent, so they render before this commit is painted.
+	if len(r.suspenseLists) > 0 {
+		for _, list := range r.suspenseLists {
+			r.arrangeSuspenseList(list)
+		}
+		clear(r.suspenseLists)
+		r.suspenseLists = r.suspenseLists[:0]
+	}
+
+	if len(r.root.host.layoutNotify) > 0 || len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 {
+		// Updates scheduled from layout observers, layout effects, and refs
+		// are urgent, so they render before this commit is painted.
 		r.RunWithUrgentLane(func() {
 			r.root.host.resetAfterCommit()
 			for _, d := range r.pendingLayoutDestroys {
@@ -92,11 +101,6 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 			r.runEffects(r.pendingLayoutEffects)
 			clear(r.pendingLayoutEffects)
 			r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
-			for _, f := range r.profiled {
-				r.reportProfile(f)
-			}
-			clear(r.profiled)
-			r.profiled = r.profiled[:0]
 		})
 	}
 
@@ -172,8 +176,8 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 		}
 		r.refAttach = append(r.refAttach, f)
 	}
-	if f.Flags&flagProfile != 0 && !inHidden {
-		r.profiled = append(r.profiled, f)
+	if f.Tag == tagSuspenseList && f.Flags&flagUpdate != 0 && !inHidden {
+		r.suspenseLists = append(r.suspenseLists, f)
 	}
 
 	if f.Flags&(flagUpdate|flagCallbacks) != 0 {
@@ -254,6 +258,9 @@ func (r *reconciler) reappearSubtreeEffects(f *fiber) {
 			continue
 		}
 		r.reappearSubtreeEffects(ch)
+	}
+	if f.Tag == tagSuspenseList && !slices.Contains(r.suspenseLists, f) {
+		r.suspenseLists = append(r.suspenseLists, f)
 	}
 	if f.Tag != tagPortal && hostPropsRef(f.PendingProps) != nil {
 		if node, ok := f.StateNode.(*HostNode); ok && node != nil {
@@ -530,16 +537,32 @@ func (r *reconciler) captureEffectError(owner *fiber, rec any) {
 	}
 }
 
+func findCommittedFiberByID(root *fiber, id uint64) *fiber {
+	if root == nil {
+		return nil
+	}
+	if root.ID == id {
+		return root
+	}
+	for ch := root.Child; ch != nil; ch = ch.Sibling {
+		if found := findCommittedFiberByID(ch, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 func (r *reconciler) routeEffectError(e effectError) {
 	for cur := e.owner; cur != nil; cur = cur.Return {
-		if cur.unmounted {
-			return
-		}
-		if cur.Tag != tagErrorBoundary || cur.CapturedError != nil {
+		if cur.unmounted || cur.Tag != tagErrorBoundary {
 			continue
 		}
-		r.captureBoundaryError(cur, e.err, e.stack, true)
-		markUpdateLaneFromFiberToRoot(cur, syncLane)
+		committed := findCommittedFiberByID(r.root.current, cur.ID)
+		if committed == nil || committed.unmounted || committed.CapturedError != nil {
+			continue
+		}
+		r.captureBoundaryError(committed, e.err, e.stack, true)
+		markUpdateLaneFromFiberToRoot(committed, syncLane)
 		return
 	}
 	if r.fatal == nil {
@@ -707,16 +730,4 @@ func (r *reconciler) collectInsertionEffects(f *fiber) {
 		}
 		r.insertionEffects = append(r.insertionEffects, eff)
 	}
-}
-
-func (r *reconciler) reportProfile(f *fiber) {
-	props, _ := f.PendingProps.(profilerProps)
-	if props.OnRender == nil {
-		return
-	}
-	phase := "update"
-	if f.Flags&flagProfileMount != 0 {
-		phase = "mount"
-	}
-	r.callGuarded(f, func() { props.OnRender(props.ID, phase, f.passDuration, f.TreeBaseDuration) })
 }

@@ -14,57 +14,54 @@ import (
 	"unicode/utf8"
 )
 
-// errInputSignaled is returned by a terminal's Read when a termination signal, rather than the
-// end of its input, stopped it, so Run can report [ErrInterrupted].
-var errInputSignaled = errors.New("matrix: input ended by a termination signal")
-
 // ColorProfile specifies a terminal's supported ANSI/TrueColor output fidelity.
 type ColorProfile uint8
 
 // ColorProfile constants specify the terminal's supported color fidelity.
 const (
-	ProfileTrueColor ColorProfile = iota
-	ProfileANSI256
-	ProfileANSI16
-	ProfileNone
-	ProfilePlain
+	ProfileTrueColor ColorProfile = iota // 24-bit RGB SGR color output
+	ProfileANSI256                       // 256-color indexed SGR output
+	ProfileANSI16                        // 16-color standard ANSI SGR output
+	ProfileNone                          // Monochrome output without SGR colors
+	ProfilePlain                         // Plain text output with ANSI escapes and terminal modes disabled
 )
 
-// Capabilities describes modern terminal features, cell pixel geometry, background appearance,
+// Capabilities describes terminal features, cell pixel geometry, background appearance,
 // and host environment flags detected from environment variables and active terminal probing.
 type Capabilities struct {
-	ColorProfile      ColorProfile
-	SyncOutput        bool // DEC Mode 2026 synchronized rendering
-	UnicodeCore       bool // DEC Mode 2027 Unicode grapheme clustering
-	KittyKeyboard     bool // Kitty keyboard enhancement protocol (CSI > flags u)
-	KittyGraphics     bool // Kitty graphics protocol (APC G)
-	ITerm2Graphics    bool // iTerm2 Inline Image Protocol (OSC 1337;File=...)
-	Sixel             bool // DEC Sixel graphics (DA1 attribute 4)
-	RoundedCaps       bool // Native GPU/vector rounded pill end-caps (U+E0B6/U+E0B4)
-	MouseSGR          bool // SGR 1006 extended mouse coordinates
-	MouseShapes       bool // Mouse pointer shapes via OSC 22 (kitty, Ghostty, foot, xterm)
-	OSC52             bool // Clipboard read/write via OSC 52
-	OSC8              bool // Clickable hyperlinks via OSC 8
-	ColorSchemeNotify bool // DEC Mode 2031 live dark/light color-scheme notifications
-	GraphicsPinned    bool // KittyGraphics/Sixel pinned via MATRIX_GRAPHICS
-	SyncHold          bool // Hold DEC 2026 open between frames (Konsole)
-	NoInput           bool // Input stream absent (suppresses all terminal queries)
+	ColorProfile      ColorProfile // Supported color output fidelity
+	SyncOutput        bool         // DEC Mode 2026 synchronized rendering
+	UnicodeCore       bool         // DEC Mode 2027 Unicode grapheme clustering
+	KittyKeyboard     bool         // Kitty keyboard enhancement protocol (CSI > flags u)
+	KittyGraphics     bool         // Kitty graphics protocol (APC G)
+	ITerm2Graphics    bool         // iTerm2 Inline Image Protocol (OSC 1337;File=...)
+	Sixel             bool         // DEC Sixel graphics (DA1 attribute 4)
+	RoundedCaps       bool         // Native GPU/vector rounded pill end-caps (U+E0B6/U+E0B4)
+	MouseSGR          bool         // SGR 1006 extended mouse coordinates
+	MouseShapes       bool         // Mouse pointer shapes via OSC 22 (kitty, Ghostty, foot, xterm)
+	OSC52             bool         // Clipboard read/write via OSC 52
+	OSC8              bool         // Clickable hyperlinks via OSC 8
+	ColorSchemeNotify bool         // DEC Mode 2031 live dark/light color-scheme notifications
+	GraphicsPinned    bool         // KittyGraphics/Sixel pinned via MATRIX_GRAPHICS
+	SyncHold          bool         // Hold DEC 2026 open between frames (Konsole)
+	ColorKeyedGlyphs  bool         // Glyph cache keyed by cell colors: each new (glyph, fg, bg) is rasterized (xterm.js)
+	NoInput           bool         // Input stream absent (suppresses all terminal queries)
 
-	ForegroundColor  Color
-	HasForeground    bool
-	BackgroundColor  Color
-	HasBackground    bool
-	BackgroundIsDark bool
+	ForegroundColor  Color // Probed terminal default foreground color (OSC 10)
+	HasForeground    bool  // Whether ForegroundColor was detected
+	BackgroundColor  Color // Probed terminal default background color (OSC 11)
+	HasBackground    bool  // Whether background color or dark/light polarity was detected
+	BackgroundIsDark bool  // Whether the terminal background is dark
 
-	CellWidthPx  int
-	CellHeightPx int
-	TerminalName string
-	Probed       bool
+	CellWidthPx  int    // Terminal cell width in pixels (0 if unknown)
+	CellHeightPx int    // Terminal cell height in pixels (0 if unknown)
+	TerminalName string // Terminal emulator name reported by XTVERSION
+	Probed       bool   // Whether active startup capability probing received a response
 
-	InVSCode bool
-	InTmux   bool
-	InScreen bool
-	InSSH    bool
+	InVSCode bool // Running inside the VS Code integrated terminal
+	InTmux   bool // Running inside a tmux session
+	InScreen bool // Running inside a GNU Screen session
+	InSSH    bool // Running inside an SSH session
 }
 
 // SupportsPixels reports whether the host terminal supports native in-terminal pixel rendering.
@@ -73,7 +70,7 @@ func (c Capabilities) SupportsPixels() bool {
 }
 
 // Terminal abstracts raw terminal I/O so local TTYs, SSH/WebSocket transports, and headless
-// test simulators plug seamlessly into [WithTerminal].
+// test simulators work with [WithTerminal].
 type Terminal interface {
 	io.Reader
 	io.Writer
@@ -110,6 +107,29 @@ type AltScreenController interface {
 type ClipboardReader interface {
 	ReadClipboard() (string, error)
 }
+
+// ProgramResume describes how a supporting terminal emulator can relaunch or resume the
+// application after a terminal restart via the Program Resume Protocol (OSC 7577).
+type ProgramResume struct {
+	Command string   // Executable path or command name to relaunch
+	Args    []string // Arguments passed to Command (or full argv if Command is empty)
+	Dir     string   // Working directory for the relaunched process
+	Label   string   // Human-readable session label shown by the terminal emulator
+}
+
+// DetectCapabilities inspects active process environment variables to initialize conservative terminal [Capabilities].
+func DetectCapabilities() Capabilities {
+	return detectCapabilitiesFromEnv(os.Getenv)
+}
+
+// DetectCapabilitiesEnv detects terminal [Capabilities] from an [os.Environ]-formatted KEY=VALUE slice.
+func DetectCapabilitiesEnv(env []string) Capabilities {
+	return detectCapabilitiesFromEnv(envLookup(env))
+}
+
+// errInputSignaled is returned by a terminal's Read when a termination signal, rather than the
+// end of its input, stopped it, so Run can report [ErrInterrupted].
+var errInputSignaled = errors.New("matrix: input ended by a termination signal")
 
 // Internal optional interfaces implemented by Matrix's built-in TTY and I/O backends.
 type (
@@ -156,7 +176,7 @@ var (
 	}
 )
 
-// envLookup returns a key lookup closure over an `os.Environ()`-formatted `KEY=VALUE` slice.
+// envLookup returns a key lookup closure over an [os.Environ]-formatted KEY=VALUE slice.
 func envLookup(env []string) func(string) string {
 	return func(key string) string {
 		prefix := key + "="
@@ -167,16 +187,6 @@ func envLookup(env []string) func(string) string {
 		}
 		return ""
 	}
-}
-
-// DetectCapabilities inspects active process environment variables to initialize conservative terminal [Capabilities].
-func DetectCapabilities() Capabilities {
-	return detectCapabilitiesFromEnv(os.Getenv)
-}
-
-// DetectCapabilitiesEnv detects terminal capabilities from an explicit `KEY=VALUE` environment slice.
-func DetectCapabilitiesEnv(env []string) Capabilities {
-	return detectCapabilitiesFromEnv(envLookup(env))
 }
 
 // detectCapabilitiesFromEnv detects terminal capabilities from environment variables supplied by getenv.
@@ -262,10 +272,12 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		Sixel:          !inTmux && !inScreen && isFoot,
 		RoundedCaps: !isLegacy && (isKitty || isGhostty || isWezTerm || inVSCode || isWT || isITerm ||
 			tp == "warpterminal" || tp == "zed" || tp == "rio" || tp == "tabby"),
-		InVSCode: inVSCode,
-		InTmux:   inTmux,
-		InScreen: inScreen,
-		InSSH:    inSSH,
+		// VS Code and its forks, Hyper and Tabby all draw with xterm.js.
+		ColorKeyedGlyphs: !isLegacy && (inVSCode || tp == "hyper" || tp == "tabby"),
+		InVSCode:         inVSCode,
+		InTmux:           inTmux,
+		InScreen:         inScreen,
+		InSSH:            inSSH,
 	}
 	if dark, ok := detectColorFGBGDark(getenv("COLORFGBG")); ok {
 		caps.HasBackground = true
@@ -610,15 +622,6 @@ func formatProgramStatus(ps *ProgramStatus) string {
 	}
 	sb.WriteByte(0x07)
 	return sb.String()
-}
-
-// ProgramResume describes how a supporting terminal emulator can relaunch or resume the
-// application after a terminal restart via the Program Resume Protocol (OSC 7577).
-type ProgramResume struct {
-	Command string
-	Args    []string
-	Dir     string
-	Label   string
 }
 
 func (r ProgramResume) equal(o ProgramResume) bool {

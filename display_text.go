@@ -19,7 +19,8 @@ type DisplayTextProps struct {
 	Align TextAlign
 	// Style applies layout overrides (width, margins, flex growth, etc.).
 	Style Style
-	ID    string
+	// ID assigns an optional element identifier.
+	ID string
 }
 
 // DisplayText renders large display typography (hero numerals, focal metrics, headlines).
@@ -54,7 +55,7 @@ var displayTextComp = Component(func(c *Ctx, a displayTextArgs) Node {
 	if st.Width.IsAuto() {
 		w := displayTextIntrinsicWidth(a.Text, scale)
 		if p.Suffix != "" {
-			w += len([]rune(p.Suffix)) + 1
+			w += StringWidth(p.Suffix) + 1
 		}
 		st.Width = Cells(w)
 	}
@@ -214,8 +215,8 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	subW := len(bitmap[0])
 	cellsW := (subW + 1) / 2
 	cellsH := (subH + 1) / 2
-	sufRunes := []rune(d.Suffix)
-	totalW := cellsW + len(sufRunes)
+	sufW := StringWidth(d.Suffix)
+	totalW := cellsW + sufW
 
 	ox := r.X + (r.W-totalW)/2
 	switch align {
@@ -264,20 +265,10 @@ func (d displayTextGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			})
 		}
 	}
-	if len(sufRunes) > 0 {
+	if d.Suffix != "" {
 		sy := oy + cellsH - 1
-		if sy >= clip.Y && sy < clip.Y+clip.H {
-			for i, sr := range sufRunes {
-				sx := ox + cellsW + i
-				if sx >= clip.X && sx < clip.X+clip.W {
-					buf.setCell(sx, sy, Cell{
-						Rune:  sr,
-						Width: 1,
-						FG:    sfg,
-						BG:    buf.At(sx, sy).BG,
-					})
-				}
-			}
+		if sx := ox + cellsW; sy >= clip.Y && sy < clip.Y+clip.H && sx < r.X+r.W {
+			buf.drawText(sx, sy, r.X+r.W-sx, d.Suffix, sfg, NoColor, NoColor, AttrNone, "")
 		}
 	}
 }

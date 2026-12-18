@@ -13,14 +13,185 @@ import (
 
 // Cell is a single terminal character cell.
 type Cell struct {
-	Rune           rune
-	Grapheme       string // Empty in 99.9% of cells (single-rune fast path)
-	Width          uint8  // 0 = continuation of wide char, 1 = normal, 2 = wide
-	FG             Color
-	BG             Color
-	UnderlineColor Color
-	Attrs          TextAttr
+	Rune           rune     // Single Unicode code point (fast path when Grapheme is empty).
+	Grapheme       string   // Multi-codepoint grapheme cluster; empty for single-rune cells.
+	Width          uint8    // Display width in columns: 0 for wide continuation, 1 for normal, 2 for wide.
+	FG             Color    // Foreground text color.
+	BG             Color    // Background fill color.
+	UnderlineColor Color    // Custom SGR 58 underline color.
+	Attrs          TextAttr // Character attributes and underline flags.
 	linkID         uint32
+}
+
+// Buffer is a 2D terminal cell surface supporting clipping, Porter-Duff alpha compositing,
+// wide-character integrity, OSC 8 hyperlinks, and native Kitty/Sixel pixel placements.
+type Buffer struct {
+	Width  int          // Buffer width in terminal columns.
+	Height int          // Buffer height in terminal rows.
+	Cells  []Cell       // Row-major cell slice of length Width * Height.
+	Caps   Capabilities // Terminal capabilities governing color blending and blitting.
+
+	dirtyRows     []bool
+	images        []placement
+	externalDirty bool
+	opaque        bool
+	clipStack     []Rect
+	clip          Rect
+
+	retainToken  uint64
+	retainSeq    uint64
+	regionActive bool
+	regionCut    bool
+	region       Rect
+	regionRead   Rect
+
+	links   []string
+	linkMap map[string]uint32
+
+	imgIdx imageIndex
+
+	// backdrop holds, for a layer's buffer, the cells it was painted over,
+	// and backdropClip the part of it that was visible then.
+	backdrop     []Cell
+	backdropClip Rect
+}
+
+// At returns the cell at (x, y) or a zero [Cell] if out of bounds.
+func (b *Buffer) At(x, y int) Cell {
+	if x < 0 || y < 0 || x >= b.Width || y >= b.Height {
+		return Cell{}
+	}
+	if b.regionActive && !b.region.Contains(x, y) {
+		b.noteRegionRead(x, y)
+	}
+	return b.Cells[y*b.Width+x]
+}
+
+// PlainText extracts the visible text lines of the buffer separated by newlines.
+func (b *Buffer) PlainText() string {
+	var sb strings.Builder
+	sb.Grow(b.Width*b.Height + b.Height)
+	for y := range b.Height {
+		if y > 0 {
+			sb.WriteByte('\n')
+		}
+		for x := range b.Width {
+			c := b.Cells[y*b.Width+x]
+			if c.Width == 0 {
+				continue
+			}
+			if c.Grapheme != "" {
+				sb.WriteString(c.Grapheme)
+			} else if c.Rune == 0 {
+				sb.WriteByte(' ')
+			} else {
+				sb.WriteRune(c.Rune)
+			}
+		}
+	}
+	return sb.String()
+}
+
+// StringWidth computes the exact visible terminal display column width of s,
+// transparently ignoring ANSI escape sequences when present.
+func StringWidth(s string) int {
+	if w, ok := narrowWidth(s); ok {
+		return w
+	}
+	if hasESCOrC1(s) {
+		s = StripANSI(s)
+		if w, ok := narrowWidth(s); ok {
+			return w
+		}
+	}
+	return uniseg.StringWidth(s)
+}
+
+// Truncate clips s to at most maxW display columns, appending ellipsis if truncated.
+// ANSI SGR styles and OSC 8 hyperlinks are preserved and closed when present.
+func Truncate(s string, maxW int, ellipsis string) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if hasESCOrC1(s) || hasESCOrC1(ellipsis) {
+		return ansiTruncate(s, maxW, ellipsis)
+	}
+	if StringWidth(s) <= maxW {
+		return s
+	}
+	ellW := StringWidth(ellipsis)
+	if ellW >= maxW {
+		ellipsis = ""
+		ellW = 0
+	}
+	budget := maxW - ellW
+	var sb strings.Builder
+	col := 0
+	gr := uniseg.NewGraphemes(s)
+	for gr.Next() {
+		w := gr.Width()
+		if col+w > budget {
+			break
+		}
+		sb.WriteString(gr.Str())
+		col += w
+	}
+	sb.WriteString(ellipsis)
+	return sb.String()
+}
+
+// WrapText wraps or truncates s into display lines fitting maxW columns.
+// When ANSI escape sequences are present, active SGR styles and OSC 8 hyperlinks
+// are preserved across line breaks and closed at the end of every line.
+func WrapText(s string, maxW int, mode TextWrap) []string {
+	if maxW <= 0 {
+		return nil
+	}
+	if hasESCOrC1(s) {
+		return ansiWrap(s, maxW, mode)
+	}
+	rawLines := strings.Split(s, "\n")
+	if mode == WrapNone {
+		return rawLines
+	}
+	if mode == WrapTruncate {
+		out := make([]string, len(rawLines))
+		for i, line := range rawLines {
+			out[i] = Truncate(line, maxW, "…")
+		}
+		return out
+	}
+
+	var out []string
+	for _, raw := range rawLines {
+		if raw == "" {
+			out = append(out, "")
+			continue
+		}
+		if StringWidth(raw) <= maxW {
+			out = append(out, raw)
+			continue
+		}
+		if mode == WrapChar {
+			out = append(out, wrapChars(raw, maxW)...)
+			continue
+		}
+		if isPurePrintableASCII(raw) {
+			out = append(out, wrapWordASCII(raw, maxW)...)
+		} else {
+			out = append(out, wrapWordUnicode(raw, maxW)...)
+		}
+	}
+	return out
+}
+
+// ExpandTabs replaces every tab in s with spaces reaching the next tabWidth multiple.
+func ExpandTabs(s string, tabWidth int) string {
+	if strings.IndexByte(s, '\t') < 0 {
+		return s
+	}
+	out, _ := expandTabsFromCol(s, tabWidth, 0)
+	return out
 }
 
 func blankCell(bg Color) Cell {
@@ -98,16 +269,7 @@ func tintCell(dst *Cell, tint, backdrop Color) {
 }
 
 func compositeOver(src, dst, backdrop Color) Color {
-	if !src.IsSet() || src.FloatAlpha() <= 1e-7 {
-		return dst.toCellColor()
-	}
-	if src.IsOpaque() {
-		return src.toCellColor()
-	}
-	if !dst.IsSet() {
-		return src.toCellColor()
-	}
-	return src.BlendOverBackdrop(dst, backdrop).toCellColor()
+	return src.blendOverToCell(dst, backdrop)
 }
 
 func (c Capabilities) defaultBackdrop() Color {
@@ -230,99 +392,6 @@ func narrowWidth(s string) (width int, ok bool) {
 		width++
 	}
 	return width, true
-}
-
-// StringWidth computes the exact visible terminal display column width of s,
-// transparently ignoring ANSI escape sequences when present.
-func StringWidth(s string) int {
-	if w, ok := narrowWidth(s); ok {
-		return w
-	}
-	if hasESCOrC1(s) {
-		s = StripANSI(s)
-		if w, ok := narrowWidth(s); ok {
-			return w
-		}
-	}
-	return uniseg.StringWidth(s)
-}
-
-// Truncate clips s to at most maxW display columns, appending ellipsis if truncated.
-// ANSI SGR styles and OSC 8 hyperlinks are preserved and cleanly closed when present.
-func Truncate(s string, maxW int, ellipsis string) string {
-	if maxW <= 0 {
-		return ""
-	}
-	if hasESCOrC1(s) || hasESCOrC1(ellipsis) {
-		return ansiTruncate(s, maxW, ellipsis)
-	}
-	if StringWidth(s) <= maxW {
-		return s
-	}
-	ellW := StringWidth(ellipsis)
-	if ellW >= maxW {
-		ellipsis = ""
-		ellW = 0
-	}
-	budget := maxW - ellW
-	var sb strings.Builder
-	col := 0
-	gr := uniseg.NewGraphemes(s)
-	for gr.Next() {
-		w := gr.Width()
-		if col+w > budget {
-			break
-		}
-		sb.WriteString(gr.Str())
-		col += w
-	}
-	sb.WriteString(ellipsis)
-	return sb.String()
-}
-
-// WrapText wraps or truncates s into display lines fitting maxW columns.
-// When ANSI escape sequences are present, active SGR styles and OSC 8 hyperlinks
-// are preserved across line breaks and cleanly closed at the end of every line.
-func WrapText(s string, maxW int, mode TextWrap) []string {
-	if maxW <= 0 {
-		return nil
-	}
-	if hasESCOrC1(s) {
-		return ansiWrap(s, maxW, mode)
-	}
-	rawLines := strings.Split(s, "\n")
-	if mode == WrapNone {
-		return rawLines
-	}
-	if mode == WrapTruncate {
-		out := make([]string, len(rawLines))
-		for i, line := range rawLines {
-			out[i] = Truncate(line, maxW, "…")
-		}
-		return out
-	}
-
-	var out []string
-	for _, raw := range rawLines {
-		if raw == "" {
-			out = append(out, "")
-			continue
-		}
-		if StringWidth(raw) <= maxW {
-			out = append(out, raw)
-			continue
-		}
-		if mode == WrapChar {
-			out = append(out, wrapChars(raw, maxW)...)
-			continue
-		}
-		if isPurePrintableASCII(raw) {
-			out = append(out, wrapWordASCII(raw, maxW)...)
-		} else {
-			out = append(out, wrapWordUnicode(raw, maxW)...)
-		}
-	}
-	return out
 }
 
 func isBreakBeforeProhibited(r rune) bool {
@@ -638,15 +707,6 @@ func wrapWordUnicode(raw string, maxW int) []string {
 		}
 	}
 	flush()
-	return out
-}
-
-// ExpandTabs replaces every tab in s with spaces reaching the next tabWidth multiple.
-func ExpandTabs(s string, tabWidth int) string {
-	if strings.IndexByte(s, '\t') < 0 {
-		return s
-	}
-	out, _ := expandTabsFromCol(s, tabWidth, 0)
 	return out
 }
 
@@ -1015,39 +1075,6 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 	return lines
 }
 
-// Buffer is a 2D terminal cell surface supporting clipping, Porter-Duff alpha compositing,
-// wide-character integrity, OSC 8 hyperlinks, and native Kitty/Sixel pixel placements.
-type Buffer struct {
-	Width  int
-	Height int
-	Cells  []Cell
-	Caps   Capabilities
-
-	dirtyRows     []bool
-	images        []placement
-	externalDirty bool
-	opaque        bool
-	clipStack     []Rect
-	clip          Rect
-
-	retainToken  uint64
-	retainSeq    uint64
-	regionActive bool
-	regionCut    bool
-	region       Rect
-	regionRead   Rect
-
-	links   []string
-	linkMap map[string]uint32
-
-	imgIdx imageIndex
-
-	// backdrop holds, for a layer's buffer, the cells it was painted over,
-	// and backdropClip the part of it that was visible then.
-	backdrop     []Cell
-	backdropClip Rect
-}
-
 func newBuffer(w, h int) *Buffer {
 	w = max(0, w)
 	h = max(0, h)
@@ -1339,7 +1366,11 @@ func (b *Buffer) blit(src *Buffer, dstX, dstY int) {
 		}
 		idx := b.imageIndex()
 		cp.id = idx.uniqueID(cp.id)
-		cp.zIndex = max(cp.zIndex, idx.nextZIndex(b.images, clipped))
+		if cp.zIndex < 0 {
+			cp.zIndex = max(cp.zIndex, idx.nextUnderlayZIndex(b.images, clipped))
+		} else {
+			cp.zIndex = max(cp.zIndex, idx.nextZIndex(b.images, clipped))
+		}
 		b.images = append(b.images, cp)
 		idx.appended(b.images)
 	}
@@ -1377,17 +1408,6 @@ func (b *Buffer) linkURL(id uint32) string {
 		return ""
 	}
 	return b.links[id-1]
-}
-
-// At returns the cell at (x, y) or a zero [Cell] if out of bounds.
-func (b *Buffer) At(x, y int) Cell {
-	if x < 0 || y < 0 || x >= b.Width || y >= b.Height {
-		return Cell{}
-	}
-	if b.regionActive && !b.region.Contains(x, y) {
-		b.noteRegionRead(x, y)
-	}
-	return b.Cells[y*b.Width+x]
 }
 
 func (b *Buffer) bgOr(x, y int, fallback Color) Color {
@@ -1535,7 +1555,7 @@ func (b *Buffer) setCell(x, y int, c Cell) {
 	if !c.FG.IsSet() {
 		c.FG = existing.FG
 	} else if !c.FG.IsOpaque() && c.BG.IsOpaque() {
-		c.FG = c.FG.BlendOverBackdrop(c.BG, backdrop).toCellColor()
+		c.FG = c.FG.blendOverToCell(c.BG, backdrop)
 	} else {
 		c.FG = c.FG.toCellColor()
 	}
@@ -1563,31 +1583,6 @@ func (b *Buffer) setCell(x, y int, c Cell) {
 			}
 		}
 	}
-}
-
-// PlainText extracts the visible text lines of the buffer separated by newlines.
-func (b *Buffer) PlainText() string {
-	var sb strings.Builder
-	sb.Grow(b.Width*b.Height + b.Height)
-	for y := range b.Height {
-		if y > 0 {
-			sb.WriteByte('\n')
-		}
-		for x := range b.Width {
-			c := b.Cells[y*b.Width+x]
-			if c.Width == 0 {
-				continue
-			}
-			if c.Grapheme != "" {
-				sb.WriteString(c.Grapheme)
-			} else if c.Rune == 0 {
-				sb.WriteByte(' ')
-			} else {
-				sb.WriteRune(c.Rune)
-			}
-		}
-	}
-	return sb.String()
 }
 
 func (b *Buffer) setRune(x, y int, ch rune, fg, bg Color) {
@@ -1651,28 +1646,70 @@ func (b *Buffer) fillRect(r Rect, bg Color, ch rune) {
 		ch = ' '
 	}
 	backdrop := b.Caps.defaultBackdrop()
+	ct := newCellTint(bg, backdrop)
+	bgCell := ct.srcCell
+
+	var (
+		hasLastBG           bool
+		lastInBG, lastOutBG Color
+		hasLastFG           bool
+		lastInFG, lastOutFG Color
+	)
 	for y := ir.Y; y < ir.Y+ir.H; y++ {
 		rowBase := y * b.Width
 		b.dirtyRows[y] = true
 		if !preserveGlyph {
 			b.splitWideAtEdges(rowBase, ir.X, ir.X+ir.W)
 		}
+		if preserveGlyph {
+			row := b.Cells[rowBase+ir.X : rowBase+ir.X+ir.W]
+			for i := range row {
+				dst := &row[i]
+				if dst.isTransparent() {
+					*dst = Cell{Width: 1, FG: NoColor, BG: bgCell}
+					continue
+				}
+				if hasLastBG && dst.BG == lastInBG {
+					dst.BG = lastOutBG
+				} else {
+					lastInBG = dst.BG
+					lastOutBG = ct.composite(dst.BG)
+					hasLastBG = true
+					dst.BG = lastOutBG
+				}
+				if dst.FG.IsSet() {
+					if hasLastFG && dst.FG == lastInFG {
+						dst.FG = lastOutFG
+					} else {
+						lastInFG = dst.FG
+						lastOutFG = ct.composite(dst.FG)
+						hasLastFG = true
+						dst.FG = lastOutFG
+					}
+				}
+			}
+			continue
+		}
 		for x := ir.X; x < ir.X+ir.W; x++ {
 			idx := rowBase + x
-			if preserveGlyph {
-				tintCell(&b.Cells[idx], bg, backdrop)
-				continue
-			}
 			cell := Cell{
 				Rune:  ch,
 				Width: 1,
 				FG:    DefaultColor,
-				BG:    bg.toCellColor(),
+				BG:    bgCell,
 			}
 			if !bg.IsSet() {
 				cell.BG = b.Cells[idx].BG
-			} else if !bg.IsOpaque() {
-				cell.BG = compositeOver(bg, b.Cells[idx].BG, backdrop)
+			} else if !ct.opaque {
+				curBG := b.Cells[idx].BG
+				if hasLastBG && curBG == lastInBG {
+					cell.BG = lastOutBG
+				} else {
+					lastInBG = curBG
+					lastOutBG = ct.composite(curBG)
+					hasLastBG = true
+					cell.BG = lastOutBG
+				}
 			}
 			b.Cells[idx] = cell
 		}
@@ -1780,7 +1817,13 @@ func (b *Buffer) drawText(x, y, maxW int, s string, fg, bg, ulColor Color, attrs
 		sc.FG, sc.BG = fg, bg
 		sc.Rune, sc.Grapheme, sc.Width = r, "", uint8(w)
 		if rLen != len(cluster) {
-			sc.Grapheme = cluster
+			if graphemePrintable(cluster) {
+				sc.Grapheme = cluster
+			} else {
+				sc.Rune = utf8.RuneError
+				sc.Width = 1
+				w = 1
+			}
 		}
 		b.setCell(x+col, y, sc)
 		col += w
@@ -1830,7 +1873,13 @@ func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 			linkID:         linkID,
 		}
 		if rLen != len(cluster) {
-			cell.Grapheme = cluster
+			if graphemePrintable(cluster) {
+				cell.Grapheme = cluster
+			} else {
+				cell.Rune = utf8.RuneError
+				cell.Width = 1
+				w = 1
+			}
 		}
 		b.setCell(x+col, y, cell)
 		col += w
@@ -2085,8 +2134,38 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 	}
 }
 
-// drawImage renders an immutable [Framebuffer] with an optional precomputed ContentHash.
-func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, mode GraphicsMode) {
+// kittyUnderlayBaseZ is the base Kitty z-index for underlay placements that draw
+// above cell backgrounds and beneath terminal text (-2^30 <= z < 0 per Kitty spec).
+const kittyUnderlayBaseZ int32 = -1 << 20
+
+// drawImage renders an immutable [Framebuffer] with its precomputed ContentHash and opacity.
+func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode) {
+	b.drawImageZ(id, rect, img, hash, opaque, mode, false)
+}
+
+// drawImageUnderlay renders an immutable [Framebuffer] at a negative Kitty z-index
+// (above cell backgrounds, beneath terminal text) without blanking existing cells.
+func (b *Buffer) drawImageUnderlay(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode) {
+	b.drawImageZ(id, rect, img, hash, opaque, mode, true)
+}
+
+func (b *Buffer) blankCellsPreserveBG(vis Rect) {
+	if vis.Empty() {
+		return
+	}
+	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
+		rowBase := cy * b.Width
+		b.dirtyRows[cy] = true
+		b.splitWideAtEdges(rowBase, vis.X, vis.X+vis.W)
+		row := b.Cells[rowBase+vis.X : rowBase+vis.X+vis.W]
+		for i := range row {
+			c := &row[i]
+			*c = Cell{Rune: ' ', Width: 1, FG: DefaultColor, BG: c.BG}
+		}
+	}
+}
+
+func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode, underlay bool) {
 	if !img.valid() || rect.Empty() {
 		return
 	}
@@ -2129,22 +2208,35 @@ func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, 
 	}
 	idx := b.imageIndex()
 	id = idx.uniqueID(id)
-	zIndex := idx.nextZIndex(b.images, vis)
+	useUnderlay := underlay && resolved == GraphicsKitty
+	var zIndex int32
+	if useUnderlay {
+		zIndex = idx.nextUnderlayZIndex(b.images, vis)
+	} else {
+		zIndex = idx.nextZIndex(b.images, vis)
+	}
 
 	if hash == 0 {
-		hash = img.ContentHash()
+		hash, opaque = img.contentHashAndOpacity()
 	}
 
-	var cover *imageCoverMask
-	if resolved == GraphicsKitty {
-		cover = imageCoverFor(img, hash, rect.W, rect.H)
-	}
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			if cover != nil && !cover.opaqueAt(cx-rect.X, cy-rect.Y) {
-				continue
+	if !useUnderlay {
+		if opaque || resolved != GraphicsKitty {
+			b.blankCellsPreserveBG(vis)
+		} else {
+			cover := imageCoverFor(img, hash, rect.W, rect.H)
+			if cover.all {
+				b.blankCellsPreserveBG(vis)
+			} else {
+				for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
+					for cx := vis.X; cx < vis.X+vis.W; cx++ {
+						if !cover.opaqueAt(cx-rect.X, cy-rect.Y) {
+							continue
+						}
+						b.setCell(cx, cy, blankCell(b.At(cx, cy).BG))
+					}
+				}
 			}
-			b.setCell(cx, cy, blankCell(b.At(cx, cy).BG))
 		}
 	}
 
@@ -2156,6 +2248,7 @@ func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, 
 		hash:     hash,
 		zIndex:   zIndex,
 		src:      src,
+		opaque:   opaque,
 	})
 	idx.appended(b.images)
 }
@@ -2193,32 +2286,44 @@ func (b *Buffer) imageIndex() *imageIndex {
 	return idx
 }
 
-func (idx *imageIndex) appended(images []placement) {
+func (ix *imageIndex) appended(images []placement) {
 	i := len(images) - 1
 	p := &images[i]
-	idx.ids[p.id] = struct{}{}
-	for y := max(p.rect.Y, 0); y < min(p.rect.Y+p.rect.H, len(idx.rows)); y++ {
-		idx.rows[y] = append(idx.rows[y], int32(i))
+	ix.ids[p.id] = struct{}{}
+	for y := max(p.rect.Y, 0); y < min(p.rect.Y+p.rect.H, len(ix.rows)); y++ {
+		ix.rows[y] = append(ix.rows[y], int32(i))
 	}
-	idx.n, idx.last = len(images), p.id
+	ix.n, ix.last = len(images), p.id
 }
 
-func (idx *imageIndex) uniqueID(id uint32) uint32 {
+func (ix *imageIndex) uniqueID(id uint32) uint32 {
 	id = sanitizePlacementID(id)
 	for {
-		if _, taken := idx.ids[id]; !taken {
+		if _, taken := ix.ids[id]; !taken {
 			return id
 		}
 		id = nextPlacementID(id)
 	}
 }
 
-func (idx *imageIndex) nextZIndex(images []placement, vis Rect) int32 {
+func (ix *imageIndex) nextZIndex(images []placement, vis Rect) int32 {
 	var z int32
-	for y := max(vis.Y, 0); y < min(vis.Y+vis.H, len(idx.rows)); y++ {
-		for _, i := range idx.rows[y] {
+	for y := max(vis.Y, 0); y < min(vis.Y+vis.H, len(ix.rows)); y++ {
+		for _, i := range ix.rows[y] {
 			if p := &images[i]; p.zIndex >= z && p.rect.X < vis.X+vis.W && p.rect.X+p.rect.W > vis.X {
 				z = p.zIndex + 1
+			}
+		}
+	}
+	return z
+}
+
+func (ix *imageIndex) nextUnderlayZIndex(images []placement, vis Rect) int32 {
+	z := kittyUnderlayBaseZ
+	for y := max(vis.Y, 0); y < min(vis.Y+vis.H, len(ix.rows)); y++ {
+		for _, i := range ix.rows[y] {
+			if p := &images[i]; p.zIndex < 0 && p.zIndex >= z && p.rect.X < vis.X+vis.W && p.rect.X+p.rect.W > vis.X {
+				z = min(p.zIndex+1, -1)
 			}
 		}
 	}
@@ -2400,26 +2505,40 @@ func tintedPixels(src *Framebuffer, srcHash uint64, region pixelRect, tr, tg, tb
 	}
 	tintCache.Unlock()
 
-	pw := src.Width
-	cp := NewFramebuffer(pw, src.Height)
-	copy(cp.Pix, src.Pix)
+	pw, ph := src.Width, src.Height
+	cp := NewFramebuffer(pw, ph)
 
 	sa := uint32(ta)
 	invSA := 255 - sa
-	sR := uint32(tr) * sa
-	sG := uint32(tg) * sa
-	sB := uint32(tb) * sa
-	pix := cp.Pix
-	for py := region.Y; py < region.Y+region.H; py++ {
-		rowOff := py * pw * 4
-		for px := region.X; px < region.X+region.W; px++ {
-			off := rowOff + px*4
-			if pix[off+3] == 0 {
+	sR := uint32(tr)*sa + 127
+	sG := uint32(tg)*sa + 127
+	sB := uint32(tb)*sa + 127
+	srcPix := src.Pix[:pw*ph*4]
+	pix := cp.Pix[:pw*ph*4]
+	if region.X == 0 && region.Y == 0 && region.W == pw && region.H == ph {
+		for off := 0; off < len(srcPix); off += 4 {
+			a := srcPix[off+3]
+			if a == 0 {
 				continue
 			}
-			pix[off+0] = uint8((sR + uint32(pix[off+0])*invSA + 127) / 255)
-			pix[off+1] = uint8((sG + uint32(pix[off+1])*invSA + 127) / 255)
-			pix[off+2] = uint8((sB + uint32(pix[off+2])*invSA + 127) / 255)
+			pix[off+0] = uint8((sR + uint32(srcPix[off+0])*invSA) / 255)
+			pix[off+1] = uint8((sG + uint32(srcPix[off+1])*invSA) / 255)
+			pix[off+2] = uint8((sB + uint32(srcPix[off+2])*invSA) / 255)
+			pix[off+3] = a
+		}
+	} else {
+		copy(pix, srcPix)
+		for py := region.Y; py < region.Y+region.H; py++ {
+			rowOff := py * pw * 4
+			for px := region.X; px < region.X+region.W; px++ {
+				off := rowOff + px*4
+				if pix[off+3] == 0 {
+					continue
+				}
+				pix[off+0] = uint8((sR + uint32(pix[off+0])*invSA) / 255)
+				pix[off+1] = uint8((sG + uint32(pix[off+1])*invSA) / 255)
+				pix[off+2] = uint8((sB + uint32(pix[off+2])*invSA) / 255)
+			}
 		}
 	}
 
@@ -2525,14 +2644,47 @@ func (b *Buffer) blitPlacementCells(img placement, cells Rect) {
 }
 
 func (b *Buffer) occludeImagesInRect(r Rect) {
-	b.occludeImages(r, GraphicsAuto)
+	b.occludeImagesMasked(r, Rect{}, GraphicsAuto)
+}
+
+func (b *Buffer) occludeImagesInOpaqueRect(r Rect) {
+	b.occludeImagesMasked(r, r, GraphicsAuto)
 }
 
 func (b *Buffer) occludeProtocolImagesInRect(r Rect, proto GraphicsMode) {
-	b.occludeImages(r, proto)
+	b.occludeImagesMasked(r, Rect{}, proto)
 }
 
-func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
+func (b *Buffer) occludeProtocolImagesMasked(r, opaqueFill Rect, proto GraphicsMode) {
+	b.occludeImagesMasked(r, opaqueFill, proto)
+}
+
+func (b *Buffer) blitExposedOccludedCells(img placement, inter, opaqueFill Rect) {
+	if inter.Empty() {
+		return
+	}
+	cov := inter.Intersect(opaqueFill)
+	if cov.Empty() {
+		b.blitPlacementCells(img, inter)
+		return
+	}
+	if cov == inter {
+		return
+	}
+	strips := [4]Rect{
+		{X: inter.X, Y: inter.Y, W: inter.W, H: cov.Y - inter.Y},
+		{X: inter.X, Y: cov.Y + cov.H, W: inter.W, H: (inter.Y + inter.H) - (cov.Y + cov.H)},
+		{X: inter.X, Y: cov.Y, W: cov.X - inter.X, H: cov.H},
+		{X: cov.X + cov.W, Y: cov.Y, W: (inter.X + inter.W) - (cov.X + cov.W), H: cov.H},
+	}
+	for _, s := range strips {
+		if !s.Empty() {
+			b.blitPlacementCells(img, s)
+		}
+	}
+}
+
+func (b *Buffer) occludeImagesMasked(r, opaqueFill Rect, proto GraphicsMode) {
 	if len(b.images) == 0 || r.Empty() {
 		return
 	}
@@ -2559,7 +2711,7 @@ func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
 			copy(next, b.images[:idx])
 		}
 
-		b.blitPlacementCells(img, inter)
+		b.blitExposedOccludedCells(img, inter, opaqueFill)
 
 		orig := img.rect
 		if !img.pixels.valid() || orig.Empty() {
@@ -2586,6 +2738,7 @@ func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
 				hash:     img.hash,
 				zIndex:   img.zIndex,
 				src:      normalizeSourceRect(img.pixels, subSourceRect(src, orig, sub)),
+				opaque:   img.opaque,
 			})
 		}
 	}

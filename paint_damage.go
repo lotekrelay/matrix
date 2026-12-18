@@ -10,7 +10,6 @@ type paintFrame struct {
 	cursor         cursorState
 	cursorRequests int
 	overlays       []*HostNode
-	highlight      Rect
 
 	damage []Rect
 }
@@ -37,7 +36,7 @@ func (n *HostNode) markPaintChanged() {
 }
 
 func isLayer(n *HostNode) bool {
-	return n.style.Layer && (!n.style.BG.IsSet() || n.style.BG.IsOpaque())
+	return n.style.Layer && (!n.style.BG.IsSet() || n.style.BG.IsOpaque()) && !(n.style.Morph && n.style.SurfaceShadow)
 }
 
 func clipsChildren(n *HostNode) bool {
@@ -190,23 +189,25 @@ func (d *damageList) visit(n *HostNode, clip Rect) {
 	}
 	if state == paintChanged && n.childOverflow {
 		for _, ch := range n.children {
-			d.addOverflowing(ch)
+			d.addOverflowing(ch, full)
 		}
 	}
 }
 
-func (d *damageList) addOverflowing(n *HostNode) {
+func (d *damageList) addOverflowing(n *HostNode, covered Rect) {
 	if n == nil {
 		return
 	}
-	if d.add(n.paintedOwn) && n.kind != kindPixels {
-		d.nonPixels = true
+	if !n.paintedOwn.Empty() && n.paintedOwn.Intersect(covered) != n.paintedOwn {
+		if d.add(n.paintedOwn) && n.kind != kindPixels {
+			d.nonPixels = true
+		}
 	}
-	if isLayer(n) || clipsChildren(n) || !n.childOverflow {
+	if isLayer(n) || (!n.childOverflow && (n.rect.Empty() || n.rect.Intersect(covered) == n.rect)) {
 		return
 	}
 	for _, ch := range n.children {
-		d.addOverflowing(ch)
+		d.addOverflowing(ch, covered)
 	}
 }
 
@@ -252,7 +253,7 @@ func mergeDamage(rects []Rect, viewport Rect) []Rect {
 	return out
 }
 
-func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, baseFG Color, highlight Rect, fr *paintFrame, pixelsOnly bool, res *paintResult) bool {
+func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, baseFG Color, fr *paintFrame, pixelsOnly bool, res *paintResult) bool {
 	viewport := Rect{W: buf.Width, H: buf.Height}
 	fr.damage = mergeDamage(fr.damage, viewport)
 	rects := fr.damage
@@ -281,7 +282,6 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, base
 			var pass paintResult
 			paintNode(root, buf, &pass, false, baseFG)
 			paintOverlays(nil, overlays, buf, baseFG, &pass)
-			paintHighlight(buf, highlight)
 			grow := buf.endRegion()
 			if grow.Empty() {
 				if pass.cursorRequests > 0 {
@@ -297,7 +297,6 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, base
 			r = grow
 		}
 		rects[i] = r
-		res.CellsPainted += r.W * r.H
 		if prev.Visible && r.Contains(prev.X, prev.Y) {
 			prevRepainted = true
 		}

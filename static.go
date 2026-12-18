@@ -9,16 +9,6 @@ import (
 	"time"
 )
 
-const defaultStaticWidth = 80
-const maxAutoStaticHeight = 4096
-
-func envLookupOrOS(o options) func(string) string {
-	if o.HasEnv {
-		return envLookup(o.Env)
-	}
-	return os.Getenv
-}
-
 // RenderString reconciles, lays out, paints, and encodes node once into a styled ANSI string
 // without starting a terminal event loop or touching raw terminal state.
 //
@@ -49,6 +39,18 @@ func Fprint(w io.Writer, node Node, opts ...Option) error {
 	}
 	_, err := io.WriteString(w, renderNodeString(node, o))
 	return err
+}
+
+const (
+	defaultStaticWidth  = 80
+	maxAutoStaticHeight = 4096
+)
+
+func envLookupOrOS(o options) func(string) string {
+	if o.HasEnv {
+		return envLookup(o.Env)
+	}
+	return os.Getenv
 }
 
 func isWriterTTY(w io.Writer) bool {
@@ -171,7 +173,7 @@ func renderNodeString(node Node, o options) string {
 	buf := newBuffer(w, fitH)
 	buf.Caps = caps
 	baseBG, baseFG := themeBaseColors(th, true)
-	paintTree(host.Root, host.Portals, buf, baseBG, baseFG, nil)
+	paintTree(host.Root, host.Portals, buf, baseBG, baseFG)
 
 	var dr diffRenderer
 	return string(dr.encodeStaticRows(buf, profile))
@@ -179,9 +181,10 @@ func renderNodeString(node Node, o options) string {
 
 // staticRuntimeServices supplies read-only viewport/theme/capability info during one-shot static rendering.
 type staticRuntimeServices struct {
-	w, h  int
-	theme Theme
-	caps  Capabilities
+	w, h    int
+	theme   Theme
+	caps    Capabilities
+	overlay overlayState
 }
 
 func (s *staticRuntimeServices) WindowSize() Rect                          { return Rect{W: s.w, H: s.h} }
@@ -210,14 +213,11 @@ func (s *staticRuntimeServices) readClipboard(bool) (string, bool) { return "", 
 func (s *staticRuntimeServices) subscribeClipboard(func(string, bool)) Cleanup {
 	return func() {}
 }
-func (s *staticRuntimeServices) SetTheme(Theme)             {}
-func (s *staticRuntimeServices) Theme() Theme               { return s.theme }
-func (s *staticRuntimeServices) PrintAbove(...Node)         {}
-func (s *staticRuntimeServices) Suspend() error             { return nil }
-func (s *staticRuntimeServices) Exec(*exec.Cmd) error       { return nil }
-func (s *staticRuntimeServices) LastFrameStats() FrameStats { return FrameStats{} }
-func (s *staticRuntimeServices) subscribeFrameStats(time.Duration, func(FrameStats)) Cleanup {
-	return func() {}
-}
-func (s *staticRuntimeServices) quit()                {}
-func (s *staticRuntimeServices) appHandle() AppHandle { return noopAppHandle }
+func (s *staticRuntimeServices) SetTheme(Theme)          {}
+func (s *staticRuntimeServices) Theme() Theme            { return s.theme }
+func (s *staticRuntimeServices) PrintAbove(...Node)      {}
+func (s *staticRuntimeServices) Suspend() error          { return nil }
+func (s *staticRuntimeServices) Exec(*exec.Cmd) error    { return nil }
+func (s *staticRuntimeServices) quit()                   {}
+func (s *staticRuntimeServices) appHandle() AppHandle    { return noopAppHandle }
+func (s *staticRuntimeServices) overlays() *overlayState { return &s.overlay }

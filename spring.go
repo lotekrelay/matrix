@@ -7,46 +7,30 @@ import (
 
 // SpringConfig configures damped harmonic spring physics for [UseSpring] and [Spring].
 type SpringConfig struct {
-	Stiffness float64
-	Damping   float64
-	Mass      float64
-	Precision float64
+	Stiffness float64 // Spring stiffness constant; defaults to [SpringSmooth] when <= 0.
+	Damping   float64 // Damping coefficient; defaults to [SpringSmooth] when <= 0.
+	Mass      float64 // Mass of the animated value; defaults to 1 when <= 0.
+	Precision float64 // Rest threshold for distance and velocity; defaults to 0.005 when <= 0.
 }
 
-// Built-in damped harmonic [SpringConfig] presets (replacing external harmonica dependencies).
+// Built-in damped harmonic [SpringConfig] presets.
 var (
-	// SpringSnappy is crisp and responsive, ideal for focus indicators, toggles, and active tabs.
+	// SpringSnappy is crisp and responsive, suited for focus indicators, toggles, and active tabs.
 	SpringSnappy = SpringConfig{Stiffness: 320, Damping: 28, Mass: 1, Precision: 0.005}
-	// SpringSmooth is critically damped with zero overshoot, ideal for drawers, progress bars, and splits.
+	// SpringSmooth is critically damped with zero overshoot, suited for drawers, progress bars, and splits.
 	SpringSmooth = SpringConfig{Stiffness: 180, Damping: 26, Mass: 1, Precision: 0.005}
-	// SpringBouncy gives tactile physical overshoot for modals, cards, and notifications.
+	// SpringBouncy adds physical overshoot for modals, cards, and notifications.
 	SpringBouncy = SpringConfig{Stiffness: 240, Damping: 16, Mass: 1, Precision: 0.005}
-	// SpringGentle is calm and ambient for background meters and transitions.
+	// SpringGentle moves slowly for background meters and ambient transitions.
 	SpringGentle = SpringConfig{Stiffness: 120, Damping: 20, Mass: 1, Precision: 0.005}
 )
 
-func (cfg SpringConfig) normalized() SpringConfig {
-	if cfg.Stiffness <= 0 {
-		cfg.Stiffness = SpringSmooth.Stiffness
-	}
-	if cfg.Damping <= 0 {
-		cfg.Damping = SpringSmooth.Damping
-	}
-	if cfg.Mass <= 0 {
-		cfg.Mass = 1
-	}
-	if cfg.Precision <= 0 {
-		cfg.Precision = 0.005
-	}
-	return cfg
-}
-
 // Spring simulates a 1D damped harmonic oscillator using semi-implicit Euler sub-stepping.
 type Spring struct {
-	Value    float64
-	Velocity float64
-	Target   float64
-	Config   SpringConfig
+	Value    float64      // Current position.
+	Velocity float64      // Current velocity in units per second.
+	Target   float64      // Target position.
+	Config   SpringConfig // Physics parameters.
 }
 
 // NewSpring constructs a [Spring] at initial with optional config (defaulting to [SpringSmooth]).
@@ -62,16 +46,12 @@ func NewSpring(initial float64, cfg ...SpringConfig) Spring {
 	}
 }
 
-// AtRest reports whether the spring has converged onto Target within Config.Precision.
+// AtRest reports whether s has converged onto Target within Config.Precision.
 func (s *Spring) AtRest() bool {
 	return s.atRest(s.Config.normalized().Precision)
 }
 
-func (s *Spring) atRest(eps float64) bool {
-	return math.Abs(s.Target-s.Value) <= eps && math.Abs(s.Velocity) <= eps
-}
-
-// Step integrates the spring forward by dt and returns the updated Value and whether it is at rest.
+// Step integrates s forward by dt and returns the updated Value and whether it is at rest.
 func (s *Spring) Step(dt time.Duration) (float64, bool) {
 	cfg := s.Config.normalized()
 	s.Config = cfg
@@ -141,8 +121,28 @@ func UseSpring(c *Ctx, target float64, cfg ...SpringConfig) float64 {
 	if !animations {
 		return target
 	}
-	if !active && math.Abs(spRef.Current.Target-target) <= sc.Precision {
+	if !active && spRef.Current.AtRest() && math.Abs(spRef.Current.Value-target) <= sc.Precision {
 		return target
 	}
 	return val
+}
+
+func (c SpringConfig) normalized() SpringConfig {
+	if c.Stiffness <= 0 {
+		c.Stiffness = SpringSmooth.Stiffness
+	}
+	if c.Damping <= 0 {
+		c.Damping = SpringSmooth.Damping
+	}
+	if c.Mass <= 0 {
+		c.Mass = 1
+	}
+	if c.Precision <= 0 {
+		c.Precision = 0.005
+	}
+	return c
+}
+
+func (s *Spring) atRest(eps float64) bool {
+	return math.Abs(s.Target-s.Value) <= eps && math.Abs(s.Velocity) <= eps
 }

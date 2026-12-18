@@ -11,12 +11,6 @@ import (
 	"time"
 )
 
-type renderStats struct {
-	UnitsProcessed int
-	RenderDuration time.Duration
-	CommitDuration time.Duration
-}
-
 type fiberRoot struct {
 	current         *fiber
 	host            *hostTree
@@ -108,7 +102,7 @@ type reconciler struct {
 	stagedPassives        []*effect
 	insertionEffects      []*effect
 	refAttach             []*fiber
-	profiled              []*fiber
+	suspenseLists         []*fiber
 	attachedRefs          map[*HostNode]attachedRef
 
 	hostSync      []*fiber
@@ -122,10 +116,6 @@ type reconciler struct {
 
 	asyncMu     sync.Mutex
 	asyncOwners map[uint64]*asyncAction
-
-	lastStats renderStats
-	commitSeq uint64
-	renderSeq uint64
 }
 
 func newReconciler(host *hostTree, services runtimeServices) *reconciler {
@@ -427,6 +417,15 @@ func (r *reconciler) HasPendingUrgentWork() bool {
 	return isUrgent(laneMask(r.pendingMirror.Load()))
 }
 
+// HasForegroundWork reports whether updates are waiting that a frame should not leave to
+// the background: input, and the default updates of timers and animation.
+func (r *reconciler) HasForegroundWork() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
+	return includesSomeLane(pending, urgentLanes|defaultLane)
+}
+
 func (r *reconciler) HasYieldedWork() bool {
 	return r.wip != nil
 }
@@ -436,12 +435,6 @@ func (r *reconciler) HasOnlyBackgroundWork() bool {
 	defer r.mu.Unlock()
 	pending := removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
 	return pending != noLanes && !includesSomeLane(pending, urgentLanes|defaultLane)
-}
-
-func (r *reconciler) LastStats() renderStats {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.lastStats
 }
 
 func (r *reconciler) now() time.Time {
@@ -487,9 +480,8 @@ func (r *reconciler) markStarvedLanesAsExpired(lanes laneMask, now time.Time) {
 	}
 }
 
-func (r *reconciler) finishPerformWork(stats renderStats, committed bool) (bool, bool) {
+func (r *reconciler) finishPerformWork(committed bool) (bool, bool) {
 	r.mu.Lock()
-	r.lastStats = stats
 	more := removeLanes(r.root.pendingLanes, r.root.suspendedLanes) != noLanes
 	r.mu.Unlock()
 	return committed, more
@@ -533,10 +525,13 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 	shouldYield := r.shouldYield
 	r.mu.Unlock()
 
-	renderStart := time.Now()
-	deadline := renderStart.Add(timeSlice)
-	r.sliceNow = renderStart
-	var stats renderStats
+	var deadline time.Time
+	if !urgent && timeSlice > 0 {
+		now := time.Now()
+		deadline = now.Add(timeSlice)
+		r.sliceNow = now
+	}
+	units := 0
 
 	for r.wip != nil {
 		if !urgent && timeSlice > 0 {
@@ -546,8 +541,8 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 			if isUrgent(laneMask(r.pendingMirror.Load())) {
 				break
 			}
-			if stats.UnitsProcessed > 0 {
-				if stats.UnitsProcessed%sliceClockStride == 0 {
+			if units > 0 {
+				if units%sliceClockStride == 0 {
 					r.sliceNow = time.Now()
 				}
 				if r.sliceNow.After(deadline) {
@@ -556,28 +551,24 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 			}
 		}
 
-		r.performUnitOfWork(r.wip, &stats)
-		stats.UnitsProcessed++
+		r.performUnitOfWork(r.wip)
+		units++
 	}
-
-	stats.RenderDuration = time.Since(renderStart)
 
 	if r.passAborted {
 		r.discardPass()
-		return r.finishPerformWork(stats, false)
+		return r.finishPerformWork(false)
 	}
 	if r.wip != nil {
-		return r.finishPerformWork(stats, false)
+		return r.finishPerformWork(false)
 	}
 
-	commitStart := time.Now()
 	finishedWork := r.wipRoot
 	r.wipRoot = nil
 	r.wipRenderLanes = noLanes
 
 	r.commitRoot(finishedWork, nextLane)
-	stats.CommitDuration = time.Since(commitStart)
-	return r.finishPerformWork(stats, true)
+	return r.finishPerformWork(true)
 }
 
 func (r *reconciler) discardPass() {
@@ -600,7 +591,6 @@ func (r *reconciler) prepareFreshStack(lanes laneMask) {
 	r.passStartSeq = r.updateSeq.Load()
 	r.wipRenderLanes = lanes
 	r.subtreeLanes = lanes
-	r.renderSeq = r.commitSeq + 1
 	r.wipRoot = createWorkInProgress(r.root.current, nil)
 	if r.strictMode {
 		r.wipRoot.Mode |= modeStrict
@@ -634,8 +624,8 @@ func (r *reconciler) popSubtreeLanes(f *fiber) {
 	}
 }
 
-func (r *reconciler) performUnitOfWork(unit *fiber, stats *renderStats) {
-	next := r.beginWork(unit.Alternate, unit, r.subtreeLanes, stats)
+func (r *reconciler) performUnitOfWork(unit *fiber) {
+	next := r.beginWork(unit.Alternate, unit, r.subtreeLanes)
 	if r.passAborted {
 		r.wip = nil
 		return
@@ -657,13 +647,13 @@ func subscribeFiberToThemeContext(wip *fiber) {
 	}
 }
 
-func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats *renderStats) *fiber {
+func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask) *fiber {
 	if (wip.Tag == tagErrorBoundary || wip.Tag == tagSuspense) && wip.Flags&flagDidCapture == 0 {
 		wip.queueMark = len(r.passQueues)
 	}
 
 	if wip.Tag == tagOffscreen {
-		return r.updateOffscreenComponent(current, wip, renderLanes, stats)
+		return r.updateOffscreenComponent(current, wip, renderLanes)
 	}
 
 	hasWork := includesSomeLane(wip.Lanes, renderLanes) || wip.mustRender
@@ -722,7 +712,7 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
 
-	case tagFragment, tagPortal, tagWindow, tagSuspenseList, tagProfiler, tagStrictMode:
+	case tagFragment, tagPortal, tagWindow, tagSuspenseList, tagStrictMode:
 		wip.mustRender = false
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
@@ -812,7 +802,7 @@ func (r *reconciler) updateSuspenseComponent(current, wip *fiber, renderLanes la
 	return wip.Child
 }
 
-func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes laneMask, stats *renderStats) *fiber {
+func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes laneMask) *fiber {
 	props, _ := wip.PendingProps.(activityProps)
 	nextHidden := !props.Visible
 	wasHidden := current != nil && current.Hidden
@@ -828,7 +818,7 @@ func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes l
 		if current != nil && !wasHidden {
 			wip.Flags |= flagVisibility
 		}
-		if suspended || !includesSomeLane(renderLanes, offscreenLane) {
+		if suspended || !includesSomeLane(r.wipRenderLanes, offscreenLane) {
 			if ownWork && !suspended {
 				wip.Lanes = mergeLanes(wip.Lanes, offscreenLane)
 			}
@@ -957,17 +947,11 @@ func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, 
 var errFewerHooks = errors.New("matrix: rendered fewer hooks than during the previous render (hooks must be called unconditionally in the same order)")
 
 func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes laneMask, propsSame bool) *fiber {
-	profile := wip.Mode&modeProfile != 0
-	var start time.Time
-	if profile {
-		start = time.Now()
-	}
 	strict := wip.Mode&modeStrict != 0
 	isMount := current == nil || current.memoizedState == nil
 	mustRender := wip.mustRender
 	wip.mustRender = false
 	queueMark := len(r.passQueues)
-	wip.LastCommitSeq = r.renderSeq
 
 	stateChanged, rendered, caughtStack, suspended, suspSig, caughtErr := r.renderWithHooks(current, wip, renderLanes, isMount)
 	if strict && !suspended && caughtErr == nil {
@@ -979,12 +963,6 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 			}
 		}
 		stateChanged, rendered, caughtStack, suspended, suspSig, caughtErr = r.renderWithHooks(current, wip, renderLanes, isMount)
-	}
-
-	if profile {
-		now := time.Now()
-		r.sliceNow = now
-		wip.ActualDuration = now.Sub(start)
 	}
 
 	if suspended {
@@ -1038,7 +1016,7 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 	sb := r.findBoundary(wip, tagSuspense)
 
 	if sb != nil && sb.Alternate != nil && !sb.Alternate.Suspended &&
-		r.wipRenderLanes != noLanes && isSubsetOfLanes(transitionLane, r.wipRenderLanes) {
+		r.wipRenderLanes != noLanes && isSubsetOfLanes(transitionLane|offscreenLane, r.wipRenderLanes) {
 		lanes := r.wipRenderLanes
 		r.mu.Lock()
 		r.root.suspendedLanes = mergeLanes(r.root.suspendedLanes, lanes)
@@ -1199,43 +1177,26 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 		}
 	}
 
-	if wip.Tag == tagSuspenseList {
-		r.arrangeSuspenseList(wip)
-	}
-
 	didBailout := current != nil && current.Child == wip.Child
+	if wip.Tag == tagSuspenseList && !didBailout {
+		wip.Flags |= flagUpdate
+	}
 	var subtreeFlags fiberFlags
 	var childLanes laneMask
-	var treeDur time.Duration
-	var passDur time.Duration
 	var subtreeCtxMask uint64
-	if wip.LastCommitSeq == r.renderSeq {
-		passDur = wip.ActualDuration
-	}
 	if didBailout {
 		subtreeFlags = current.SubtreeFlags & flagStaticMask
 		childLanes = wip.ChildLanes
-		treeDur = wip.ActualDuration + (current.TreeBaseDuration - current.ActualDuration)
 		subtreeCtxMask = current.subtreeContextMask
 	} else {
-		treeDur = wip.ActualDuration
 		for ch := wip.Child; ch != nil; ch = ch.Sibling {
 			subtreeFlags |= ch.SubtreeFlags | ch.Flags
-			passDur += ch.passDuration
 			childLanes = mergeLanes(childLanes, mergeLanes(ch.Lanes, ch.ChildLanes))
-			treeDur += ch.TreeBaseDuration
 			subtreeCtxMask |= ch.contextMask | ch.subtreeContextMask
 		}
 	}
-	wip.passDuration = passDur
 	wip.SubtreeFlags = subtreeFlags
 	wip.subtreeContextMask = subtreeCtxMask
-	if wip.Tag == tagProfiler && (current == nil || !wip.ClonedWithoutUpdate || subtreeFlags&^flagStaticMask != flagNone) {
-		wip.Flags |= flagProfile
-		if current == nil {
-			wip.Flags |= flagProfileMount
-		}
-	}
 	if wip.Tag == tagOffscreen && wip.Hidden && wip.deferredLanes != noLanes {
 		childLanes = wip.ChildLanes
 		if deferred := childLanes & wip.deferredLanes; deferred != noLanes {
@@ -1246,7 +1207,6 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 		}
 	}
 	wip.ChildLanes = childLanes
-	wip.TreeBaseDuration = treeDur
 }
 
 func (r *reconciler) readContext(id uint64) (any, bool) {

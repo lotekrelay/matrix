@@ -28,7 +28,7 @@ type da1Event struct {
 	Params []int
 }
 
-func (da1Event) isInputEvent() {}
+func (e da1Event) isInputEvent() {}
 
 func (e da1Event) hasParam(p int) bool {
 	for _, v := range e.Params {
@@ -44,7 +44,7 @@ type decrpmEvent struct {
 	Status int
 }
 
-func (decrpmEvent) isInputEvent() {}
+func (e decrpmEvent) isInputEvent() {}
 
 func (e decrpmEvent) supported() bool {
 	return e.Status == 1 || e.Status == 2 || e.Status == 3
@@ -275,6 +275,9 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 		caps.InScreen = true
 	}
 	caps.SyncHold = strings.Contains(lower, "konsole") && !caps.InTmux && !caps.InScreen
+	if strings.Contains(lower, "xterm.js") {
+		caps.ColorKeyedGlyphs = true
+	}
 	switch {
 	case caps.InTmux || caps.InScreen || !caps.MouseSGR:
 		caps.MouseShapes = false

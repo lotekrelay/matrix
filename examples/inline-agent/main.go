@@ -1,8 +1,3 @@
-// Inline Agent demonstrates an inline coding CLI built in a single file using
-// Matrix's WithInline() mode: styled theme-reactive terminal scrollback via
-// PrintAbove, Input.Suggestions slash-command autocomplete, markdown.CodeBlock
-// syntax-highlighted diff approval with Confirm + OSC 7501 BlockPermission +
-// OSC 9;4 tab progress, prompt history, and UseBeforeQuit abort protection.
 package main
 
 import (
@@ -13,8 +8,10 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	md "github.com/nickheyer/matrix/markdown"
 )
+
+// An inline coding CLI built in a single file using `WithInline()` mode
+// Only marginally more complex than counter, even at ~400 loc. If you know react js, the api should be familiar.
 
 type agentPhase uint8
 
@@ -72,7 +69,6 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	topic, setTopic := m.UseState(c, "")
 	confirmExit, setConfirmExit := m.UseState(c, false)
 	turns, setTurns := m.UseState(c, 0)
-	tokens, setTokens := m.UseState(c, 0)
 	history, setHistory := m.UseState(c, []string{"/fix", "/review", "Profile 50k virtual table scroll"})
 	histPos, setHistPos := m.UseState(c, -1)
 	slashIdx, setSlashIdx := m.UseState(c, 0)
@@ -85,7 +81,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	testSteps := []string{
 		"Applying patch to diff.go…",
 		"Running go test -race -count=1 ./...",
-		"PASS: 142 tests green · BenchmarkDiffCell 1.14 µs/op (0 allocs/op).",
+		"PASS: 142 tests green.",
 	}
 
 	m.UseBeforeQuit(c, func() bool {
@@ -139,7 +135,6 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		tick = 320 * time.Millisecond
 	}
 	m.UseInterval(c, tick, func() {
-		setTokens(tokens + 148)
 		switch phase {
 		case phasePlanning:
 			if stepIdx < len(planSteps) {
@@ -184,12 +179,12 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 			tc.ToggleMode()
 			setPrompt("")
 			setSlashIdx(0)
-			app.PrintAbove(md.View(md.Props{Content: fmt.Sprintf("Switched theme to **%s**.", next)}))
+			app.PrintAbove(m.Markdown(m.MarkdownProps{Content: fmt.Sprintf("Switched theme to **%s**.", next)}))
 			return
 		case "/help":
 			setPrompt("")
 			setSlashIdx(0)
-			app.PrintAbove(md.View(md.Props{
+			app.PrintAbove(m.Markdown(m.MarkdownProps{
 				Content: "**Slash commands:** `/fix` · `/review` · `/bench` · `/theme` · `/help`",
 			}))
 			return
@@ -264,7 +259,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		m.Command("theme", "Theme", tc.ToggleMode, "alt+t"),
 	)
 
-	// Hoist native OSC 9;4 tab progress & OSC 7501 agent status (including BlockPermission).
+	// Hoist native OSC 9;4 tab progress & OSC 7501 agent status (including BlockPermission)
 	winStatus := m.NewProgramStatus(m.StatusIdle, "Ready")
 	var winProg *m.ProgressBar
 	switch phase {
@@ -287,15 +282,12 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	}
 
 	var meta m.Node
-	switch {
-	case turns > 0:
+	if turns > 0 {
 		unit := "turns"
 		if turns == 1 {
 			unit = "turn"
 		}
-		meta = m.Text(fmt.Sprintf("%d %s · %d tok", turns, unit, tokens), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
-	case tokens > 0:
-		meta = m.Text(fmt.Sprintf("%d tok", tokens), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+		meta = m.Text(fmt.Sprintf("%d %s", turns, unit), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
 	}
 	header := m.HStack(
 		m.Text("agent", m.NewStyle().Bold().FGColor(th.FGHighlight)),
@@ -350,7 +342,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 					}
 				},
 			}),
-		}, md.CodeBlock(md.CodeBlockProps{Code: proposedDiff, Lang: "diff"}))
+		}, m.CodeBlock(m.CodeBlockProps{Code: proposedDiff, Lang: "diff"}))
 	}
 
 	var slashMenu m.Node
@@ -386,7 +378,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	}
 
 	return m.Col(m.Props{
-		Style: m.NewStyle().WPct(100).PadXY(2, 0).GapAll(1),
+		Style: m.NewStyle().WClamp(m.Cells(36), m.Pct(100), m.Cells(108)).PadXY(2, 0).GapAll(1),
 	},
 		m.Window(m.WindowProps{
 			Title:    "agent",

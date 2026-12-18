@@ -306,9 +306,9 @@ func (e *Root) handleEvent(ev Event) {
 			return
 		}
 		switch {
-		case ke.Key == KeyTab:
+		case ke.Key == KeyTab && ke.Mod == ModNone:
 			e.focus.Cycle(e.host.Root, e.host.Portals, +1)
-		case ke.Key == KeyBackTab:
+		case (ke.Key == KeyBackTab && (ke.Mod == ModNone || ke.Mod == ModShift)) || (ke.Key == KeyTab && ke.Mod == ModShift):
 			e.focus.Cycle(e.host.Root, e.host.Portals, -1)
 		case e.opts.SpatialNavigation && ke.Mod == ModAlt && ke.Key == KeyUp:
 			e.MoveFocus(FocusUp)

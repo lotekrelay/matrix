@@ -25,7 +25,7 @@ func (e *Root) RenderFramebuffer(cellW, cellH int) *Framebuffer {
 		cellH = defaultCellH
 	}
 	baseBG, baseFG := themeBaseColors(th, false)
-	fb, _ := e.ensureCompositor(cellW, cellH).CompositeTree(e.host.Root, e.host.Portals, w, h, baseBG, baseFG, nil)
+	fb := e.ensureCompositor(cellW, cellH).CompositeTree(e.host.Root, e.host.Portals, w, h, baseBG, baseFG)
 	return fb
 }
 
@@ -199,6 +199,24 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 		}
 	}
 
+	// 1.5. Underlay image placements (z < 0: above cell backgrounds, beneath glyphs).
+	var ordered []placement
+	overlayStart := 0
+	if len(buf.images) > 0 {
+		ordered = slices.Clone(buf.images)
+		slices.SortStableFunc(ordered, func(a, b placement) int {
+			return cmp.Compare(a.zIndex, b.zIndex)
+		})
+		for overlayStart < len(ordered) && ordered[overlayStart].zIndex < 0 {
+			im := &ordered[overlayStart]
+			overlayStart++
+			if !im.pixels.valid() {
+				continue
+			}
+			blitFramebufferAlpha(fb, im.pixels, im.rect.X*cw, im.rect.Y*ch, im.rect.W*cw, im.rect.H*ch, im.src)
+		}
+	}
+
 	// 2. Anti-aliased OpenType glyphs + crisp geometric vector lines/blocks/braille.
 	for y := range buf.Height {
 		rowIdx := y * buf.Width
@@ -252,19 +270,13 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 		}
 	}
 
-	// 3. Native image placements sorted by z-index.
-	if len(buf.images) > 0 {
-		ordered := slices.Clone(buf.images)
-		slices.SortStableFunc(ordered, func(a, b placement) int {
-			return cmp.Compare(a.zIndex, b.zIndex)
-		})
-		for i := range ordered {
-			im := &ordered[i]
-			if !im.pixels.valid() {
-				continue
-			}
-			blitFramebufferAlpha(fb, im.pixels, im.rect.X*cw, im.rect.Y*ch, im.rect.W*cw, im.rect.H*ch, im.src)
+	// 3. Overlay image placements (z >= 0) sorted by z-index.
+	for i := overlayStart; i < len(ordered); i++ {
+		im := &ordered[i]
+		if !im.pixels.valid() {
+			continue
 		}
+		blitFramebufferAlpha(fb, im.pixels, im.rect.X*cw, im.rect.Y*ch, im.rect.W*cw, im.rect.H*ch, im.src)
 	}
 
 	// 4. Crisp cursor indicator for active text inputs/editors.
@@ -290,9 +302,9 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 
 // CompositeTree paints a Matrix host tree with unified pixel capabilities enabled
 // and composites the complete scene into a single RGBA [Framebuffer].
-func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, cols, rows int, baseBG, baseFG Color, highlight *Rect) (*Framebuffer, paintResult) {
+func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, cols, rows int, baseBG, baseFG Color) *Framebuffer {
 	if cols <= 0 || rows <= 0 {
-		return nil, paintResult{}
+		return nil
 	}
 	if pc.workBG == nil {
 		pc.workBG = newBuffer(cols, rows)
@@ -309,9 +321,8 @@ func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, co
 		CellHeightPx:  pc.cellH,
 	}
 	pc.workBG.externalDirty = true
-	res := paintTree(root, portals, pc.workBG, baseBG, baseFG, highlight)
-	fb := pc.CompositeBuffer(pc.workBG, baseBG, baseFG, res.Cursor)
-	return fb, res
+	res := paintTree(root, portals, pc.workBG, baseBG, baseFG)
+	return pc.CompositeBuffer(pc.workBG, baseBG, baseFG, res.Cursor)
 }
 
 func (pc *pixelCompositor) drawGlyph(fb *Framebuffer, px0, py0, cellW, cellH int, r rune, bold bool, fr, fg, fbCol uint8) {

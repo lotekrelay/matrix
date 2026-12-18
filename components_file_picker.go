@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -12,20 +13,27 @@ import (
 
 // FilePickerProps configures an interactive filesystem directory and file [FilePicker].
 type FilePickerProps struct {
-	Dir               string   // Starting directory; updating Dir navigates to the new path.
-	DefaultDir        string   // Initial directory when Dir is empty (defaults to ".").
-	AllowedExtensions []string // Optional case-insensitive extensions (e.g. ".go", "md").
-	ShowHidden        bool     // Show hidden dotfiles / Windows-hidden entries ('.' toggles live).
-	ShowSize          bool     // Show human-readable file sizes ("1.2 KB", "4.5 MB").
-	ShowPermissions   bool     // Show Unix-style permission strings ("-rw-r--r--", "drwxr-xr-x").
-	FileAllowed       bool     // Allow selecting files (defaults to true when both FileAllowed and DirAllowed are false).
-	DirAllowed        bool     // Allow selecting directories with Enter (Right still enters them).
-	Height            int      // Total height in rows when Style.Height is auto (defaults to 12).
-	ID                string
-	AutoFocus         bool
-	Style             Style
-	OnSelect          func(path string)
-	OnHighlight       func(path string)
+	Dir               string            // Starting directory; updating Dir navigates to the new path.
+	DefaultDir        string            // Initial directory when Dir is empty (defaults to ".").
+	AllowedExtensions []string          // Optional case-insensitive extensions (e.g. ".go", "md").
+	ShowHidden        bool              // Show hidden dotfiles and Windows-hidden entries ('.' toggles live).
+	ShowSize          bool              // Show human-readable file sizes ("1.2 KB", "4.5 MB").
+	ShowPermissions   bool              // Show Unix-style permission strings ("-rw-r--r--", "drwxr-xr-x").
+	FileAllowed       bool              // Allow selecting files (defaults to true when both FileAllowed and DirAllowed are false).
+	DirAllowed        bool              // Allow selecting directories with Enter (Right still enters them).
+	Height            int               // Total height in rows when Style.Height is auto (defaults to 12).
+	ID                string            // Focus identifier for the file list.
+	AutoFocus         bool              // Focus the file list when mounted.
+	Style             Style             // Outer container layout and appearance overrides.
+	OnSelect          func(path string) // Invoked with the selected file or directory path on activation.
+	OnHighlight       func(path string) // Invoked when the highlighted entry changes.
+}
+
+// FilePicker renders a navigable filesystem picker with async directory loading, symlink-aware
+// directory detection, live hidden-file toggling ('.'), fuzzy filtering ('/'), optional size
+// and permission columns, and extension filtering.
+func FilePicker(props FilePickerProps) *Element {
+	return filePickerComp(props)
 }
 
 type fpDiskEntry struct {
@@ -136,7 +144,7 @@ func loadFilePickerDir(ctx context.Context, reqDir string) (fpDirSnapshot, error
 		isDir := de.IsDir()
 		var info fs.FileInfo
 		if isSymlink {
-			// Follow symlinks for directory detection; fall back cleanly on dangling symlinks.
+			// Follow symlinks for directory detection; ignore dangling symlinks.
 			if fi, statErr := os.Stat(full); statErr == nil {
 				info = fi
 				isDir = fi.IsDir()
@@ -184,6 +192,14 @@ func loadFilePickerDir(ctx context.Context, reqDir string) (fpDirSnapshot, error
 		entries: entries,
 		err:     readErr,
 	}, nil
+}
+
+func formatFilePickerErr(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }
 
 func formatFileSize(n int64) string {
@@ -486,7 +502,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	case isLoading:
 		statusLine = Text("Loading…", NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
 	case readErr != nil:
-		statusLine = Text(readErr.Error(), NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.Error).Truncate()).Key("fp-status")
+		statusLine = Text(formatFilePickerErr(readErr), NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.Error).Truncate()).Key("fp-status")
 	case query != "" && !hasActive:
 		statusLine = Text("No matching files", NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
 	case realEntryCount == 0:
@@ -663,10 +679,3 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		},
 	}, header, statusLine, list)
 })
-
-// FilePicker renders a navigable filesystem picker with async directory loading, symlink-aware
-// directory detection, live hidden-file toggling ('.'), fuzzy filtering ('/'), optional size
-// and permission columns, and extension filtering.
-func FilePicker(props FilePickerProps) *Element {
-	return filePickerComp(props)
-}

@@ -14,6 +14,47 @@ func Responsive(style Style, render func(Rect) Node) *Element {
 	return responsiveComp(responsiveProps{style, render})
 }
 
+// MotionProps configures a spring-animated [Motion] layout transition.
+type MotionProps struct {
+	Style    Style        // Layout slot dimensions and styling.
+	X        int          // Horizontal offset in cells applied without displacing siblings.
+	Y        int          // Vertical offset in cells applied without displacing siblings.
+	Spring   SpringConfig // Spring physics parameters for position transitions.
+	Disabled bool         // Disables animation and applies layout changes immediately.
+}
+
+// Motion animates position changes using the previous committed layout.
+// Key each moving item by its data identity to animate reordering.
+func Motion(props MotionProps, children ...Node) *Element { return motionComp(props, children...) }
+
+// DockProps configures a [Dock] that persists ratios for named [SplitPane] descendants.
+type DockProps struct {
+	Ratios   map[string]float64       // Controlled map of SplitPane IDs to split fractions.
+	OnChange func(map[string]float64) // Invoked with the updated ratio map when a descendant resizes.
+	Style    Style                    // Container layout and appearance overrides.
+}
+
+// Dock shares saved split ratios by ID. Nest [SplitPane] elements to build the layout.
+func Dock(props DockProps, children ...Node) *Element { return dockComp(props, children...) }
+
+// SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
+type SplitPaneProps struct {
+	DefaultRatio float64       // Initial first-pane fraction when uncontrolled (defaults to 0.5).
+	Ratio        *float64      // Controlled first-pane fraction; overrides any saved [Dock] ratio.
+	Vertical     bool          // Stack panes top and bottom instead of left and right.
+	MinFirst     int           // Minimum size in cells for the first pane (clamped to at least 2).
+	MinSecond    int           // Minimum size in cells for the second pane (clamped to at least 2).
+	ID           string        // Focus identifier and persistence key within an ancestor [Dock].
+	Style        Style         // Outer container layout and appearance overrides.
+	OnChange     func(float64) // Invoked with the new split fraction during resize.
+}
+
+// SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
+func SplitPane(props SplitPaneProps, first, second Node) *Element {
+	// Keep both slots even when one pane is conditionally empty.
+	return splitPaneComp(props, Fragment(first), Fragment(second))
+}
+
 type responsiveProps struct {
 	style  Style
 	render func(Rect) Node
@@ -28,19 +69,11 @@ var responsiveComp = Component(func(c *Ctx, p responsiveProps) Node {
 	return Box(Props{Style: p.style, Ref: ref}, child)
 })
 
-// MotionProps controls a layout transition. Style sizes the layout slot.
-// X and Y translate its contents in cells without displacing siblings.
-type MotionProps struct {
-	Style    Style
-	X, Y     int
-	Spring   SpringConfig
-	Disabled bool
-}
-
 type motionPosition struct {
 	x, y   int
 	moving bool
 }
+
 type motionSprings struct {
 	x, y        Spring
 	initialized bool
@@ -82,17 +115,6 @@ var motionComp = Component(func(c *Ctx, p MotionProps) Node {
 		Box(Props{Style: NewStyle().Grow(1).Translate(offsetX, offsetY)}, c.Children()...))
 })
 
-// Motion animates position changes using the previous committed layout.
-// Key each moving item by its data identity to animate reordering.
-func Motion(props MotionProps, children ...Node) *Element { return motionComp(props, children...) }
-
-// DockProps lets a parent persist the ratios of named [SplitPane] descendants.
-type DockProps struct {
-	Ratios   map[string]float64
-	OnChange func(map[string]float64)
-	Style    Style
-}
-
 type dockState struct {
 	ratios map[string]float64
 	resize func(string, float64)
@@ -119,21 +141,6 @@ var dockComp = Component(func(c *Ctx, p DockProps) Node {
 	return dockContext.Provider(dockState{ratios, resize}, Box(Props{Style: fillStyle(p.Style)}, c.Children()...))
 })
 
-// Dock shares saved split ratios by ID. Nest [SplitPane] elements to build the layout.
-func Dock(props DockProps, children ...Node) *Element { return dockComp(props, children...) }
-
-// SplitPaneProps configures a resizable horizontal or vertical [SplitPane].
-type SplitPaneProps struct {
-	DefaultRatio float64  // Initial fraction, defaults to 0.5.
-	Ratio        *float64 // Overrides any saved Dock ratio.
-	Vertical     bool     // Stack Top / Bottom instead of Left / Right
-	MinFirst     int
-	MinSecond    int
-	ID           string
-	Style        Style
-	OnChange     func(float64)
-}
-
 var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID})
@@ -153,15 +160,18 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		ratio = 0.5
 	}
 
-	total := boxRect.W - 1
 	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
 	st := fillStyle(p.Style).Row()
 	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
 	if p.Vertical {
-		total = boxRect.H - 1
 		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
 		st = st.Col()
 		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
+	}
+	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
+	total := inner.W - 1
+	if p.Vertical {
+		total = inner.H - 1
 	}
 	minA, minB := max(2, p.MinFirst), max(2, p.MinSecond)
 	if minA+minB > total {
@@ -188,7 +198,6 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	if focus.Visible {
 		fg = th.Primary
 	}
-	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
 	length, line, grip, gripSize := inner.H, "│", "┃", 3
 	if p.Vertical {
 		length, line, grip, gripSize = inner.W, "─", "━", 5
@@ -199,6 +208,9 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	before := length/2 - gripSize/2
 	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
 		OnKeyDown: func(ev *KeyEvent) {
+			if ev.Mod != ModNone {
+				return
+			}
 			step := max(1, total/20)
 			switch ev.Key {
 			case prev:
@@ -217,17 +229,11 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 			}
 			ev.StopPropagation()
 			if p.Vertical {
-				resize(ev.Y - boxRect.Y)
+				resize(ev.Y - inner.Y)
 			} else {
-				resize(ev.X - boxRect.X)
+				resize(ev.X - inner.X)
 			}
 		},
 	}, S(strings.Repeat(line, before)+strings.Repeat(grip, gripSize)+strings.Repeat(line, length-before-gripSize)))
-	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, c.Children()[0]), divider, Box(Props{Style: second.Grow(1).Clip()}, c.Children()[1]))
+	return Box(Props{Ref: measureRef, Style: st}, Box(Props{Style: first.Clip()}, c.Children()[0]), divider, Box(Props{Style: second.Flex(1).Clip()}, c.Children()[1]))
 })
-
-// SplitPane renders a keyboard- and mouse-resizable horizontal or vertical split view.
-func SplitPane(props SplitPaneProps, first, second Node) *Element {
-	// Keep both slots even when one pane is conditionally empty.
-	return splitPaneComp(props, Fragment(first), Fragment(second))
-}

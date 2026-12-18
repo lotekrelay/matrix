@@ -79,7 +79,7 @@ func (g iconGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) 
 	}
 	col := okRGB(g.resolveColor(th))
 	canvas := okRGB(th.BG)
-	alphaOut := caps.KittyGraphics || caps.ITerm2Graphics
+	alphaOut := caps.KittyGraphics
 
 	physW, physH := float64(fb.Width), float64(fb.Height)
 	cx, cy := physW*0.5, physH*0.5
@@ -199,7 +199,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			ink = th.FG
 		}
 	case flat:
-		// Tactile circular/rounded control fill matching modern web control chips.
+		// Flat control chip fill slightly offset from the background.
 		if isDark {
 			fill = Mix(th.BG, NeoWhite, 0.075)
 		} else {
@@ -285,7 +285,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	if !fb.valid() {
 		return
 	}
-	alphaOut := caps.KittyGraphics || caps.ITerm2Graphics
+	alphaOut := caps.KittyGraphics
 	canvas := okRGB(th.BG)
 	fillCol, fillA, inkCol, rimCol, rimA := g.colors(th)
 	fill := okRGB(fillCol)
@@ -329,7 +329,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 		rad = radiusPixels(g.Rounded, min(2*hx, 2*hy), max(16.0, physH))
 	}
 
-	// Crisp vector icon size scaled cleanly to button size.
+	// Vector icon size scaled to button size.
 	iconPx := 13.5
 	if min(2*hx, 2*hy) >= 36 {
 		iconPx = min(2*hx, 2*hy) * 0.44
@@ -428,18 +428,20 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			x := mx + dx
 			if clip.Contains(x, my-1) {
 				ch := '▄'
-				if dx == -2 {
+				switch dx {
+				case -2:
 					ch = '▗'
-				} else if dx == 2 {
+				case 2:
 					ch = '▖'
 				}
 				buf.setCell(x, my-1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my-1)})
 			}
 			if clip.Contains(x, my+1) {
 				ch := '▀'
-				if dx == -2 {
+				switch dx {
+				case -2:
 					ch = '▝'
-				} else if dx == 2 {
+				case 2:
 					ch = '▘'
 				}
 				buf.setCell(x, my+1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my+1)})

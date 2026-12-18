@@ -17,6 +17,1069 @@ import (
 	"github.com/rivo/uniseg"
 )
 
+// ButtonVariant selects one appearance for a [Button].
+type ButtonVariant uint8
+
+// ButtonVariant constants select button surface styles and elevations.
+const (
+	// ButtonDefault uses the theme's standard raised Neo morphonic surface.
+	ButtonDefault ButtonVariant = iota
+	// ButtonText renders a borderless, zero-elevation compact text button.
+	ButtonText
+	// ButtonFlat renders a zero-elevation flat Neo surface with a subtle accent tint.
+	ButtonFlat
+	// ButtonRaised renders an elevated Neo surface that lifts further on hover.
+	ButtonRaised
+	// ButtonSolid renders a solid accent-filled surface ([RolePrimary] by default) for primary actions.
+	ButtonSolid
+	// ButtonFilled renders an opaque neutral-filled raised surface for contrast inside cards.
+	ButtonFilled
+)
+
+// ButtonProps configures a tactile Neo morphonic [Button].
+type ButtonProps struct {
+	Variant    ButtonVariant // Visual style preset (defaults to [ButtonDefault]).
+	Label      string        // Text label displayed inside the button.
+	Icon       string        // Leading text or glyph icon placed before Label.
+	VectorIcon IconName      // Built-in vector icon; renders a standalone icon button when Label, Icon, and children are empty.
+	Glass      bool          // Enables translucent frosted-glass surface material.
+	Tinted     bool          // Mixes the active accent color into the surface material.
+	Convex     bool          // Uses dome-lit convex surface relief.
+	Borderless bool          // Hides the 1px border hairline while keeping directional shadow relief.
+	Shadow     bool          // Casts a directional drop shadow halo around the button.
+	Elevation  int           // Resting surface elevation in [-5, 5] (0 uses the variant default).
+	Hover      int           // Elevation delta applied on hover or focus.
+	Active     int           // Surface elevation while pressed (0 defaults to -2, or -1 for [ButtonRaised]).
+	Rounded    Radius        // Corner rounding preset ([RadiusAuto] defaults to [RadiusPill] for standalone vector buttons).
+	Role       ColorRole     // Semantic accent color role ([ButtonSolid] defaults to [RolePrimary]).
+	HoverRole  ColorRole     // Semantic foreground color role applied while hovered, focused, or pressed.
+
+	Toggle         bool   // Toggles a checked state on each activation.
+	Checked        *bool  // When set, the parent owns the value.
+	DefaultChecked bool   // Initial toggle state when Checked is nil.
+	Loading        bool   // Replaces the icon with a spinner and blocks activation.
+	Disabled       bool   // Disables focus, pointer cursor, and activation.
+	Pulse          bool   // Animates an outward pulsing wave ring when animations are enabled.
+	Coalesce       bool   // Animates an inward coalescing wave ring when animations are enabled.
+	Compact        bool   // Renders a 1-row capsule instead of a 3-row button (always active for [ButtonText]).
+	ID             string // Focus and element identifier (auto-generated when empty).
+	AutoFocus      bool   // Requests focus automatically when mounted.
+	Style          Style  // Layout and visual style overrides.
+
+	OnClick  func()     // Called when the button is clicked or activated with Enter or Space.
+	OnChange func(bool) // Called with the next checked state when a Toggle button changes.
+}
+
+// Button renders an interactive Neo morphonic button (including circular/rounded
+// vector icon buttons when VectorIcon is set without a Label or children).
+func Button(props ButtonProps, children ...Node) *Element {
+	return buttonComp(props, children...)
+}
+
+// ButtonGroupProps configures a shared Neo morphonic [ButtonGroup] container.
+type ButtonGroupProps struct {
+	Elevation int    // Surface elevation in [-5, 5] (0 defaults to 2).
+	Vertical  bool   // Stacks child buttons vertically instead of horizontally.
+	Glass     bool   // Enables translucent frosted-glass surface material.
+	Tinted    bool   // Mixes the active accent color into the surface material.
+	Rounded   Radius // Corner rounding preset ([RadiusAuto] defaults to [RadiusLG]).
+	Gap       int    // Spacing in cells between child buttons (<= 0 defaults to 1 when Style.Gap is 0).
+	Style     Style  // Layout and visual style overrides.
+	ID        string // Element identifier for the group container.
+}
+
+// ButtonGroup arranges buttons inside a shared raised morphonic bar.
+func ButtonGroup(props ButtonGroupProps, children ...Node) *Element {
+	elev := props.Elevation
+	if elev == 0 {
+		elev = 2
+	}
+	rad := props.Rounded
+	if rad == RadiusAuto {
+		rad = RadiusLG
+	}
+	st := props.Style
+	if props.Vertical {
+		st.FlexDirection = FlexColumn
+	} else {
+		st.FlexDirection = FlexRow
+	}
+	st.AlignItems = AlignCenter
+	if props.Vertical {
+		st.AlignItems = AlignStretch
+	}
+	if st.AlignSelf == AlignAuto || st.AlignSelf == AlignStretch {
+		st.AlignSelf = AlignStart
+	}
+	if st.Padding == (Edges{}) {
+		st.Padding = PadXY(1, 0)
+	}
+	if props.Gap > 0 {
+		st.Gap = props.Gap
+	} else if st.Gap == 0 {
+		st.Gap = 1
+	}
+	st.NoShrink = true
+	return Surface(SurfaceProps{
+		ID:        props.ID,
+		Elevation: elev,
+		Glass:     props.Glass,
+		Tinted:    props.Tinted,
+		Rounded:   rad,
+		Style:     st,
+	}, children...)
+}
+
+// InputProps configures a grapheme-aware single-line Neo [Input].
+type InputProps struct {
+	Value        *string            // When set, the parent owns the value.
+	DefaultValue string             // Initial text value when Value is nil.
+	Placeholder  string             // Muted hint text shown when the input is empty.
+	Prefix       string             // Fixed text displayed before the editable field.
+	Suffix       string             // Fixed text displayed after the editable field.
+	Password     bool               // Masks each grapheme cluster with MaskRune.
+	EchoNone     bool               // Password mode with zero visible mask characters so length is not leaked.
+	MaskRune     rune               // Replacement rune used in Password mode (0 defaults to '•').
+	CharLimit    int                // Maximum grapheme cluster count (<= 0 means unlimited).
+	Suggestions  []string           // Inline autocomplete suggestions matched case-insensitively by prefix.
+	Validate     func(string) error // Validates the current value and supplies an error message below the input.
+	Error        string             // External validation error override; takes precedence over Validate.
+	Disabled     bool               // Disables focus, editing, and submission.
+	ReadOnly     bool               // Allows focus and cursor movement while blocking text edits.
+	Framed       bool               // Renders a 3-row carved morphonic frame instead of a 1-row capsule well.
+	Role         ColorRole          // Semantic accent color role (overridden by [RoleDanger] on validation error).
+	Rounded      Radius             // Corner rounding preset ([RadiusAuto] defaults to [RadiusPill] when not Framed).
+	ID           string             // Focus and element identifier (auto-generated when empty).
+	AutoFocus    bool               // Requests focus automatically when mounted.
+	Style        Style              // Layout and visual style overrides.
+	OnChange     func(string)       // Called whenever the text value changes.
+	OnSubmit     func(string)       // Called with the current value when Enter is pressed.
+	OnValidate   func(error)        // Called when validation runs or its error changes.
+}
+
+// Input renders a grapheme-aware single-line Neo morphonic text input.
+func Input(props InputProps) *Element {
+	return inputComp(props)
+}
+
+// TextAreaProps configures a multi-line grapheme-aware Neo [TextArea].
+type TextAreaProps struct {
+	Value           *string      // When set, the parent owns the value.
+	DefaultValue    string       // Initial text value when Value is nil.
+	Placeholder     string       // Muted hint text shown on the first line when the editor is empty.
+	Rows            int          // Minimum visible text rows (<= 0 defaults to 3).
+	ShowLineNumbers bool         // Renders a 1-based line-number gutter on the left.
+	SoftWrap        bool         // Visually wrap long lines at available width while preserving logical '\n' lines.
+	CharLimit       int          // Maximum total grapheme cluster count including newlines (<= 0 means unlimited).
+	MaxLines        int          // Maximum logical line count (<= 0 means unlimited).
+	ExternalEditor  bool         // Enable Ctrl+G (and Ctrl+X without selection) to edit in $VISUAL/$EDITOR.
+	Disabled        bool         // Disables focus, editing, selection, and submission.
+	ReadOnly        bool         // Allows focus, scrolling, and copying while blocking edits.
+	Role            ColorRole    // Semantic accent color role for the editor surface.
+	ID              string       // Focus and element identifier (auto-generated when empty).
+	AutoFocus       bool         // Requests focus automatically when mounted.
+	Style           Style        // Layout and visual style overrides.
+	OnChange        func(string) // Called whenever the text content changes.
+	OnSubmit        func(string) // Called with the current text on Ctrl+Enter or Alt+Enter.
+}
+
+// TextArea renders a multi-line grapheme-aware Neo morphonic editor.
+func TextArea(props TextAreaProps) *Element {
+	return textAreaComp(props)
+}
+
+// SwitchProps configures a tactile Neo SDF pill toggle [Switch].
+type SwitchProps struct {
+	Checked        *bool      // When set, the parent owns the value.
+	DefaultChecked bool       // Initial toggle state when Checked is nil.
+	Label          string     // Optional text label rendered beside the switch.
+	Disabled       bool       // Disables focus and toggling.
+	Tinted         bool       // Tints the switch track with the active accent color.
+	Elevation      int        // Track relief depth (0 uses the default depth of 2).
+	Role           ColorRole  // Semantic accent color role for the active track.
+	ID             string     // Focus and element identifier (auto-generated when empty).
+	AutoFocus      bool       // Requests focus automatically when mounted.
+	Style          Style      // Layout and visual style overrides.
+	OnChange       func(bool) // Called with the next state when the switch toggles.
+}
+
+// Switch renders a tactile Neo morphonic toggle switch with convex knob and optional label.
+func Switch(props SwitchProps) *Element {
+	return switchComp(props)
+}
+
+// CheckboxProps configures a tactile Neo SDF [Checkbox].
+type CheckboxProps struct {
+	Checked        *bool      // When set, the parent owns the value.
+	DefaultChecked bool       // Initial checked state when Checked is nil.
+	Indeterminate  bool       // Displays a mixed-state horizontal bar instead of a checkmark.
+	Label          string     // Optional text label rendered beside the checkbox.
+	Disabled       bool       // Disables focus and toggling.
+	Role           ColorRole  // Semantic accent color role when checked or indeterminate.
+	ID             string     // Focus and element identifier (auto-generated when empty).
+	AutoFocus      bool       // Requests focus automatically when mounted.
+	Style          Style      // Layout and visual style overrides.
+	OnChange       func(bool) // Called with the next checked state when toggled.
+}
+
+// Checkbox renders a tactile Neo morphonic checkbox with vector checkmark or indeterminate bar.
+func Checkbox(props CheckboxProps) *Element {
+	return checkboxComp(props)
+}
+
+// Choice is an option in a [RadioGroup], [Select], or [MultiSelect].
+type Choice[T comparable] struct {
+	Label    string // Display text shown for this option.
+	Value    T      // Comparable value emitted when this option is selected.
+	Disabled bool   // Prevents this option from being selected.
+}
+
+// RadioGroupProps configures a tactile Neo [RadioGroup].
+type RadioGroupProps[T comparable] struct {
+	Options      []Choice[T] // Choices presented in the radio group.
+	Value        *T          // When set, the parent owns the value.
+	DefaultValue T           // Initial selected value when Value is nil.
+	Horizontal   bool        // Arranges choices as a horizontal row of pills instead of a vertical list.
+	Disabled     bool        // Disables focus and selection for the entire group.
+	Role         ColorRole   // Semantic accent color role for the selected choice.
+	ID           string      // Focus and element identifier (auto-generated when empty).
+	AutoFocus    bool        // Requests focus automatically when mounted.
+	Style        Style       // Layout and visual style overrides.
+	OnChange     func(T)     // Called with the newly selected value.
+}
+
+// RadioGroup renders an interactive Neo morphonic radio group with arrow-key & click selection.
+func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
+	return genericComponent("RadioGroup", props, func(c *Ctx, p RadioGroupProps[T]) Node {
+		th := UseTheme(c)
+		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+
+		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+
+		selectVal := func(v T) {
+			if p.Disabled {
+				return
+			}
+			setCurVal(v)
+		}
+
+		move := func(delta int) {
+			if p.Disabled || len(p.Options) == 0 {
+				return
+			}
+			curIdx := -1
+			if delta < 0 {
+				curIdx = 0
+			}
+			for i, o := range p.Options {
+				if o.Value == curVal {
+					curIdx = i
+					break
+				}
+			}
+			for step := 1; step <= len(p.Options); step++ {
+				idx := ((curIdx+delta*step)%len(p.Options) + len(p.Options)) % len(p.Options)
+				if !p.Options[idx].Disabled {
+					selectVal(p.Options[idx].Value)
+					return
+				}
+			}
+		}
+
+		hover, setHover := UseState(c, -1)
+		accent := th.accentOr(p.Role, th.Primary)
+		items := make([]Node, 0, len(p.Options))
+		for i, o := range p.Options {
+			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
+			focused := selected && focus.Visible && !disabled
+			fg, bg := th.FGSecondary, th.BGInset
+			var attrs TextAttr
+			if hover == i && !disabled {
+				bg, fg = th.BGTinted, th.FG
+			}
+			if selected {
+				attrs = AttrBold
+				fg, bg = accent, Mix(th.BGSecondary, accent, .16)
+				if focused && p.Horizontal {
+					fg, bg = contrastInk(accent), accent
+				}
+			}
+			if disabled {
+				fg, bg = th.FGDisabled, th.BGInset
+			}
+			label := Text(o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})
+			st := NewStyle().Row().H(1).Align(AlignCenter).Clip()
+			if !disabled {
+				st.MouseShape = MouseShapePointer
+			}
+			item := SurfaceProps{Style: st, Borderless: true,
+				OnMouseEnter: func(*MouseEvent) {
+					if !disabled {
+						setHover(i)
+					}
+				},
+				OnMouseLeave: func(*MouseEvent) { setHover(-1) },
+				OnClick: func(ev *MouseEvent) {
+					ev.StopPropagation()
+					if !disabled {
+						focus.Focus()
+						selectVal(o.Value)
+					}
+				},
+			}
+			var orb Node
+			if p.Horizontal {
+				item.Style = st.Grow(1).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
+				item.Rounded = RadiusPill
+			} else {
+				// The orb's raster is wider than one cell, so it takes the gap
+				// before the label as well.
+				item.Style = st
+				orb = graphic(radioGraphic{Checked: selected, Focused: focused, Disabled: disabled, Role: p.Role}, Props{Style: NewStyle().W(2).H(1).Fixed()})
+			}
+			items = append(items, Surface(item, orb, label).Key(strconv.Itoa(i)))
+		}
+
+		st := p.Style
+		if p.Horizontal {
+			st.FlexDirection = FlexRow
+			st.FlexWrap = Wrap
+			if st.Gap == 0 && st.ColGap == 0 {
+				st.ColGap = 1
+			}
+		} else {
+			st.FlexDirection = FlexColumn
+			if st.Gap == 0 {
+				st.Gap = 1
+			}
+		}
+		st.NoShrink = true
+
+		return Box(Props{
+			ID:        focus.ID,
+			Focusable: !p.Disabled,
+			AutoFocus: !p.Disabled && p.AutoFocus,
+			Style:     st,
+			OnKeyDown: func(ev *KeyEvent) {
+				if ev.Mod != ModNone {
+					return
+				}
+				switch ev.Key {
+				case KeyUp, KeyLeft:
+					ev.StopPropagation()
+					ev.PreventDefault()
+					move(-1)
+				case KeyDown, KeyRight:
+					ev.StopPropagation()
+					ev.PreventDefault()
+					move(+1)
+				}
+			},
+		}, items...)
+	})
+}
+
+// SliderProps configures a tactile Neo SDF range [Slider].
+type SliderProps struct {
+	Value        *float64      // When set, the parent owns the value.
+	DefaultValue float64       // Initial value when Value is nil.
+	Min          float64       // Lower bound of the range (swapped with Max if Min > Max).
+	Max          float64       // Upper bound of the range (defaults to 100 when Min and Max are both 0).
+	Step         float64       // Increment for keyboard steps and snap rounding (<= 0 defaults to (Max-Min)/20).
+	Ticks        int           // Number of tick intervals drawn along the track (values < 2 hide ticks).
+	Elevation    int           // Track relief depth (0 uses the default depth of 2).
+	Label        string        // Optional text label rendered before the slider track.
+	ShowValue    bool          // Displays the formatted numeric value after the slider track.
+	Disabled     bool          // Disables focus, keyboard stepping, and mouse scrubbing.
+	Role         ColorRole     // Semantic accent color role for the filled track and value text.
+	ID           string        // Focus and element identifier (auto-generated when empty).
+	AutoFocus    bool          // Requests focus automatically when mounted.
+	Style        Style         // Layout and visual style overrides.
+	OnChange     func(float64) // Called whenever the slider value changes.
+}
+
+// Slider renders a tactile Neo morphonic range slider supporting keyboard & mouse drag scrubbing.
+func Slider(props SliderProps) *Element {
+	return sliderComp(props)
+}
+
+// SelectProps configures a tactile Neo dropdown [Select].
+type SelectProps[T comparable] struct {
+	Options           []Choice[T] // Choices shown in the dropdown menu.
+	Value             *T          // When set, the parent owns the value.
+	DefaultValue      T           // Initial selected value when Value is nil.
+	Placeholder       string      // Trigger text shown when no option matches the current value (defaults to "Select…").
+	Filterable        bool        // Adds a fuzzy filter input at the top of the open menu.
+	FilterPlaceholder string      // Placeholder text for the filter input (defaults to "Filter…").
+	Disabled          bool        // Disables focus and prevents opening the menu.
+	Compact           bool        // Renders a 1-row trigger instead of a 3-row trigger.
+	Role              ColorRole   // Semantic accent color role for the trigger and arrow.
+	ID                string      // Focus and element identifier (auto-generated when empty).
+	AutoFocus         bool        // Requests focus automatically when mounted.
+	Style             Style       // Layout and visual style overrides for the trigger.
+	OnChange          func(T)     // Called with the selected value when an option is chosen.
+}
+
+// Select renders a tactile Neo dropdown trigger and floating [Portal] menu.
+func Select[T comparable](props SelectProps[T]) *Element {
+	return genericComponent("Select", props, func(c *Ctx, p SelectProps[T]) Node {
+		th := UseTheme(c)
+		win := UseWindowSize(c)
+		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+		measureRef, trigRect := UseMeasure(c)
+
+		open, setOpen := UseState(c, false)
+		hovered, setHovered := UseState(c, false)
+		fb := useFilterBar(c, filterBarOpts{
+			Enabled:     p.Filterable,
+			Interactive: p.Filterable,
+			ParentID:    focus.ID,
+			ParentFocus: focus.Focused,
+			FocusParent: focus.Focus,
+		})
+		if open && (!fb.hasFocus || p.Disabled || len(p.Options) == 0) {
+			open = false
+			setOpen(false)
+			fb.close(true, false)
+		}
+		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+
+		activeLabel := p.Placeholder
+		if activeLabel == "" {
+			activeLabel = "Select…"
+		}
+		hasMatch := false
+		matchIdx := 0
+		maxOptW := 0
+		for i, o := range p.Options {
+			if w := StringWidth(o.Label); w > maxOptW {
+				maxOptW = w
+			}
+			if o.Value == curVal {
+				activeLabel = o.Label
+				hasMatch = true
+				matchIdx = i
+			}
+		}
+
+		filterRows := 0
+		if p.Filterable {
+			filterRows = 1
+		}
+		var menu Rect
+		cw := useChoiceWindow(c, p.Options, fb.query, p.Filterable, open, func(count int) int {
+			menuRows := max(1, count) + filterRows
+			menuW := min(max(16, win.W-2), max(16, trigRect.W, maxOptW+6))
+			menu = anchorPanel(win, trigRect, menuW, menuRows+2, false, false)
+			minMenuH := 3 + filterRows
+			// If neither side can fit a framed row, float across the trigger.
+			if menu.H < minMenuH {
+				menu.H = min(win.H, menuRows+2)
+				menu.Y = min(menu.Y, win.H-menu.H)
+			}
+			return max(1, menu.H-2-filterRows)
+		}, true)
+
+		closeMenu := func() {
+			setOpen(false)
+			fb.close(true, true)
+		}
+		show := func() {
+			if len(p.Options) == 0 {
+				return
+			}
+			if fb.query != "" {
+				fb.setQuery("")
+			}
+			allDisabled := func(i int) bool { return p.Options[i].Disabled }
+			i := nearestEnabled(len(p.Options), matchIdx, 1, -1, allDisabled)
+			if i < 0 {
+				return
+			}
+			cw.setHiIdx(i)
+			cw.setTop(windowReveal(0, i, cw.page, len(p.Options)))
+			setOpen(true)
+			if p.Filterable {
+				fb.open()
+			}
+		}
+
+		commitFiltered := func(visIdx int) {
+			if visIdx < 0 || visIdx >= len(cw.filtered) {
+				return
+			}
+			origIdx := cw.filtered[visIdx].origIdx
+			if p.Options[origIdx].Disabled {
+				return
+			}
+			closeMenu()
+			setCurVal(p.Options[origIdx].Value)
+		}
+
+		st := p.Style
+		if st.Width.IsAuto() {
+			st.Width = Cells(24)
+		}
+		if st.Height.IsAuto() {
+			if p.Compact {
+				st.Height = Cells(1)
+			} else {
+				st.Height = Cells(3)
+			}
+		}
+		if st.Padding == (Edges{}) {
+			if p.Compact {
+				st.Padding = PadXY(2, 0)
+			} else {
+				st.Padding = PadXY(1, 0)
+			}
+		}
+		if p.Compact && !st.BG.IsSet() {
+			st.BG = Mix(th.BGInset, th.BGSecondary, .42)
+			if hovered && !p.Disabled {
+				st.BG = Mix(th.BGInset, th.BGSecondary, .72)
+			}
+		}
+		st.FlexDirection = FlexRow
+		st.JustifyContent = JustifySpaceBetween
+		st.AlignItems = AlignCenter
+		st.Gap = 1
+		st.Overflow = OverflowHidden
+
+		lblFG := th.FG
+		if !hasMatch {
+			lblFG = th.FGSecondary
+		}
+		if p.Disabled {
+			lblFG = th.FGDisabled
+		} else {
+			st.MouseShape = MouseShapePointer
+		}
+		arrowFG := th.accentOr(p.Role, th.Primary)
+		if p.Disabled {
+			arrowFG = th.FGDisabled
+		}
+		arrow := "▾"
+		if open {
+			arrow = "▴"
+		}
+
+		var popup Node
+		if open && len(p.Options) > 0 {
+			end := min(cw.count, cw.top+cw.page)
+			optNodes := make([]Node, 0, filterRows+max(1, end-cw.top))
+			if p.Filterable {
+				ph := p.FilterPlaceholder
+				if ph == "" {
+					ph = "Filter…"
+				}
+				optNodes = append(optNodes, fb.render(th, filterBarView{
+					Key:         "sel-filter",
+					Prefix:      "/",
+					Placeholder: ph,
+					AlwaysShow:  true,
+					OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
+					OnSubmit:    func(string) { commitFiltered(cw.hiIdx) },
+					OnEscape: func() {
+						if fb.query != "" {
+							fb.setQuery("")
+							cw.reset()
+						} else {
+							closeMenu()
+						}
+					},
+					OnTab: func(ev *KeyEvent) {
+						ev.StopPropagation()
+						ev.PreventDefault()
+						closeMenu()
+					},
+				}))
+			}
+			if cw.count == 0 {
+				optNodes = append(optNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("sel-empty"))
+			} else {
+				for idx := cw.top; idx < end; idx++ {
+					fc := cw.filtered[idx]
+					o := p.Options[fc.origIdx]
+					isHi := idx == cw.hiIdx
+					isSel := hasMatch && o.Value == curVal
+					fg := th.FG
+					bg := NoColor
+					var attrs TextAttr
+					if o.Disabled {
+						fg = th.disabledInk()
+						attrs |= AttrDim
+					} else if isHi {
+						fg = th.Primary
+						bg = th.FGHighlightBG
+						attrs |= AttrBold
+					} else if isSel {
+						attrs |= AttrBold
+					}
+					prefix := "  "
+					if isSel {
+						prefix = "✓ "
+					}
+					labelNode := highlightedChoiceLabel(&th, prefix, o.Label, fc.positions, fg, attrs, false)
+					rowIdx := idx
+					optNodes = append(optNodes, Row(Props{
+						Style: Style{
+							Width:      Pct(100),
+							Height:     Cells(1),
+							Padding:    PadXY(1, 0),
+							BG:         bg,
+							AlignItems: AlignCenter,
+							NoShrink:   true,
+						},
+						OnMouseEnter: func(*MouseEvent) {
+							if !o.Disabled {
+								cw.setHiIdx(rowIdx)
+							}
+						},
+						OnClick: func(ev *MouseEvent) {
+							ev.StopPropagation()
+							commitFiltered(rowIdx)
+						},
+					}, labelNode).Key(fmt.Sprintf("sel-%d", fc.origIdx)))
+				}
+			}
+
+			level := overlayLevel(c, zLayerSelect)
+			popup = PortalWith(PortalProps{
+				ZIndex:    level,
+				FocusTrap: p.Filterable && level > zLayerSelect,
+			},
+				Box(Props{
+					Style: NewStyle().WPct(100).HPct(100),
+					OnWheel: wheelRows(func(delta int) {
+						if cw.count == 0 {
+							return
+						}
+						i := max(0, min(cw.count-1, cw.hiIdx+delta))
+						dir := 1
+						if delta < 0 {
+							dir = -1
+						}
+						cw.reveal(cw.next(i, dir))
+					}),
+					OnClick: func(ev *MouseEvent) {
+						ev.StopPropagation()
+						closeMenu()
+					},
+				},
+					Surface(SurfaceProps{
+						Elevation: 3,
+						Opaque:    true,
+						Rounded:   RadiusLG,
+						Style:     anchoredStyle(menu).Col().Clip(),
+						OnClick:   stopClick,
+					}, optNodes...),
+				),
+			)
+		}
+
+		return Surface(SurfaceProps{
+			ID:        focus.ID,
+			Ref:       measureRef,
+			Focusable: !p.Disabled,
+			AutoFocus: !p.Disabled && p.AutoFocus,
+			Elevation: -2,
+			Pressed:   open,
+			Active:    -2,
+			IsActive:  open,
+			Hovered:   hovered && !p.Disabled,
+			Focused:   focus.Visible && !p.Disabled,
+			Role:      p.Role,
+			Style:     st,
+			OnMouseEnter: func(*MouseEvent) {
+				setHovered(true)
+			},
+			OnMouseLeave: func(*MouseEvent) {
+				setHovered(false)
+			},
+			OnClick: func(ev *MouseEvent) {
+				if p.Disabled {
+					return
+				}
+				ev.StopPropagation()
+				focus.Focus()
+				if open {
+					closeMenu()
+				} else {
+					show()
+				}
+			},
+			OnKeyDown: func(ev *KeyEvent) {
+				if p.Disabled || ev.Mod.Has(ModAlt) {
+					return
+				}
+				if !open {
+					if ev.Mod == ModNone && (ev.Key == KeyEnter || ev.Key == KeySpace || ev.Key == KeyDown) {
+						ev.StopPropagation()
+						ev.PreventDefault()
+						show()
+					}
+					return
+				}
+				if cw.handleNavKey(ev, false) {
+					return
+				}
+				switch {
+				case ev.Key == KeyEscape && ev.Mod == ModNone:
+					closeMenu()
+				case ev.Key == KeyTab || ev.Key == KeyBackTab:
+					closeMenu()
+					if !p.Filterable {
+						return
+					}
+				case ev.Key == KeyEnter && ev.Mod == ModNone:
+					commitFiltered(cw.hiIdx)
+				case ev.Key == KeySpace && ev.Mod == ModNone && !p.Filterable:
+					commitFiltered(cw.hiIdx)
+				default:
+					return
+				}
+				ev.StopPropagation()
+				ev.PreventDefault()
+			},
+		},
+			Text(activeLabel, Style{FG: lblFG, TextWrap: WrapTruncate, FlexGrow: 1}),
+			Text(arrow, NewStyle().FGColor(arrowFG).NoWrapText().Fixed()),
+			popup,
+		)
+	})
+}
+
+// MultiSelectProps configures a multi-option checklist [MultiSelect] with optional fuzzy filtering.
+type MultiSelectProps[T comparable] struct {
+	Options      []Choice[T] // Choices displayed in the checklist.
+	Value        *[]T        // When set, the parent owns the selected values.
+	DefaultValue []T         // Initial selected values when Value is nil.
+	Limit        int         // Maximum number of selectable options (<= 0 means unlimited).
+	MinSelect    int         // Minimum selections required before OnSubmit fires.
+	Height       int         // Visible option rows (default min(8, max(1, len(Options)))).
+	Filterable   bool        // Enables an inline fuzzy filter bar above the option list.
+	Disabled     bool        // Disables focus, filtering, toggling, and submission.
+	Role         ColorRole   // Semantic accent color role for checkbox indicators and focus frame.
+	ID           string      // Focus and element identifier (auto-generated when empty).
+	AutoFocus    bool        // Requests focus automatically when mounted.
+	Style        Style       // Layout and visual style overrides.
+	OnChange     func([]T)   // Called with the updated slice whenever selections change.
+	OnSubmit     func([]T)   // Called with a copy of the selected values on Enter when MinSelect is met.
+}
+
+// MultiSelect renders a windowed multi-selection list reusing [Checkbox] indicators, fuzzy filtering,
+// keyboard navigation, mouse click/wheel scrolling, and selection limits.
+func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
+	return genericComponent("MultiSelect", props, func(c *Ctx, p MultiSelectProps[T]) Node {
+		th := UseTheme(c)
+		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+		measureRef, bodyRect := UseMeasure(c)
+
+		selected, setSelected := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+		hover, setHover := UseState(c, -1)
+		filterActive := p.Filterable && !p.Disabled
+		fb := useFilterBar(c, filterBarOpts{
+			Enabled:     filterActive,
+			Interactive: filterActive,
+			ParentID:    focus.ID,
+			ParentFocus: focus.Focused,
+			FocusParent: focus.Focus,
+		})
+
+		visRows := p.Height
+		if visRows <= 0 {
+			visRows = min(8, max(1, len(p.Options)))
+		}
+		cw := useChoiceWindow(c, p.Options, fb.query, filterActive, true, func(int) int {
+			if bodyRect.H > 0 {
+				return bodyRect.H
+			}
+			return visRows
+		}, false)
+
+		toggleValue := func(v T) {
+			if p.Disabled {
+				return
+			}
+			if idx := slices.Index(selected, v); idx >= 0 {
+				nextSel := make([]T, 0, len(selected)-1)
+				nextSel = append(nextSel, selected[:idx]...)
+				nextSel = append(nextSel, selected[idx+1:]...)
+				setSelected(nextSel)
+				return
+			}
+			if p.Limit > 0 && len(selected) >= p.Limit {
+				return
+			}
+			nextSel := make([]T, len(selected)+1)
+			copy(nextSel, selected)
+			nextSel[len(selected)] = v
+			setSelected(nextSel)
+		}
+
+		toggleAll := func() {
+			if p.Disabled || p.Limit > 0 || cw.count == 0 {
+				return
+			}
+			allSel := true
+			hasEnabled := false
+			for _, fc := range cw.filtered {
+				o := p.Options[fc.origIdx]
+				if o.Disabled {
+					continue
+				}
+				hasEnabled = true
+				if !slices.Contains(selected, o.Value) {
+					allSel = false
+					break
+				}
+			}
+			if !hasEnabled {
+				return
+			}
+			if allSel {
+				nextSel := make([]T, 0, len(selected))
+				for _, v := range selected {
+					inFiltered := false
+					for _, fc := range cw.filtered {
+						o := p.Options[fc.origIdx]
+						if !o.Disabled && o.Value == v {
+							inFiltered = true
+							break
+						}
+					}
+					if !inFiltered {
+						nextSel = append(nextSel, v)
+					}
+				}
+				setSelected(nextSel)
+				return
+			}
+			nextSel := slices.Clone(selected)
+			for _, fc := range cw.filtered {
+				o := p.Options[fc.origIdx]
+				if !o.Disabled && !slices.Contains(nextSel, o.Value) {
+					nextSel = append(nextSel, o.Value)
+				}
+			}
+			setSelected(nextSel)
+		}
+
+		submit := func() {
+			if p.Disabled || p.OnSubmit == nil {
+				return
+			}
+			if p.MinSelect > 0 && len(selected) < p.MinSelect {
+				return
+			}
+			p.OnSubmit(slices.Clone(selected))
+		}
+
+		var filterBar Node
+		filterRows := 0
+		if filterActive {
+			filterRows = 1
+			countText := ""
+			countFG := th.FGSecondary
+			switch {
+			case p.Limit > 0:
+				countText = fmt.Sprintf("%d/%d", len(selected), p.Limit)
+			case p.MinSelect > 0 && len(selected) < p.MinSelect:
+				countText = fmt.Sprintf("%d/%d min", len(selected), p.MinSelect)
+				countFG = th.Warning
+			case len(selected) > 0:
+				countText = fmt.Sprintf("%d selected", len(selected))
+			}
+			var countNode Node
+			if countText != "" {
+				countNode = Text(countText, NewStyle().FGColor(countFG).NoWrapText().Fixed())
+			}
+			filterBar = fb.render(th, filterBarView{
+				Key:         "ms-filter",
+				Prefix:      "/",
+				Placeholder: "Filter…",
+				IdleHint:    "Type or / to filter…",
+				AlwaysShow:  true,
+				Trailing:    countNode,
+				OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
+				OnSubmit:    func(string) { fb.close(false, true) },
+			})
+		}
+
+		end := min(cw.count, cw.top+cw.page)
+		rowNodes := make([]Node, 0, max(1, end-cw.top))
+		if cw.count == 0 {
+			rowNodes = append(rowNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("ms-empty"))
+		} else {
+			for idx := cw.top; idx < end; idx++ {
+				fc := cw.filtered[idx]
+				o := p.Options[fc.origIdx]
+				checked := slices.Contains(selected, o.Value)
+				isHi := idx == cw.hiIdx
+				rowDisabled := p.Disabled || o.Disabled
+				atLimit := !checked && p.Limit > 0 && len(selected) >= p.Limit
+
+				fg := th.FG
+				bg := NoColor
+				var attrs TextAttr
+				if rowDisabled {
+					fg = th.disabledInk()
+					attrs |= AttrDim
+				} else if isHi && fb.hasFocus {
+					fg = th.Primary
+					bg = th.FGHighlightBG
+					attrs |= AttrBold
+				} else if isHi {
+					bg = th.BGTinted
+				} else if idx == hover {
+					bg = th.BGSecondaryHover
+				} else if checked {
+					attrs |= AttrBold
+				}
+				if atLimit && !rowDisabled {
+					attrs |= AttrDim
+				}
+
+				boxNode := graphic(checkboxGraphic{
+					Checked:  checked,
+					Focused:  isHi && focus.Visible && !rowDisabled,
+					Disabled: rowDisabled || atLimit,
+					Role:     p.Role,
+				}, Props{Style: NewStyle().W(3).H(1).Fixed()})
+
+				labelNode := highlightedChoiceLabel(&th, "", o.Label, fc.positions, fg, attrs, true)
+
+				cursor := MouseShapePointer
+				if rowDisabled || atLimit {
+					cursor = MouseShapeAuto
+				}
+				rowIdx := idx
+				rowNodes = append(rowNodes, Row(Props{
+					Style: Style{
+						Width:      Pct(100),
+						Height:     Cells(1),
+						Padding:    PadXY(1, 0),
+						Gap:        1,
+						BG:         bg,
+						AlignItems: AlignCenter,
+						MouseShape: cursor,
+						NoShrink:   true,
+					},
+					OnMouseEnter: func(*MouseEvent) {
+						if !rowDisabled {
+							setHover(rowIdx)
+						}
+					},
+					OnMouseLeave: func(*MouseEvent) {
+						setHover(-1)
+					},
+					OnClick: func(ev *MouseEvent) {
+						if rowDisabled {
+							return
+						}
+						ev.StopPropagation()
+						focus.Focus()
+						cw.setHiIdx(rowIdx)
+						toggleValue(o.Value)
+					},
+				}, boxNode, labelNode).Key(fmt.Sprintf("ms-%d", fc.origIdx)))
+			}
+		}
+
+		bar := useScrollbar(c, bodyRect.H, cw.page, cw.count, cw.top, func(nextTop int) {
+			cw.setTop(max(0, min(max(0, cw.count-cw.page), nextTop)))
+		})
+
+		st := p.Style
+		if st.Width.IsAuto() {
+			st.Width = Pct(100)
+		}
+		if st.Height.IsAuto() {
+			st.Height = Cells(visRows + filterRows + 2 + st.Padding.Vertical())
+		}
+		st.FlexDirection = FlexColumn
+
+		return Surface(SurfaceProps{
+			ID:        focus.ID,
+			Focusable: !p.Disabled,
+			AutoFocus: !p.Disabled && p.AutoFocus,
+			Elevation: -2,
+			Role:      p.Role,
+			Focused:   fb.hasFocus && !p.Disabled,
+			Style:     st,
+			OnKeyDown: func(ev *KeyEvent) {
+				if p.Disabled || fb.editing {
+					return
+				}
+				if cw.handleNavKey(ev, !p.Filterable) {
+					return
+				}
+				switch {
+				case ev.Key == KeySpace && ev.Mod == ModNone:
+					if cw.count > 0 && cw.hiIdx >= 0 && cw.hiIdx < cw.count {
+						o := p.Options[cw.filtered[cw.hiIdx].origIdx]
+						if !o.Disabled {
+							toggleValue(o.Value)
+						}
+					}
+				case ev.Key == KeyEnter && ev.Mod == ModNone:
+					submit()
+				case ev.Matches("alt+a"):
+					toggleAll()
+				case p.Filterable && fb.handleKey(ev):
+					return
+				case p.Filterable && ev.Key == KeyBackspace && ev.Mod == ModNone && fb.query != "":
+					cl := splitGraphemes(fb.query)
+					fb.openWith(strings.Join(cl[:max(0, len(cl)-1)], ""))
+				case p.Filterable && ev.Key == KeyRune && ev.Mod&^ModShift == 0 && ev.Rune != 0 && !unicode.IsControl(ev.Rune):
+					fb.openWith(fb.query + string(ev.Rune))
+				default:
+					return
+				}
+				ev.StopPropagation()
+				ev.PreventDefault()
+			},
+		},
+			filterBar,
+			Row(Props{
+				Ref:   measureRef,
+				Style: NewStyle().WPct(100).Grow(1).Clip(),
+				OnWheel: wheelRows(func(delta int) {
+					cw.setTop(max(0, min(max(0, cw.count-cw.page), cw.top+delta)))
+				}),
+			},
+				Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip()}, rowNodes...),
+				bar,
+			),
+		)
+	})
+}
+
+// ConfirmProps configures a binary confirmation prompt [Confirm].
+type ConfirmProps struct {
+	Title        string     // Primary prompt heading.
+	Description  string     // Secondary explanatory text shown under or beside Title.
+	Affirmative  string     // Label for true choice (default "Yes").
+	Negative     string     // Label for false choice (default "No").
+	Value        *bool      // When set, the parent owns the value.
+	DefaultValue bool       // Initial highlighted choice when Value is nil.
+	Disabled     bool       // Disables focus, key shortcuts, and button clicks.
+	Inline       bool       // Render title and Yes/No controls on a single horizontal row.
+	Role         ColorRole  // Semantic accent color role for the active choice and surface.
+	ID           string     // Focus and element identifier (auto-generated when empty).
+	AutoFocus    bool       // Requests focus automatically when mounted.
+	Style        Style      // Layout and visual style overrides.
+	OnChange     func(bool) // Called whenever the highlighted choice changes.
+	OnSubmit     func(bool) // Called when the user confirms via click, Enter, Space, y, or n.
+}
+
+// Confirm renders an interactive binary confirmation prompt with single-key (y/n),
+// toggle navigation (arrows/Tab/h/l), and clickable affirmative/negative buttons.
+func Confirm(props ConfirmProps) *Element {
+	return confirmComp(props)
+}
+
 const (
 	controlRowFrac     = 0.92
 	checkboxSidePx     = 22.0
@@ -31,58 +1094,6 @@ const (
 	switchDefaultDepth = 2
 	rangeDefaultDepth  = 2
 )
-
-// ButtonVariant selects one appearance for a button.
-type ButtonVariant uint8
-
-const (
-	// ButtonDefault uses the theme's standard raised Neo morphonic surface.
-	ButtonDefault ButtonVariant = iota
-	// ButtonText renders a borderless, zero-elevation compact text button.
-	ButtonText
-	// ButtonFlat renders a zero-elevation flat Neo surface with a subtle accent tint.
-	ButtonFlat
-	// ButtonRaised renders an elevated Neo surface that lifts further on hover.
-	ButtonRaised
-	// ButtonSolid renders a solid accent-filled surface (RolePrimary by default) for primary actions.
-	ButtonSolid
-	// ButtonFilled renders an opaque neutral-filled raised surface for contrast inside cards.
-	ButtonFilled
-)
-
-// ButtonProps configures a tactile Neo morphonic [Button].
-type ButtonProps struct {
-	Variant    ButtonVariant
-	Label      string
-	Icon       string
-	VectorIcon IconName
-	Glass      bool
-	Tinted     bool
-	Convex     bool
-	Borderless bool
-	Shadow     bool
-	Elevation  int
-	Hover      int
-	Active     int
-	Rounded    Radius
-	Role       ColorRole
-	HoverRole  ColorRole
-
-	Toggle         bool
-	Checked        *bool // When set, the parent owns the value.
-	DefaultChecked bool
-	Loading        bool
-	Disabled       bool
-	Pulse          bool
-	Coalesce       bool
-	Compact        bool // 1-row capsule button (default is 3-row tactile Neo button unless Variant is ButtonText)
-	ID             string
-	AutoFocus      bool
-	Style          Style
-
-	OnClick  func()
-	OnChange func(bool)
-}
 
 const (
 	buttonWaveCycle = 6 * time.Second
@@ -450,66 +1461,6 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 	}, parts...)
 }
 
-// Button renders an interactive Neo morphonic button (including circular/rounded
-// vector icon buttons when VectorIcon is set without a Label or children).
-func Button(props ButtonProps, children ...Node) *Element {
-	return buttonComp(props, children...)
-}
-
-// ButtonGroupProps configures a shared Neo morphonic [ButtonGroup] container.
-type ButtonGroupProps struct {
-	Elevation int
-	Vertical  bool
-	Glass     bool
-	Tinted    bool
-	Rounded   Radius
-	Gap       int
-	Style     Style
-	ID        string
-}
-
-// ButtonGroup arranges buttons inside a shared raised morphonic bar.
-func ButtonGroup(props ButtonGroupProps, children ...Node) *Element {
-	elev := props.Elevation
-	if elev == 0 {
-		elev = 2
-	}
-	rad := props.Rounded
-	if rad == RadiusAuto {
-		rad = RadiusLG
-	}
-	st := props.Style
-	if props.Vertical {
-		st.FlexDirection = FlexColumn
-	} else {
-		st.FlexDirection = FlexRow
-	}
-	st.AlignItems = AlignCenter
-	if props.Vertical {
-		st.AlignItems = AlignStretch
-	}
-	if st.AlignSelf == AlignAuto || st.AlignSelf == AlignStretch {
-		st.AlignSelf = AlignStart
-	}
-	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
-	}
-	if props.Gap > 0 {
-		st.Gap = props.Gap
-	} else if st.Gap == 0 {
-		st.Gap = 1
-	}
-	st.NoShrink = true
-	return Surface(SurfaceProps{
-		ID:        props.ID,
-		Elevation: elev,
-		Glass:     props.Glass,
-		Tinted:    props.Tinted,
-		Rounded:   rad,
-		Style:     st,
-	}, children...)
-}
-
 func splitGraphemes(s string) []string {
 	if s == "" {
 		return nil
@@ -587,10 +1538,10 @@ func graphemesFitting(line []string, width int) int {
 }
 
 // hasControlByte reports whether s may hold a control character: a C0 byte,
-// DEL, or the lead byte shared by the C1 controls.
+// DEL, a raw 8-bit C1 byte (0x80-0x9f), or the UTF-8 lead byte shared by C1 controls.
 func hasControlByte(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c == 0x7f || c == 0xc2 {
+		if c := s[i]; c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xc2 {
 			return true
 		}
 	}
@@ -631,7 +1582,7 @@ func spliceGraphemes(s []string, from, to int, ins ...string) []string {
 }
 
 func isPrintableKey(ev *KeyEvent) bool {
-	return (ev.Key == KeySpace || (ev.Key == KeyRune && ev.Rune != 0)) && ev.Mod&^ModShift == 0
+	return (ev.Key == KeySpace || (ev.Key == KeyRune && ev.Rune != 0 && !unicode.IsControl(ev.Rune))) && ev.Mod&^ModShift == 0
 }
 
 func printableRune(ev *KeyEvent) rune {
@@ -1012,33 +1963,6 @@ type inputCaret struct {
 	base, want string
 }
 
-// InputProps configures a grapheme-aware single-line Neo [Input].
-type InputProps struct {
-	Value        *string // When set, the parent owns the value.
-	DefaultValue string
-	Placeholder  string
-	Prefix       string
-	Suffix       string
-	Password     bool
-	EchoNone     bool // Password mode with zero visible mask characters so length is not leaked.
-	MaskRune     rune
-	CharLimit    int      // Maximum grapheme cluster count (<= 0 means unlimited).
-	Suggestions  []string // Inline autocomplete suggestions matched case-insensitively by prefix.
-	Validate     func(string) error
-	Error        string // External validation error override; takes precedence over Validate.
-	Disabled     bool
-	ReadOnly     bool
-	Framed       bool // 3-row carved morphonic frame instead of compact 1-row capsule well
-	Role         ColorRole
-	Rounded      Radius
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func(string)
-	OnSubmit     func(string)
-	OnValidate   func(error)
-}
-
 var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
@@ -1320,8 +2244,8 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 	st.Width = Pct(100)
 	st.Height = surfH
-	st.MinWidth, st.MaxWidth = 0, 0
-	st.MinHeight, st.MaxHeight = 0, 0
+	st.MinWidth, st.MaxWidth = Auto(), Auto()
+	st.MinHeight, st.MaxHeight = Auto(), Auto()
 	st.FlexGrow, st.FlexShrink = 0, 0
 	st.FlexBasis = Dimension{}
 	st.NoShrink = true
@@ -1467,11 +2391,15 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			case ev.Matches("ctrl+u"):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				commitValue(clusters[cursorIdx:], 0)
+				if cursorIdx > 0 {
+					commitValue(clusters[cursorIdx:], 0)
+				}
 			case ev.Matches("ctrl+k"):
 				ev.StopPropagation()
 				ev.PreventDefault()
-				commitValue(clusters[:cursorIdx], cursorIdx)
+				if cursorIdx < len(clusters) {
+					commitValue(clusters[:cursorIdx], cursorIdx)
+				}
 			case isPrintableKey(ev):
 				ev.StopPropagation()
 				ev.PreventDefault()
@@ -1489,32 +2417,6 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	}
 	return Col(Props{Style: outerSt}, surf, errNode)
 })
-
-// Input renders a grapheme-aware single-line Neo morphonic text input.
-func Input(props InputProps) *Element {
-	return inputComp(props)
-}
-
-// TextAreaProps configures a multi-line grapheme-aware Neo [TextArea].
-type TextAreaProps struct {
-	Value           *string // When set, the parent owns the value.
-	DefaultValue    string
-	Placeholder     string
-	Rows            int
-	ShowLineNumbers bool
-	SoftWrap        bool // Visually wrap long lines at available width while preserving logical '\n' lines.
-	CharLimit       int  // Maximum total grapheme cluster count including newlines (<= 0 means unlimited).
-	MaxLines        int  // Maximum logical line count (<= 0 means unlimited).
-	ExternalEditor  bool // Enable Ctrl+G (and Ctrl+X without selection) to edit in $VISUAL/$EDITOR.
-	Disabled        bool
-	ReadOnly        bool
-	Role            ColorRole
-	ID              string
-	AutoFocus       bool
-	Style           Style
-	OnChange        func(string)
-	OnSubmit        func(string) // Invoked on Ctrl+Enter / Alt+Enter
-}
 
 func resolveEditorCmd(path string) (*exec.Cmd, error) {
 	editor := strings.TrimSpace(os.Getenv("VISUAL"))
@@ -1890,11 +2792,18 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	if st.Width.IsAuto() {
 		st.Width = Pct(100)
 	}
-	if st.Height.IsAuto() {
-		st.Height = Cells(rows + 2 + st.Padding.Vertical())
-	}
 	if st.Padding == (Edges{}) {
 		st.Padding = PadXY(1, 0)
+	}
+	if st.Height.IsAuto() {
+		minH := Cells(rows + 2 + st.Padding.Vertical())
+		if st.FlexGrow > 0 || !st.FlexBasis.IsAuto() {
+			if st.MinHeight.IsAuto() {
+				st.MinHeight = minH
+			}
+		} else {
+			st.Height = minH
+		}
 	}
 	st.MouseShape = MouseShapeText
 
@@ -1912,10 +2821,11 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 			}
 			ev.StopPropagation()
 			// Line breaks split lines; a tab becomes a space and other controls are dropped.
-			pasted := strings.Split(sanitizePaste(ev.Text, true), "\n")
-			if len(pasted) == 0 {
+			clean := sanitizePaste(ev.Text, true)
+			if clean == "" {
 				return
 			}
+			pasted := strings.Split(clean, "\n")
 			baseLines := lines
 			baseRow, baseCol := curRow, curCol
 			if hasSel {
@@ -2302,26 +3212,6 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	}, rowNodes...))
 })
 
-// TextArea renders a multi-line grapheme-aware Neo morphonic editor.
-func TextArea(props TextAreaProps) *Element {
-	return textAreaComp(props)
-}
-
-// SwitchProps configures a tactile Neo SDF pill toggle [Switch].
-type SwitchProps struct {
-	Checked        *bool // When set, the parent owns the value.
-	DefaultChecked bool
-	Label          string
-	Disabled       bool
-	Tinted         bool
-	Elevation      int
-	Role           ColorRole
-	ID             string
-	AutoFocus      bool
-	Style          Style
-	OnChange       func(bool)
-}
-
 type switchGraphic struct {
 	Checked  bool
 	Focused  bool
@@ -2542,25 +3432,6 @@ var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, pillNode, toggle)
 })
 
-// Switch renders a tactile Neo morphonic toggle switch with convex knob and optional label.
-func Switch(props SwitchProps) *Element {
-	return switchComp(props)
-}
-
-// CheckboxProps configures a tactile Neo SDF [Checkbox].
-type CheckboxProps struct {
-	Checked        *bool // When set, the parent owns the value.
-	DefaultChecked bool
-	Indeterminate  bool
-	Label          string
-	Disabled       bool
-	Role           ColorRole
-	ID             string
-	AutoFocus      bool
-	Style          Style
-	OnChange       func(bool)
-}
-
 type checkboxGraphic struct {
 	Checked       bool
 	Indeterminate bool
@@ -2693,32 +3564,6 @@ var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, boxNode, toggle)
 })
 
-// Checkbox renders a tactile Neo morphonic checkbox with vector checkmark or indeterminate bar.
-func Checkbox(props CheckboxProps) *Element {
-	return checkboxComp(props)
-}
-
-// Choice is an option in a [RadioGroup] or [Select].
-type Choice[T comparable] struct {
-	Label    string
-	Value    T
-	Disabled bool
-}
-
-// RadioGroupProps configures a tactile Neo [RadioGroup].
-type RadioGroupProps[T comparable] struct {
-	Options      []Choice[T]
-	Value        *T // When set, the parent owns the value.
-	DefaultValue T
-	Horizontal   bool
-	Disabled     bool
-	Role         ColorRole
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func(T)
-}
-
 type radioGraphic struct {
 	Checked  bool
 	Focused  bool
@@ -2799,156 +3644,6 @@ func (d radioGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		fg = th.FGDisabled
 	}
 	buf.setCell(r.X, r.Y, Cell{Rune: ch, Width: 1, FG: fg, Attrs: attrs})
-}
-
-// RadioGroup renders an interactive Neo morphonic radio group with arrow-key & click selection.
-func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
-	return genericComponent("RadioGroup", props, func(c *Ctx, p RadioGroupProps[T]) Node {
-		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-
-		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-
-		selectVal := func(v T) {
-			if p.Disabled {
-				return
-			}
-			setCurVal(v)
-		}
-
-		move := func(delta int) {
-			if p.Disabled || len(p.Options) == 0 {
-				return
-			}
-			curIdx := -1
-			if delta < 0 {
-				curIdx = 0
-			}
-			for i, o := range p.Options {
-				if o.Value == curVal {
-					curIdx = i
-					break
-				}
-			}
-			for step := 1; step <= len(p.Options); step++ {
-				idx := ((curIdx+delta*step)%len(p.Options) + len(p.Options)) % len(p.Options)
-				if !p.Options[idx].Disabled {
-					selectVal(p.Options[idx].Value)
-					return
-				}
-			}
-		}
-
-		hover, setHover := UseState(c, -1)
-		accent := th.accentOr(p.Role, th.Primary)
-		items := make([]Node, 0, len(p.Options))
-		for i, o := range p.Options {
-			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
-			focused := selected && focus.Visible && !disabled
-			fg, bg := th.FGSecondary, th.BGInset
-			var attrs TextAttr
-			if hover == i && !disabled {
-				bg, fg = th.BGTinted, th.FG
-			}
-			if selected {
-				attrs = AttrBold
-				fg, bg = accent, Mix(th.BGSecondary, accent, .16)
-				if focused && p.Horizontal {
-					fg, bg = contrastInk(accent), accent
-				}
-			}
-			if disabled {
-				fg, bg = th.FGDisabled, th.BGInset
-			}
-			label := Text(o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})
-			st := NewStyle().Row().H(1).Align(AlignCenter).Clip()
-			if !disabled {
-				st.MouseShape = MouseShapePointer
-			}
-			item := SurfaceProps{Style: st, Borderless: true,
-				OnMouseEnter: func(*MouseEvent) {
-					if !disabled {
-						setHover(i)
-					}
-				},
-				OnMouseLeave: func(*MouseEvent) { setHover(-1) },
-				OnClick: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					if !disabled {
-						focus.Focus()
-						selectVal(o.Value)
-					}
-				},
-			}
-			var orb Node
-			if p.Horizontal {
-				item.Style = st.Grow(1).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
-				item.Rounded = RadiusPill
-			} else {
-				// The orb's raster is wider than one cell, so it takes the gap
-				// before the label as well.
-				item.Style = st
-				orb = graphic(radioGraphic{Checked: selected, Focused: focused, Disabled: disabled, Role: p.Role}, Props{Style: NewStyle().W(2).H(1).Fixed()})
-			}
-			items = append(items, Surface(item, orb, label).Key(strconv.Itoa(i)))
-		}
-
-		st := p.Style
-		if p.Horizontal {
-			st.FlexDirection = FlexRow
-			st.FlexWrap = Wrap
-			if st.Gap == 0 && st.ColGap == 0 {
-				st.ColGap = 1
-			}
-		} else {
-			st.FlexDirection = FlexColumn
-			if st.Gap == 0 {
-				st.Gap = 1
-			}
-		}
-		st.NoShrink = true
-
-		return Box(Props{
-			ID:        focus.ID,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
-			Style:     st,
-			OnKeyDown: func(ev *KeyEvent) {
-				if ev.Mod != ModNone {
-					return
-				}
-				switch ev.Key {
-				case KeyUp, KeyLeft:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					move(-1)
-				case KeyDown, KeyRight:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					move(+1)
-				}
-			},
-		}, items...)
-	})
-}
-
-// SliderProps configures a tactile Neo SDF range [Slider].
-type SliderProps struct {
-	Value        *float64 // When set, the parent owns the value.
-	DefaultValue float64
-	Min          float64
-	Max          float64
-	Step         float64
-	Ticks        int
-	Elevation    int
-	Label        string
-	ShowValue    bool
-	Disabled     bool
-	Role         ColorRole
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func(float64)
 }
 
 type sliderGraphic struct {
@@ -3114,6 +3809,16 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
 	hovered, setHovered := UseState(c, false)
 	dragging, setDragging := UseState(c, false)
+	draggingRef := UseRef(c, false)
+	UseEffect(c, func() Cleanup {
+		if p.Disabled {
+			draggingRef.Current = false
+			if dragging {
+				setDragging(false)
+			}
+		}
+		return nil
+	}, p.Disabled)
 
 	// Keep every value inside the bounds given. Only an unset range defaults.
 	minV, maxV := p.Min, p.Max
@@ -3188,22 +3893,23 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		},
 		OnMouseLeave: func(*MouseEvent) {
 			setHovered(false)
-			setDragging(false)
 		},
 		OnMouseDown: func(ev *MouseEvent) {
 			if ev.Button == MouseLeft && !p.Disabled {
 				ev.StopPropagation()
+				draggingRef.Current = true
 				setDragging(true)
 				scrubAt(ev)
 			}
 		},
 		OnMouseUp: func(ev *MouseEvent) {
-			if ev.Button == MouseLeft {
+			if ev.Button == MouseLeft || ev.Button == MouseNone {
+				draggingRef.Current = false
 				setDragging(false)
 			}
 		},
 		OnMouseMove: func(ev *MouseEvent) {
-			if ev.Action == MouseDrag && !p.Disabled {
+			if ev.Action == MouseDrag && ev.Button == MouseLeft && draggingRef.Current && !p.Disabled {
 				ev.StopPropagation()
 				scrubAt(ev)
 			}
@@ -3298,11 +4004,6 @@ func stepDecimals(vals ...float64) int {
 		return -1
 	}
 	return d
-}
-
-// Slider renders a tactile Neo morphonic range slider supporting keyboard & mouse drag scrubbing.
-func Slider(props SliderProps) *Element {
-	return sliderComp(props)
 }
 
 // filteredChoice maps a filtered option row back to its index in Options.
@@ -3475,677 +4176,6 @@ func useChoiceWindow[T comparable](
 	}
 }
 
-// SelectProps configures a tactile Neo dropdown [Select].
-type SelectProps[T comparable] struct {
-	Options           []Choice[T]
-	Value             *T // When set, the parent owns the value.
-	DefaultValue      T
-	Placeholder       string
-	Filterable        bool
-	FilterPlaceholder string
-	Disabled          bool
-	Compact           bool
-	Role              ColorRole
-	ID                string
-	AutoFocus         bool
-	Style             Style
-	OnChange          func(T)
-}
-
-// Select renders a tactile Neo dropdown trigger and floating Portal menu.
-func Select[T comparable](props SelectProps[T]) *Element {
-	return genericComponent("Select", props, func(c *Ctx, p SelectProps[T]) Node {
-		th := UseTheme(c)
-		win := UseWindowSize(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-		measureRef, trigRect := UseMeasure(c)
-
-		open, setOpen := UseState(c, false)
-		hovered, setHovered := UseState(c, false)
-		fb := useFilterBar(c, filterBarOpts{
-			Enabled:     p.Filterable,
-			Interactive: p.Filterable,
-			ParentID:    focus.ID,
-			ParentFocus: focus.Focused,
-			FocusParent: focus.Focus,
-		})
-		if open && (!fb.hasFocus || p.Disabled || len(p.Options) == 0) {
-			open = false
-			setOpen(false)
-			fb.close(true, false)
-		}
-		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-
-		activeLabel := p.Placeholder
-		if activeLabel == "" {
-			activeLabel = "Select…"
-		}
-		hasMatch := false
-		matchIdx := 0
-		maxOptW := 0
-		for i, o := range p.Options {
-			if w := StringWidth(o.Label); w > maxOptW {
-				maxOptW = w
-			}
-			if o.Value == curVal {
-				activeLabel = o.Label
-				hasMatch = true
-				matchIdx = i
-			}
-		}
-
-		filterRows := 0
-		if p.Filterable {
-			filterRows = 1
-		}
-		var menu Rect
-		cw := useChoiceWindow(c, p.Options, fb.query, p.Filterable, open, func(count int) int {
-			menuRows := max(1, count) + filterRows
-			menuW := min(max(16, win.W-2), max(16, trigRect.W, maxOptW+6))
-			menu = anchorPanel(win, trigRect, menuW, menuRows+2, false, false)
-			minMenuH := 3 + filterRows
-			// If neither side can fit a framed row, float across the trigger.
-			if menu.H < minMenuH {
-				menu.H = min(win.H, menuRows+2)
-				menu.Y = min(menu.Y, win.H-menu.H)
-			}
-			return max(1, menu.H-2-filterRows)
-		}, true)
-
-		closeMenu := func() {
-			setOpen(false)
-			fb.close(true, true)
-		}
-		show := func() {
-			if len(p.Options) == 0 {
-				return
-			}
-			if fb.query != "" {
-				fb.setQuery("")
-			}
-			allDisabled := func(i int) bool { return p.Options[i].Disabled }
-			i := nearestEnabled(len(p.Options), matchIdx, 1, -1, allDisabled)
-			if i < 0 {
-				return
-			}
-			cw.setHiIdx(i)
-			cw.setTop(windowReveal(0, i, cw.page, len(p.Options)))
-			setOpen(true)
-			if p.Filterable {
-				fb.open()
-			}
-		}
-
-		commitFiltered := func(visIdx int) {
-			if visIdx < 0 || visIdx >= len(cw.filtered) {
-				return
-			}
-			origIdx := cw.filtered[visIdx].origIdx
-			if p.Options[origIdx].Disabled {
-				return
-			}
-			closeMenu()
-			setCurVal(p.Options[origIdx].Value)
-		}
-
-		st := p.Style
-		if st.Width.IsAuto() {
-			st.Width = Cells(24)
-		}
-		if st.Height.IsAuto() {
-			if p.Compact {
-				st.Height = Cells(1)
-			} else {
-				st.Height = Cells(3)
-			}
-		}
-		if st.Padding == (Edges{}) {
-			if p.Compact {
-				st.Padding = PadXY(2, 0)
-			} else {
-				st.Padding = PadXY(1, 0)
-			}
-		}
-		if p.Compact && !st.BG.IsSet() {
-			st.BG = Mix(th.BGInset, th.BGSecondary, .42)
-			if hovered && !p.Disabled {
-				st.BG = Mix(th.BGInset, th.BGSecondary, .72)
-			}
-		}
-		st.FlexDirection = FlexRow
-		st.JustifyContent = JustifySpaceBetween
-		st.AlignItems = AlignCenter
-		st.Gap = 1
-		st.Overflow = OverflowHidden
-
-		lblFG := th.FG
-		if !hasMatch {
-			lblFG = th.FGSecondary
-		}
-		if p.Disabled {
-			lblFG = th.FGDisabled
-		} else {
-			st.MouseShape = MouseShapePointer
-		}
-		arrowFG := th.accentOr(p.Role, th.Primary)
-		if p.Disabled {
-			arrowFG = th.FGDisabled
-		}
-		arrow := "▾"
-		if open {
-			arrow = "▴"
-		}
-
-		var popup Node
-		if open && len(p.Options) > 0 {
-			end := min(cw.count, cw.top+cw.page)
-			optNodes := make([]Node, 0, filterRows+max(1, end-cw.top))
-			if p.Filterable {
-				ph := p.FilterPlaceholder
-				if ph == "" {
-					ph = "Filter…"
-				}
-				optNodes = append(optNodes, fb.render(th, filterBarView{
-					Key:         "sel-filter",
-					Prefix:      "/",
-					Placeholder: ph,
-					AlwaysShow:  true,
-					OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
-					OnSubmit:    func(string) { commitFiltered(cw.hiIdx) },
-					OnEscape: func() {
-						if fb.query != "" {
-							fb.setQuery("")
-							cw.reset()
-						} else {
-							closeMenu()
-						}
-					},
-					OnTab: func(ev *KeyEvent) {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						closeMenu()
-					},
-				}))
-			}
-			if cw.count == 0 {
-				optNodes = append(optNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("sel-empty"))
-			} else {
-				for idx := cw.top; idx < end; idx++ {
-					fc := cw.filtered[idx]
-					o := p.Options[fc.origIdx]
-					isHi := idx == cw.hiIdx
-					isSel := hasMatch && o.Value == curVal
-					fg := th.FG
-					bg := NoColor
-					var attrs TextAttr
-					if o.Disabled {
-						fg = th.disabledInk()
-						attrs |= AttrDim
-					} else if isHi {
-						fg = th.Primary
-						bg = th.FGHighlightBG
-						attrs |= AttrBold
-					} else if isSel {
-						attrs |= AttrBold
-					}
-					prefix := "  "
-					if isSel {
-						prefix = "✓ "
-					}
-					labelNode := highlightedChoiceLabel(&th, prefix, o.Label, fc.positions, fg, attrs, false)
-					rowIdx := idx
-					optNodes = append(optNodes, Row(Props{
-						Style: Style{
-							Width:      Pct(100),
-							Height:     Cells(1),
-							Padding:    PadXY(1, 0),
-							BG:         bg,
-							AlignItems: AlignCenter,
-							NoShrink:   true,
-						},
-						OnMouseEnter: func(*MouseEvent) {
-							if !o.Disabled {
-								cw.setHiIdx(rowIdx)
-							}
-						},
-						OnClick: func(ev *MouseEvent) {
-							ev.StopPropagation()
-							commitFiltered(rowIdx)
-						},
-					}, labelNode).Key(fmt.Sprintf("sel-%d", fc.origIdx)))
-				}
-			}
-
-			level := overlayLevel(c, zLayerSelect)
-			popup = PortalWith(PortalProps{
-				ZIndex:    level,
-				FocusTrap: p.Filterable && level > zLayerSelect,
-			},
-				Box(Props{
-					Style: NewStyle().WPct(100).HPct(100),
-					OnWheel: wheelRows(func(delta int) {
-						if cw.count == 0 {
-							return
-						}
-						i := max(0, min(cw.count-1, cw.hiIdx+delta))
-						dir := 1
-						if delta < 0 {
-							dir = -1
-						}
-						cw.reveal(cw.next(i, dir))
-					}),
-					OnClick: func(ev *MouseEvent) {
-						ev.StopPropagation()
-						closeMenu()
-					},
-				},
-					Surface(SurfaceProps{
-						Elevation: 3,
-						Opaque:    true,
-						Rounded:   RadiusLG,
-						Style:     anchoredStyle(menu).Col().Clip(),
-						OnClick:   stopClick,
-					}, optNodes...),
-				),
-			)
-		}
-
-		return Surface(SurfaceProps{
-			ID:        focus.ID,
-			Ref:       measureRef,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
-			Elevation: -2,
-			Pressed:   open,
-			Active:    -2,
-			IsActive:  open,
-			Hovered:   hovered && !p.Disabled,
-			Focused:   focus.Visible && !p.Disabled,
-			Role:      p.Role,
-			Style:     st,
-			OnMouseEnter: func(*MouseEvent) {
-				setHovered(true)
-			},
-			OnMouseLeave: func(*MouseEvent) {
-				setHovered(false)
-			},
-			OnClick: func(ev *MouseEvent) {
-				if p.Disabled {
-					return
-				}
-				ev.StopPropagation()
-				focus.Focus()
-				if open {
-					closeMenu()
-				} else {
-					show()
-				}
-			},
-			OnKeyDown: func(ev *KeyEvent) {
-				if p.Disabled || ev.Mod.Has(ModAlt) {
-					return
-				}
-				if !open {
-					if ev.Mod == ModNone && (ev.Key == KeyEnter || ev.Key == KeySpace || ev.Key == KeyDown) {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						show()
-					}
-					return
-				}
-				if cw.handleNavKey(ev, false) {
-					return
-				}
-				switch {
-				case ev.Key == KeyEscape && ev.Mod == ModNone:
-					closeMenu()
-				case ev.Key == KeyTab || ev.Key == KeyBackTab:
-					closeMenu()
-					if !p.Filterable {
-						return
-					}
-				case ev.Key == KeyEnter && ev.Mod == ModNone:
-					commitFiltered(cw.hiIdx)
-				case ev.Key == KeySpace && ev.Mod == ModNone && !p.Filterable:
-					commitFiltered(cw.hiIdx)
-				default:
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-			},
-		},
-			Text(activeLabel, Style{FG: lblFG, TextWrap: WrapTruncate, FlexGrow: 1}),
-			Text(arrow, NewStyle().FGColor(arrowFG).NoWrapText().Fixed()),
-			popup,
-		)
-	})
-}
-
-// MultiSelectProps configures a multi-option checklist [MultiSelect] with optional fuzzy filtering.
-type MultiSelectProps[T comparable] struct {
-	Options      []Choice[T]
-	Value        *[]T // When set, the parent owns the selected values.
-	DefaultValue []T
-	Limit        int // Maximum number of selectable options (<= 0 means unlimited).
-	MinSelect    int // Minimum selections required before OnSubmit fires.
-	Height       int // Visible option rows (default min(8, max(1, len(Options)))).
-	Filterable   bool
-	Disabled     bool
-	Role         ColorRole
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func([]T)
-	OnSubmit     func([]T)
-}
-
-// MultiSelect renders a windowed multi-selection list reusing Checkbox indicators, fuzzy filtering,
-// keyboard navigation, mouse click/wheel scrolling, and selection limits.
-func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
-	return genericComponent("MultiSelect", props, func(c *Ctx, p MultiSelectProps[T]) Node {
-		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-		measureRef, bodyRect := UseMeasure(c)
-
-		selected, setSelected := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-		hover, setHover := UseState(c, -1)
-		filterActive := p.Filterable && !p.Disabled
-		fb := useFilterBar(c, filterBarOpts{
-			Enabled:     filterActive,
-			Interactive: filterActive,
-			ParentID:    focus.ID,
-			ParentFocus: focus.Focused,
-			FocusParent: focus.Focus,
-		})
-
-		visRows := p.Height
-		if visRows <= 0 {
-			visRows = min(8, max(1, len(p.Options)))
-		}
-		cw := useChoiceWindow(c, p.Options, fb.query, filterActive, true, func(int) int {
-			if bodyRect.H > 0 {
-				return bodyRect.H
-			}
-			return visRows
-		}, false)
-
-		toggleValue := func(v T) {
-			if p.Disabled {
-				return
-			}
-			if idx := slices.Index(selected, v); idx >= 0 {
-				nextSel := make([]T, 0, len(selected)-1)
-				nextSel = append(nextSel, selected[:idx]...)
-				nextSel = append(nextSel, selected[idx+1:]...)
-				setSelected(nextSel)
-				return
-			}
-			if p.Limit > 0 && len(selected) >= p.Limit {
-				return
-			}
-			nextSel := make([]T, len(selected)+1)
-			copy(nextSel, selected)
-			nextSel[len(selected)] = v
-			setSelected(nextSel)
-		}
-
-		toggleAll := func() {
-			if p.Disabled || p.Limit > 0 || cw.count == 0 {
-				return
-			}
-			allSel := true
-			hasEnabled := false
-			for _, fc := range cw.filtered {
-				o := p.Options[fc.origIdx]
-				if o.Disabled {
-					continue
-				}
-				hasEnabled = true
-				if !slices.Contains(selected, o.Value) {
-					allSel = false
-					break
-				}
-			}
-			if !hasEnabled {
-				return
-			}
-			if allSel {
-				nextSel := make([]T, 0, len(selected))
-				for _, v := range selected {
-					inFiltered := false
-					for _, fc := range cw.filtered {
-						o := p.Options[fc.origIdx]
-						if !o.Disabled && o.Value == v {
-							inFiltered = true
-							break
-						}
-					}
-					if !inFiltered {
-						nextSel = append(nextSel, v)
-					}
-				}
-				setSelected(nextSel)
-				return
-			}
-			nextSel := slices.Clone(selected)
-			for _, fc := range cw.filtered {
-				o := p.Options[fc.origIdx]
-				if !o.Disabled && !slices.Contains(nextSel, o.Value) {
-					nextSel = append(nextSel, o.Value)
-				}
-			}
-			setSelected(nextSel)
-		}
-
-		submit := func() {
-			if p.Disabled || p.OnSubmit == nil {
-				return
-			}
-			if p.MinSelect > 0 && len(selected) < p.MinSelect {
-				return
-			}
-			p.OnSubmit(slices.Clone(selected))
-		}
-
-		var filterBar Node
-		filterRows := 0
-		if filterActive {
-			filterRows = 1
-			countText := ""
-			countFG := th.FGSecondary
-			switch {
-			case p.Limit > 0:
-				countText = fmt.Sprintf("%d/%d", len(selected), p.Limit)
-			case p.MinSelect > 0 && len(selected) < p.MinSelect:
-				countText = fmt.Sprintf("%d/%d min", len(selected), p.MinSelect)
-				countFG = th.Warning
-			case len(selected) > 0:
-				countText = fmt.Sprintf("%d selected", len(selected))
-			}
-			var countNode Node
-			if countText != "" {
-				countNode = Text(countText, NewStyle().FGColor(countFG).NoWrapText().Fixed())
-			}
-			filterBar = fb.render(th, filterBarView{
-				Key:         "ms-filter",
-				Prefix:      "/",
-				Placeholder: "Filter…",
-				IdleHint:    "Type or / to filter…",
-				AlwaysShow:  true,
-				Trailing:    countNode,
-				OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
-				OnSubmit:    func(string) { fb.close(false, true) },
-			})
-		}
-
-		end := min(cw.count, cw.top+cw.page)
-		rowNodes := make([]Node, 0, max(1, end-cw.top))
-		if cw.count == 0 {
-			rowNodes = append(rowNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("ms-empty"))
-		} else {
-			for idx := cw.top; idx < end; idx++ {
-				fc := cw.filtered[idx]
-				o := p.Options[fc.origIdx]
-				checked := slices.Contains(selected, o.Value)
-				isHi := idx == cw.hiIdx
-				rowDisabled := p.Disabled || o.Disabled
-				atLimit := !checked && p.Limit > 0 && len(selected) >= p.Limit
-
-				fg := th.FG
-				bg := NoColor
-				var attrs TextAttr
-				if rowDisabled {
-					fg = th.disabledInk()
-					attrs |= AttrDim
-				} else if isHi && fb.hasFocus {
-					fg = th.Primary
-					bg = th.FGHighlightBG
-					attrs |= AttrBold
-				} else if isHi {
-					bg = th.BGTinted
-				} else if idx == hover {
-					bg = th.BGSecondaryHover
-				} else if checked {
-					attrs |= AttrBold
-				}
-				if atLimit && !rowDisabled {
-					attrs |= AttrDim
-				}
-
-				boxNode := graphic(checkboxGraphic{
-					Checked:  checked,
-					Focused:  isHi && focus.Visible && !rowDisabled,
-					Disabled: rowDisabled || atLimit,
-					Role:     p.Role,
-				}, Props{Style: NewStyle().W(3).H(1).Fixed()})
-
-				labelNode := highlightedChoiceLabel(&th, "", o.Label, fc.positions, fg, attrs, true)
-
-				cursor := MouseShapePointer
-				if rowDisabled || atLimit {
-					cursor = MouseShapeAuto
-				}
-				rowIdx := idx
-				rowNodes = append(rowNodes, Row(Props{
-					Style: Style{
-						Width:      Pct(100),
-						Height:     Cells(1),
-						Padding:    PadXY(1, 0),
-						Gap:        1,
-						BG:         bg,
-						AlignItems: AlignCenter,
-						MouseShape: cursor,
-						NoShrink:   true,
-					},
-					OnMouseEnter: func(*MouseEvent) {
-						if !rowDisabled {
-							setHover(rowIdx)
-						}
-					},
-					OnMouseLeave: func(*MouseEvent) {
-						setHover(-1)
-					},
-					OnClick: func(ev *MouseEvent) {
-						if rowDisabled {
-							return
-						}
-						ev.StopPropagation()
-						focus.Focus()
-						cw.setHiIdx(rowIdx)
-						toggleValue(o.Value)
-					},
-				}, boxNode, labelNode).Key(fmt.Sprintf("ms-%d", fc.origIdx)))
-			}
-		}
-
-		bar := useScrollbar(c, bodyRect.H, cw.page, cw.count, cw.top, func(nextTop int) {
-			cw.setTop(max(0, min(max(0, cw.count-cw.page), nextTop)))
-		})
-
-		st := p.Style
-		if st.Width.IsAuto() {
-			st.Width = Pct(100)
-		}
-		if st.Height.IsAuto() {
-			st.Height = Cells(visRows + filterRows + 2 + st.Padding.Vertical())
-		}
-		st.FlexDirection = FlexColumn
-
-		return Surface(SurfaceProps{
-			ID:        focus.ID,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
-			Elevation: -2,
-			Role:      p.Role,
-			Focused:   fb.hasFocus && !p.Disabled,
-			Style:     st,
-			OnKeyDown: func(ev *KeyEvent) {
-				if p.Disabled || fb.editing {
-					return
-				}
-				if cw.handleNavKey(ev, !p.Filterable) {
-					return
-				}
-				switch {
-				case ev.Key == KeySpace && ev.Mod == ModNone:
-					if cw.count > 0 && cw.hiIdx >= 0 && cw.hiIdx < cw.count {
-						o := p.Options[cw.filtered[cw.hiIdx].origIdx]
-						if !o.Disabled {
-							toggleValue(o.Value)
-						}
-					}
-				case ev.Key == KeyEnter && ev.Mod == ModNone:
-					submit()
-				case ev.Matches("alt+a"):
-					toggleAll()
-				case p.Filterable && fb.handleKey(ev):
-					return
-				case p.Filterable && ev.Key == KeyBackspace && ev.Mod == ModNone && fb.query != "":
-					cl := splitGraphemes(fb.query)
-					fb.openWith(strings.Join(cl[:max(0, len(cl)-1)], ""))
-				case p.Filterable && ev.Key == KeyRune && ev.Mod&^ModShift == 0 && ev.Rune != 0:
-					fb.openWith(fb.query + string(ev.Rune))
-				default:
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-			},
-		},
-			filterBar,
-			Row(Props{
-				Ref:   measureRef,
-				Style: NewStyle().WPct(100).Grow(1).Clip(),
-				OnWheel: wheelRows(func(delta int) {
-					cw.setTop(max(0, min(max(0, cw.count-cw.page), cw.top+delta)))
-				}),
-			},
-				Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip()}, rowNodes...),
-				bar,
-			),
-		)
-	})
-}
-
-// ConfirmProps configures a binary confirmation prompt [Confirm].
-type ConfirmProps struct {
-	Title        string
-	Description  string
-	Affirmative  string // Label for true choice (default "Yes").
-	Negative     string // Label for false choice (default "No").
-	Value        *bool  // When set, the parent owns the value.
-	DefaultValue bool
-	Disabled     bool
-	Inline       bool // Render title and Yes/No controls on a single horizontal row.
-	Role         ColorRole
-	ID           string
-	AutoFocus    bool
-	Style        Style
-	OnChange     func(bool)
-	OnSubmit     func(bool)
-}
-
 var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 	th := UseTheme(c)
 	services := c.services()
@@ -4302,9 +4332,3 @@ var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 		OnKeyDown: onKeyDown,
 	}, body...)
 })
-
-// Confirm renders an interactive binary confirmation prompt with single-key (y/n),
-// toggle navigation (arrows/Tab/h/l), and clickable affirmative/negative buttons.
-func Confirm(props ConfirmProps) *Element {
-	return confirmComp(props)
-}

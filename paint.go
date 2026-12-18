@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strings"
 )
@@ -16,25 +17,18 @@ type cursorState struct {
 
 type paintResult struct {
 	Cursor         cursorState
-	Incremental    bool
 	PixelsOnly     bool
-	CellsPainted   int
 	cursorRequests int
 }
 
-func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG Color, highlight *Rect) paintResult {
+func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG Color) paintResult {
 	var res paintResult
-	var hl Rect
-	if highlight != nil {
-		hl = *highlight
-	}
 	if !baseFG.IsSet() {
 		baseFG = DefaultColor
 	}
 	if root == nil {
 		buf.clear(baseBG)
 		paintOverlays(nil, portals, buf, baseFG, &res)
-		paintHighlight(buf, hl)
 		return res
 	}
 
@@ -56,36 +50,33 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG 
 	for _, p := range overlays {
 		d.collectTree(p, viewport)
 	}
-	if hl != fr.highlight {
-		if d.add(fr.highlight) {
-			d.nonPixels = true
-		}
-		if d.add(hl) {
-			d.nonPixels = true
-		}
-	}
 	fr.damage = d.rects
 
-	incremental := fr.buf == buf && buf.retained(fr.token) && !buf.externalDirty &&
+	retained := fr.buf == buf && buf.retained(fr.token) && !buf.externalDirty &&
 		fr.w == buf.Width && fr.h == buf.Height && fr.baseBG == baseBG && fr.baseFG == baseFG &&
-		fr.caps == buf.Caps && !root.style.Layer
+		fr.caps == buf.Caps
+	if !retained {
+		root.lastCompositeBuf = nil
+	}
+	incremental := retained && !root.style.Layer
 	if incremental {
 		pixelsOnly := !d.nonPixels && len(fr.damage) > 0
-		incremental = paintDamage(root, overlays, buf, baseBG, baseFG, hl, fr, pixelsOnly, &res)
+		incremental = paintDamage(root, overlays, buf, baseBG, baseFG, fr, pixelsOnly, &res)
+		if !incremental {
+			root.lastCompositeBuf = nil
+		}
 	}
 	if incremental {
-		res.Incremental = true
 		root.lastCompositeBuf = nil
 		root.lastOverlayRects = root.lastOverlayRects[:0]
 		root.layerBuf = nil
 	} else {
-		res = paintResult{CellsPainted: buf.Width * buf.Height}
-		paintFull(root, overlays, buf, baseBG, baseFG, hl, &res)
+		res = paintResult{}
+		paintFull(root, overlays, buf, baseBG, baseFG, &res)
 	}
 
 	fr.buf, fr.w, fr.h, fr.baseBG, fr.baseFG, fr.caps = buf, buf.Width, buf.Height, baseBG, baseFG, buf.Caps
 	fr.cursor, fr.cursorRequests = res.Cursor, res.cursorRequests
-	fr.highlight = hl
 	kept := len(fr.overlays)
 	fr.overlays = append(fr.overlays[:0], overlays...)
 	if len(fr.overlays) < kept {
@@ -95,7 +86,7 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG 
 	return res
 }
 
-func paintFull(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, baseFG Color, highlight Rect, res *paintResult) {
+func paintFull(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, baseFG Color, res *paintResult) {
 	images := len(buf.images) > 0 || (root.layerBuf != nil && len(root.layerBuf.images) > 0)
 	rootLayer := (root.style.Layer || (len(overlays) > 0 && images)) &&
 		root.rect.W == buf.Width && root.rect.H == buf.Height && root.rect.X == 0 && root.rect.Y == 0
@@ -116,10 +107,6 @@ func paintFull(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG, baseFG
 		curOverlays = root.lastOverlayRects[:0]
 	}
 	paintOverlays(&curOverlays, overlays, buf, baseFG, res)
-	if !highlight.Empty() {
-		paintHighlight(buf, highlight)
-		curOverlays = append(curOverlays, highlight)
-	}
 	if rootLayer {
 		root.lastOverlayRects = curOverlays
 	}
@@ -135,23 +122,6 @@ func paintOverlays(bounds *[]Rect, overlays []*HostNode, buf *Buffer, baseFG Col
 			collectOverlayBounds(p, buf.clipRect(), Rect{}, bounds)
 		}
 	}
-}
-
-func paintHighlight(buf *Buffer, r Rect) {
-	if r.Empty() {
-		return
-	}
-	hlBG := NeoBlueDark.Alpha(0.28)
-	hlFG := NeoBlueDark
-	buf.fillRect(r, hlBG, 0)
-	occludeBorderEdges(buf, r, BorderAll, buf.clipRect())
-	buf.drawBorder(r, borderSpec{
-		border:     BorderSingle,
-		sides:      BorderAll,
-		fg:         hlFG,
-		titleAlign: TextLeft,
-		titleFG:    hlFG,
-	})
 }
 
 func paintClassicShadow(n *HostNode, buf *Buffer) {
@@ -191,6 +161,7 @@ func paintRootLayerSurface(root *HostNode, buf *Buffer, res *paintResult, baseBG
 	if len(buf.images) > 0 {
 		clear(buf.images)
 		buf.images = buf.images[:0]
+		buf.imgIdx.n = -1
 	}
 
 	valid := !root.paintDirty &&
@@ -200,7 +171,8 @@ func paintRootLayerSurface(root *HostNode, buf *Buffer, res *paintResult, baseBG
 		root.layerBuf.Caps == buf.Caps &&
 		root.layerBaseBG == baseBG && root.layerFG == baseFG
 
-	if valid && !buf.externalDirty && root.lastCompositeBuf == buf && len(root.layerBuf.images) == 0 {
+	if valid && !buf.externalDirty && root.lastCompositeBuf == buf && len(root.layerBuf.images) == 0 &&
+		len(buf.links) <= maxRetainedLinks && root.layerBuf.opaque {
 		for _, r := range root.lastOverlayRects {
 			buf.blitRect(root.layerBuf, r)
 		}
@@ -220,19 +192,25 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 	if n == nil || len(buf.images) == 0 || (n.rect.Empty() && !n.childOverflow) {
 		return
 	}
-	vis := n.rect.Intersect(n.clipRect).Intersect(buf.clipRect())
-	if !vis.Empty() {
+	clip := n.clipRect.Intersect(buf.clipRect())
+	vis := n.rect.Intersect(clip)
+	extVis := paintExtent(n).Intersect(clip)
+	if !extVis.Empty() {
 		opaqueBG := n.style.BG.IsSet() && n.style.BG.IsOpaque()
 		switch {
 		case n.style.Morph:
-			own := morphOcclusionRect(buf, n.rect, n.style, n.theme).Intersect(vis)
-			buf.occludeProtocolImagesInRect(vis, GraphicsSixel)
-			if !own.Empty() {
-				buf.occludeProtocolImagesInRect(own, GraphicsKitty)
+			own, opaqueFill := morphOcclusionRect(buf, n.rect, n.style, n.theme)
+			buf.occludeProtocolImagesMasked(extVis, opaqueFill.Intersect(vis), GraphicsSixel)
+			if !vis.Empty() {
+				if own = own.Intersect(vis); !own.Empty() {
+					buf.occludeProtocolImagesMasked(own, opaqueFill.Intersect(own), GraphicsKitty)
+				}
 			}
-		case opaqueBG || n.kind == kindPixels || (n.kind == kindText && (n.text != "" || len(n.spans) > 0)):
+		case !vis.Empty() && opaqueBG:
+			buf.occludeImagesInOpaqueRect(vis)
+		case !vis.Empty() && (n.kind == kindPixels || (n.kind == kindText && (n.text != "" || len(n.spans) > 0))):
 			buf.occludeImagesInRect(vis)
-		case !n.style.Border.IsZero():
+		case !vis.Empty() && !n.style.Border.IsZero():
 			occludeBorderEdges(buf, n.rect, n.style.BorderSides, vis)
 		}
 	}
@@ -335,8 +313,10 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 		n.paintDirty = false
 	}
 
-	buf.blit(n.layerBuf, n.rect.X, n.rect.Y)
-	if !isRoot {
+	if isRoot {
+		copyRootLayerToBuf(buf, n.layerBuf, n.rect.X, n.rect.Y, baseBG)
+	} else {
+		buf.blit(n.layerBuf, n.rect.X, n.rect.Y)
 		buf.restoreContinuations(n.layerBuf, n.rect.X, n.rect.Y)
 	}
 
@@ -352,9 +332,50 @@ func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, 
 	}
 }
 
+func copyRootLayerToBuf(buf, src *Buffer, dstX, dstY int, baseBG Color) {
+	if src == nil {
+		buf.clear(baseBG)
+		return
+	}
+	if dstX == 0 && dstY == 0 && src.Width == buf.Width && src.Height == buf.Height {
+		buf.resetFrame()
+		copy(buf.Cells, src.Cells)
+		buf.opaque = src.opaque
+		if len(src.links) > 0 {
+			for i := range buf.Cells {
+				if id := buf.Cells[i].linkID; id != 0 {
+					buf.Cells[i].linkID = buf.internLink(src.linkURL(id))
+				}
+			}
+		}
+		if len(src.images) > 0 {
+			buf.images = append(buf.images[:0], src.images...)
+		}
+		return
+	}
+	buf.clear(baseBG)
+	if !src.opaque {
+		vis := Rect{X: dstX, Y: dstY, W: src.Width, H: src.Height}.Intersect(buf.clip)
+		for y := vis.Y; y < vis.Y+vis.H; y++ {
+			rowBase := y * buf.Width
+			fillCells(buf.Cells[rowBase+vis.X:rowBase+vis.X+vis.W], transparentCell())
+		}
+	}
+	buf.blit(src, dstX, dstY)
+}
+
 func paintExtent(n *HostNode) Rect {
 	r := n.rect
-	if n.style.Shadow && !n.style.Morph && !r.Empty() {
+	if r.Empty() {
+		return r
+	}
+	if n.style.Morph {
+		if halo := morphOuterHalo(n.style, r); halo > 0 {
+			return Rect{X: r.X - halo, Y: r.Y - halo, W: r.W + 2*halo, H: r.H + 2*halo}
+		}
+		return r
+	}
+	if n.style.Shadow {
 		r.W++
 		r.H++
 	}
@@ -552,6 +573,9 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		}
 	}
 	subW, subH := subcellDimensions(resolved, buf.Caps)
+	if resolved == GraphicsKitty && native == nil && !n.pixelsStatic {
+		subW, subH = kittyCanvasSubcell(cr.W, cr.H, subW, subH)
+	}
 	fbW, fbH := cr.W*subW, cr.H*subH
 	if fbW <= 0 || fbH <= 0 {
 		return
@@ -569,11 +593,30 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		} else {
 			n.pixelsDraw(n.pixelsFB, n.pixelsData)
 		}
-		n.pixelsHash = n.pixelsFB.ContentHash()
+		n.pixelsHash, n.pixelsOpaque = n.pixelsFB.contentHashAndOpacity()
 		n.pixelsDirty = false
 	}
 	placementID := sanitizePlacementID(uint32(n.id*16777619) ^ 0x504958)
-	buf.drawImage(placementID, cr, n.pixelsFB, n.pixelsHash, resolved)
+	buf.drawImage(placementID, cr, n.pixelsFB, n.pixelsHash, n.pixelsOpaque, resolved)
+}
+
+const maxKittyDynamicPixels = 640_000
+
+// kittyCanvasSubcell caps procedural Kitty Pixels canvases to an interactive ~640K-pixel budget
+// using integer per-cell subpixel dimensions that preserve cell aspect ratio and exact subSourceRect
+// occlusion cropping while letting the terminal GPU bilinearly scale placements to c=<cols>,r=<rows>.
+func kittyCanvasSubcell(cols, rows, subW, subH int) (int, int) {
+	if cols <= 0 || rows <= 0 || subW <= 4 || subH <= 8 {
+		return subW, subH
+	}
+	total := cols * subW * rows * subH
+	if total <= maxKittyDynamicPixels {
+		return subW, subH
+	}
+	scale := math.Sqrt(float64(maxKittyDynamicPixels) / float64(total))
+	nw := max(4, min(subW, int(math.Floor(float64(subW)*scale))))
+	nh := max(8, min(subH, (nw*subH+subW/2)/subW))
+	return nw, nh
 }
 
 func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {

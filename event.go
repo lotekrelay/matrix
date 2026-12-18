@@ -15,23 +15,6 @@ type Event interface {
 	isInputEvent()
 }
 
-type eventPropagation struct {
-	stopped   bool
-	prevented bool
-}
-
-// StopPropagation stops the event from reaching any further node or subscriber.
-func (e *eventPropagation) StopPropagation() { e.stopped = true }
-
-// PropagationStopped reports whether StopPropagation has been called.
-func (e *eventPropagation) PropagationStopped() bool { return e.stopped }
-
-// PreventDefault cancels the runtime's default action for the event.
-func (e *eventPropagation) PreventDefault() { e.prevented = true }
-
-// DefaultPrevented reports whether PreventDefault has been called.
-func (e *eventPropagation) DefaultPrevented() bool { return e.prevented }
-
 // EventPhase describes where in the capture/target/bubble propagation walk an event currently is.
 type EventPhase uint8
 
@@ -108,25 +91,23 @@ const (
 )
 
 // KeyEvent represents a keyboard press, repeat, or release event with capture/bubble propagation
-// and full Kitty keyboard protocol alternate/base key metadata.
+// and Kitty keyboard protocol alternate/base key metadata.
 type KeyEvent struct {
-	Key           Key
-	Rune          rune
-	ShiftedRune   rune
-	BaseRune      rune
-	Text          string
-	Mod           ModMask
-	Repeat        bool
-	Release       bool
-	Target        *HostNode
-	CurrentTarget *HostNode
-	Phase         EventPhase
-	TimeStamp     time.Time
+	Key           Key        // Logical keyboard key.
+	Rune          rune       // Decoded Unicode character for [KeyRune] events.
+	ShiftedRune   rune       // Shifted character reported by the Kitty keyboard protocol, if any.
+	BaseRune      rune       // Unshifted base-layout character reported by the Kitty keyboard protocol, if any.
+	Text          string     // Associated UTF-8 text reported by the Kitty keyboard protocol, if any.
+	Mod           ModMask    // Active keyboard modifier keys.
+	Repeat        bool       // Whether the event is an auto-repeat press.
+	Release       bool       // Whether the event reports a key release.
+	Target        *HostNode  // Deepest node receiving the event.
+	CurrentTarget *HostNode  // Node whose handler is currently executing.
+	Phase         EventPhase // Current capture, target, or bubble propagation phase.
+	TimeStamp     time.Time  // Time the event was dispatched.
 
 	eventPropagation
 }
-
-func (KeyEvent) isInputEvent() {}
 
 // String formats the key event in canonical shortcut notation (e.g. "ctrl+k", "shift+tab", "f12").
 func (k KeyEvent) String() string {
@@ -226,36 +207,6 @@ func (k KeyEvent) Matches(pattern string) bool {
 	return false
 }
 
-func canonicalizeKeyPattern(p string) string {
-	idx := strings.LastIndexByte(p, '+')
-	prefix := ""
-	tail := p
-	if idx >= 0 && idx < len(p)-1 {
-		prefix = p[:idx+1]
-		tail = p[idx+1:]
-	}
-	switch strings.ToLower(tail) {
-	case "escape":
-		return prefix + "esc"
-	case "return":
-		return prefix + "enter"
-	case "pageup":
-		return prefix + "pgup"
-	case "pgdn", "pagedown":
-		return prefix + "pgdown"
-	case "del":
-		return prefix + "delete"
-	case "ins":
-		return prefix + "insert"
-	case "backtab":
-		if prefix == "" {
-			return "shift+tab"
-		}
-		return prefix + "tab"
-	}
-	return p
-}
-
 // MouseButton identifies which physical mouse button was pressed or released.
 type MouseButton uint8
 
@@ -287,72 +238,46 @@ const (
 // MouseEvent represents a pointer gesture in 0-based terminal cell coordinates alongside
 // current-target local coordinates and capture/bubble propagation state.
 type MouseEvent struct {
-	X, Y           int
-	LocalX, LocalY int
-	Button         MouseButton
-	Action         MouseAction
-	Mod            ModMask
-	Target         *HostNode
-	CurrentTarget  *HostNode
-	Phase          EventPhase
-	TimeStamp      time.Time
+	X, Y           int         // 0-based terminal viewport cell coordinates.
+	LocalX, LocalY int         // 0-based cell coordinates relative to CurrentTarget.
+	Button         MouseButton // Physical mouse button involved in the gesture.
+	Action         MouseAction // Pointer action (press, release, move, drag, or wheel).
+	Mod            ModMask     // Active keyboard modifier keys.
+	Target         *HostNode   // Deepest hit-tested node.
+	CurrentTarget  *HostNode   // Node whose handler is currently executing.
+	Phase          EventPhase  // Current capture, target, or bubble propagation phase.
+	TimeStamp      time.Time   // Time the event was dispatched.
 
 	eventPropagation
 }
 
-func (MouseEvent) isInputEvent() {}
-
 // FocusEvent reports keyboard focus moving onto ([Props.OnFocus]) or off ([Props.OnBlur]) a node.
-// RelatedTarget is the node focus came from or moved to.
 type FocusEvent struct {
-	Target        *HostNode
-	CurrentTarget *HostNode
-	RelatedTarget *HostNode
-	Phase         EventPhase
-	TimeStamp     time.Time
+	Target        *HostNode  // Node gaining or losing focus.
+	CurrentTarget *HostNode  // Node whose handler is currently executing.
+	RelatedTarget *HostNode  // Node focus moved from or moved to.
+	Phase         EventPhase // Current capture, target, or bubble propagation phase.
+	TimeStamp     time.Time  // Time the event was dispatched.
 
 	eventPropagation
 }
 
 // PasteEvent carries text delivered via terminal bracketed paste mode (including dropped file paths).
 type PasteEvent struct {
-	Text          string
-	Target        *HostNode
-	CurrentTarget *HostNode
-	Phase         EventPhase
-	TimeStamp     time.Time
+	Text          string     // Pasted text payload.
+	Target        *HostNode  // Focused node receiving the paste.
+	CurrentTarget *HostNode  // Node whose handler is currently executing.
+	Phase         EventPhase // Current capture, target, or bubble propagation phase.
+	TimeStamp     time.Time  // Time the event was dispatched.
 
 	eventPropagation
 }
 
-func (PasteEvent) isInputEvent() {}
-
 // ResizeEvent is emitted whenever the terminal viewport dimensions change (or after SIGCONT resume).
 type ResizeEvent struct {
-	Width, Height int
-	Resumed       bool
+	Width, Height int  // New terminal viewport dimensions in cells.
+	Resumed       bool // Whether the resize follows a SIGCONT or [Root.RestoreTerminal] resume.
 }
-
-func (ResizeEvent) isInputEvent() {}
-
-type windowFocusEvent struct {
-	Focused bool
-}
-
-func (windowFocusEvent) isInputEvent() {}
-
-type clipboardEvent struct {
-	Text    string
-	Primary bool
-}
-
-func (clipboardEvent) isInputEvent() {}
-
-type foregroundColorEvent struct {
-	Color Color
-}
-
-func (foregroundColorEvent) isInputEvent() {}
 
 // ParseDroppedPaths extracts existing regular file paths from pasted text delivered when files
 // are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs, and
@@ -373,6 +298,77 @@ func ParseDroppedPaths(text string) []string {
 	}
 	return out
 }
+
+type eventPropagation struct {
+	stopped   bool
+	prevented bool
+}
+
+// StopPropagation stops the event from reaching any further node or subscriber.
+func (e *eventPropagation) StopPropagation() { e.stopped = true }
+
+// PropagationStopped reports whether StopPropagation has been called.
+func (e *eventPropagation) PropagationStopped() bool { return e.stopped }
+
+// PreventDefault cancels the runtime's default action for the event.
+func (e *eventPropagation) PreventDefault() { e.prevented = true }
+
+// DefaultPrevented reports whether PreventDefault has been called.
+func (e *eventPropagation) DefaultPrevented() bool { return e.prevented }
+
+func (k KeyEvent) isInputEvent()  {}
+func (MouseEvent) isInputEvent()  {}
+func (PasteEvent) isInputEvent()  {}
+func (ResizeEvent) isInputEvent() {}
+
+func canonicalizeKeyPattern(p string) string {
+	idx := strings.LastIndexByte(p, '+')
+	prefix := ""
+	tail := p
+	if idx >= 0 && idx < len(p)-1 {
+		prefix = p[:idx+1]
+		tail = p[idx+1:]
+	}
+	switch strings.ToLower(tail) {
+	case "escape":
+		return prefix + "esc"
+	case "return":
+		return prefix + "enter"
+	case "pageup":
+		return prefix + "pgup"
+	case "pgdn", "pagedown":
+		return prefix + "pgdown"
+	case "del":
+		return prefix + "delete"
+	case "ins":
+		return prefix + "insert"
+	case "backtab":
+		if prefix == "" {
+			return "shift+tab"
+		}
+		return prefix + "tab"
+	}
+	return p
+}
+
+type windowFocusEvent struct {
+	Focused bool
+}
+
+func (windowFocusEvent) isInputEvent() {}
+
+type clipboardEvent struct {
+	Text    string
+	Primary bool
+}
+
+func (clipboardEvent) isInputEvent() {}
+
+type foregroundColorEvent struct {
+	Color Color
+}
+
+func (foregroundColorEvent) isInputEvent() {}
 
 const backslashEscapes = os.PathSeparator != '\\'
 

@@ -6,13 +6,13 @@ import (
 	"time"
 
 	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/tests/utils"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestInlineAgentFlow(t *testing.T) {
-	h := utils.Render(t, inlineAgent(),
-		utils.WithSize(100, 26),
-		utils.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
+	h := matrixtest.Render(t, inlineAgent(),
+		matrixtest.WithSize(100, 26),
+		matrixtest.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
 	)
 	h.ExpectText("agent")
 	h.ExpectText("Ready")
@@ -50,7 +50,7 @@ func TestInlineAgentFlow(t *testing.T) {
 		h.Advance(350 * time.Millisecond)
 	}
 	h.ExpectText("Ready")
-	h.ExpectText("1 turn ·")
+	h.ExpectText("1 turn")
 
 	// Reject a second proposal via Confirm's built-in 'n' key without incrementing turns.
 	h.Type("/review\n")
@@ -60,7 +60,7 @@ func TestInlineAgentFlow(t *testing.T) {
 	h.ExpectText("Proposed Patch · diff.go")
 	h.Press("n")
 	h.ExpectText("Ready")
-	h.ExpectText("1 turn ·")
+	h.ExpectText("1 turn")
 
 	// /help renders markdown scrollback, and /theme toggles Light mode cleanly.
 	_ = h.Terminal().TakeOutput()
@@ -83,9 +83,9 @@ func TestInlineAgentFlow(t *testing.T) {
 }
 
 func TestInlineAgentSlashPickerNavigation(t *testing.T) {
-	h := utils.Render(t, inlineAgent(),
-		utils.WithSize(100, 26),
-		utils.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
+	h := matrixtest.Render(t, inlineAgent(),
+		matrixtest.WithSize(100, 26),
+		matrixtest.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
 	)
 
 	// Bare '/' + Enter runs the first slash command (/fix), never literal "/".
@@ -150,9 +150,9 @@ func TestInlineAgentSlashPickerNavigation(t *testing.T) {
 }
 
 func TestInlineAgentHistoryRecallCaretAtEnd(t *testing.T) {
-	h := utils.Render(t, inlineAgent(),
-		utils.WithSize(100, 26),
-		utils.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
+	h := matrixtest.Render(t, inlineAgent(),
+		matrixtest.WithSize(100, 26),
+		matrixtest.WithRootOptions(m.WithInline(), m.WithAutoTheme(darkTheme, lightTheme)),
 	)
 	h.ExpectText("Ready")
 

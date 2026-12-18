@@ -7,14 +7,36 @@ import (
 	"time"
 )
 
-// ShaderProps describes a procedural surface. Sample receives coordinates
-// in [0,1] and elapsed animation time. A zero interval draws a static image.
+// ShaderProps configures a procedural [Shader] surface.
+// Sample receives normalized coordinates in [0, 1] and elapsed animation time; a zero Interval draws a static image.
 type ShaderProps struct {
-	Style    Style
-	Mode     GraphicsMode
-	Interval time.Duration
-	Sample   func(x, y float64, elapsed time.Duration) Color
+	Style    Style                                           // Container layout and appearance overrides.
+	Mode     GraphicsMode                                    // Graphics protocol override for pixel rendering.
+	Interval time.Duration                                   // Frame step interval; zero renders a static image.
+	Sample   func(x, y float64, elapsed time.Duration) Color // Evaluates the color at normalized coordinates (x, y) and elapsed time.
 }
+
+// Shader renders a normalized pixel function through the negotiated graphics backend.
+func Shader(props ShaderProps) *Element { return shaderComp(props) }
+
+// PlotProps configures an interactive, auto-scaled [Plot] line chart.
+// Replace Values on updates; non-finite samples create gaps, and Index controls the cursor position.
+type PlotProps struct {
+	Values       []float64    // Series samples plotted left to right; NaN and Inf create gaps.
+	Color        Color        // Line stroke color (defaults to the theme primary color).
+	Fill         Color        // Optional area fill color below the line.
+	Mode         GraphicsMode // Graphics protocol override; zero uses automatic protocol selection.
+	Index        *int         // Controlled cursor sample index owned by the parent.
+	DefaultIndex int          // Initial uncontrolled cursor sample index.
+	OnChange     func(int)    // Invoked when the selected sample index changes.
+	ID           string       // Focus identifier for the chart.
+	AutoFocus    bool         // Focus the chart when mounted.
+	Style        Style        // Container layout and appearance overrides.
+}
+
+// Plot draws a line chart. Hover previews a sample, click or drag selects it,
+// and Left, Right, Home, and End move the cursor when focused.
+func Plot(props PlotProps) *Element { return plotComp(props) }
 
 type shaderFrame struct {
 	Sample  func(float64, float64, time.Duration) Color
@@ -41,24 +63,6 @@ var shaderComp = Component(func(c *Ctx, p ShaderProps) Node {
 		}
 	})
 })
-
-// Shader renders a normalized pixel function through the negotiated graphics backend.
-func Shader(props ShaderProps) *Element { return shaderComp(props) }
-
-// PlotProps describes an interactive, auto-scaled series. Replace Values on
-// updates. Non-finite samples create gaps. Index controls the cursor position.
-type PlotProps struct {
-	Values       []float64
-	Color        Color
-	Fill         Color // Optional area below the line.
-	Mode         GraphicsMode
-	Index        *int
-	DefaultIndex int
-	OnChange     func(int)
-	ID           string
-	AutoFocus    bool
-	Style        Style
-}
 
 // The series owns its scale and the most recent cell projection. Moving the
 // inspector only needs a single sample, even for a very dense series.
@@ -239,10 +243,6 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 	return Box(props, axis.scale(th.FGSecondary),
 		Box(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).HPct(100)}, chart, cursor))
 })
-
-// Plot draws a line chart. Hover to preview a sample, click or drag to
-// select it, or use Left, Right, Home and End with keyboard focus.
-func Plot(props PlotProps) *Element { return plotComp(props) }
 
 func (s *plotSeries) cursor(index, w, h, inset int, ink, bg Color) Node {
 	if index < 0 || w <= 0 || h <= 0 {

@@ -422,32 +422,31 @@ func UseAsync[T any](c *Ctx, load func(ctx context.Context) (T, error), deps ...
 }
 
 // UseStream subscribes to values arriving on ch and returns the latest received value (starting at initial).
+// Bursts drain into a single replaceable slot with at most one pending update per commit, and changing
+// or closing ch retains the last committed value until the next receive.
 func UseStream[T any](c *Ctx, ch <-chan T, initial T) T {
-	val, setVal := UseState(c, initial)
-	services := c.services()
-	UseEffect(c, func() Cleanup {
-		if ch == nil {
-			return nil
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		spawnTask(ctx, services, func(parentCtx context.Context) {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-parentCtx.Done():
-					return
-				case v, ok := <-ch:
-					if !ok {
-						return
-					}
-					setVal(v)
-				}
-			}
-		})
-		return cancel
+	last := UseRef(c, initial)
+	slot := UseMemo(c, func() *streamSlot[T] {
+		return &streamSlot[T]{value: last.Current}
 	}, ch)
-	return val
+	value := slot.read(c, ch != nil, func(ctx context.Context, notify func()) {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case v, ok := <-ch:
+				if !ok {
+					return
+				}
+				slot.publish(v, notify)
+			}
+		}
+	})
+	UseLayoutEffect(c, func() Cleanup {
+		last.Current = value
+		return nil
+	})
+	return value
 }
 
 // UseMeasure returns a stable callback ref (assignable to [Props.Ref]) and the host element's
@@ -1526,4 +1525,70 @@ func eventWithArg[A any](latest *atomic.Pointer[func(A)]) func(A) {
 			f(arg)
 		}
 	}
+}
+
+type streamSlot[T any] struct {
+	reader   sync.Mutex
+	mu       sync.Mutex
+	value    T
+	revision uint64
+	pending  bool
+}
+
+func (s *streamSlot[T]) publish(value T, notify func()) {
+	s.mu.Lock()
+	s.value = value
+	s.revision++
+	needWake := !s.pending
+	s.pending = true
+	s.mu.Unlock()
+	if needWake {
+		notify()
+	}
+}
+
+func (s *streamSlot[T]) acknowledge(revision uint64, notify func()) {
+	s.mu.Lock()
+	if !s.pending {
+		s.mu.Unlock()
+		return
+	}
+	retry := revision != s.revision
+	s.pending = retry
+	s.mu.Unlock()
+	if retry {
+		notify()
+	}
+}
+
+func (s *streamSlot[T]) read(c *Ctx, enabled bool, worker func(context.Context, func())) T {
+	_, advance := UseUpdater(c, uint64(0))
+	notify := func() { advance(incrementCounter) }
+	services := c.services()
+	s.mu.Lock()
+	value, revision := s.value, s.revision
+	s.mu.Unlock()
+
+	UseLayoutEffect(c, func() Cleanup {
+		if !enabled {
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		spawnTask(ctx, services, func(ctx context.Context) {
+			s.reader.Lock()
+			defer s.reader.Unlock()
+			worker(ctx, notify)
+		})
+		return cancel
+	}, s, enabled)
+
+	// Acknowledge at commit keyed on revision so interrupted renders or
+	// coalesced updates never miss a final value when ch closes.
+	UseLayoutEffect(c, func() Cleanup {
+		if revision != 0 {
+			s.acknowledge(revision, notify)
+		}
+		return nil
+	}, s, revision)
+	return value
 }

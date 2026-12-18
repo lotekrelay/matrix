@@ -1106,6 +1106,7 @@ type rowPosition struct {
 
 type rowWindow struct {
 	start, end, selected int
+	position             rowPosition
 	keyDown              func(*KeyEvent)
 	wheel                func(*MouseEvent)
 	click                func(*MouseEvent)
@@ -1118,6 +1119,11 @@ type rowWindow struct {
 // over a virtual sequence of count items without requiring a materialized backing slice.
 // A negative *selected represents "no selection" (e.g. a controlled selection filtered out).
 func useRowIndexWindow(c *Ctx, count, page, itemHeight int, selected *int, accepts bool, defaultSelected int, followEnd bool, scrollOff int, focus func(), onSelect, onActivate func(int)) rowWindow {
+	posRef := UseRef(c, rowPosition{following: followEnd && selected == nil, selected: defaultSelected})
+	return usePositionedRowWindow(c, count, page, itemHeight, selected, accepts, followEnd, scrollOff, focus, onSelect, onActivate, posRef.Current, posRef)
+}
+
+func usePositionedRowWindow(c *Ctx, count, page, itemHeight int, selected *int, accepts, followEnd bool, scrollOff int, focus func(), onSelect, onActivate func(int), pos rowPosition, posRef *Ref[rowPosition]) rowWindow {
 	last := count - 1
 	maxTop := max(0, count-page)
 	clamp := func(i int) int {
@@ -1129,9 +1135,7 @@ func useRowIndexWindow(c *Ctx, count, page, itemHeight int, selected *int, accep
 	reveal := func(top, i int) int { return windowRevealMargin(top, i, page, count, scrollOff) }
 
 	followEnd = followEnd && selected == nil
-	posRef := UseRef(c, rowPosition{following: followEnd, selected: defaultSelected})
 	_, bump := UseUpdater(c, uint64(0))
-	pos := posRef.Current
 	if selected != nil {
 		pos.following = false
 		want := -1
@@ -1253,7 +1257,7 @@ func useRowIndexWindow(c *Ctx, count, page, itemHeight int, selected *int, accep
 		}
 	}
 	return rowWindow{
-		start: pos.top, end: end, selected: pos.selected,
+		start: pos.top, end: end, selected: pos.selected, position: pos,
 		keyDown: keyDown, wheel: wheel, click: click, scroll: scroll, jump: move, reset: reset,
 	}
 }

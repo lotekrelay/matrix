@@ -331,15 +331,11 @@ type streamGutterState struct {
 }
 
 type streamVisualRow struct {
-	lineIdx int
-	subRow  int
-	text    string
-	spans   []Span
-}
-
-type streamWrapMap struct {
-	rows      []streamVisualRow
-	lineStart []int
+	grapheme int
+	lineIdx  int
+	subRow   int
+	text     string
+	spans    []Span
 }
 
 var streamComp = Component(func(c *Ctx, p StreamProps) Node {
@@ -406,99 +402,21 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	wrapW := max(1, availW-gutterW)
 
 	useStyledWrap := p.ANSI || p.Highlights != nil || activeQuery != ""
-	var wrapLines []string
-	if p.SoftWrap {
-		wrapLines = p.Lines
-	}
-	wrapped := UseMemo(c, func() streamWrapMap {
-		if !p.SoftWrap {
-			return streamWrapMap{}
-		}
-		m := streamWrapMap{
-			rows:      make([]streamVisualRow, 0, len(wrapLines)),
-			lineStart: make([]int, len(wrapLines)),
-		}
-		for i, raw := range wrapLines {
-			m.lineStart[i] = len(m.rows)
-			if useStyledWrap {
-				var baseSpans []Span
-				if p.ANSI {
-					baseSpans = ParseANSI(raw)
-				} else {
-					baseSpans = []Span{{Text: raw}}
-				}
-				styledLines := wrapStyledSpansOpts(baseSpans, Style{}, wrapW, WrapWord, true)
-				if len(styledLines) == 0 {
-					m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: 0})
-					continue
-				}
-				for sr, sl := range styledLines {
-					m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: sr, spans: sl.spans})
-				}
-				continue
-			}
-			parts := WrapText(ExpandTabs(raw, textTabWidth), wrapW, WrapWord)
-			if len(parts) == 0 {
-				parts = []string{""}
-			}
-			for sr, part := range parts {
-				m.rows = append(m.rows, streamVisualRow{lineIdx: i, subRow: sr, text: part})
-			}
-		}
-		return m
-	}, p.SoftWrap, useStyledWrap, p.ANSI, wrapW, wrapLines)
-
-	var searchSrc []string
-	if activeQuery != "" {
-		searchSrc = p.Lines
-	}
-	matchLines := UseMemo(c, func() []int {
-		if activeQuery == "" {
-			return nil
-		}
-		var out []int
-		for i, raw := range searchSrc {
-			plain := raw
-			if p.ANSI {
-				plain = joinSpanText(ParseANSI(raw))
-			}
-			if len(findSearchRanges(plain, activeQuery, Style{}, 1)) > 0 {
-				out = append(out, i)
-			}
-		}
-		return out
-	}, activeQuery, p.ANSI, searchSrc)
-
-	rowCount := len(p.Lines)
-	if p.SoftWrap {
-		rowCount = len(wrapped.rows)
-	}
-	rowToLine := func(r int) int {
-		if p.SoftWrap {
-			if r >= 0 && r < len(wrapped.rows) {
-				return wrapped.rows[r].lineIdx
-			}
-			return 0
-		}
-		return r
-	}
-	lineToRow := func(line int) int {
-		if p.SoftWrap {
-			if line >= 0 && line < len(wrapped.lineStart) {
-				return wrapped.lineStart[line]
-			}
-			return 0
-		}
-		return line
-	}
-
-	lo, hi := min(start, end), max(start, end)
-	valid := lo >= 0 && hi < len(p.Lines)
-
+	matchLines, searchPending := useStreamSearch(c, p.Lines, activeQuery, p.ANSI)
 	page := max(1, bodyRect.H)
 	if bodyRect.H <= 0 {
 		page = 12
 	}
+	posRef := UseRef(c, rowPosition{following: true})
+	history := UseRef(c, &streamIndex{})
+	wrapped, pos := prepareStream(p, history.Current, posRef.Current, wrapW, page, useStyledWrap)
+	rowCount := wrapped.start(lineCount)
+	rowToLine := func(r int) int { line, _ := wrapped.locate(r); return line }
+	lineToRow := wrapped.start
+
+	lo, hi := min(start, end), max(start, end)
+	valid := lo >= 0 && hi < len(p.Lines)
+
 	onSelectRow := func(r int) {
 		lineIdx := rowToLine(r)
 		from := start
@@ -511,33 +429,41 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			p.OnSelect(min(from, lineIdx), max(from, lineIdx))
 		}
 	}
-	view := useRowIndexWindow(c, rowCount, page, 1, nil, false, 0, true, 0, focus.Focus, onSelectRow, nil)
+	view := usePositionedRowWindow(c, rowCount, page, 1, nil, false, true, 0, focus.Focus, onSelectRow, nil, pos, posRef)
+	wrapped.commit(view.position)
+	UseLayoutEffect(c, func() Cleanup { history.Current = wrapped; return nil })
 
 	jumpMatch := func(dir int) {
-		if len(matchLines) == 0 {
+		n := matchLines.Len()
+		if n == 0 {
 			return
 		}
-		curLine := rowToLine(view.selected)
-		var targetLine int
+		rank, found := matchLines.index(rowToLine(view.selected))
 		switch {
 		case dir == 0:
-			targetLine = matchLines[0]
-		case dir > 0:
-			idx := sort.Search(len(matchLines), func(i int) bool { return matchLines[i] > curLine })
-			if idx >= len(matchLines) {
-				idx = 0
-			}
-			targetLine = matchLines[idx]
-		default:
-			idx := sort.Search(len(matchLines), func(i int) bool { return matchLines[i] >= curLine }) - 1
-			if idx < 0 {
-				idx = len(matchLines) - 1
-			}
-			targetLine = matchLines[idx]
+			rank = 0
+		case dir > 0 && found:
+			rank++
+		case dir < 0:
+			rank--
 		}
+		targetLine := matchLines.at((rank + n) % n)
 		extend.Current = false
 		view.jump(lineToRow(targetLine))
 	}
+	pendingJump := UseRef(c, "")
+	UseLayoutEffect(c, func() Cleanup {
+		if pendingJump.Current != "" {
+			switch {
+			case fb.editing || pendingJump.Current != activeQuery:
+				pendingJump.Current = ""
+			case !searchPending:
+				pendingJump.Current = ""
+				jumpMatch(0)
+			}
+		}
+		return nil
+	})
 
 	keyDown := func(ev *KeyEvent) {
 		if fb.editing {
@@ -546,7 +472,8 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		if fb.handleKey(ev) {
 			return
 		}
-		if hasSearch && len(matchLines) > 0 {
+		pendingJump.Current = ""
+		if hasSearch && matchLines.Len() > 0 {
 			if ev.Matches("n") {
 				ev.StopPropagation()
 				ev.PreventDefault()
@@ -583,6 +510,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		view.keyDown(ev)
 	}
 	onClick := func(ev *MouseEvent) {
+		pendingJump.Current = ""
 		extend.Current = ev.Mod.Has(ModShift)
 		view.click(ev)
 	}
@@ -599,7 +527,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			lineIdx := visIdx
 			subRow := 0
 			if p.SoftWrap {
-				vr := wrapped.rows[visIdx]
+				vr := wrapped.visual(visIdx)
 				lineIdx, subRow = vr.lineIdx, vr.subRow
 			}
 			if subRow == 0 {
@@ -682,7 +610,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		subRow := 0
 		var vr streamVisualRow
 		if p.SoftWrap {
-			vr = wrapped.rows[visIdx]
+			vr = wrapped.visual(visIdx)
 			lineIdx, subRow = vr.lineIdx, vr.subRow
 		}
 		raw := p.Lines[lineIdx]
@@ -798,15 +726,16 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 
 	right := ""
 	if hasSearch && (fb.editing || fb.query != "") && activeQuery != "" {
-		if len(matchLines) == 0 {
+		if searchPending {
+			right = "searching…"
+		} else if matchLines.Len() == 0 {
 			right = "0/0"
 		} else {
 			curLine := rowToLine(view.selected)
-			idx := sort.Search(len(matchLines), func(i int) bool { return matchLines[i] >= curLine })
-			if idx < len(matchLines) && matchLines[idx] == curLine {
-				right = fmt.Sprintf("%d/%d", idx+1, len(matchLines))
+			if idx, found := matchLines.index(curLine); found {
+				right = fmt.Sprintf("%d/%d", idx+1, matchLines.Len())
 			} else {
-				right = fmt.Sprintf("%d matches", len(matchLines))
+				right = fmt.Sprintf("%d matches", matchLines.Len())
 			}
 		}
 	}
@@ -821,7 +750,9 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		},
 		OnSubmit: func(q string) {
 			fb.close(false, true)
-			if q != "" {
+			if searchPending || q != activeQuery {
+				pendingJump.Current = q
+			} else if q != "" {
 				jumpMatch(0)
 			}
 		},

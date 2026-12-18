@@ -65,11 +65,7 @@ func main() {
 }
 ```
 
-## Testing
-
-Headless testing utilities (in-memory terminal, virtual clock, ANSI/VT emulator, Kitty simulator, and golden snapshots) live in `github.com/nickheyer/matrix/matrixtest`.
-
-## Examples
+## More Examples
 
 ```sh
 cd examples

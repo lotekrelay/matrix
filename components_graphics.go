@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
@@ -64,33 +65,149 @@ var shaderComp = Component(func(c *Ctx, p ShaderProps) Node {
 	})
 })
 
-// The series owns its scale and the most recent cell projection. Moving the
-// inspector only needs a single sample, even for a very dense series.
+const plotSampleBlock = 64
+
+type plotSampleStats struct {
+	first, last, minIdx, maxIdx int
+	count                       int
+}
+
+type plotIndex struct {
+	values []float64
+	tree   []plotSampleStats
+	base   int
+}
+
+func indexPlotValues(samples []float64) *plotIndex {
+	idx := &plotIndex{values: samples}
+	if len(samples) <= plotSampleBlock {
+		return idx
+	}
+	n := (len(samples)-1)/plotSampleBlock + 1
+	idx.base = 1 << bits.Len(uint(n-1))
+	idx.tree = make([]plotSampleStats, idx.base*2)
+	for i := range n {
+		idx.tree[idx.base+i] = idx.scan(i*plotSampleBlock, min(len(samples), (i+1)*plotSampleBlock))
+	}
+	for i := idx.base - 1; i > 0; i-- {
+		idx.tree[i] = idx.merge(idx.tree[2*i], idx.tree[2*i+1])
+	}
+	return idx
+}
+
+func (idx *plotIndex) scan(first, end int) plotSampleStats {
+	out := plotSampleStats{first: -1, last: -1, minIdx: -1, maxIdx: -1}
+	for i := first; i < end; i++ {
+		v := idx.values[i]
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if out.count == 0 {
+			out.first, out.minIdx, out.maxIdx = i, i, i
+		}
+		if v < idx.values[out.minIdx] {
+			out.minIdx = i
+		}
+		if v > idx.values[out.maxIdx] {
+			out.maxIdx = i
+		}
+		out.last = i
+		out.count++
+	}
+	return out
+}
+
+func (idx *plotIndex) merge(l, r plotSampleStats) plotSampleStats {
+	if r.count == 0 {
+		return l
+	}
+	if l.count == 0 {
+		return r
+	}
+	if idx.values[r.minIdx] < idx.values[l.minIdx] {
+		l.minIdx = r.minIdx
+	}
+	if idx.values[r.maxIdx] > idx.values[l.maxIdx] {
+		l.maxIdx = r.maxIdx
+	}
+	l.last = r.last
+	l.count += r.count
+	return l
+}
+
+func (idx *plotIndex) stats(first, size int) plotSampleStats {
+	lo := max(0, first)
+	if size <= 0 || lo >= len(idx.values) {
+		return plotSampleStats{first: -1, last: -1, minIdx: -1, maxIdx: -1}
+	}
+	end := len(idx.values)
+	if first <= 0 || size < end-first {
+		end = min(end, first+size)
+	}
+	if end-lo <= plotSampleBlock || idx.base == 0 {
+		return idx.scan(lo, end)
+	}
+	if lo == 0 && end == len(idx.values) && idx.tree[1].count > 0 {
+		return idx.tree[1]
+	}
+	i, j := (lo+plotSampleBlock-1)/plotSampleBlock, end/plotSampleBlock
+	l, r := idx.scan(lo, i*plotSampleBlock), idx.scan(j*plotSampleBlock, end)
+	for i, j = i+idx.base, j+idx.base; i < j; i, j = i/2, j/2 {
+		if i&1 != 0 {
+			l = idx.merge(l, idx.tree[i])
+			i++
+		}
+		if j&1 != 0 {
+			j--
+			r = idx.merge(idx.tree[j], r)
+		}
+	}
+	return idx.merge(l, r)
+}
+
+func sampleMulDiv(a, b, divisor int, ceil bool) int {
+	hi, lo := bits.Mul(uint(a), uint(b))
+	q, r := bits.Div(hi, lo, uint(divisor))
+	if ceil && r != 0 {
+		q++
+	}
+	return int(q)
+}
+
+// The series owns its scale, range index, and most recent cell projection.
+// Moving the inspector only needs a single sample, even for a very dense series.
 type plotSeries struct {
+	index  *plotIndex
 	values []float64
 	lo, hi float64
 	cols   []plotExtent
 	height int
 }
 
-type plotExtent struct{ top, bottom int }
+type plotSpan struct{ top, bottom int }
+
+type plotExtent struct {
+	plotSpan
+	// Preserve separate strokes when a gap occurs within one subcolumn.
+	breaks []plotSpan
+}
 
 func newPlotSeries(values []float64) *plotSeries {
-	s := &plotSeries{values: values, lo: math.Inf(1), hi: math.Inf(-1)}
-	for _, v := range values {
-		if !math.IsNaN(v) && !math.IsInf(v, 0) {
-			s.lo, s.hi = min(s.lo, v), max(s.hi, v)
-		}
+	idx := indexPlotValues(values)
+	summary := idx.stats(0, len(values))
+	s := &plotSeries{index: idx, values: values, lo: math.Inf(1), hi: math.Inf(-1)}
+	if summary.count > 0 {
+		s.lo, s.hi = values[summary.minIdx], values[summary.maxIdx]
 	}
 	return s
 }
 
 func (s *plotSeries) position(i, w, h int) (x, y float64, ok bool) {
+	x = float64(w-1) * float64(i) / float64(max(1, len(s.values)-1))
 	v := s.values[i]
 	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, 0, false
+		return x, 0, false
 	}
-	x = float64(w-1) * float64(i) / float64(max(1, len(s.values)-1))
 	t := .5
 	if s.hi > s.lo {
 		if math.IsInf(s.hi-s.lo, 1) {
@@ -159,11 +276,23 @@ type plotData struct {
 	axis         plotAxis
 }
 
+type plotHoverKey struct {
+	series  *plotSeries
+	index   int
+	height  int
+	focused bool
+}
+
+type plotHover struct {
+	key   plotHoverKey
+	index int
+	valid bool
+}
+
 var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 	th := UseTheme(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	index, change := useControlValue(c, p.Index, p.DefaultIndex, p.OnChange)
-	hover, preview := UseState(c, -1)
 	last := len(p.Values) - 1
 	index = min(last, max(0, index))
 	series := UseMemo(c, func() *plotSeries { return newPlotSeries(p.Values) }, p.Values)
@@ -172,19 +301,55 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 	inner := bounds.Inset(style.Padding).Inset(style.borderInsetsAt(bounds.W, bounds.H))
 	axis := UseMemo(c, func() plotAxis { return series.axis(inner.W, inner.H) }, series, inner.W, inner.H)
 	margin := axis.width
+	viewKey := plotHoverKey{series: series, index: index, height: inner.H, focused: focus.Focused}
+	peek, setPeek := UseState(c, plotHover{})
+	hover := -1
+	if peek.valid && peek.key == viewKey {
+		hover = peek.index
+	}
+	preview := func(i int) {
+		if i < 0 {
+			setPeek(plotHover{})
+		} else {
+			setPeek(plotHover{key: viewKey, index: i, valid: true})
+		}
+	}
+	dragInChart := UseRef(c, false)
+	inChart := func(ev *MouseEvent) bool {
+		content := ev.CurrentTarget.ContentRect()
+		return ev.LocalX >= margin && ev.LocalX < content.W && ev.LocalY >= 0 && ev.LocalY < content.H
+	}
 	style.FlexDirection = FlexRow
 	style.MouseShape = MouseShapeCrosshair
 	at := func(ev *MouseEvent) int {
-		w := max(1, ev.CurrentTarget.ContentRect().W-margin-1)
-		return int(math.Round(float64(last) * float64(min(w, max(0, ev.LocalX-margin))) / float64(w)))
+		content := ev.CurrentTarget.ContentRect()
+		w := max(1, content.W-margin)
+		if !(ev.Action == MouseDrag && dragInChart.Current) && !inChart(ev) {
+			return -1
+		}
+		x := min(w-1, max(0, ev.LocalX-margin))
+		// The cursor rounds to one of two horizontal subcells per cell.
+		// Invert at the cell center, preserving exact endpoint clicks.
+		if x == 0 {
+			return 0
+		}
+		if x == w-1 {
+			return last
+		}
+		t := (float64(x)*2 + .5) / float64(w*2-1)
+		return int(math.Round(t * float64(last)))
 	}
 	selectAt := func(ev *MouseEvent) {
 		if last < 0 {
 			return
 		}
+		i := at(ev)
+		if i < 0 {
+			return
+		}
 		ev.StopPropagation()
 		preview(-1)
-		change(at(ev))
+		change(i)
 	}
 	keys := func(ev *KeyEvent) {
 		if last < 0 {
@@ -214,19 +379,25 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 		bg = th.BG
 	}
 	cursorIndex := index
-	if !focus.Focused {
+	if !focus.Focused && p.Index == nil {
 		cursorIndex = -1
 	}
 	if hover >= 0 && hover <= last {
 		cursorIndex = hover
 	}
 	data := plotData{series, fg, bg, p.Fill, axis}
-	props := Props{Ref: ref, Style: style, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, OnKeyDown: keys, OnClick: selectAt,
+	props := Props{
+		Ref: ref, Style: style, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus,
+		OnKeyDown: keys, OnClick: selectAt,
+		OnMouseDown: func(ev *MouseEvent) { dragInChart.Current = inChart(ev) },
+		OnMouseUp:   func(*MouseEvent) { dragInChart.Current = false },
 		OnMouseMove: func(ev *MouseEvent) {
 			if ev.Action == MouseDrag {
 				selectAt(ev)
-			} else if last >= 0 && at(ev) != hover {
-				preview(at(ev))
+			} else if last >= 0 {
+				if i := at(ev); i != hover {
+					preview(i)
+				}
 			}
 		},
 		OnMouseLeave: func(*MouseEvent) { preview(-1) },
@@ -239,22 +410,27 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 		chart = PixelsMode(p.Mode, data, layer, drawPlot)
 	}
 	// Keep the cursor separate so native terminals can reuse the chart image.
-	cursor := series.cursor(cursorIndex, inner.W-margin, inner.H, axis.inset(inner.H*4), fg, th.BGInset)
+	cursor := series.cursor(cursorIndex, inner.W-margin, inner.H, axis.inset(inner.H*4), fg, th.BGInset, th.Warning)
 	return Box(props, axis.scale(th.FGSecondary),
-		Box(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).HPct(100)}, chart, cursor))
+		Box(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).HPct(100).Clip()}, chart, cursor))
 })
 
-func (s *plotSeries) cursor(index, w, h, inset int, ink, bg Color) Node {
+func (s *plotSeries) cursor(index, w, h, inset int, ink, bg, warn Color) Node {
 	if index < 0 || w <= 0 || h <= 0 {
 		return nil
 	}
 	px, py, ok := s.position(index, w*2, h*4-2*inset)
-	if !ok {
-		return nil
-	}
 	x, y := int(math.Round(px))/2, (int(math.Round(py))+inset)/4
 	st := NewStyle().Absolute().IgnorePointer().H(1).NoWrapText()
 	guide := Text(strings.Repeat("│", h), st.LeftOffset(x).W(1).HPct(100).WrapMode(WrapChar).FGColor(ink.Alpha(.58)))
+	if !ok {
+		label := "Gap"
+		if w < 3 {
+			label = "?"
+		}
+		left := min(w-len(label), max(0, x-len(label)/2))
+		return Fragment(guide, Text(label, st.LeftOffset(left).TopOffset(h/2).FGColor(warn).BGColor(bg)))
+	}
 	point := Text("●", st.LeftOffset(x).TopOffset(y).FGColor(ink).BGColor(bg))
 	label := " " + strconv.FormatFloat(s.values[index], 'g', 5, 64) + " "
 	if len(label) > (w+1)/2 || h < 2 {
@@ -273,7 +449,48 @@ func (d plotData) paintNative(f *Framebuffer, th *Theme, _ Capabilities) {
 	drawPlot(f, d)
 }
 
+// dense projects the first, minimum, maximum, and last sample per half-pixel
+// partitioned subcolumn in time order (M4), checking continuity across skipped
+// intervals so internal NaN/Inf gaps are never bridged.
+func (s *plotSeries) dense(w, h int, point func(float64, float64, bool)) {
+	n := len(s.values)
+	previous := -1
+	emit := func(first, size int) {
+		stats := s.index.stats(first, size)
+		lo, hi := min(stats.minIdx, stats.maxIdx), max(stats.minIdx, stats.maxIdx)
+		for _, id := range [...]int{stats.first, lo, hi, stats.last} {
+			if id <= previous {
+				continue
+			}
+			start := previous < 0
+			if !start && id > previous+1 {
+				betweenLen := id - previous - 1
+				start = s.index.stats(previous+1, betweenLen).count != betweenLen
+			}
+			x, y, _ := s.position(id, w, h)
+			point(x, y, start)
+			previous = id
+		}
+	}
+	first := 0
+	for x := range w {
+		end := n
+		if x < w-1 {
+			end = sampleMulDiv(2*x+1, n-1, 2*(w-1), true)
+		}
+		emit(first, end-first)
+		first = end
+	}
+}
+
 func (s *plotSeries) project(w, h int, point func(x, y float64, start bool)) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if len(s.values) > 4*w {
+		s.dense(w, h, point)
+		return
+	}
 	// Interpolate between widely spaced samples with monotone cubic
 	// Hermite segments. A change of direction has zero slope, so extrema
 	// stay at the data points. Never interpolate across a missing sample.
@@ -316,12 +533,15 @@ func (s *plotSeries) project(w, h int, point func(x, y float64, start bool)) {
 }
 
 func (s *plotSeries) columns(w, h int) []plotExtent {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
 	if len(s.cols) == w && s.height == h {
 		return s.cols
 	}
 	cols := make([]plotExtent, w)
 	for i := range cols {
-		cols[i] = plotExtent{h, -1}
+		cols[i].plotSpan = plotSpan{h, -1}
 	}
 	mark := func(x, y int) {
 		c := &cols[x]
@@ -331,6 +551,10 @@ func (s *plotSeries) columns(w, h int) []plotExtent {
 	s.project(w, h, func(x, y float64, start bool) {
 		x1, y1 := int(math.Round(x)), int(math.Round(y))
 		if start || x0 == x1 {
+			if c := &cols[x1]; start && c.bottom >= 0 {
+				c.breaks = append(c.breaks, c.plotSpan)
+				c.plotSpan = plotSpan{h, -1}
+			}
 			mark(x1, y1)
 		} else {
 			steps := max(x1-x0, absInt(y1-y0))
@@ -350,6 +574,9 @@ func (d plotData) paintCells(buf *Buffer, r Rect, th *Theme) {
 	w, h := 2*r.W, 4*r.H
 	inset := d.axis.inset(h)
 	cols := d.series.columns(w, h-2*inset)
+	if len(cols) < w {
+		return
+	}
 	stroke := 0
 	if r.H >= 5 {
 		stroke = 1
@@ -374,10 +601,18 @@ func (d plotData) paintCells(buf *Buffer, r Rect, th *Theme) {
 				if c.bottom < 0 {
 					continue
 				}
-				coverage += min(4, max(0, sy+4-c.top))
-				for k := max(sy, c.top); k <= min(sy+3, c.bottom+stroke); k++ {
-					mask |= brailleBit[k-sy][j]
+				top := c.top
+				for u := -1; u < len(c.breaks); u++ {
+					span := c.plotSpan
+					if u >= 0 {
+						span = c.breaks[u]
+						top = min(top, span.top)
+					}
+					for k := max(sy, span.top); k <= min(sy+3, span.bottom+stroke); k++ {
+						mask |= brailleBit[k-sy][j]
+					}
 				}
+				coverage += min(4, max(0, sy+4-top))
 			}
 			ch, bg, ink := ' ', NoColor, d.FG
 			if d.Fill.IsSet() && coverage > 0 {

@@ -803,8 +803,14 @@ func (e *Root) layoutFrame() {
 		}
 	}
 	runLayout()
-	for pass := 0; pass < maxLayoutPasses && e.reconciler.HasPendingUrgentWork(); pass++ {
-		if !e.reconcile() {
+	for pass := 0; pass < maxLayoutPasses; pass++ {
+		// Wait for measured children to settle before scrolling. An
+		// uncontrolled scroll only dirties layout; a controlled one may
+		// also ask its owner to commit a new offset.
+		if !e.reconciler.HasPendingUrgentWork() && !e.revealFocused() {
+			break
+		}
+		if e.reconciler.HasPendingUrgentWork() && !e.reconcile() {
 			break
 		}
 		runLayout()

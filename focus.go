@@ -28,6 +28,7 @@ type focusManager struct {
 	mu       sync.Mutex
 	order    []string
 	activeID string
+	reveal   bool
 	// pointer records that a pointer press was the last thing to place focus.
 	pointer    bool
 	unchecked  bool
@@ -37,8 +38,9 @@ type focusManager struct {
 	notified   string
 	subs       subList[func(activeID string)]
 
-	// Only the commit loop changes the stack of modal return targets.
-	traps []focusReturn
+	// Only the commit loop changes the modal return targets and layout anchor.
+	traps  []focusReturn
+	anchor focusAnchor
 }
 
 type focusReturn struct {
@@ -62,6 +64,7 @@ func (fm *focusManager) notify() {
 	active := fm.activeID
 	prev := fm.notified
 	fm.notified = active
+	fm.reveal = !fm.pointer
 	subs := fm.subs.clone()
 	cb := fm.onChange
 	fm.mu.Unlock()
@@ -161,6 +164,7 @@ func (fm *focusManager) Blur()                     { fm.setFocus("", true, false
 // Reveal shows the focus indicator again after a pointer press hid it.
 func (fm *focusManager) Reveal() {
 	fm.mu.Lock()
+	fm.reveal = true
 	if fm.activeID == "" || !fm.pointer {
 		fm.mu.Unlock()
 		return

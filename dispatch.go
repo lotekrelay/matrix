@@ -337,6 +337,9 @@ func (e *Root) handleEvent(ev Event) {
 			focusedNode = unfocusedPasteTarget(e.host.Root, e.host.Portals)
 		}
 		dispatchPasteEvent(focusedNode, &pe)
+		if activeID != "" && pe.PropagationStopped() {
+			e.focus.Reveal()
+		}
 
 	case MouseEvent:
 		hitTarget := hitTest(e.host.Root, e.host.Portals, ev.X, ev.Y)

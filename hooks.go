@@ -100,6 +100,8 @@ type AppHandle struct {
 	SetFocus     func(id string)               // Moves keyboard focus to the element identified by id.
 	Blur         func()                        // Clears active keyboard focus.
 	Clock        func() Clock                  // Returns the active runtime [Clock].
+	Bell         func()                        // Rings the terminal alert bell (BEL, 0x07).
+	Notify       func(Notification)            // Emits a terminal desktop notification.
 }
 
 // UseState declares component state of type T with initial value initial. The returned setter is
@@ -540,6 +542,112 @@ func UseKey(c *Ctx, fn func(*KeyEvent)) {
 	useServiceLayoutSub(c, func(s runtimeServices) Cleanup { return s.subscribeKey(onKey) })
 }
 
+// UseKeyUp subscribes handler to every key release event that reaches the root (newest subscriber first).
+func UseKeyUp(c *Ctx, handler func(*KeyEvent)) {
+	onKeyUp := UseEffectEvent(c, handler)
+	useServiceLayoutSub(c, func(s runtimeServices) Cleanup {
+		if ext, ok := s.(inputLifecycleServices); ok {
+			return ext.subscribeKeyUp(onKeyUp)
+		}
+		return nil
+	})
+}
+
+// UsePaste subscribes handler to every bracketed paste event that reaches the root (newest subscriber first).
+func UsePaste(c *Ctx, handler func(*PasteEvent)) {
+	onPaste := UseEffectEvent(c, handler)
+	useServiceLayoutSub(c, func(s runtimeServices) Cleanup {
+		if ext, ok := s.(inputLifecycleServices); ok {
+			return ext.subscribePaste(onPaste)
+		}
+		return nil
+	})
+}
+
+// UseIdle reports whether at least threshold has elapsed since the most recent keyboard, mouse,
+// or paste input event. It returns false when threshold <= 0.
+func UseIdle(c *Ctx, threshold time.Duration) bool {
+	services := c.services()
+	var clk Clock
+	if services != nil {
+		clk = services.Clock()
+	}
+	ext, _ := services.(inputLifecycleServices)
+	initial := threshold > 0 && ext != nil && clk != nil && clk.Now().Sub(ext.LastInputAt()) >= threshold
+	idle, setIdle := UseState(c, initial)
+	if threshold <= 0 {
+		idle = false
+	}
+	UseLayoutEffect(c, func() Cleanup {
+		if threshold <= 0 || ext == nil || clk == nil {
+			setIdle(false)
+			return nil
+		}
+		var (
+			mu     sync.Mutex
+			cancel Cleanup
+			gen    uint64
+			closed bool
+		)
+		var schedule func()
+		schedule = func() {
+			mu.Lock()
+			if cancel != nil {
+				cancel()
+				cancel = nil
+			}
+			if closed {
+				mu.Unlock()
+				return
+			}
+			elapsed := clk.Now().Sub(ext.LastInputAt())
+			if elapsed >= threshold {
+				gen++
+				setIdle(true)
+				mu.Unlock()
+				return
+			}
+			gen++
+			myGen := gen
+			setIdle(false)
+			wait := threshold - elapsed
+			cancel = clk.AfterFunc(wait, func() {
+				mu.Lock()
+				if closed || gen != myGen {
+					mu.Unlock()
+					return
+				}
+				rem := threshold - clk.Now().Sub(ext.LastInputAt())
+				if rem <= 0 {
+					cancel = nil
+					setIdle(true)
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+				schedule()
+			})
+			mu.Unlock()
+		}
+
+		unsub := ext.subscribeActivity(schedule)
+		schedule()
+
+		return func() {
+			unsub()
+			mu.Lock()
+			closed = true
+			gen++
+			if cancel != nil {
+				cancel()
+				cancel = nil
+			}
+			mu.Unlock()
+		}
+	}, threshold)
+	return idle
+}
+
 // UseClipboard exposes OSC 52 terminal clipboard read/write operations to components,
 // automatically updating Text and Primary when OSC 52 clipboard replies arrive from the terminal.
 func UseClipboard(c *Ctx) ClipboardHandle {
@@ -788,6 +896,8 @@ func UseEffectEvent[F any](c *Ctx, fn F) F {
 		return any(useEventWrapper(c, f, eventWithArg[time.Duration])).(F)
 	case func(*KeyEvent):
 		return any(useEventWrapper(c, f, eventWithArg[*KeyEvent])).(F)
+	case func(*PasteEvent):
+		return any(useEventWrapper(c, f, eventWithArg[*PasteEvent])).(F)
 	}
 	t := reflect.TypeOf(fn)
 	if t == nil || t.Kind() != reflect.Func {
@@ -1071,6 +1181,22 @@ type runtimeServices interface {
 	quit()
 	appHandle() AppHandle
 	overlays() *overlayState
+}
+
+type inputLifecycleServices interface {
+	subscribeKeyUp(fn func(*KeyEvent)) Cleanup
+	subscribePaste(fn func(*PasteEvent)) Cleanup
+	subscribeActivity(fn func()) Cleanup
+	LastInputAt() time.Time
+}
+
+type attentionServices interface {
+	Bell()
+	Notify(n Notification)
+}
+
+type screenProvider interface {
+	Screen() *Buffer
 }
 
 func (c *Ctx) services() runtimeServices {
@@ -1379,9 +1505,17 @@ var noopAppHandle = AppHandle{
 	SetFocus:     func(string) {},
 	Blur:         func() {},
 	Clock:        func() Clock { return nil },
+	Bell:         func() {},
+	Notify:       func(Notification) {},
 }
 
 func newAppHandle(s runtimeServices) AppHandle {
+	bell := func() {}
+	notify := func(Notification) {}
+	if att, ok := s.(attentionServices); ok {
+		bell = att.Bell
+		notify = att.Notify
+	}
 	return AppHandle{
 		Quit:       s.quit,
 		Suspend:    s.Suspend,
@@ -1399,6 +1533,8 @@ func newAppHandle(s runtimeServices) AppHandle {
 		SetFocus:     s.SetFocus,
 		Blur:         s.Blur,
 		Clock:        s.Clock,
+		Bell:         bell,
+		Notify:       notify,
 	}
 }
 

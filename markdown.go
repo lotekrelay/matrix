@@ -8,17 +8,21 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // MarkdownProps configures the declarative [Markdown] component.
 type MarkdownProps struct {
-	Content         string                        // CommonMark and GFM source text to render
-	BaseURL         string                        // Base URL used to resolve relative link destinations
-	MaxWidth        int                           // Optional maximum width in cells (0 leaves width unconstrained)
-	ShowLineNumbers bool                          // Whether fenced and indented code blocks display line numbers
-	ImageLoader     func(src string) *Framebuffer // Optional loader resolving image sources to pixel framebuffers
-	Style           Style                         // Style overrides merged onto the root container
-	ID              string                        // Optional element identifier on the root container
+	Content         string                        // CommonMark and GFM source text to render.
+	BaseURL         string                        // Base URL used to resolve relative link destinations.
+	MaxWidth        int                           // Optional maximum width in cells (0 leaves width unconstrained).
+	ShowLineNumbers bool                          // Whether fenced and indented code blocks display line numbers.
+	SoftWrapCode    bool                          // Whether fenced and indented code blocks soft-wrap long lines instead of clipping.
+	Streaming       bool                          // Hints that Content is growing incrementally so incomplete fences and inline spans render cleanly.
+	OnLinkClick     func(url string)              // Optional callback invoked with the resolved URL when a rendered hyperlink is clicked.
+	ImageLoader     func(src string) *Framebuffer // Optional loader resolving image sources to pixel framebuffers.
+	Style           Style                         // Style overrides merged onto the root container.
+	ID              string                        // Optional element identifier on the root container.
 }
 
 // Markdown renders CommonMark and GitHub Flavored Markdown directly into native
@@ -33,11 +37,13 @@ func Markdown(props MarkdownProps) *Element {
 
 // CodeBlockProps configures the declarative [CodeBlock] component.
 type CodeBlockProps struct {
-	Code            string // Source code text to highlight and render
-	Lang            string // Language identifier or filename used for syntax highlighting
-	ShowLineNumbers bool   // Whether to display a line-number gutter
-	Style           Style  // Style overrides merged onto the container
-	ID              string // Optional element identifier on the container
+	Code            string // Source code text to highlight and render.
+	Lang            string // Language identifier or filename used for syntax highlighting.
+	ShowLineNumbers bool   // Whether to display a line-number gutter.
+	SoftWrap        bool   // Whether to soft-wrap long lines instead of clipping horizontally.
+	Header          Node   // Optional custom header node replacing the default Lang label.
+	Style           Style  // Style overrides merged onto the container.
+	ID              string // Optional element identifier on the container.
 }
 
 // CodeBlock renders syntax-highlighted source code inside a theme-reactive inset
@@ -54,20 +60,352 @@ const (
 	maxTableCells   = 10_000
 )
 
+type mdRenderCacheKey struct {
+	th              Theme
+	baseURL         string
+	showLineNumbers bool
+	softWrapCode    bool
+	imageLoaderPtr  unsafe.Pointer
+	hasOnLinkClick  bool
+}
+
+type mdDocCache struct {
+	norm              string
+	blocks            []mdBlock
+	nodes             []Node
+	renderedStreaming []bool
+	renderKey         mdRenderCacheKey
+	valid             bool
+	lastReusedBlocks  int
+	lastRendered      int
+	lastHighlights    int
+}
+
+func (dc *mdDocCache) update(
+	src string,
+	streaming bool,
+	key mdRenderCacheKey,
+	imageLoader func(string) *Framebuffer,
+	onLinkClick func(string),
+) []Node {
+	norm := normalizeNewlines(src)
+	keyChanged := !dc.valid || dc.renderKey != key
+
+	if dc.valid && norm == dc.norm {
+		if !keyChanged {
+			dc.lastReusedBlocks = len(dc.blocks)
+			dc.lastRendered = 0
+			dc.lastHighlights = 0
+			dc.refreshStreamingFlags(streaming, key, imageLoader, onLinkClick)
+			return dc.nodes
+		}
+		highlights := 0
+		dc.renderKey = key
+		dc.nodes, dc.renderedStreaming = renderTopLevelBlocks(dc.blocks, streaming, key, imageLoader, onLinkClick, &highlights)
+		dc.lastReusedBlocks = 0
+		dc.lastRendered = len(dc.blocks)
+		dc.lastHighlights = highlights
+		return dc.nodes
+	}
+
+	keep := 0
+	if dc.valid && len(dc.blocks) > 0 {
+		prefix := commonPrefixBytes(dc.norm, norm)
+		for k := len(dc.blocks) - 1; k >= 0; k-- {
+			if isBlockSealed(dc.norm, dc.blocks, k, prefix) {
+				keep = k + 1
+				break
+			}
+		}
+	}
+
+	var tailBlocks []mdBlock
+	if keep == 0 {
+		tailBlocks = parseMarkdownNormalized(norm, 0, 0)
+	} else {
+		resumeByte := dc.blocks[keep-1].endByte
+		resumeLine := dc.blocks[keep-1].endLine
+		tailBlocks = parseMarkdownNormalized(norm[resumeByte:], resumeByte, resumeLine)
+	}
+
+	blocks := make([]mdBlock, keep+len(tailBlocks))
+	copy(blocks, dc.blocks[:keep])
+	copy(blocks[keep:], tailBlocks)
+
+	if keyChanged || keep == 0 {
+		highlights := 0
+		nodes, flags := renderTopLevelBlocks(blocks, streaming, key, imageLoader, onLinkClick, &highlights)
+		dc.norm = norm
+		dc.blocks = blocks
+		dc.nodes = nodes
+		dc.renderedStreaming = flags
+		dc.renderKey = key
+		dc.valid = true
+		dc.lastReusedBlocks = 0
+		dc.lastRendered = len(blocks)
+		dc.lastHighlights = highlights
+		return dc.nodes
+	}
+
+	nodes := make([]Node, len(blocks))
+	flags := make([]bool, len(blocks))
+	copy(nodes, dc.nodes[:keep])
+	copy(flags, dc.renderedStreaming[:keep])
+
+	reused := keep
+	rendered := 0
+	highlights := 0
+	rcBase := mdRenderCtx{
+		th:              key.th,
+		baseURL:         key.baseURL,
+		showLineNumbers: key.showLineNumbers,
+		softWrapCode:    key.softWrapCode,
+		imageLoader:     imageLoader,
+		onLinkClick:     onLinkClick,
+		highlightCount:  &highlights,
+	}
+	for i := 0; i < keep; i++ {
+		wantStream := streaming && i == len(blocks)-1
+		if flags[i] != wantStream {
+			rc := rcBase
+			rc.streaming = wantStream
+			nodes[i] = renderTopLevelBlock(rc, blocks[i], i)
+			flags[i] = wantStream
+			reused--
+			rendered++
+		}
+	}
+	for j, blk := range tailBlocks {
+		idx := keep + j
+		wantStream := streaming && idx == len(blocks)-1
+		rc := rcBase
+		rc.streaming = wantStream
+		nodes[idx] = renderTopLevelBlock(rc, blk, idx)
+		flags[idx] = wantStream
+		rendered++
+	}
+
+	dc.norm = norm
+	dc.blocks = blocks
+	dc.nodes = nodes
+	dc.renderedStreaming = flags
+	dc.renderKey = key
+	dc.valid = true
+	dc.lastReusedBlocks = reused
+	dc.lastRendered = rendered
+	dc.lastHighlights = highlights
+	return dc.nodes
+}
+
+func (dc *mdDocCache) refreshStreamingFlags(
+	streaming bool,
+	key mdRenderCacheKey,
+	imageLoader func(string) *Framebuffer,
+	onLinkClick func(string),
+) {
+	n := len(dc.blocks)
+	if n == 0 {
+		return
+	}
+	changed := false
+	for i := 0; i < n; i++ {
+		wantStream := streaming && i == n-1
+		if dc.renderedStreaming[i] != wantStream {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	nodes := make([]Node, n)
+	flags := make([]bool, n)
+	copy(nodes, dc.nodes)
+	copy(flags, dc.renderedStreaming)
+
+	highlights := 0
+	rendered := 0
+	rcBase := mdRenderCtx{
+		th:              key.th,
+		baseURL:         key.baseURL,
+		showLineNumbers: key.showLineNumbers,
+		softWrapCode:    key.softWrapCode,
+		imageLoader:     imageLoader,
+		onLinkClick:     onLinkClick,
+		highlightCount:  &highlights,
+	}
+	for i := 0; i < n; i++ {
+		wantStream := streaming && i == n-1
+		if flags[i] != wantStream {
+			rc := rcBase
+			rc.streaming = wantStream
+			nodes[i] = renderTopLevelBlock(rc, dc.blocks[i], i)
+			flags[i] = wantStream
+			rendered++
+		}
+	}
+	dc.nodes = nodes
+	dc.renderedStreaming = flags
+	dc.lastReusedBlocks = n - rendered
+	dc.lastRendered = rendered
+	dc.lastHighlights = highlights
+}
+
+func renderTopLevelBlocks(
+	blocks []mdBlock,
+	streaming bool,
+	key mdRenderCacheKey,
+	imageLoader func(string) *Framebuffer,
+	onLinkClick func(string),
+	highlightCount *int,
+) ([]Node, []bool) {
+	if len(blocks) == 0 {
+		return nil, nil
+	}
+	rcBase := mdRenderCtx{
+		th:              key.th,
+		baseURL:         key.baseURL,
+		showLineNumbers: key.showLineNumbers,
+		softWrapCode:    key.softWrapCode,
+		imageLoader:     imageLoader,
+		onLinkClick:     onLinkClick,
+		highlightCount:  highlightCount,
+	}
+	nodes := make([]Node, len(blocks))
+	flags := make([]bool, len(blocks))
+	for i, blk := range blocks {
+		wantStream := streaming && i == len(blocks)-1
+		rc := rcBase
+		rc.streaming = wantStream
+		nodes[i] = renderTopLevelBlock(rc, blk, i)
+		flags[i] = wantStream
+	}
+	return nodes, flags
+}
+
+func renderTopLevelBlock(rc mdRenderCtx, blk mdBlock, idx int) Node {
+	node := rc.renderBlock(blk, 0, 0)
+	if el, ok := node.(*Element); ok && el != nil {
+		node = el.Key(fmt.Sprintf("b-0-0-%d", idx))
+	}
+	return node
+}
+
+func commonPrefixBytes(a, b string) int {
+	if len(b) >= len(a) && b[:len(a)] == a {
+		return len(a)
+	}
+	if len(a) > len(b) && a[:len(b)] == b {
+		return len(b)
+	}
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// isBlockSealed reports whether top-level blocks[k] cannot be retroactively
+// altered by edits occurring at or after byte offset commonPrefix in norm.
+func isBlockSealed(norm string, blocks []mdBlock, k, commonPrefix int) bool {
+	b := blocks[k]
+	if b.endByte <= 0 || b.endByte > commonPrefix || b.endByte > len(norm) {
+		return false
+	}
+	if norm[b.endByte-1] != '\n' {
+		return false
+	}
+	switch b.kind {
+	case mdBlockHeading, mdBlockHR:
+		return true
+	case mdBlockCode:
+		if b.fenced {
+			return !b.unclosed
+		}
+		return nextBlockTerminates(norm, blocks, k, commonPrefix)
+	case mdBlockParagraph, mdBlockQuote, mdBlockTable:
+		if hasBlankLineAfter(norm, b.endByte, commonPrefix) {
+			return true
+		}
+		return nextBlockTerminates(norm, blocks, k, commonPrefix)
+	case mdBlockList:
+		return nextBlockTerminates(norm, blocks, k, commonPrefix)
+	}
+	return false
+}
+
+func hasBlankLineAfter(norm string, pos, limit int) bool {
+	if pos >= limit || limit > len(norm) {
+		return false
+	}
+	for i := pos; i < limit; i++ {
+		switch norm[i] {
+		case ' ', '\t':
+			continue
+		case '\n':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func hasBlankLineBefore(norm string, pos int) bool {
+	if pos <= 0 || norm[pos-1] != '\n' {
+		return false
+	}
+	i := pos - 2
+	for i >= 0 && (norm[i] == ' ' || norm[i] == '\t') {
+		i--
+	}
+	return i < 0 || norm[i] == '\n'
+}
+
+func nextBlockTerminates(norm string, blocks []mdBlock, k, commonPrefix int) bool {
+	if k+1 >= len(blocks) {
+		return false
+	}
+	next := blocks[k+1]
+	if next.startByte >= commonPrefix {
+		return false
+	}
+	nl1 := strings.IndexByte(norm[next.startByte:commonPrefix], '\n')
+	if nl1 < 0 {
+		return false
+	}
+	line1End := next.startByte + nl1 + 1
+	if hasBlankLineBefore(norm, next.startByte) {
+		return true
+	}
+	return strings.IndexByte(norm[line1End:commonPrefix], '\n') >= 0
+}
+
 var markdownComp = Memo(func(c *Ctx, p MarkdownProps) Node {
 	th := UseTheme(c)
-	blocks := UseMemo(c, func() []mdBlock {
-		return parseMarkdown(p.Content)
-	}, p.Content)
-	children := UseMemo(c, func() []Node {
-		ctx := mdRenderCtx{
-			th:              th,
-			baseURL:         p.BaseURL,
-			showLineNumbers: p.ShowLineNumbers,
-			imageLoader:     p.ImageLoader,
-		}
-		return ctx.renderBlocks(blocks, 0, 0)
-	}, blocks, th, p.BaseURL, p.ShowLineNumbers, p.ImageLoader)
+	onLinkClick := useEventWrapper(c, p.OnLinkClick, eventWithArg[string])
+	cacheRef := UseRef(c, (*mdDocCache)(nil))
+	if cacheRef.Current == nil {
+		cacheRef.Current = &mdDocCache{}
+	}
+	var imgPtr unsafe.Pointer
+	if p.ImageLoader != nil {
+		imgPtr = funcIdentity(p.ImageLoader)
+	}
+	var linkHandler func(string)
+	if p.OnLinkClick != nil {
+		linkHandler = onLinkClick
+	}
+	key := mdRenderCacheKey{
+		th:              th,
+		baseURL:         p.BaseURL,
+		showLineNumbers: p.ShowLineNumbers,
+		softWrapCode:    p.SoftWrapCode,
+		imageLoaderPtr:  imgPtr,
+		hasOnLinkClick:  p.OnLinkClick != nil,
+	}
+	children := cacheRef.Current.update(p.Content, p.Streaming, key, p.ImageLoader, linkHandler)
 
 	st := NewStyle().WPct(100).Col().GapAll(1)
 	if p.MaxWidth > 0 {
@@ -79,9 +417,14 @@ var markdownComp = Memo(func(c *Ctx, p MarkdownProps) Node {
 
 var codeBlockComp = Memo(func(c *Ctx, p CodeBlockProps) Node {
 	th := UseTheme(c)
+	highlighted := UseMemo(c, func() [][]Span {
+		rth := resolveMarkdownTheme(th)
+		trimmed := strings.TrimSuffix(normalizeNewlines(p.Code), "\n")
+		return Highlight(trimmed, p.Lang, rth)
+	}, p.Code, p.Lang, th)
 	return UseMemo(c, func() Node {
-		return renderCodeBlock(p.Code, p.Lang, p.ShowLineNumbers, th, p.Style, p.ID)
-	}, p.Code, p.Lang, p.ShowLineNumbers, th, p.Style, p.ID)
+		return buildCodeBlockNode(highlighted, p.Lang, p.ShowLineNumbers, p.SoftWrap, p.Header, th, p.Style, p.ID)
+	}, highlighted, p.Lang, p.ShowLineNumbers, p.SoftWrap, p.Header, th, p.Style, p.ID)
 })
 
 func expandLineSpanTabs(spans []Span) []Span {
@@ -127,31 +470,61 @@ func expandLineSpanTabs(spans []Span) []Span {
 	return out
 }
 
-func renderCodeBlock(code, lang string, showLineNumbers bool, th Theme, extra Style, id string) Node {
-	th = resolveMarkdownTheme(th)
+func renderCodeBlock(code, lang string, showLineNumbers, softWrap bool, header Node, th Theme, extra Style, id string, highlightCount *int) Node {
+	rth := resolveMarkdownTheme(th)
 	trimmed := strings.TrimSuffix(normalizeNewlines(code), "\n")
-	highlighted := Highlight(trimmed, lang, th)
+	if highlightCount != nil {
+		*highlightCount++
+	}
+	highlighted := Highlight(trimmed, lang, rth)
+	return buildCodeBlockNode(highlighted, lang, showLineNumbers, softWrap, header, th, extra, id)
+}
+
+func buildCodeBlockNode(highlighted [][]Span, lang string, showLineNumbers, softWrap bool, header Node, th Theme, extra Style, id string) Node {
+	th = resolveMarkdownTheme(th)
 
 	children := make([]Node, 0, len(highlighted)+1)
-	label := strings.TrimSpace(lang)
-	if label != "" {
+	if header != nil {
+		children = append(children, Box(Props{Key: "hdr", Style: NewStyle().WPct(100)}, header))
+	} else if label := strings.TrimSpace(lang); label != "" {
 		children = append(children, Text(label, NewStyle().FGColor(th.Primary).Dim().NoWrapText()).Key("lang"))
 	}
 
-	gutterW := len(strconv.Itoa(len(highlighted)))
+	gutterW := len(strconv.Itoa(max(1, len(highlighted))))
 	gutterStyle := NewStyle().FGColor(th.FGSecondary).Dim()
+	gutterBorderColor := th.Border.BlendOver(th.BGInset)
 	lineStyle := NewStyle().WPct(100).NoWrapText()
+	wrapLineStyle := NewStyle().WPct(100).WrapMode(WrapChar)
 
 	for i, spans := range highlighted {
 		spans = expandLineSpanTabs(spans)
-		if showLineNumbers {
-			gutter := Span{Text: fmt.Sprintf("%*d │ ", gutterW, i+1), Style: gutterStyle}
-			withGutter := make([]Span, 0, len(spans)+1)
-			withGutter = append(withGutter, gutter)
-			withGutter = append(withGutter, spans...)
-			spans = withGutter
+		if !softWrap {
+			if showLineNumbers {
+				gutter := Span{Text: fmt.Sprintf("%*d │ ", gutterW, i+1), Style: gutterStyle}
+				withGutter := make([]Span, 0, len(spans)+1)
+				withGutter = append(withGutter, gutter)
+				withGutter = append(withGutter, spans...)
+				spans = withGutter
+			}
+			children = append(children, RichText(Props{Key: strconv.Itoa(i), Style: lineStyle}, spans...))
+			continue
 		}
-		children = append(children, RichText(Props{Key: strconv.Itoa(i), Style: lineStyle}, spans...))
+		if !showLineNumbers {
+			children = append(children, RichText(Props{Key: strconv.Itoa(i), Style: wrapLineStyle}, spans...))
+			continue
+		}
+		// Keep wrapped continuation rows aligned to the code column with a continuous gutter rail.
+		gutterBox := Box(Props{
+			Style: NewStyle().W(gutterW+2).Fixed().PadTRBL(0, 1, 0, 0).
+				WithBorder(BorderSingle, BorderRight).WithBorderColor(gutterBorderColor),
+		}, Text(fmt.Sprintf("%*d", gutterW, i+1), gutterStyle.NoWrapText()))
+		codeNode := RichText(Props{
+			Style: NewStyle().Grow(1).Basis(Cells(0)).PadTRBL(0, 0, 0, 1).WrapMode(WrapChar),
+		}, spans...)
+		children = append(children, Row(Props{
+			Key:   strconv.Itoa(i),
+			Style: NewStyle().WPct(100).Align(AlignStretch),
+		}, gutterBox, codeNode))
 	}
 
 	st := NewStyle().WPct(100).Col().PadXY(1, 0).Clip().Merge(extra)
@@ -200,87 +573,129 @@ type mdListItem struct {
 }
 
 type mdBlock struct {
-	kind     mdBlockKind
-	level    int          // heading 1..6
-	text     string       // paragraph or heading source
-	lang     string       // code block language
-	code     string       // code block body
-	children []mdBlock    // blockquote nested blocks
-	ordered  bool         // list
-	start    int          // ordered list start number
-	loose    bool         // list item spacing
-	items    []mdListItem // list items
-	headers  []string     // table headers
-	aligns   []TextAlign  // table column alignments
-	rows     [][]string   // table body rows
+	kind      mdBlockKind
+	level     int          // heading 1..6
+	text      string       // paragraph or heading source
+	lang      string       // code block language
+	code      string       // code block body
+	fenced    bool         // fenced code block (vs indented)
+	unclosed  bool         // fenced code block without a closing fence
+	fenceChar byte         // opening fence marker character ('`' or '~')
+	fenceLen  int          // opening fence marker length
+	children  []mdBlock    // blockquote nested blocks
+	ordered   bool         // list
+	start     int          // ordered list start number
+	loose     bool         // list item spacing
+	items     []mdListItem // list items
+	headers   []string     // table headers
+	aligns    []TextAlign  // table column alignments
+	rows      [][]string   // table body rows
+	startLine int          // 0-based inclusive start line in normalized source (top-level)
+	endLine   int          // 0-based exclusive end line in normalized source (top-level)
+	startByte int          // inclusive byte offset in normalized source (top-level)
+	endByte   int          // exclusive byte offset in normalized source (top-level)
 }
 
 func parseMarkdown(src string) []mdBlock {
-	norm := normalizeNewlines(src)
+	return parseMarkdownNormalized(normalizeNewlines(src), 0, 0)
+}
+
+func parseMarkdownNormalized(norm string, baseByte, baseLine int) []mdBlock {
 	if strings.TrimSpace(norm) == "" {
 		return nil
 	}
-	return parseMarkdownLines(strings.Split(norm, "\n"), nil, 0)
+	lines := strings.Split(norm, "\n")
+	lineStarts := make([]int, len(lines)+1)
+	pos := 0
+	for i, ln := range lines {
+		lineStarts[i] = baseByte + pos
+		pos += len(ln)
+		if i+1 < len(lines) {
+			pos++
+		}
+	}
+	lineStarts[len(lines)] = baseByte + len(norm)
+	return parseMarkdownLinesAt(lines, nil, 0, lineStarts, baseLine)
 }
 
 func parseMarkdownLines(lines []string, lazy []bool, depth int) []mdBlock {
+	return parseMarkdownLinesAt(lines, lazy, depth, nil, 0)
+}
+
+func parseMarkdownLinesAt(lines []string, lazy []bool, depth int, lineStarts []int, baseLine int) []mdBlock {
 	var blocks []mdBlock
+	appendBlock := func(blk mdBlock, startIdx, endIdx int) {
+		if depth == 0 && len(lineStarts) > endIdx {
+			blk.startLine = baseLine + startIdx
+			blk.endLine = baseLine + endIdx
+			blk.startByte = lineStarts[startIdx]
+			blk.endByte = lineStarts[endIdx]
+		}
+		blocks = append(blocks, blk)
+	}
 
 	for i := 0; i < len(lines); {
 		if strings.TrimSpace(lines[i]) == "" {
 			i++
 			continue
 		}
+		blockStart := i
 
 		// Fenced code block (``` or ~~~).
 		if f, ok := parseCodeFence(lines[i]); ok {
 			i++
 			var codeLines []string
+			closed := false
 			for i < len(lines) {
 				if isClosingFence(lines[i], f) {
 					i++
+					closed = true
 					break
 				}
 				codeLines = append(codeLines, stripLeadingSpaces(lines[i], f.indent))
 				i++
 			}
-			blocks = append(blocks, mdBlock{
-				kind: mdBlockCode,
-				lang: f.lang,
-				code: strings.Join(codeLines, "\n"),
-			})
+			appendBlock(mdBlock{
+				kind:      mdBlockCode,
+				lang:      f.lang,
+				code:      strings.Join(codeLines, "\n"),
+				fenced:    true,
+				unclosed:  !closed,
+				fenceChar: f.char,
+				fenceLen:  f.length,
+			}, blockStart, i)
 			continue
 		}
 
 		// ATX heading (# .. ######).
 		if lvl, text, ok := parseATXHeading(lines[i]); ok {
-			blocks = append(blocks, mdBlock{kind: mdBlockHeading, level: lvl, text: text})
 			i++
+			appendBlock(mdBlock{kind: mdBlockHeading, level: lvl, text: text}, blockStart, i)
 			continue
 		}
 
 		// Horizontal rule / thematic break (---, ***, ___).
 		if isThematicBreak(lines[i]) {
-			blocks = append(blocks, mdBlock{kind: mdBlockHR})
 			i++
+			appendBlock(mdBlock{kind: mdBlockHR}, blockStart, i)
 			continue
 		}
 
 		// Blockquote (> ...).
 		if depth < maxNestingDepth && isBlockquoteLine(lines[i]) {
 			inner, innerLazy, next := collectBlockquote(lines, lazy, i, depth)
-			blocks = append(blocks, mdBlock{
+			i = next
+			appendBlock(mdBlock{
 				kind:     mdBlockQuote,
 				children: parseMarkdownLines(inner, innerLazy, depth+1),
-			})
-			i = next
+			}, blockStart, i)
 			continue
 		}
 
 		// GFM Table (header + delimiter row).
 		if tbl, next, ok := parseGFMTable(lines, i); ok {
-			blocks = append(blocks, tbl)
 			i = next
+			appendBlock(tbl, blockStart, i)
 			continue
 		}
 
@@ -288,8 +703,8 @@ func parseMarkdownLines(lines []string, lazy []bool, depth int) []mdBlock {
 		if depth < maxNestingDepth {
 			if li, ok := parseListMarker(lines[i]); ok {
 				blk, next := parseListBlock(lines, lazy, i, li, depth)
-				blocks = append(blocks, blk)
 				i = next
+				appendBlock(blk, blockStart, i)
 				continue
 			}
 		}
@@ -319,10 +734,10 @@ func parseMarkdownLines(lines []string, lazy []bool, depth int) []mdBlock {
 				codeLines = append(codeLines, stripLeadingCols(lines[i], 4))
 				i++
 			}
-			blocks = append(blocks, mdBlock{
+			appendBlock(mdBlock{
 				kind: mdBlockCode,
 				code: strings.Join(codeLines, "\n"),
-			})
+			}, blockStart, i)
 			continue
 		}
 
@@ -353,9 +768,9 @@ func parseMarkdownLines(lines []string, lazy []bool, depth int) []mdBlock {
 		}
 		joined := joinParagraphLines(paraLines)
 		if setextLevel > 0 {
-			blocks = append(blocks, mdBlock{kind: mdBlockHeading, level: setextLevel, text: joined})
+			appendBlock(mdBlock{kind: mdBlockHeading, level: setextLevel, text: joined}, blockStart, i)
 		} else {
-			blocks = append(blocks, mdBlock{kind: mdBlockParagraph, text: joined})
+			appendBlock(mdBlock{kind: mdBlockParagraph, text: joined}, blockStart, i)
 		}
 	}
 
@@ -1750,6 +2165,10 @@ func (st *inlineScanState) initLinks(s string) {
 }
 
 func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
+	return parseInlineOpts(src, base, th, baseURL, false)
+}
+
+func parseInlineOpts(src string, base Style, th Theme, baseURL string, streaming bool) []mdInline {
 	var ib inlineBuilder
 	codeFG := Mix(th.Primary, th.Success, 0.45)
 
@@ -1794,6 +2213,24 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 					i = closeEnd
 					continue
 				}
+				if streaming && ticks <= 2 {
+					if j == n {
+						i = n
+						continue
+					}
+					content := trimTrailingPartialDelim(s[j:], '`', ticks)
+					content = strings.ReplaceAll(content, "\n", " ")
+					cs := cur
+					if codeFG.IsSet() {
+						cs.fg = codeFG
+					}
+					if th.BGInset.IsSet() {
+						cs.bg = th.BGInset
+					}
+					ib.appendSpan(content, cs)
+					i = n
+					continue
+				}
 				ib.appendSpan(s[i:j], cur)
 				i = j
 				continue
@@ -1805,6 +2242,13 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 					ib.appendImage(unescapeMarkdown(alt), dest, cur)
 					i = end
 					continue
+				}
+				if streaming {
+					if alt, ok := parseStreamingUnclosedLinkLabel(s, i+1); ok {
+						ib.appendSpan(imageFallbackLabel(unescapeMarkdown(alt), ""), cur)
+						i = n
+						continue
+					}
 				}
 				ib.appendSpan("!", cur)
 				i++
@@ -1826,6 +2270,18 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 					walk(label, linkSt, true, depth+1)
 					i = end
 					continue
+				}
+				if streaming {
+					if label, ok := parseStreamingUnclosedLinkLabel(s, i); ok {
+						linkSt := cur
+						if th.Primary.IsSet() {
+							linkSt.fg = th.Primary
+						}
+						linkSt.attrs |= AttrUnderline
+						walk(label, linkSt, true, depth+1)
+						i = n
+						continue
+					}
 				}
 			}
 
@@ -1870,12 +2326,24 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 			}
 
 			// GFM strikethrough: ~~text~~.
-			if ch == '~' && i+1 < n && s[i+1] == '~' && (i+2 < n && !isInlineSpace(s[i+2])) {
-				if closeIdx, ok := scan.findClosingDelim(s, i+2, "~~", false, false); ok {
-					st := cur
-					st.attrs |= AttrStrikethrough
-					walk(s[i+2:closeIdx], st, inLink, depth+1)
-					i = closeIdx + 2
+			if ch == '~' && i+1 < n && s[i+1] == '~' {
+				if i+2 < n && !isInlineSpace(s[i+2]) {
+					if closeIdx, ok := scan.findClosingDelim(s, i+2, "~~", false, false); ok {
+						st := cur
+						st.attrs |= AttrStrikethrough
+						walk(s[i+2:closeIdx], st, inLink, depth+1)
+						i = closeIdx + 2
+						continue
+					}
+					if streaming {
+						st := cur
+						st.attrs |= AttrStrikethrough
+						walk(trimTrailingPartialDelim(s[i+2:], '~', 2), st, inLink, depth+1)
+						i = n
+						continue
+					}
+				} else if streaming && i+2 == n && (i == 0 || isInlineSpace(s[i-1])) {
+					i = n
 					continue
 				}
 			}
@@ -1889,6 +2357,22 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 						run++
 					}
 					if tryLen, closeIdx, ok := scan.matchEmphasis(s, i, run, intrawordGuard); ok {
+						// While streaming, treat "**word*" or "***word**" at the tail as an
+						// in-progress closing delimiter for the full run rather than falling
+						// back to a shorter nested delimiter that flashes a stray leading marker.
+						if streaming && run >= 2 && tryLen < run && closeIdx+tryLen == n &&
+							strings.IndexByte(s[i+run:closeIdx], ch) < 0 {
+							st := cur
+							switch run {
+							case 3:
+								st.attrs |= AttrBold | AttrItalic
+							case 2:
+								st.attrs |= AttrBold
+							}
+							walk(s[i+run:closeIdx], st, inLink, depth+1)
+							i = n
+							continue
+						}
 						inner := s[i+tryLen : closeIdx]
 						st := cur
 						switch tryLen {
@@ -1902,6 +2386,26 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 						walk(inner, st, inLink, depth+1)
 						i = closeIdx + tryLen
 						continue
+					}
+					if streaming && run <= 3 {
+						if i+run == n && (i == 0 || isInlineSpace(s[i-1])) {
+							i = n
+							continue
+						}
+						if i+run < n && !isInlineSpace(s[i+run]) {
+							st := cur
+							switch run {
+							case 3:
+								st.attrs |= AttrBold | AttrItalic
+							case 2:
+								st.attrs |= AttrBold
+							default:
+								st.attrs |= AttrItalic
+							}
+							walk(trimTrailingPartialDelim(s[i+run:], ch, run), st, inLink, depth+1)
+							i = n
+							continue
+						}
 					}
 					ib.appendSpan(s[i:i+run], cur)
 					i += run
@@ -1927,6 +2431,62 @@ func parseInline(src string, base Style, th Theme, baseURL string) []mdInline {
 	}
 	walk(src, baseInline, base.LinkURL != "", 0)
 	return ib.finish(base)
+}
+
+func trimTrailingPartialDelim(s string, delim byte, openLen int) string {
+	if openLen <= 1 || len(s) == 0 {
+		return s
+	}
+	trail := 0
+	for trail < len(s) && trail < openLen-1 && s[len(s)-1-trail] == delim {
+		trail++
+	}
+	if trail > 0 && trail < openLen {
+		return s[:len(s)-trail]
+	}
+	return s
+}
+
+func parseStreamingUnclosedLinkLabel(s string, openBracket int) (string, bool) {
+	n := len(s)
+	if openBracket >= n || s[openBracket] != '[' {
+		return "", false
+	}
+	var ticks backtickCache
+	depth := 1
+	closeBracket := -1
+	for i := openBracket + 1; i < n; {
+		if s[i] == '\\' && i+1 < n && isMarkdownEscapable(s[i+1]) {
+			i += 2
+			continue
+		}
+		if s[i] == '`' {
+			j := i
+			for j < n && s[j] == '`' {
+				j++
+			}
+			if _, closeEnd, found := ticks.find(s, j, j-i); found {
+				i = closeEnd
+				continue
+			}
+			i = j
+			continue
+		}
+		if s[i] == '[' {
+			depth++
+		} else if s[i] == ']' {
+			depth--
+			if depth == 0 {
+				closeBracket = i
+				break
+			}
+		}
+		i++
+	}
+	if closeBracket < 0 || closeBracket+1 >= n || s[closeBracket+1] != '(' {
+		return "", false
+	}
+	return s[openBracket+1 : closeBracket], true
 }
 
 func (st *inlineScanState) matchEmphasis(s string, i, run int, intrawordGuard bool) (tryLen, closeIdx int, ok bool) {
@@ -2463,7 +3023,11 @@ type mdRenderCtx struct {
 	th              Theme
 	baseURL         string
 	showLineNumbers bool
+	softWrapCode    bool
+	streaming       bool
 	imageLoader     func(src string) *Framebuffer
+	onLinkClick     func(url string)
+	highlightCount  *int
 }
 
 func (rc mdRenderCtx) renderBlocks(blocks []mdBlock, quoteDepth, listDepth int) []Node {
@@ -2472,8 +3036,12 @@ func (rc mdRenderCtx) renderBlocks(blocks []mdBlock, quoteDepth, listDepth int) 
 	}
 	out := make([]Node, 0, len(blocks))
 	for i, blk := range blocks {
+		childRC := rc
+		if childRC.streaming && i < len(blocks)-1 {
+			childRC.streaming = false
+		}
 		key := fmt.Sprintf("b-%d-%d-%d", quoteDepth, listDepth, i)
-		node := rc.renderBlock(blk, quoteDepth, listDepth)
+		node := childRC.renderBlock(blk, quoteDepth, listDepth)
 		if el, ok := node.(*Element); ok && el != nil {
 			node = el.Key(key)
 		}
@@ -2528,7 +3096,11 @@ func (rc mdRenderCtx) renderBlock(blk mdBlock, quoteDepth, listDepth int) Node {
 		return rc.renderInlineNodes(blk.text, base, TextAuto)
 
 	case mdBlockCode:
-		return renderCodeBlock(blk.code, blk.lang, rc.showLineNumbers, th, Style{}, "")
+		code := blk.code
+		if rc.streaming && blk.unclosed {
+			code = trimStreamingPartialFence(code, blk.fenceChar, blk.fenceLen)
+		}
+		return renderCodeBlock(code, blk.lang, rc.showLineNumbers, rc.softWrapCode, nil, th, Style{}, "", rc.highlightCount)
 
 	case mdBlockHR:
 		return Divider()
@@ -2555,6 +3127,30 @@ func (rc mdRenderCtx) renderBlock(blk mdBlock, quoteDepth, listDepth int) Node {
 		return rc.renderTable(blk)
 	}
 	return nil
+}
+
+func trimStreamingPartialFence(code string, fenceChar byte, fenceLen int) string {
+	if fenceLen <= 1 || (fenceChar != '`' && fenceChar != '~') || code == "" {
+		return code
+	}
+	idx := strings.LastIndexByte(code, '\n')
+	lastLine := code[idx+1:]
+	indent := leadingSpaces(lastLine)
+	if indent > 3 || indent >= len(lastLine) || lastLine[indent] != fenceChar {
+		return code
+	}
+	j := indent
+	for j < len(lastLine) && lastLine[j] == fenceChar {
+		j++
+	}
+	run := j - indent
+	if run >= 1 && run < fenceLen && j == len(lastLine) {
+		if idx < 0 {
+			return ""
+		}
+		return code[:idx]
+	}
+	return code
 }
 
 func (rc mdRenderCtx) renderList(blk mdBlock, quoteDepth, listDepth int) Node {
@@ -2586,7 +3182,11 @@ func (rc mdRenderCtx) renderList(blk mdBlock, quoteDepth, listDepth int) Node {
 			}
 		}
 
-		bodyNodes := rc.renderBlocks(item.children, quoteDepth, listDepth+1)
+		itemRC := rc
+		if itemRC.streaming && i < len(blk.items)-1 {
+			itemRC.streaming = false
+		}
+		bodyNodes := itemRC.renderBlocks(item.children, quoteDepth, listDepth+1)
 		if len(bodyNodes) == 0 {
 			bodyNodes = []Node{Text("", NewStyle().WPct(100))}
 		}
@@ -2629,7 +3229,8 @@ func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
 		parsedRows[r] = make([][]mdInline, cols)
 		for c := 0; c < cols; c++ {
 			if c < len(row) {
-				parsedRows[r][c] = parseInline(row[c], bodyText, th, rc.baseURL)
+				streamCell := rc.streaming && r == len(blk.rows)-1 && c == cols-1
+				parsedRows[r][c] = parseInlineOpts(row[c], bodyText, th, rc.baseURL, streamCell)
 				colW[c] = max(colW[c], inlineDisplayWidth(parsedRows[r][c]))
 			}
 		}
@@ -2708,7 +3309,7 @@ func imageFallbackLabel(alt, src string) string {
 }
 
 func (rc mdRenderCtx) renderInlineNodes(src string, base Style, align TextAlign) Node {
-	return rc.renderParsedInlines(parseInline(src, base, rc.th, rc.baseURL), align)
+	return rc.renderParsedInlines(parseInlineOpts(src, base, rc.th, rc.baseURL, rc.streaming), align)
 }
 
 func (rc mdRenderCtx) renderParsedInlines(items []mdInline, align TextAlign) Node {
@@ -2729,7 +3330,23 @@ func (rc mdRenderCtx) renderParsedInlines(items []mdInline, align TextAlign) Nod
 		if len(curSpans) == 0 {
 			return
 		}
-		nodes = append(nodes, RichText(Props{Style: textStyle}, curSpans...))
+		props := Props{Style: textStyle}
+		if rc.onLinkClick != nil && spansContainLink(curSpans) {
+			onClick := rc.onLinkClick
+			if spansAllLinks(curSpans) {
+				props.Style = props.Style.CursorShape(MouseShapePointer)
+			}
+			props.OnClick = func(ev *MouseEvent) {
+				if ev == nil {
+					return
+				}
+				if u := spanLinkAt(ev.CurrentTarget, ev.LocalX, ev.LocalY); u != "" {
+					onClick(u)
+					ev.StopPropagation()
+				}
+			}
+		}
+		nodes = append(nodes, RichText(props, curSpans...))
 		curSpans = nil
 	}
 
@@ -2754,6 +3371,78 @@ func (rc mdRenderCtx) renderParsedInlines(items []mdInline, align TextAlign) Nod
 		return nodes[0]
 	}
 	return Col(Props{Style: NewStyle().WPct(100).GapAll(0)}, nodes...)
+}
+
+func spansContainLink(spans []Span) bool {
+	for _, sp := range spans {
+		if sp.Style.LinkURL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func spansAllLinks(spans []Span) bool {
+	hasText := false
+	for _, sp := range spans {
+		if sp.Text == "" {
+			continue
+		}
+		hasText = true
+		if sp.Style.LinkURL == "" {
+			return false
+		}
+	}
+	return hasText
+}
+
+func spanLinkAt(n *HostNode, localX, localY int) string {
+	if n == nil || len(n.spans) == 0 || localX < 0 || localY < 0 {
+		return ""
+	}
+	cr := n.contentRect
+	if cr.Empty() || localX >= cr.W || localY >= cr.H {
+		return ""
+	}
+	lineOffset := func(width int) int {
+		free := max(0, cr.W-width)
+		switch n.style.TextAlign {
+		case TextCenter:
+			return free / 2
+		case TextRight:
+			return free
+		default:
+			return 0
+		}
+	}
+	var lineSpans []Span
+	var lineW int
+	if n.singleLineSpans {
+		if localY != 0 {
+			return ""
+		}
+		lineSpans = n.spans
+		lineW = n.spanWidth
+	} else {
+		lines := wrapStyledSpans(n.spans, n.style, cr.W, n.style.TextWrap)
+		if localY >= len(lines) {
+			return ""
+		}
+		lineSpans = lines[localY].spans
+		lineW = lines[localY].width
+	}
+	col := lineOffset(lineW)
+	for _, sp := range lineSpans {
+		w := StringWidth(sp.Text)
+		if localX >= col && localX < col+w {
+			if sp.Style.LinkURL != "" {
+				return sp.Style.LinkURL
+			}
+			return n.style.LinkURL
+		}
+		col += w
+	}
+	return ""
 }
 
 func imageCellSize(fb *Framebuffer) (int, int) {

@@ -489,6 +489,7 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 				gradOffset: n.style.BorderGradientOffset,
 				title:      n.style.BorderTitle,
 				titleAlign: n.style.BorderTitleAlign,
+				titleDir:   n.style.Direction,
 				titleFG:    titleFG,
 			})
 		}
@@ -637,14 +638,19 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 		fg = DefaultColor
 	}
 
-	lineX := func(width int) int {
+	lineX := func(width int, resolved TextDirection) int {
 		free := max(0, cr.W-width)
 		switch n.style.TextAlign {
 		case TextCenter:
 			return cr.X + free/2
 		case TextRight:
 			return cr.X + free
+		case TextLeft:
+			return cr.X
 		default:
+			if resolved == DirRTL {
+				return cr.X + free
+			}
 			return cr.X
 		}
 	}
@@ -652,10 +658,19 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 		if n.singleLineSpans {
 			n.truncated = n.spanWidth > cr.W
 			if n.truncated && n.style.TextWrap == WrapTruncate {
+				if n.style.Direction == DirRTL {
+					lines := wrapStyledSpans(n.spans, n.style, cr.W, WrapTruncate)
+					if len(lines) > 0 {
+						vis, resolved := ReorderBidiSpans(lines[0].spans, lines[0].dir)
+						buf.drawSpansLine(lineX(lines[0].width, resolved), cr.Y, cr.W, vis, nil, fg, NoColor)
+					}
+					return
+				}
 				buf.drawTruncatedNarrowSpans(cr.X, cr.Y, cr.W, n.spans, &n.style, fg, "…")
 				return
 			}
-			buf.drawSpansLine(lineX(n.spanWidth), cr.Y, cr.W, n.spans, &n.style, fg, NoColor)
+			vis, resolved := ReorderBidiSpans(n.spans, n.style.Direction)
+			buf.drawSpansLine(lineX(n.spanWidth, resolved), cr.Y, cr.W, vis, &n.style, fg, NoColor)
 			return
 		}
 		lines := wrapStyledSpans(n.spans, n.style, cr.W, n.style.TextWrap)
@@ -670,7 +685,8 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 			if ln.width > cr.W {
 				n.truncated = true
 			}
-			buf.drawSpansLine(lineX(ln.width), y, cr.W, ln.spans, nil, fg, NoColor)
+			vis, resolved := ReorderBidiSpans(ln.spans, ln.dir)
+			buf.drawSpansLine(lineX(ln.width, resolved), y, cr.W, vis, nil, fg, NoColor)
 		}
 		return
 	}
@@ -680,37 +696,90 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 	}
 	text := n.displayText()
 	hasGrad := n.style.GradientFrom.IsSet() && n.style.GradientTo.IsSet()
+	dir := n.style.Direction
 
-	drawLine := func(y int, line string, lw int) {
-		x := lineX(lw)
+	drawLine := func(y int, line string, lw int, lineDir TextDirection) {
+		visual, resolved := ReorderBidi(line, lineDir)
+		x := lineX(lw, resolved)
 		if hasGrad {
-			buf.drawGradientText(x, y, cr.W, line, n.style.GradientFrom, n.style.GradientTo, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
+			buf.drawGradientText(x, y, cr.W, visual, n.style.GradientFrom, n.style.GradientTo, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
 		} else {
-			buf.drawText(x, y, cr.W, line, fg, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
+			buf.drawText(x, y, cr.W, visual, fg, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
 		}
 	}
 
 	if !strings.ContainsRune(text, '\n') {
+		paraDir := dir
+		if paraDir == DirAuto {
+			paraDir = DetectDirection(text)
+		}
 		tw := StringWidth(text)
 		if tw <= cr.W {
-			drawLine(cr.Y, text, tw)
+			drawLine(cr.Y, text, tw, paraDir)
 			return
 		}
 		if n.style.TextWrap == WrapNone {
 			n.truncated = true
-			drawLine(cr.Y, text, tw)
+			drawLine(cr.Y, text, tw, paraDir)
 			return
 		}
 		if n.style.TextWrap == WrapTruncate {
 			n.truncated = true
 			line := Truncate(text, cr.W, "…")
-			drawLine(cr.Y, line, StringWidth(line))
+			drawLine(cr.Y, line, StringWidth(line), paraDir)
 			return
 		}
+		lines := WrapText(text, cr.W, n.style.TextWrap)
+		vertClipped := len(lines) > cr.H
+		if vertClipped {
+			n.truncated = true
+		}
+		for i, line := range lines {
+			y := cr.Y + i
+			if y >= cr.Y+cr.H {
+				break
+			}
+			if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
+				line = appendEllipsis(line, cr.W)
+			}
+			drawLine(y, line, StringWidth(line), paraDir)
+		}
+		return
 	}
 
 	if (n.style.TextWrap == WrapNone || n.style.TextWrap == WrapTruncate) && widestLine(text) > cr.W {
 		n.truncated = true
+	}
+
+	if dir == DirAuto {
+		type directedLine struct {
+			text string
+			dir  TextDirection
+		}
+		rawParas := strings.Split(text, "\n")
+		var dlines []directedLine
+		for _, rp := range rawParas {
+			pDir := DetectDirection(rp)
+			for _, wl := range WrapText(rp, cr.W, n.style.TextWrap) {
+				dlines = append(dlines, directedLine{text: wl, dir: pDir})
+			}
+		}
+		vertClipped := len(dlines) > cr.H
+		if vertClipped {
+			n.truncated = true
+		}
+		for i, dl := range dlines {
+			y := cr.Y + i
+			if y >= cr.Y+cr.H {
+				break
+			}
+			line := dl.text
+			if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
+				line = appendEllipsis(line, cr.W)
+			}
+			drawLine(y, line, StringWidth(line), dl.dir)
+		}
+		return
 	}
 
 	lines := WrapText(text, cr.W, n.style.TextWrap)
@@ -726,7 +795,7 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 		if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
 			line = appendEllipsis(line, cr.W)
 		}
-		drawLine(y, line, StringWidth(line))
+		drawLine(y, line, StringWidth(line), dir)
 	}
 }
 

@@ -279,11 +279,16 @@ type ResizeEvent struct {
 	Resumed       bool // Whether the resize follows a SIGCONT or [Root.RestoreTerminal] resume.
 }
 
-// ParseDroppedPaths extracts existing regular file paths from pasted text delivered when files
-// are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs, and
-// leading ~ home directory expansion).
-func ParseDroppedPaths(text string) []string {
-	var out []string
+// DroppedPath describes an existing file or directory extracted from terminal drag-and-drop paste text.
+type DroppedPath struct {
+	Path  string // Cleaned path on disk.
+	IsDir bool   // True when Path refers to a directory.
+}
+
+// ParseDroppedEntries extracts existing file and directory paths from pasted drag-and-drop text
+// (handling shell-quoted tokens, file:// URIs, and leading ~ home directory expansion).
+func ParseDroppedEntries(text string) []DroppedPath {
+	var out []DroppedPath
 	for _, word := range splitShellWords(text) {
 		if u, err := url.Parse(word); err == nil && u.Scheme == "file" {
 			word = fileURIPath(u.Path)
@@ -292,8 +297,26 @@ func ParseDroppedPaths(text string) []string {
 		if word == "" {
 			continue
 		}
-		if info, err := os.Stat(word); err == nil && !info.IsDir() {
-			out = append(out, word)
+		cleaned := filepath.Clean(word)
+		if info, err := os.Stat(cleaned); err == nil {
+			out = append(out, DroppedPath{
+				Path:  cleaned,
+				IsDir: info.IsDir(),
+			})
+		}
+	}
+	return out
+}
+
+// ParseDroppedPaths extracts existing regular file paths from pasted text delivered when files
+// are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs, and
+// leading ~ home directory expansion).
+func ParseDroppedPaths(text string) []string {
+	entries := ParseDroppedEntries(text)
+	var out []string
+	for _, entry := range entries {
+		if !entry.IsDir {
+			out = append(out, entry.Path)
 		}
 	}
 	return out

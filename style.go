@@ -503,6 +503,19 @@ const (
 	WrapTruncate
 )
 
+// TextDirection specifies the base paragraph direction for bidirectional text rendering (UAX #9).
+type TextDirection uint8
+
+// TextDirection constants select the base paragraph direction for bidirectional text.
+const (
+	// DirLTR uses a left-to-right base direction (default; zero-allocation fast path for ASCII and LTR text).
+	DirLTR TextDirection = iota
+	// DirRTL uses a right-to-left base direction for scripts such as Arabic and Hebrew.
+	DirRTL
+	// DirAuto detects the base direction from the first strong directional character (UAX #9 P2/P3).
+	DirAuto
+)
+
 // OptInt holds an optional integer offset without heap allocations.
 type OptInt struct {
 	Val int  // Stored integer value when Set is true.
@@ -611,17 +624,18 @@ type Style struct {
 
 	// Colors, gradients, shadows & typography
 
-	FG             Color     // Foreground text color.
-	BG             Color     // Background fill color.
-	Attrs          TextAttr  // Character attributes and underline flags.
-	UnderlineColor Color     // Custom SGR 58 underline color.
-	GradientFrom   Color     // Starting color for horizontal text gradients.
-	GradientTo     Color     // Ending color for horizontal text gradients.
-	Shadow         bool      // Enables a classic box drop shadow when true.
-	ShadowColor    Color     // Custom color for the classic box drop shadow.
-	TextAlign      TextAlign // Horizontal alignment for text content.
-	TextWrap       TextWrap  // Wrapping or truncation mode for overflowing text.
-	LinkURL        string    // Optional OSC 8 hyperlink target URL.
+	FG             Color         // Foreground text color.
+	BG             Color         // Background fill color.
+	Attrs          TextAttr      // Character attributes and underline flags.
+	UnderlineColor Color         // Custom SGR 58 underline color.
+	GradientFrom   Color         // Starting color for horizontal text gradients.
+	GradientTo     Color         // Ending color for horizontal text gradients.
+	Shadow         bool          // Enables a classic box drop shadow when true.
+	ShadowColor    Color         // Custom color for the classic box drop shadow.
+	TextAlign      TextAlign     // Horizontal alignment for text content.
+	TextWrap       TextWrap      // Wrapping or truncation mode for overflowing text.
+	Direction      TextDirection // Base paragraph direction for bidirectional text (UAX #9).
+	LinkURL        string        // Optional OSC 8 hyperlink target URL.
 }
 
 // NewStyle returns a blank immutable [Style] ready for fluent method chaining:
@@ -858,6 +872,9 @@ func (s Style) Gradient(from, to Color) Style { s.GradientFrom, s.GradientTo = f
 
 // AlignText sets horizontal text alignment ([TextLeft], [TextCenter], [TextRight]).
 func (s Style) AlignText(a TextAlign) Style { s.TextAlign = a; return s }
+
+// Dir sets the base paragraph direction ([DirLTR], [DirRTL], [DirAuto]).
+func (s Style) Dir(d TextDirection) Style { s.Direction = d; return s }
 
 // WrapMode sets text wrapping behavior ([WrapWord], [WrapNone], [WrapChar], [WrapTruncate]).
 func (s Style) WrapMode(w TextWrap) Style { s.TextWrap = w; return s }
@@ -1102,6 +1119,7 @@ func (s Style) Equal(o Style) bool {
 		s.Shadow == o.Shadow &&
 		s.ShadowColor == o.ShadowColor &&
 		s.TextAlign == o.TextAlign &&
+		s.Direction == o.Direction &&
 		s.LinkURL == o.LinkURL
 }
 
@@ -1361,6 +1379,9 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.TextWrap != 0 {
 		s.TextWrap = over.TextWrap
+	}
+	if over.Direction != 0 {
+		s.Direction = over.Direction
 	}
 	if over.LinkURL != "" {
 		s.LinkURL = over.LinkURL

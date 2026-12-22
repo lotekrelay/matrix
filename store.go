@@ -5,14 +5,21 @@ import "sync"
 // Store holds a goroutine-safe state snapshot and notifies subscribed components whenever it
 // changes, allowing shared application state to live outside the component tree.
 type Store[T any] struct {
-	mu   sync.RWMutex
-	val  T
-	subs subList[func()]
+	mu    sync.RWMutex
+	val   T
+	equal func(a, b T) bool
+	subs  subList[func()]
 }
 
 // NewStore creates a [*Store] initialized with initial.
 func NewStore[T any](initial T) *Store[T] {
 	return &Store[T]{val: initial}
+}
+
+// NewStoreWithEqual creates a [*Store] initialized with initial that uses equal to detect
+// unchanged updates. When equal is nil, default state identity applies.
+func NewStoreWithEqual[T any](initial T, equal func(a, b T) bool) *Store[T] {
+	return &Store[T]{val: initial, equal: equal}
 }
 
 // Get returns the current snapshot value.
@@ -23,7 +30,7 @@ func (s *Store[T]) Get() T {
 	return v
 }
 
-// Set replaces the stored snapshot with v (skipping notifications if plain-equal) and wakes subscribers.
+// Set replaces the stored snapshot with v and wakes subscribers if the value changed.
 func (s *Store[T]) Set(v T) {
 	s.Update(func(T) T { return v })
 }
@@ -37,7 +44,13 @@ func (s *Store[T]) Update(fn func(T) T) T {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		next := fn(s.val)
-		if identicalState(s.val, next) {
+		same := false
+		if s.equal != nil {
+			same = s.equal(s.val, next)
+		} else {
+			same = identicalState(s.val, next)
+		}
+		if same {
 			return next, nil
 		}
 		s.val = next
@@ -80,13 +93,19 @@ func UseStore[T any](c *Ctx, store *Store[T]) T {
 
 // UseStoreSelect subscribes to a derived slice of store, re-rendering only when the selected value changes.
 func UseStoreSelect[T, R any](c *Ctx, store *Store[T], selector func(T) R) R {
+	return UseStoreSelectWithEqual(c, store, selector, nil)
+}
+
+// UseStoreSelectWithEqual subscribes to a derived slice of store, re-rendering only when
+// equal reports that the selected value changed. When equal is nil, default value equality applies.
+func UseStoreSelectWithEqual[T, R any](c *Ctx, store *Store[T], selector func(T) R, equal func(a, b R) bool) R {
 	sub := noopSubscribe
 	get := func() R { var zero R; return zero }
 	if store != nil && selector != nil {
 		sub = store.Subscribe
 		get = func() R { return selector(store.Get()) }
 	}
-	return UseSyncExternalStore(c, sub, get, store, selector != nil)
+	return UseSyncExternalStoreWithEqual(c, sub, get, equal, store, selector != nil)
 }
 
 func noopSubscribe(func()) Cleanup { return func() {} }

@@ -281,11 +281,20 @@ func (e *Root) handleEvent(ev Event) {
 		e.deliverClipboard(ev.Text, ev.Primary)
 
 	case KeyEvent:
+		e.recordInputActivity()
 		ke := ev
 		ke.stopped, ke.prevented = false, false
 		focusedNode := findFocusedNode(e.host.Root, e.host.Portals, e.focus.Active())
 		if ke.Release {
 			dispatchKeyEvent(focusedNode, &ke)
+			if !ke.PropagationStopped() {
+				e.mu.Lock()
+				subs := e.keyUpSubs.clone()
+				e.mu.Unlock()
+				for i := len(subs) - 1; i >= 0 && !ke.PropagationStopped(); i-- {
+					subs[i](&ke)
+				}
+			}
 			return
 		}
 		dispatchKeyEvent(focusedNode, &ke)
@@ -329,6 +338,7 @@ func (e *Root) handleEvent(ev Event) {
 		}
 
 	case PasteEvent:
+		e.recordInputActivity()
 		pe := ev
 		pe.stopped, pe.prevented = false, false
 		activeID := e.focus.Active()
@@ -340,8 +350,17 @@ func (e *Root) handleEvent(ev Event) {
 		if activeID != "" && pe.PropagationStopped() {
 			e.focus.Reveal()
 		}
+		if !pe.PropagationStopped() {
+			e.mu.Lock()
+			subs := e.pasteSubs.clone()
+			e.mu.Unlock()
+			for i := len(subs) - 1; i >= 0 && !pe.PropagationStopped(); i-- {
+				subs[i](&pe)
+			}
+		}
 
 	case MouseEvent:
+		e.recordInputActivity()
 		hitTarget := hitTest(e.host.Root, e.host.Portals, ev.X, ev.Y)
 
 		e.mu.Lock()

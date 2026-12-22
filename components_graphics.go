@@ -8,6 +8,43 @@ import (
 	"time"
 )
 
+// ObjectFit controls how an [ImageView] scales and crops its [Framebuffer] inside its container.
+type ObjectFit uint8
+
+// ObjectFit constants select scaling and cropping modes for [ImageView].
+const (
+	FitContain ObjectFit = iota // Scale to fit inside the container while preserving aspect ratio (default).
+	FitFill                     // Stretch to fill the container without preserving aspect ratio.
+	FitCover                    // Center-crop and scale to fill the container without distortion.
+)
+
+// ImageViewProps configures an aspect-ratio-aware [ImageView] surface.
+type ImageViewProps struct {
+	Framebuffer *Framebuffer // Source RGBA pixel buffer to display.
+	Mode        GraphicsMode // Graphics protocol override; zero uses automatic protocol selection.
+	Fit         ObjectFit    // Scaling and cropping strategy ([FitContain], [FitFill], or [FitCover]).
+	Style       Style        // Container layout and appearance overrides.
+}
+
+// ImageView renders a [*Framebuffer] inside a sized container according to [ImageViewProps.Fit].
+func ImageView(props ImageViewProps) *Element { return imageViewComp(props) }
+
+// AspectFitCells computes terminal cell dimensions (w, h) within [1..maxW] x [1..maxH] that
+// preserve fb's true pixel aspect ratio using the cell pixel geometry in caps (defaulting to
+// 8x16 pixels per cell when unspecified). It returns (0, 0) when fb is empty or bounds are non-positive.
+func AspectFitCells(fb *Framebuffer, maxW, maxH int, caps Capabilities) (w, h int) {
+	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || maxW <= 0 || maxH <= 0 {
+		return 0, 0
+	}
+	cellW, cellH := cellPixelSize(caps)
+	imgW, imgH := float64(fb.Width), float64(fb.Height)
+	boxPxW, boxPxH := float64(maxW*cellW), float64(maxH*cellH)
+	scale := min(boxPxW/imgW, boxPxH/imgH)
+	w = int(math.Round((imgW * scale) / float64(cellW)))
+	h = int(math.Round((imgH * scale) / float64(cellH)))
+	return min(maxW, max(1, w)), min(maxH, max(1, h))
+}
+
 // ShaderProps configures a procedural [Shader] surface.
 // Sample receives normalized coordinates in [0, 1] and elapsed animation time; a zero Interval draws a static image.
 type ShaderProps struct {
@@ -38,6 +75,83 @@ type PlotProps struct {
 // Plot draws a line chart. Hover previews a sample, click or drag selects it,
 // and Left, Right, Home, and End move the cursor when focused.
 func Plot(props PlotProps) *Element { return plotComp(props) }
+
+func cellPixelSize(caps Capabilities) (int, int) {
+	cw, ch := caps.CellWidthPx, caps.CellHeightPx
+	if cw <= 0 {
+		cw = 8
+	}
+	if ch <= 0 {
+		ch = 16
+	}
+	return cw, ch
+}
+
+func cropFramebufferForCover(fb *Framebuffer, cellsW, cellsH int, caps Capabilities) *Framebuffer {
+	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || cellsW <= 0 || cellsH <= 0 {
+		return fb
+	}
+	cellW, cellH := cellPixelSize(caps)
+	targetRatio := float64(cellsW*cellW) / float64(cellsH*cellH)
+	srcRatio := float64(fb.Width) / float64(fb.Height)
+
+	cropX, cropY, cropW, cropH := 0, 0, fb.Width, fb.Height
+	if srcRatio > targetRatio {
+		cropW = min(fb.Width, max(1, int(math.Round(float64(fb.Height)*targetRatio))))
+		cropX = (fb.Width - cropW) / 2
+	} else if srcRatio < targetRatio {
+		cropH = min(fb.Height, max(1, int(math.Round(float64(fb.Width)/targetRatio))))
+		cropY = (fb.Height - cropH) / 2
+	}
+	if cropX == 0 && cropY == 0 && cropW == fb.Width && cropH == fb.Height {
+		return fb
+	}
+	return fb.SubImage(cropX, cropY, cropW, cropH)
+}
+
+var imageViewComp = Component(func(c *Ctx, p ImageViewProps) Node {
+	app := UseApp(c)
+	caps := app.Capabilities()
+	ref, bounds := UseMeasure(c)
+	style := fillStyle(p.Style)
+	inner := bounds.Inset(style.Padding).Inset(style.borderInsetsAt(bounds.W, bounds.H))
+	cellW, cellH := cellPixelSize(caps)
+
+	var fbHash uint64
+	if p.Framebuffer != nil {
+		fbHash = p.Framebuffer.ContentHash()
+	}
+	coverFB := UseMemo(c, func() *Framebuffer {
+		if p.Fit != FitCover || p.Framebuffer == nil || inner.W <= 0 || inner.H <= 0 {
+			return nil
+		}
+		return cropFramebufferForCover(p.Framebuffer, inner.W, inner.H, caps)
+	}, p.Fit == FitCover, p.Framebuffer, fbHash, inner.W, inner.H, cellW, cellH)
+
+	switch p.Fit {
+	case FitFill:
+		return Image(p.Framebuffer, p.Mode, Props{Ref: ref, Style: style})
+	case FitCover:
+		var child Node
+		if coverFB != nil && inner.W > 0 && inner.H > 0 {
+			child = Image(coverFB, p.Mode, Props{Style: NewStyle().WPct(100).HPct(100)})
+		}
+		return Box(Props{Ref: ref, Style: style}, child)
+	default: // FitContain
+		var child Node
+		if p.Framebuffer != nil && inner.W > 0 && inner.H > 0 {
+			w, h := AspectFitCells(p.Framebuffer, inner.W, inner.H, caps)
+			if w > 0 && h > 0 {
+				child = Image(p.Framebuffer, p.Mode, Props{Style: NewStyle().W(w).H(h)})
+			}
+		}
+		boxStyle := style
+		boxStyle.Display = DisplayFlex
+		boxStyle.JustifyContent = JustifyCenter
+		boxStyle.AlignItems = AlignCenter
+		return Box(Props{Ref: ref, Style: boxStyle}, child)
+	}
+})
 
 type shaderFrame struct {
 	Sample  func(float64, float64, time.Duration) Color

@@ -33,14 +33,17 @@ func (s Stack) Key(key string) *Element { e := s.element(); e.key = key; return 
 // CommandItem defines an executable command shared across shortcuts
 // ([UseCommands]), [HelpBar], [CommandPalette], and [CommandItem.Button].
 type CommandItem struct {
-	ID       string          // Stable command identifier.
-	Title    string          // Display label shown in menus and buttons.
-	Category string          // Optional grouping label for the command palette.
-	Shortcut string          // Display label, also used as the key pattern when Keys is empty.
-	Keys     []string        // Key patterns in precedence order (e.g. "j", "down").
-	Disabled bool            // Disables matching and invocation when true.
-	Action   func()          // Action invoked on shortcut, palette, button, or HelpBar activation.
-	Handler  func(*KeyEvent) // Optional raw key handler; takes precedence over Action when set.
+	ID          string          // Stable command identifier.
+	Title       string          // Display label shown in menus and buttons.
+	Category    string          // Optional grouping label for the command palette.
+	Description string          // Optional secondary detail rendered and matched in [CommandPalette].
+	Badge       string          // Optional short tag rendered beside the shortcut in [CommandPalette].
+	Keywords    []string        // Additional searchable terms matched by [CommandPalette].
+	Shortcut    string          // Display label, also used as the key pattern when Keys is empty.
+	Keys        []string        // Key patterns in precedence order (e.g. "j", "down").
+	Disabled    bool            // Disables matching and invocation when true.
+	Action      func()          // Action invoked on shortcut, palette, button, or HelpBar activation.
+	Handler     func(*KeyEvent) // Optional raw key handler; takes precedence over Action when set.
 }
 
 // Command defines one action for shortcuts, buttons, help, and the command palette.

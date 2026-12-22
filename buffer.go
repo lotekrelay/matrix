@@ -788,6 +788,7 @@ func isPurePrintableASCII(s string) bool {
 type styledLine struct {
 	spans []Span
 	width int
+	dir   TextDirection
 }
 
 // wrapStyledSpans wraps a sequence of inline [Span] runs across maxW columns while preserving
@@ -826,7 +827,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 				w := gr.Width()
 				r, rLen := utf8.DecodeRuneInString(s)
 				isTab := !expandTabs && s == "\t"
-				if w <= 0 && !isTab && r != '\u200b' {
+				if w <= 0 && !isTab && r != '\u200b' && !isBidiControlRune(r) {
 					continue
 				}
 				toks = append(toks, graphemeTok{
@@ -845,6 +846,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 	var run strings.Builder
 	var current *Style
 	var lines []styledLine
+	var paraDir TextDirection
 	flushRun := func(line *styledLine) {
 		if run.Len() > 0 && len(line.spans) > 0 {
 			line.spans[len(line.spans)-1].Text = run.String()
@@ -854,6 +856,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 	}
 	pushLine := func(line *styledLine) {
 		flushRun(line)
+		line.dir = paraDir
 		lines = append(lines, *line)
 		*line = styledLine{}
 	}
@@ -881,8 +884,19 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 	rawParagraphs = append(rawParagraphs, toks[start:])
 
 	for _, para := range rawParagraphs {
+		paraDir = base.Direction
+		if paraDir == DirAuto {
+			depth := 0
+			paraDir = DirLTR
+			for _, tk := range para {
+				if d, ok := stepDirection(tk.str, &depth); ok {
+					paraDir = d
+					break
+				}
+			}
+		}
 		if len(para) == 0 {
-			lines = append(lines, styledLine{})
+			lines = append(lines, styledLine{dir: paraDir})
 			continue
 		}
 		switch mode {
@@ -951,7 +965,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 				i++
 			}
 			if i >= n {
-				lines = append(lines, styledLine{})
+				lines = append(lines, styledLine{dir: paraDir})
 				continue
 			}
 
@@ -1068,7 +1082,7 @@ func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expa
 			if ln.width > 0 || len(ln.spans) > 0 {
 				pushLine(&ln)
 			} else {
-				lines = append(lines, styledLine{})
+				lines = append(lines, styledLine{dir: paraDir})
 			}
 		}
 	}
@@ -1979,6 +1993,7 @@ type borderSpec struct {
 	gradOffset int
 	title      string
 	titleAlign TextAlign
+	titleDir   TextDirection
 	titleFG    Color
 }
 
@@ -2092,23 +2107,32 @@ func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
 			avail := endX - startX + 1
 			padded := " " + spec.title + " "
 			tw := StringWidth(padded)
+			titleDir := spec.titleDir
+			if titleDir == DirAuto {
+				titleDir = DetectDirection(spec.title)
+			}
 			if tw > avail {
 				padded = Truncate(padded, avail, "…")
 				tw = StringWidth(padded)
 			}
+			visualTitle, resolvedDir := ReorderBidi(padded, titleDir)
 			tx := startX + 1
 			switch spec.titleAlign {
 			case TextCenter:
 				tx = startX + (avail-tw)/2
 			case TextRight:
 				tx = endX - tw
+			case TextAuto:
+				if resolvedDir == DirRTL {
+					tx = endX - tw
+				}
 			}
 			tx = max(startX, min(tx, endX+1-tw))
 			tfg := spec.titleFG
 			if !tfg.IsSet() {
 				tfg = edgeFG(0, tx-x0)
 			}
-			b.drawText(tx, y0, endX-tx+1, padded, tfg, spec.bg, NoColor, AttrBold, "")
+			b.drawText(tx, y0, endX-tx+1, visualTitle, tfg, spec.bg, NoColor, AttrBold, "")
 		}
 	}
 

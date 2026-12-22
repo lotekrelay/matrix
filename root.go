@@ -231,6 +231,7 @@ type Root struct {
 	probeState        *probeState
 	winState          appliedWindowState
 	windowFocused     bool
+	lastInputAt       time.Time
 	hoveredNode       *HostNode
 	hoverPath         []*HostNode
 	mouseShape        MouseShape
@@ -263,6 +264,9 @@ type Root struct {
 	queryPendingCount   atomic.Int32
 
 	keySubs           subList[func(*KeyEvent)]
+	keyUpSubs         subList[func(*KeyEvent)]
+	pasteSubs         subList[func(*PasteEvent)]
+	activitySubs      subList[func()]
 	sizeSubs          subList[func(Rect)]
 	winFocusSubs      subList[func(bool)]
 	clipboardSubs     subList[func(string, bool)]
@@ -479,6 +483,65 @@ func (e *Root) WindowFocused() bool {
 	return e.windowFocused
 }
 
+// LastInputAt returns the timestamp of the most recent keyboard, mouse, or paste input event,
+// or the root creation timestamp if no input has arrived yet.
+func (e *Root) LastInputAt() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastInputAt
+}
+
+// Bell emits the terminal alert bell (BEL, 0x07) unless the terminal uses [ProfilePlain]
+// or output is inactive.
+func (e *Root) Bell() {
+	if e.isStopping() || e.terminalReleased.Load() {
+		return
+	}
+	if e.Capabilities().ColorProfile == ProfilePlain {
+		return
+	}
+	if !e.lockTermWrite() {
+		return
+	}
+	defer e.termWriteMu.Unlock()
+	if e.isStopping() || e.terminalReleased.Load() || e.Capabilities().ColorProfile == ProfilePlain {
+		return
+	}
+	_, _ = io.WriteString(e.term, "\x07")
+}
+
+// Notify emits a terminal desktop notification using the best protocol supported by the active
+// terminal capabilities (OSC 99 for Kitty, OSC 777 for rxvt/WezTerm/Ghostty/foot/VTE, or OSC 9
+// fallback). It is a no-op under [ProfilePlain], when both Title and Body are empty, or when
+// [Notification.OnlyWhenUnfocused] is set while the terminal window has focus.
+func (e *Root) Notify(n Notification) {
+	if e.isStopping() || e.terminalReleased.Load() {
+		return
+	}
+	if n.OnlyWhenUnfocused && e.WindowFocused() {
+		return
+	}
+	seq := encodeNotification(n, e.Capabilities())
+	if seq == "" {
+		return
+	}
+	if !e.lockTermWrite() {
+		return
+	}
+	defer e.termWriteMu.Unlock()
+	if e.isStopping() || e.terminalReleased.Load() {
+		return
+	}
+	if n.OnlyWhenUnfocused && e.WindowFocused() {
+		return
+	}
+	seq = encodeNotification(n, e.Capabilities())
+	if seq == "" {
+		return
+	}
+	_, _ = io.WriteString(e.term, seq)
+}
+
 // ActiveFocusID returns the ID of the currently focused element, or "" when nothing is focused.
 func (e *Root) ActiveFocusID() string {
 	return e.focus.Active()
@@ -657,7 +720,12 @@ func RunContext(ctx context.Context, element Node, opts ...Option) error {
 	return root.Run(ctx)
 }
 
-var _ runtimeServices = (*Root)(nil)
+var (
+	_ runtimeServices        = (*Root)(nil)
+	_ inputLifecycleServices = (*Root)(nil)
+	_ attentionServices      = (*Root)(nil)
+	_ screenProvider         = (*Root)(nil)
+)
 
 const (
 	defaultWorkerGrace        = 250 * time.Millisecond
@@ -1085,6 +1153,7 @@ func newRoot(opts options) (*Root, error) {
 	} else {
 		e.clock = &engineRealClock{engine: e}
 	}
+	e.lastInputAt = e.clock.Now()
 
 	e.renderer = newDiffRenderer(w, h, initialCaps.ColorProfile)
 	e.renderer.Inline = opts.Inline
@@ -1699,6 +1768,31 @@ func (e *Root) subscribeWindowSize(fn func(Rect)) Cleanup {
 }
 func (e *Root) subscribeKey(fn func(*KeyEvent)) Cleanup {
 	return subscribeLocked(&e.mu, &e.keySubs, fn)
+}
+func (e *Root) subscribeKeyUp(fn func(*KeyEvent)) Cleanup {
+	return subscribeLocked(&e.mu, &e.keyUpSubs, fn)
+}
+func (e *Root) subscribePaste(fn func(*PasteEvent)) Cleanup {
+	return subscribeLocked(&e.mu, &e.pasteSubs, fn)
+}
+func (e *Root) subscribeActivity(fn func()) Cleanup {
+	return subscribeLocked(&e.mu, &e.activitySubs, fn)
+}
+
+func (e *Root) recordInputActivity() {
+	now := time.Now()
+	if e.clock != nil {
+		now = e.clock.Now()
+	}
+	e.mu.Lock()
+	if e.lastInputAt.IsZero() || !now.Before(e.lastInputAt) {
+		e.lastInputAt = now
+	}
+	subs := e.activitySubs.clone()
+	e.mu.Unlock()
+	for _, fn := range subs {
+		fn()
+	}
 }
 
 func (e *Root) storeClipboard(text string, primary bool) []func(string, bool) {

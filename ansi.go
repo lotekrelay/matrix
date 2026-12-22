@@ -7,6 +7,24 @@ import (
 	"github.com/rivo/uniseg"
 )
 
+// NotifyUrgency hints the importance level of a terminal desktop [Notification].
+type NotifyUrgency uint8
+
+// NotifyUrgency constants specify importance hints for [Notification].
+const (
+	NotifyNormal NotifyUrgency = iota
+	NotifyLow
+	NotifyCritical
+)
+
+// Notification describes a terminal desktop notification emitted via [Root.Notify] or [AppHandle.Notify].
+type Notification struct {
+	Title             string        // Short notification heading.
+	Body              string        // Primary notification message.
+	Urgency           NotifyUrgency // Importance hint for supporting terminals.
+	OnlyWhenUnfocused bool          // Suppress the notification while the terminal window has OS focus.
+}
+
 // ParseANSI parses an ANSI-styled string containing SGR escape sequences and OSC 8 hyperlinks
 // into [Span] runs in a single pass. It drops non-styling CSI, OSC, DCS, APC, SOS, PM, and ESC
 // sequences and C0/C1 control characters other than '\n' and '\t'.
@@ -960,4 +978,104 @@ func sanitizePlain(s string) string {
 		i += size
 	}
 	return sb.String()
+}
+
+func sanitizeNotificationText(s string, stripSemicolon bool) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); {
+		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
+			i = seq.end
+			continue
+		}
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b == '\n' || b == '\t':
+				sb.WriteByte(' ')
+			case b < 0x20 || b == 0x7f:
+			case stripSemicolon && b == ';':
+			default:
+				sb.WriteByte(b)
+			}
+			i++
+			continue
+		}
+		if _, size, ok := decodeC1(s, i); ok {
+			i += size
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		sb.WriteString(s[i : i+size])
+		i += size
+	}
+	return sb.String()
+}
+
+type notifyProtocol uint8
+
+const (
+	notifyOSC9 notifyProtocol = iota
+	notifyOSC99
+	notifyOSC777
+)
+
+func selectNotificationProtocol(caps Capabilities) notifyProtocol {
+	name := strings.ToLower(caps.TerminalName)
+	switch {
+	case strings.Contains(name, "kitty"):
+		return notifyOSC99
+	case containsAny(name, "rxvt", "wezterm", "ghostty", "foot", "vte"):
+		return notifyOSC777
+	case name != "":
+		return notifyOSC9
+	case caps.KittyGraphics && !caps.ITerm2Graphics:
+		return notifyOSC99
+	default:
+		return notifyOSC9
+	}
+}
+
+func encodeNotification(n Notification, caps Capabilities) string {
+	if caps.ColorProfile == ProfilePlain {
+		return ""
+	}
+	proto := selectNotificationProtocol(caps)
+	stripSemi := proto != notifyOSC99
+	title := sanitizeNotificationText(n.Title, stripSemi)
+	body := sanitizeNotificationText(n.Body, stripSemi)
+	if title == "" && body == "" {
+		return ""
+	}
+	switch proto {
+	case notifyOSC99:
+		u := "1"
+		switch n.Urgency {
+		case NotifyLow:
+			u = "0"
+		case NotifyCritical:
+			u = "2"
+		}
+		if body == "" {
+			return "\x1b]99;i=1:d=1:u=" + u + ";" + title + "\x1b\\"
+		}
+		if title == "" {
+			return "\x1b]99;i=1:d=1:u=" + u + ":p=body;" + body + "\x1b\\"
+		}
+		return "\x1b]99;i=1:d=0:u=" + u + ";" + title + "\x1b\\\x1b]99;i=1:d=1:p=body;" + body + "\x1b\\"
+	case notifyOSC777:
+		return "\x1b]777;notify;" + title + ";" + body + "\x1b\\"
+	default:
+		if title != "" && body != "" {
+			return "\x1b]9;" + title + ": " + body + "\x1b\\"
+		}
+		if title != "" {
+			return "\x1b]9;" + title + "\x1b\\"
+		}
+		return "\x1b]9;" + body + "\x1b\\"
+	}
 }

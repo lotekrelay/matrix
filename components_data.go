@@ -14,17 +14,27 @@ import (
 	"unsafe"
 )
 
+// ScrollHandle exposes imperative scroll controls on a mounted [ScrollView].
+type ScrollHandle struct {
+	ScrollTo    func(x, y int) // Scrolls to the clamped offset (x, y).
+	ScrollToEnd func()         // Scrolls to the bottommost vertical offset and re-engages FollowEnd when enabled.
+	AtBottom    func() bool    // Reports whether the viewport is currently at the bottommost vertical offset.
+}
+
 // ScrollViewProps configures a scrollable container [ScrollView] with an optional Neo scrollbar.
 type ScrollViewProps struct {
-	Scroll         *ScrollOffset      // Controlled scroll offset owned by the parent.
-	DefaultScroll  ScrollOffset       // Initial scroll offset when Scroll is nil.
-	HideScrollbar  bool               // Hides the vertical scrollbar indicator.
-	HorizontalStep int                // Horizontal scroll step in cells for Left/Right and Shift+Wheel (default 4).
-	ID             string             // Focus and element identifier (auto-generated when Focusable and empty).
-	Focusable      bool               // Registers the viewport as a keyboard focus target.
-	AutoFocus      bool               // Requests focus automatically when mounted and Focusable is true.
-	Style          Style              // Layout and visual style overrides (defaults width and height to 100%).
-	OnScroll       func(ScrollOffset) // Called with the new offset whenever scrolling occurs.
+	Scroll           *ScrollOffset       // Controlled scroll offset owned by the parent.
+	DefaultScroll    ScrollOffset        // Initial scroll offset when Scroll is nil.
+	FollowEnd        bool                // Stays pinned to the bottom as content grows until the user scrolls up.
+	HideScrollbar    bool                // Hides the vertical scrollbar indicator.
+	HorizontalStep   int                 // Horizontal scroll step in cells for Left/Right and Shift+Wheel (default 4).
+	ID               string              // Focus and element identifier (auto-generated when Focusable and empty).
+	Focusable        bool                // Registers the viewport as a keyboard focus target.
+	AutoFocus        bool                // Requests focus automatically when mounted and Focusable is true.
+	Style            Style               // Layout and visual style overrides (defaults width and height to 100%).
+	OnScroll         func(ScrollOffset)  // Called with the new offset whenever scrolling occurs.
+	OnAtBottomChange func(bool)          // Called when the viewport enters or leaves the bottommost vertical offset.
+	HandleRef        *Ref[*ScrollHandle] // Populated with imperative scroll controls while mounted.
 }
 
 // ScrollView renders a scrollable viewport with keyboard/wheel scrolling and a Neo scrollbar indicator.
@@ -745,30 +755,136 @@ func rowBody(rows []Node, click func(*MouseEvent)) Node {
 	return Col(Props{Style: NewStyle().Flex(1).HPct(100).Clip(), OnClick: click}, rows...)
 }
 
+type atBottomState struct {
+	known bool
+	value bool
+}
+
+type scrollActions struct {
+	scrollTo    func(x, y int)
+	scrollToEnd func()
+	atBottom    func() bool
+}
+
 var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 	nodeRef := UseRef(c, (*HostNode)(nil))
 	offset, setOffset := useControlValue(c, p.Scroll, p.DefaultScroll, p.OnScroll)
+	offsetRef := UseRef(c, offset)
+	followingRef := UseRef(c, p.FollowEnd)
+	prevFollowRef := UseRef(c, p.FollowEnd)
+	atBottomRef := UseRef(c, atBottomState{})
+	actionsRef := UseRef(c, scrollActions{})
 	contentH, setContentH := UseState(c, 0)
 	viewH, setViewH := UseState(c, 0)
 
+	reportAtBottom := func(at bool) {
+		st := atBottomRef.Current
+		if !st.known {
+			atBottomRef.Current = atBottomState{known: true, value: at}
+			return
+		}
+		if st.value != at {
+			atBottomRef.Current.value = at
+			if p.OnAtBottomChange != nil {
+				p.OnAtBottomChange(at)
+			}
+		}
+	}
+
+	applyScroll := func(x, y int, updateFollow bool) {
+		n := nodeRef.Current
+		cur := offsetRef.Current
+		nx, ny := max(0, x), max(0, y)
+		maxY := 0
+		if n != nil {
+			maxX, my := n.ScrollBounds()
+			maxY = my
+			nx = max(0, min(maxX, x))
+			ny = max(0, min(maxY, y))
+		}
+		if updateFollow {
+			if ny < maxY {
+				followingRef.Current = false
+			} else if p.FollowEnd {
+				followingRef.Current = true
+			}
+		}
+		if n != nil && (n.ContentRect().H > 0 || !n.Bounds().Empty()) {
+			reportAtBottom(ny >= maxY)
+		}
+		next := ScrollOffset{X: nx, Y: ny}
+		if next != cur {
+			offsetRef.Current = next
+			setOffset(next)
+		}
+	}
+
+	scrollToEnd := func() {
+		if p.FollowEnd {
+			followingRef.Current = true
+		}
+		n := nodeRef.Current
+		if n == nil {
+			return
+		}
+		maxX, maxY := n.ScrollBounds()
+		cur := offsetRef.Current
+		nx := max(0, min(maxX, cur.X))
+		if n.ContentRect().H > 0 || !n.Bounds().Empty() {
+			reportAtBottom(true)
+		}
+		next := ScrollOffset{X: nx, Y: maxY}
+		if next != cur {
+			offsetRef.Current = next
+			setOffset(next)
+		}
+	}
+
+	atBottom := func() bool {
+		n := nodeRef.Current
+		if n == nil {
+			return p.FollowEnd
+		}
+		_, maxY := n.ScrollBounds()
+		return offsetRef.Current.Y >= maxY
+	}
+
 	syncMetrics := func() {
-		if n := nodeRef.Current; n != nil {
-			maxX, maxY := n.ScrollBounds()
-			vh := n.ContentRect().H
-			ch := vh + maxY
-			if vh != viewH {
-				setViewH(vh)
+		n := nodeRef.Current
+		if n == nil {
+			return
+		}
+		maxX, maxY := n.ScrollBounds()
+		vh := n.ContentRect().H
+		ch := vh + maxY
+		if vh != viewH {
+			setViewH(vh)
+		}
+		if ch != contentH {
+			setContentH(ch)
+		}
+		cur := offsetRef.Current
+		nx, ny := cur.X, cur.Y
+		if p.Scroll == nil {
+			nx = max(0, min(maxX, cur.X))
+			if p.FollowEnd && followingRef.Current {
+				ny = maxY
+			} else {
+				ny = max(0, min(maxY, cur.Y))
 			}
-			if ch != contentH {
-				setContentH(ch)
+			if nx != cur.X || ny != cur.Y {
+				next := ScrollOffset{X: nx, Y: ny}
+				offsetRef.Current = next
+				setOffset(next)
 			}
-			if p.Scroll == nil {
-				nx := max(0, min(maxX, offset.X))
-				ny := max(0, min(maxY, offset.Y))
-				if nx != offset.X || ny != offset.Y {
-					setOffset(ScrollOffset{X: nx, Y: ny})
-				}
-			}
+		} else if p.FollowEnd && followingRef.Current && cur.Y != maxY {
+			ny = maxY
+			next := ScrollOffset{X: nx, Y: ny}
+			offsetRef.Current = next
+			setOffset(next)
+		}
+		if vh > 0 || !n.Bounds().Empty() {
+			reportAtBottom(ny >= maxY)
 		}
 	}
 
@@ -782,12 +898,15 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 			return false
 		}
 		maxX, _ := n.ScrollBounds()
-		if maxX <= 0 && offset.X <= 0 {
+		cur := offsetRef.Current
+		if maxX <= 0 && cur.X <= 0 {
 			return false
 		}
-		nx := max(0, min(maxX, offset.X+delta))
-		if nx != offset.X {
-			setOffset(ScrollOffset{X: nx, Y: offset.Y})
+		nx := max(0, min(maxX, cur.X+delta))
+		if nx != cur.X {
+			next := ScrollOffset{X: nx, Y: cur.Y}
+			offsetRef.Current = next
+			setOffset(next)
 		}
 		return true
 	}
@@ -795,16 +914,44 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 		if ev.Mod != ModNone {
 			return
 		}
-		var dx int
 		switch ev.Key {
 		case KeyLeft:
-			dx = -hStep
+			if scrollX(-hStep) {
+				ev.StopPropagation()
+				ev.PreventDefault()
+			}
 		case KeyRight:
-			dx = hStep
-		default:
-			return
-		}
-		if scrollX(dx) {
+			if scrollX(hStep) {
+				ev.StopPropagation()
+				ev.PreventDefault()
+			}
+		case KeyUp, KeyDown, KeyPageUp, KeyPageDown, KeyHome, KeyEnd:
+			n := nodeRef.Current
+			if n == nil {
+				return
+			}
+			_, maxY := n.ScrollBounds()
+			if maxY <= 0 {
+				return
+			}
+			page := max(1, n.ContentRect().H-1)
+			cur := offsetRef.Current
+			var targetY int
+			switch ev.Key {
+			case KeyUp:
+				targetY = cur.Y - 1
+			case KeyDown:
+				targetY = cur.Y + 1
+			case KeyPageUp:
+				targetY = cur.Y - page
+			case KeyPageDown:
+				targetY = cur.Y + page
+			case KeyHome:
+				targetY = 0
+			case KeyEnd:
+				targetY = maxY
+			}
+			applyScroll(cur.X, targetY, true)
 			ev.StopPropagation()
 			ev.PreventDefault()
 		}
@@ -829,6 +976,40 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 		}
 	}
 
+	UseInsertionEffect(c, func() Cleanup {
+		offsetRef.Current = offset
+		if p.FollowEnd != prevFollowRef.Current {
+			prevFollowRef.Current = p.FollowEnd
+			followingRef.Current = p.FollowEnd
+		}
+		actionsRef.Current = scrollActions{
+			scrollTo:    func(x, y int) { applyScroll(x, y, true) },
+			scrollToEnd: scrollToEnd,
+			atBottom:    atBottom,
+		}
+		return nil
+	})
+	UseImperativeHandle(c, p.HandleRef, func() *ScrollHandle {
+		return &ScrollHandle{
+			ScrollTo: func(x, y int) {
+				if fn := actionsRef.Current.scrollTo; fn != nil {
+					fn(x, y)
+				}
+			},
+			ScrollToEnd: func() {
+				if fn := actionsRef.Current.scrollToEnd; fn != nil {
+					fn()
+				}
+			},
+			AtBottom: func() bool {
+				if fn := actionsRef.Current.atBottom; fn != nil {
+					return fn()
+				}
+				return false
+			},
+		}
+	}, OnMount)
+
 	// A scroll view needs a focus target, but doesn't render focus styling.
 	autoID := UseID(c)
 	focusID := p.ID
@@ -850,7 +1031,7 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 	if p.HideScrollbar {
 		barH = 0
 	}
-	bar := useScrollbar(c, barH, viewH, contentH, offset.Y, func(y int) { setOffset(ScrollOffset{X: offset.X, Y: y}) })
+	bar := useScrollbar(c, barH, viewH, contentH, offset.Y, func(y int) { applyScroll(offsetRef.Current.X, y, true) })
 
 	return Row(Props{Style: st},
 		Col(Props{
@@ -865,7 +1046,9 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 			},
 			OnKeyDown: onKeyDown,
 			OnWheel:   onWheel,
-			OnScroll:  setOffset,
+			OnScroll: func(next ScrollOffset) {
+				applyScroll(next.X, next.Y, true)
+			},
 		}, c.Children()...),
 		bar,
 	)

@@ -441,20 +441,29 @@ func unfocusedPasteTarget(root *HostNode, portals []*HostNode) *HostNode {
 	if !trapped {
 		scope = scope[:1]
 	}
+	queue := make([]*HostNode, 0, len(scope))
 	for _, n := range scope {
-		if n == nil {
-			continue
+		if n != nil {
+			queue = append(queue, n)
 		}
-		if n.handlers.OnPaste != nil {
-			return n
+	}
+	var match *HostNode
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if (cur.handlers.OnPaste != nil || cur.handlers.OnPasteCapture != nil) &&
+			!cur.rect.Empty() && !cur.clipRect.Empty() {
+			if match != nil {
+				return nil
+			}
+			match = cur
 		}
-		for _, ch := range n.children {
-			if ch != nil && ch.handlers.OnPaste != nil {
-				return ch
+		for _, ch := range cur.children {
+			if ch != nil {
+				queue = append(queue, ch)
 			}
 		}
 	}
-	return nil
+	return match
 }
 
 func lastFocusTrap(n *HostNode) *HostNode {

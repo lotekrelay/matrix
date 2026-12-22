@@ -11,17 +11,19 @@ import (
 	"time"
 )
 
-// PopoverProps configures an anchored panel. Size is in cells.
+// PopoverProps configures an anchored [Popover] panel. Dimensions are in cells.
 type PopoverProps struct {
 	Open          bool   // Whether the popover panel is visible.
 	Width, Height int    // Panel dimensions in cells; zero uses defaults.
-	Above         bool   // Prefer anchoring above the trigger when space permits.
+	Above         bool   // Prefer anchoring above the anchor rectangle when space permits.
+	NonModal      bool   // Omit the focus trap and click-blocking backdrop so focus stays on the trigger.
+	AnchorRect    *Rect  // Explicit anchor rectangle in terminal coordinates; overrides measured trigger bounds when non-empty.
 	Content       Node   // Content rendered inside the popover surface.
-	OnClose       func() // Invoked on Escape or an outside click.
+	OnClose       func() // Invoked on Escape or, when modal, an outside click.
 	Style         Style  // Style applied to the trigger wrapper box.
 }
 
-// Popover displays Content beside its trigger and dismisses on Escape or an outside click.
+// Popover displays Content beside its trigger or [PopoverProps.AnchorRect] and dismisses on Escape or, when modal, an outside click.
 func Popover(props PopoverProps, trigger Node) *Element { return popoverComp(props, trigger) }
 
 // DialogProps configures a modal Neo morphonic [Dialog] rendered inside a focus-trapped [Portal].
@@ -29,7 +31,7 @@ type DialogProps struct {
 	Open       bool      // Whether the dialog is visible.
 	Title      string    // Primary heading shown in the dialog header.
 	Subtitle   string    // Secondary text shown under the title.
-	Footer     Node      // Action bar rendered in the dialog header/footer slot.
+	Footer     Node      // Optional footer node rendered at the bottom of the dialog.
 	Width      int       // Card width in cells; zero sizes automatically to the viewport.
 	Glass      bool      // Enable translucent glass surface styling.
 	Rounded    Radius    // Corner radius; defaults to [RadiusLG].
@@ -254,13 +256,17 @@ func ToastTrigger(props ...ToastTriggerProps) *Element {
 
 // CommandPaletteProps configures a modal fuzzy-filtering [CommandPalette].
 type CommandPaletteProps struct {
-	Open        bool          // Whether the command palette is open.
-	Commands    []CommandItem // Command items available for fuzzy search.
-	Placeholder string        // Search input placeholder; defaults to "Type a command…".
-	Width       int           // Palette card width in cells; zero sizes automatically to the viewport.
-	Glass       bool          // Enable translucent glass surface styling.
-	ID          string        // Optional element identifier for the palette surface.
-	OnClose     func()        // Invoked on Escape, backdrop click, or after running a command.
+	Open                bool          // Whether the command palette is open.
+	Commands            []CommandItem // Command items available for search or display.
+	Query               *string       // Controlled search query owned by the parent.
+	OnQueryChange       func(string)  // Invoked whenever the palette query changes.
+	DisableClientFilter bool          // Skip built-in fuzzy filtering and show Commands in caller order.
+	Loading             bool          // Display a subtle loading indicator in the search row.
+	Placeholder         string        // Search input placeholder; defaults to "Type a command…".
+	Width               int           // Palette card width in cells; zero sizes automatically to the viewport.
+	Glass               bool          // Enable translucent glass surface styling.
+	ID                  string        // Optional element identifier for the palette surface.
+	OnClose             func()        // Invoked on Escape, backdrop click, or after running a command.
 }
 
 // CommandPalette renders a modal fuzzy-filtering Neo command launcher.
@@ -466,9 +472,15 @@ func useDismiss(c *Ctx, open bool, level int, closeFn func()) {
 
 var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 	win := UseWindowSize(c)
-	ref, anchor := UseMeasure(c)
+	ref, measured := UseMeasure(c)
 	level := useOverlayLevel(c, p.Open, zLayerPopover)
-	useDismiss(c, p.Open, level, p.OnClose)
+	useDismiss(c, p.Open && (!p.NonModal || p.OnClose != nil), level, p.OnClose)
+
+	anchor := measured
+	if p.AnchorRect != nil && !p.AnchorRect.Empty() {
+		anchor = *p.AnchorRect
+	}
+
 	var popup Node
 	if p.Open && !anchor.Empty() {
 		w, h := p.Width, p.Height
@@ -483,18 +495,115 @@ var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 		if r.W >= 16 {
 			surfSt = surfSt.PadXY(1, 0)
 		}
-		popup = modalPortal(level, true, NewStyle().WPct(100).HPct(100), p.OnClose,
-			Surface(SurfaceProps{
-				Style:     surfSt,
-				Opaque:    true,
-				Elevation: 3,
-				Shadow:    true,
-				Rounded:   RadiusLG,
-				OnClick:   stopClick,
-			}, p.Content),
-		)
+		panel := Surface(SurfaceProps{
+			Style:     surfSt,
+			Opaque:    true,
+			Elevation: 3,
+			Shadow:    true,
+			Rounded:   RadiusLG,
+			OnClick:   stopClick,
+		}, p.Content)
+		if p.NonModal {
+			popup = PortalWith(PortalProps{ZIndex: level, FocusTrap: false}, panel)
+		} else {
+			popup = modalPortal(level, true, NewStyle().WPct(100).HPct(100), p.OnClose, panel)
+		}
 	}
-	return Fragment(Box(Props{Style: p.Style, Ref: ref}, c.Children()...), popup)
+	children := c.Children()
+	if len(children) == 0 && p.Style.Equal(Style{}) {
+		return popup
+	}
+	return Fragment(Box(Props{Style: p.Style, Ref: ref}, children...), popup)
+})
+
+type dialogScrollBodyProps struct {
+	gap      int
+	onTop    func() bool
+	children []Node
+}
+
+var dialogScrollBody = Component(func(c *Ctx, p dialogScrollBodyProps) Node {
+	scrollRef := UseRef(c, (*HostNode)(nil))
+	offset, setOffset := UseState(c, ScrollOffset{})
+	contentH, setContentH := UseState(c, 0)
+	viewH, setViewH := UseState(c, 0)
+
+	syncMetrics := func() {
+		n := scrollRef.Current
+		if n == nil {
+			return
+		}
+		maxX, maxY := n.ScrollBounds()
+		vh := n.ContentRect().H
+		ch := vh + maxY
+		if vh != viewH {
+			setViewH(vh)
+		}
+		if ch != contentH {
+			setContentH(ch)
+		}
+		nx := max(0, min(maxX, offset.X))
+		ny := max(0, min(maxY, offset.Y))
+		if nx != offset.X || ny != offset.Y {
+			setOffset(ScrollOffset{X: nx, Y: ny})
+		}
+	}
+
+	UseKey(c, func(ev *KeyEvent) {
+		if ev == nil || ev.Mod != ModNone || ev.PropagationStopped() || ev.DefaultPrevented() {
+			return
+		}
+		if p.onTop != nil && !p.onTop() {
+			return
+		}
+		n := scrollRef.Current
+		if n == nil {
+			return
+		}
+		_, maxY := n.ScrollBounds()
+		if maxY <= 0 {
+			return
+		}
+		page := max(1, n.ContentRect().H-1)
+		var target int
+		switch ev.Key {
+		case KeyUp:
+			target = offset.Y - 1
+		case KeyDown:
+			target = offset.Y + 1
+		case KeyPageUp:
+			target = offset.Y - page
+		case KeyPageDown:
+			target = offset.Y + page
+		case KeyHome:
+			target = 0
+		case KeyEnd:
+			target = maxY
+		default:
+			return
+		}
+		ny := max(0, min(maxY, target))
+		if ny != offset.Y {
+			setOffset(ScrollOffset{X: offset.X, Y: ny})
+			ev.StopPropagation()
+			ev.PreventDefault()
+		}
+	})
+
+	bar := useScrollbar(c, viewH, viewH, contentH, offset.Y, func(y int) {
+		setOffset(ScrollOffset{X: offset.X, Y: y})
+	})
+
+	return Row(Props{Style: NewStyle().WPct(100).Grow(1)},
+		Col(Props{
+			Ref:      scrollRef,
+			Scroll:   &offset,
+			Style:    NewStyle().Flex(1).GapAll(p.gap).Scroll(),
+			OnLayout: func(Rect) { syncMetrics() },
+			OnScroll: setOffset,
+		}, p.children...),
+		bar,
+	)
 })
 
 var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
@@ -502,7 +611,14 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	win := UseWindowSize(c)
 
 	level := useOverlayLevel(c, p.Open, zLayerDialog)
-	useDismiss(c, p.Open, level, p.OnClose)
+	onTop := useTopOverlay(c, p.Open, level)
+	UseKey(c, func(ev *KeyEvent) {
+		if p.Open && ev.Key == KeyEscape && p.OnClose != nil && onTop() {
+			ev.StopPropagation()
+			ev.PreventDefault()
+			p.OnClose()
+		}
+	})
 	if !p.Open {
 		return nil
 	}
@@ -521,19 +637,32 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 		backdropBG = th.Backdrop
 	}
 
+	maxH := max(1, win.H)
 	st := p.Style
+	if callerMaxH, ok := st.MaxHeight.Resolve(win.H); ok && callerMaxH > 0 {
+		maxH = min(maxH, callerMaxH)
+	}
 	st.Width = Cells(min(w, win.W))
-	st.MaxHeight = Cells(max(1, win.H))
+	st.MaxHeight = Cells(maxH)
 	if win.H < 16 && st.Padding == (Edges{}) {
 		st.Padding = PadXY(1, 0)
 	}
 	st.Overflow = OverflowHidden
 
-	card := Box(Props{OnClick: stopClick}, Card(CardProps{
+	var body []Node
+	if children := c.Children(); len(children) > 0 {
+		body = []Node{dialogScrollBody(dialogScrollBodyProps{
+			gap:      max(0, p.Style.Gap),
+			onTop:    onTop,
+			children: children,
+		})}
+	}
+
+	card := Box(Props{Style: NewStyle().MaxH(maxH), OnClick: stopClick}, Card(CardProps{
 		ID:        p.ID,
 		Title:     p.Title,
 		Subtitle:  p.Subtitle,
-		Action:    p.Footer,
+		Footer:    p.Footer,
 		Closable:  !p.HideClose && p.OnClose != nil,
 		OnClose:   p.OnClose,
 		Elevation: 4,
@@ -543,7 +672,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 		Rounded:   rad,
 		Role:      p.Role,
 		Style:     st,
-	}, c.Children()...))
+	}, body...))
 
 	return modalPortal(level, true, Style{
 		Width:          Pct(100),
@@ -1802,23 +1931,72 @@ var toastTriggerComp = Component(func(c *Ctx, p ToastTriggerProps) Node {
 
 type scoredCommand struct {
 	cmd       CommandItem
+	rank      int
 	score     int
 	positions []int
 }
 
+func matchCommandItem(query string, cmd CommandItem) (rank, score int, positions []int, ok bool) {
+	if query == "" {
+		return 0, 1, nil, true
+	}
+	if sc, pos, matched := FuzzyMatch(query, cmd.Title); matched {
+		return 2, sc, pos, true
+	}
+	bestRank, bestScore := -1, 0
+	try := func(r int, candidate string) {
+		if candidate == "" {
+			return
+		}
+		if sc, _, matched := FuzzyMatch(query, candidate); matched && (r > bestRank || (r == bestRank && sc > bestScore)) {
+			bestRank, bestScore = r, sc
+		}
+	}
+	if cmd.Category != "" {
+		try(1, cmd.Category+" "+cmd.Title)
+	}
+	for _, kw := range cmd.Keywords {
+		try(1, kw)
+	}
+	try(0, cmd.Description)
+	if bestRank < 0 {
+		return 0, 0, nil, false
+	}
+	return bestRank, bestScore, nil, true
+}
+
 var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
-	query, setQuery := UseState(c, "")
+	localQuery, setLocalQuery := UseState(c, "")
+	query := localQuery
+	if p.Query != nil {
+		query = *p.Query
+	}
 	selIdx, setSelIdx := UseState(c, 0)
 	prevOpen := UseRef(c, p.Open)
+	pendingResetNotify := UseRef(c, false)
 	if p.Open != prevOpen.Current {
 		prevOpen.Current = p.Open
 		if p.Open {
-			query = ""
 			selIdx = 0
-			setQuery("")
 			setSelIdx(0)
+			if p.Query == nil {
+				if localQuery != "" {
+					pendingResetNotify.Current = true
+				}
+				query = ""
+				setLocalQuery("")
+			}
 		}
 	}
+	UseLayoutEffect(c, func() Cleanup {
+		if pendingResetNotify.Current {
+			pendingResetNotify.Current = false
+			if p.OnQueryChange != nil {
+				p.OnQueryChange("")
+			}
+		}
+		return nil
+	}, p.Open)
 
 	th := UseTheme(c)
 	win := UseWindowSize(c)
@@ -1827,27 +2005,30 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		if !p.Open {
 			return nil
 		}
+		if p.DisableClientFilter {
+			out := make([]scoredCommand, len(p.Commands))
+			for i, cmd := range p.Commands {
+				out[i] = scoredCommand{cmd: cmd, score: 1}
+			}
+			return out
+		}
 		q := strings.TrimSpace(query)
 		out := make([]scoredCommand, 0, len(p.Commands))
 		for _, cmd := range p.Commands {
-			sc, pos, ok := FuzzyMatch(q, cmd.Title)
-			if !ok && cmd.Category != "" {
-				var catOK bool
-				sc, _, catOK = FuzzyMatch(q, cmd.Category+" "+cmd.Title)
-				ok = catOK
-				pos = nil
-			}
-			if ok {
-				out = append(out, scoredCommand{cmd: cmd, score: sc, positions: pos})
+			if rk, sc, pos, ok := matchCommandItem(q, cmd); ok {
+				out = append(out, scoredCommand{cmd: cmd, rank: rk, score: sc, positions: pos})
 			}
 		}
 		if q != "" {
 			slices.SortStableFunc(out, func(a, b scoredCommand) int {
+				if c := cmp.Compare(b.rank, a.rank); c != 0 {
+					return c
+				}
 				return cmp.Compare(b.score, a.score)
 			})
 		}
 		return out
-	}, p.Open, p.Commands, query)
+	}, p.Open, p.Commands, p.DisableClientFilter, query)
 
 	disabled := func(i int) bool { return matches[i].cmd.Disabled }
 	selIdx = max(0, min(len(matches)-1, selIdx))
@@ -1876,10 +2057,30 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		top, gap = 0, 0
 	}
 	available := max(1, win.H-top-2-2*padY-1-gap)
+	anyDesc := false
+	for _, m := range matches {
+		if m.cmd.Description != "" {
+			anyDesc = true
+			break
+		}
+	}
 	maxList := min(10, available)
+	if anyDesc && available >= 2 {
+		maxList = min(10, max(1, available/2))
+	}
 	rowGap := 0
-	if len(p.Commands)*2-1 <= available && th.Density != DensityCompact {
-		rowGap = 1
+	if th.Density != DensityCompact {
+		totalRows := 0
+		for _, cmd := range p.Commands {
+			if cmd.Description != "" && available >= 2 {
+				totalRows += 2
+			} else {
+				totalRows++
+			}
+		}
+		if totalRows+max(0, len(p.Commands)-1) <= available {
+			rowGap = 1
+		}
 	}
 	first, setFirst := UseState(c, 0)
 	start := windowReveal(first, selIdx, maxList, len(matches))
@@ -1942,18 +2143,33 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Value:       &query,
 		Prefix:      "/",
 		Placeholder: placeholder,
+		Style:       NewStyle().Flex(1),
 		OnChange: func(v string) {
-			setQuery(v)
+			if p.Query == nil {
+				setLocalQuery(v)
+			}
 			setSelIdx(0)
+			if p.OnQueryChange != nil {
+				p.OnQueryChange(v)
+			}
 		},
 		OnSubmit: func(string) {
 			runCmd(selIdx)
 		},
 	})
+	var loadingNode Node
+	if p.Loading {
+		loadingNode = Spinner(SpinnerProps{Kind: SpinnerDot, Role: RolePrimary})
+	}
+	searchRow := Row(Props{Style: NewStyle().WPct(100).Align(AlignCenter).GapAll(1).Fixed()}, searchInput, loadingNode)
 
 	listNodes := make([]Node, 0, max(1, end-start))
 	if len(matches) == 0 {
-		listNodes = append(listNodes, Text("No matching commands", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0)))
+		emptyMsg := "No matching commands"
+		if p.Loading {
+			emptyMsg = "Loading…"
+		}
+		listNodes = append(listNodes, Text(emptyMsg, NewStyle().FGColor(th.FGSecondary).PadXY(1, 0)))
 	} else {
 		for i := start; i < end; i++ {
 			idx := i
@@ -1978,14 +2194,34 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
 			spans = append(spans, styleRuneIndices(m.cmd.Title, m.positions, matchSt, baseSt)...)
 
-			var right Node
+			var badgeNode Node
+			if m.cmd.Badge != "" {
+				badgeBG, badgeInk := th.BGSecondary, th.Primary
+				if m.cmd.Disabled {
+					badgeBG, badgeInk = th.BGInset, th.disabledInk()
+				} else if isSel {
+					badgeBG, badgeInk = th.BGInset, th.FGHighlight
+				}
+				badgeNode = Text(" "+m.cmd.Badge+" ", NewStyle().FGColor(badgeInk).BGColor(badgeBG).NoWrapText().Fixed())
+			}
+			var shortcutNode Node
 			if m.cmd.Shortcut != "" {
 				capBG, ink := th.BGInset, th.FGSecondary
-				if isSel {
+				if isSel && !m.cmd.Disabled {
 					capBG, ink = th.Primary, contrastInk(th.Primary)
 				}
-				right = Text(" "+m.cmd.Shortcut+" ", NewStyle().FGColor(ink).BGColor(capBG).Bold().NoWrapText().Fixed())
+				shortcutNode = Text(" "+m.cmd.Shortcut+" ", NewStyle().FGColor(ink).BGColor(capBG).Bold().NoWrapText().Fixed())
 			}
+			var right Node
+			switch {
+			case badgeNode != nil && shortcutNode != nil:
+				right = Row(Props{Style: NewStyle().GapAll(1).Align(AlignCenter).Fixed()}, badgeNode, shortcutNode)
+			case badgeNode != nil:
+				right = badgeNode
+			default:
+				right = shortcutNode
+			}
+
 			mark := " "
 			if isSel {
 				mark = "▎"
@@ -1994,32 +2230,80 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 			if m.cmd.Disabled {
 				cursor = MouseShapeAuto
 			}
-			listNodes = append(listNodes, Row(Props{
-				Style: Style{
-					Width:          Pct(100),
-					Height:         Cells(1),
-					Padding:        PadTRBL(0, 1, 0, 0),
-					MouseShape:     cursor,
-					Gap:            1,
-					BG:             bg,
-					JustifyContent: JustifySpaceBetween,
-					AlignItems:     AlignCenter,
-					NoShrink:       true,
+			itemKey := "cmd-" + m.cmd.ID
+			if m.cmd.ID == "" {
+				itemKey = fmt.Sprintf("cmd-%d", idx)
+			}
+			onEnter := func(*MouseEvent) {
+				if !m.cmd.Disabled {
+					setSelIdx(idx)
+				}
+			}
+			onClick := func(ev *MouseEvent) {
+				ev.StopPropagation()
+				runCmd(idx)
+			}
+
+			if m.cmd.Description != "" && available >= 2 {
+				descFG := th.FGSecondary
+				if m.cmd.Disabled {
+					descFG = th.disabledInk()
+				}
+				topLine := Row(Props{Style: NewStyle().WPct(100).H(1).GapAll(1).Justify(JustifySpaceBetween).Align(AlignCenter).Fixed()},
+					RichText(Props{Style: NewStyle().Grow(1).Truncate()}, spans...),
+					right,
+				)
+				descLine := Text(m.cmd.Description, NewStyle().WPct(100).H(1).FGColor(descFG).Truncate().Fixed())
+				markCol := Col(Props{Style: NewStyle().W(1).Fixed()},
+					Text(mark, NewStyle().FGColor(th.Primary).Fixed()),
+					Text(mark, NewStyle().FGColor(th.Primary).Fixed()),
+				)
+				listNodes = append(listNodes, Row(Props{
+					Style: Style{
+						Width:          Pct(100),
+						Height:         Cells(2),
+						Padding:        PadTRBL(0, 1, 0, 0),
+						MouseShape:     cursor,
+						Gap:            1,
+						BG:             bg,
+						JustifyContent: JustifySpaceBetween,
+						AlignItems:     AlignStart,
+						NoShrink:       true,
+					},
+					OnMouseEnter: onEnter,
+					OnClick:      onClick,
 				},
-				OnMouseEnter: func(*MouseEvent) {
-					if !m.cmd.Disabled {
-						setSelIdx(idx)
+					markCol,
+					Col(Props{Style: NewStyle().Flex(1).Clip()}, topLine, descLine),
+				).Key(itemKey))
+			} else {
+				if m.cmd.Description != "" {
+					descFG := th.FGSecondary
+					if m.cmd.Disabled {
+						descFG = th.disabledInk()
 					}
+					spans = append(spans, S(" · "+m.cmd.Description, NewStyle().FGColor(descFG)))
+				}
+				listNodes = append(listNodes, Row(Props{
+					Style: Style{
+						Width:          Pct(100),
+						Height:         Cells(1),
+						Padding:        PadTRBL(0, 1, 0, 0),
+						MouseShape:     cursor,
+						Gap:            1,
+						BG:             bg,
+						JustifyContent: JustifySpaceBetween,
+						AlignItems:     AlignCenter,
+						NoShrink:       true,
+					},
+					OnMouseEnter: onEnter,
+					OnClick:      onClick,
 				},
-				OnClick: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					runCmd(idx)
-				},
-			},
-				Text(mark, NewStyle().FGColor(th.Primary).Fixed()),
-				RichText(Props{Style: NewStyle().Grow(1).Truncate()}, spans...),
-				right,
-			).Key("cmd-"+m.cmd.ID))
+					Text(mark, NewStyle().FGColor(th.Primary).Fixed()),
+					RichText(Props{Style: NewStyle().Grow(1).Truncate()}, spans...),
+					right,
+				).Key(itemKey))
+			}
 		}
 	}
 
@@ -2038,7 +2322,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Style:     NewStyle().W(min(w, win.W)).Col().PadXY(2, padY).GapAll(gap).Clip(),
 		OnClick:   stopClick,
 	},
-		searchInput,
+		searchRow,
 		Col(Props{Style: NewStyle().WPct(100).GapAll(rowGap), OnWheel: wheelRows(move)}, listNodes...),
 	)
 

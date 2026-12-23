@@ -596,10 +596,6 @@ type mdBlock struct {
 	endByte   int          // exclusive byte offset in normalized source (top-level)
 }
 
-func parseMarkdown(src string) []mdBlock {
-	return parseMarkdownNormalized(normalizeNewlines(src), 0, 0)
-}
-
 func parseMarkdownNormalized(norm string, baseByte, baseLine int) []mdBlock {
 	if strings.TrimSpace(norm) == "" {
 		return nil

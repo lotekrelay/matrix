@@ -31,21 +31,18 @@ type glyphKey struct {
 }
 
 type fontAtlas struct {
-	mu          sync.RWMutex
-	regFont     *opentype.Font
-	bldFont     *opentype.Font
-	sansFont    *opentype.Font
-	sansRegFont *opentype.Font
-	symFont     *opentype.Font
-	cjkFont     *opentype.Font
-	faces       map[faceKey]font.Face
-	metrics     map[faceKey]fontMetrics
-	glyphs      map[glyphKey]cachedGlyph
+	mu      sync.RWMutex
+	regFont *opentype.Font
+	bldFont *opentype.Font
+	symFont *opentype.Font
+	cjkFont *opentype.Font
+	faces   map[faceKey]font.Face
+	metrics map[faceKey]fontMetrics
+	glyphs  map[glyphKey]cachedGlyph
 }
 
 type faceKey struct {
 	bold bool
-	sans bool
 	sym  bool
 	cjk  bool
 	px   int
@@ -90,14 +87,6 @@ func newFontAtlas() *fontAtlas {
 			}
 		}
 	}
-	a.sansFont = loadFirstFont(fontPaths(fontSansDisplay))
-	if a.sansFont == nil {
-		a.sansFont = a.bldFont
-	}
-	a.sansRegFont = loadFirstFont(fontPaths(fontSansRegular))
-	if a.sansRegFont == nil {
-		a.sansRegFont = a.sansFont
-	}
 	a.symFont = loadFirstFont(fontPaths(fontSymbol))
 	a.cjkFont = loadFirstFont(fontPaths(fontCJK))
 	return a
@@ -108,8 +97,6 @@ type fontRole uint8
 const (
 	fontMonoRegular fontRole = iota
 	fontMonoBold
-	fontSansDisplay
-	fontSansRegular
 	fontSymbol
 	fontCJK
 )
@@ -130,16 +117,6 @@ var fontCandidateTable = [...]osFontPaths{
 		darwin:  []string{"/Library/Fonts/JetBrainsMono-Bold.ttf", "/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"},
 		windows: []string{`C:\Windows\Fonts\CascadiaMono.ttf`, `C:\Windows\Fonts\consolab.ttf`},
 		unix:    []string{"/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Bold.ttf", "/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf", "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/noto/NotoSansMono-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf"},
-	},
-	fontSansDisplay: {
-		darwin:  []string{"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc", "/Library/Fonts/Inter-Bold.ttf", "/Library/Fonts/Inter-SemiBold.ttf"},
-		windows: []string{`C:\Windows\Fonts\segoeuib.ttf`, `C:\Windows\Fonts\seguisb.ttf`, `C:\Windows\Fonts\arialbd.ttf`},
-		unix:    []string{"/usr/share/fonts/TTF/Inter-Bold.ttf", "/usr/share/fonts/inter/Inter-Bold.ttf", "/usr/share/fonts/TTF/Inter-SemiBold.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf", "/usr/share/fonts/noto/NotoSans-SemiBold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"},
-	},
-	fontSansRegular: {
-		darwin:  []string{"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc", "/Library/Fonts/Inter-Medium.ttf"},
-		windows: []string{`C:\Windows\Fonts\segoeui.ttf`, `C:\Windows\Fonts\arial.ttf`},
-		unix:    []string{"/usr/share/fonts/TTF/Inter-Medium.ttf", "/usr/share/fonts/TTF/Inter-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Medium.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"},
 	},
 	fontSymbol: {
 		darwin:  []string{"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Apple Symbols.ttf"},
@@ -199,10 +176,6 @@ func (a *fontAtlas) faceForLocked(k faceKey) (font.Face, fontMetrics) {
 		src = a.cjkFont
 	} else if k.sym && a.symFont != nil {
 		src = a.symFont
-	} else if k.sans && !k.bold && a.sansRegFont != nil {
-		src = a.sansRegFont
-	} else if k.sans && a.sansFont != nil {
-		src = a.sansFont
 	} else if k.bold && a.bldFont != nil {
 		src = a.bldFont
 	}
@@ -213,14 +186,10 @@ func (a *fontAtlas) faceForLocked(k faceKey) (font.Face, fontMetrics) {
 	if k.cjk {
 		size *= 0.92
 	}
-	hint := font.HintingFull
-	if k.sans {
-		hint = font.HintingNone
-	}
 	face, err := opentype.NewFace(src, &opentype.FaceOptions{
 		Size:    size,
 		DPI:     72,
-		Hinting: hint,
+		Hinting: font.HintingFull,
 	})
 	if err != nil {
 		return nil, fontMetrics{}
@@ -318,194 +287,4 @@ func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fon
 	}
 	a.glyphs[gk] = cg
 	return cg, fm
-}
-
-// renderDisplayStringInRect alpha-blends 2x supersampled sans-serif display typography
-// (plus an optional smaller baseline-aligned suffix) inside the sub-rectangle (rx,ry,rw,rh) of fb.
-func (a *fontAtlas) renderDisplayStringInRect(fb *Framebuffer, text string, fg Color, suffix string, suffixFG Color, align TextAlign, rx, ry, rw, rh int, targetEmPx float64) bool {
-	if a == nil || fb == nil || rw <= 0 || rh <= 0 || text == "" {
-		return false
-	}
-	type rasterPart struct {
-		x, y, w, h int
-		alpha      []byte
-		isSuffix   bool
-	}
-
-	// 2x supersampling with HintingNone yields crisp, non-pixelated anti-aliased curves
-	// even on 1x (10x20) cell framebuffers.
-	const ss = 2
-	hiW, hiH := rw*ss, rh*ss
-
-	a.mu.Lock()
-	px := max(24, int(targetEmPx*ss+0.5))
-	var rparts []rasterPart
-	var minX, minY, maxX, maxY int
-	haveInk := false
-
-	for attempt := 0; attempt < 3; attempt++ {
-		fk := faceKey{sans: true, bold: true, px: px}
-		face, _ := a.faceForLocked(fk)
-		if face == nil {
-			a.mu.Unlock()
-			return false
-		}
-		rparts = rparts[:0]
-		haveInk = false
-		var pen fixed.Int26_6
-		var prev rune
-		trackDelta := fixed.Int26_6(float64(px) * 0.045 * 64.0)
-		for i, r := range text {
-			if i > 0 {
-				pen += face.Kern(prev, r) - trackDelta
-			}
-			dr, mask, maskp, adv, ok := face.Glyph(fixed.Point26_6{X: pen, Y: 0}, r)
-			if ok && mask != nil && !dr.Empty() {
-				// Copy alpha mask immediately: opentype.Face reuses its internal alpha buffer per call.
-				rparts = append(rparts, rasterPart{
-					x: dr.Min.X, y: dr.Min.Y, w: dr.Dx(), h: dr.Dy(),
-					alpha: copyAlphaMask(dr, mask, maskp),
-				})
-				if !haveInk {
-					minX, minY, maxX, maxY = dr.Min.X, dr.Min.Y, dr.Max.X, dr.Max.Y
-					haveInk = true
-				} else {
-					minX = min(minX, dr.Min.X)
-					minY = min(minY, dr.Min.Y)
-					maxX = max(maxX, dr.Max.X)
-					maxY = max(maxY, dr.Max.Y)
-				}
-			}
-			pen += adv
-			prev = r
-		}
-		if !haveInk {
-			a.mu.Unlock()
-			return false
-		}
-		if suffix != "" {
-			spx := max(14, int(float64(px)*0.34))
-			sface, _ := a.faceForLocked(faceKey{sans: true, bold: false, px: spx})
-			if sface != nil {
-				spen := fixed.I(maxX + max(4, px/24))
-				var sprev rune
-				for i, r := range suffix {
-					if i > 0 {
-						spen += sface.Kern(sprev, r)
-					}
-					dr, mask, maskp, adv, ok := sface.Glyph(fixed.Point26_6{X: spen, Y: 0}, r)
-					if ok && mask != nil && !dr.Empty() {
-						rparts = append(rparts, rasterPart{
-							x: dr.Min.X, y: dr.Min.Y, w: dr.Dx(), h: dr.Dy(),
-							alpha:    copyAlphaMask(dr, mask, maskp),
-							isSuffix: true,
-						})
-						minX = min(minX, dr.Min.X)
-						minY = min(minY, dr.Min.Y)
-						maxX = max(maxX, dr.Max.X)
-						maxY = max(maxY, dr.Max.Y)
-					}
-					spen += adv
-					sprev = r
-				}
-			}
-		}
-
-		inkW := maxX - minX
-		inkH := maxY - minY
-		if inkW <= hiW-4 && inkH <= hiH-4 {
-			break
-		}
-		scaleW := float64(max(16, hiW-4)) / float64(max(1, inkW))
-		scaleH := float64(max(16, hiH-4)) / float64(max(1, inkH))
-		nextPx := max(16, int(float64(px)*min(scaleW, scaleH)*0.96))
-		if nextPx >= px {
-			break
-		}
-		px = nextPx
-	}
-	a.mu.Unlock()
-
-	inkW := maxX - minX
-	inkH := maxY - minY
-	offX := (hiW-inkW)/2 - minX
-	switch align {
-	case TextLeft:
-		offX = -minX
-	case TextRight:
-		offX = hiW - inkW - minX
-	}
-	offY := (hiH-inkH)/2 - minY
-
-	// Rasterize primary and suffix masks into 2x buffers, then box-filter downsample 2x2 -> 1x.
-	hiMain := make([]uint8, hiW*hiH)
-	var hiSuf []uint8
-	if suffix != "" {
-		hiSuf = make([]uint8, hiW*hiH)
-	}
-	for _, p := range rparts {
-		dst := hiMain
-		if p.isSuffix {
-			dst = hiSuf
-		}
-		for sy := range p.h {
-			dy := p.y + offY + sy
-			if dy < 0 || dy >= hiH {
-				continue
-			}
-			srcRow := sy * p.w
-			dstRow := dy * hiW
-			for sx := range p.w {
-				al := p.alpha[srcRow+sx]
-				if al == 0 {
-					continue
-				}
-				dx := p.x + offX + sx
-				if dx < 0 || dx >= hiW {
-					continue
-				}
-				if al > dst[dstRow+dx] {
-					dst[dstRow+dx] = al
-				}
-			}
-		}
-	}
-
-	fr, fgr, fbl := fg.ResolveRGB()
-	sr, sgr, sbl := suffixFG.ResolveRGB()
-	pix := fb.Pix
-	stride := fb.Width * 4
-	for y := range rh {
-		dy := ry + y
-		if dy < 0 || dy >= fb.Height {
-			continue
-		}
-		r0 := (y * ss) * hiW
-		r1 := (y*ss + 1) * hiW
-		dstRow := dy * stride
-		for x := range rw {
-			dx := rx + x
-			if dx < 0 || dx >= fb.Width {
-				continue
-			}
-			x0, x1 := x*ss, x*ss+1
-			ma := (int(hiMain[r0+x0]) + int(hiMain[r0+x1]) + int(hiMain[r1+x0]) + int(hiMain[r1+x1]) + 2) >> 2
-			sa := 0
-			if hiSuf != nil {
-				sa = (int(hiSuf[r0+x0]) + int(hiSuf[r0+x1]) + int(hiSuf[r1+x0]) + int(hiSuf[r1+x1]) + 2) >> 2
-			}
-			if ma == 0 && sa == 0 {
-				continue
-			}
-			var cr, cg, cb uint8
-			var ca int
-			if ma >= sa {
-				cr, cg, cb, ca = fr, fgr, fbl, ma
-			} else {
-				cr, cg, cb, ca = sr, sgr, sbl, sa
-			}
-			blendStraightOver(pix, dstRow+dx*4, cr, cg, cb, uint8(ca))
-		}
-	}
-	return true
 }

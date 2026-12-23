@@ -484,8 +484,8 @@ type TextAlign uint8
 
 // TextAlign constants control horizontal line alignment for text and border titles.
 const (
-	// TextAuto is the zero value: the element's own alignment, which is left for text, border
-	// titles and table cells, and centered for [DisplayText].
+	// TextAuto is the zero value: the element's default alignment (left for text,
+	// border titles, and table cells).
 	TextAuto TextAlign = iota
 	TextLeft
 	TextCenter

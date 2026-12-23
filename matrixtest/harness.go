@@ -8,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/nickheyer/matrix"
+	"github.com/lotekrelay/matrix"
 )
 
 // TB is the subset of stdlib testing.TB used by this package, satisfied by

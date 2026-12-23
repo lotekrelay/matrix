@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	m "github.com/lotekrelay/matrix"
+	"github.com/lotekrelay/matrix/matrixtest"
 )
 
 func findTextCell(t *testing.T, buf *m.Buffer, needle string) (int, int) {

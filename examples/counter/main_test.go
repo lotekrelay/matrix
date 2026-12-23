@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	m "github.com/lotekrelay/matrix"
+	"github.com/lotekrelay/matrix/matrixtest"
 )
 
 func TestCounter(t *testing.T) {

@@ -1,8 +1,8 @@
-module github.com/nickheyer/matrix/examples
+module github.com/lotekrelay/matrix/examples
 
 go 1.26.0
 
-require github.com/nickheyer/matrix v0.0.0
+require github.com/lotekrelay/matrix v0.0.0
 
 require (
 	github.com/rivo/uniseg v0.4.7 // indirect
@@ -11,4 +11,4 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 )
 
-replace github.com/nickheyer/matrix => ..
+replace github.com/lotekrelay/matrix => ..

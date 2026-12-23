@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	m "github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	m "github.com/lotekrelay/matrix"
+	"github.com/lotekrelay/matrix/matrixtest"
 )
 
 // An update takes its priority from the scope its own goroutine dispatches it in: the innermost

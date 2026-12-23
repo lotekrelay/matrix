@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	m "github.com/nickheyer/matrix"
+	m "github.com/lotekrelay/matrix"
 )
 
 // An inline coding CLI built in a single file using `WithInline()` mode

@@ -4,7 +4,7 @@
 
 ![Matrix Demo](docs/demo.gif)
 
-[Docs](https://pkg.go.dev/github.com/nickheyer/matrix)
+[Docs](https://pkg.go.dev/github.com/lotekrelay/matrix)
 
 ## Why Matrix
 
@@ -19,7 +19,7 @@
 Requires Go 1.26+
 
 ```sh
-go get github.com/nickheyer/matrix
+go get github.com/lotekrelay/matrix
 ```
 
 ```go
@@ -30,7 +30,7 @@ import (
 	"fmt"
 	"log"
 
-	m "github.com/nickheyer/matrix"
+	m "github.com/lotekrelay/matrix"
 )
 
 func main() {

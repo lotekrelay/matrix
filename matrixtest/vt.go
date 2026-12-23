@@ -9,7 +9,7 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/nickheyer/matrix"
+	"github.com/lotekrelay/matrix"
 )
 
 // VTColor is the resolved foreground, background, or underline color of a cell in a [VT].

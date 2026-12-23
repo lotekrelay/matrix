@@ -6,7 +6,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/nickheyer/matrix"
+	"github.com/lotekrelay/matrix"
 )
 
 // Terminal is an in-memory [matrix.Terminal] backend implementing

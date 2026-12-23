@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	m "github.com/nickheyer/matrix"
+	m "github.com/lotekrelay/matrix"
 )
 
 // The "simple" matrix example. It's intentionally basic.

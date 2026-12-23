@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/lotekrelay/matrix"
+	"github.com/lotekrelay/matrix/matrixtest"
 )
 
 func TestRowWindowNavigation(t *testing.T) {

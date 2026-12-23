@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nickheyer/matrix"
+	"github.com/lotekrelay/matrix"
 )
 
 // DefaultEpoch is the starting timestamp used by [NewClock] when given a zero [time.Time].

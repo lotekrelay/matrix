@@ -1,4 +1,4 @@
-module github.com/nickheyer/matrix
+module github.com/lotekrelay/matrix
 
 go 1.26.0
 

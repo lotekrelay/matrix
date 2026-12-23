@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nickheyer/matrix"
+	"github.com/lotekrelay/matrix"
 )
 
 // AssertGoldenText compares got against the golden text file at path after

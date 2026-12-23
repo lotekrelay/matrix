@@ -29,4 +29,4 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
 
       - name: Warm Go module proxy
-        run: curl -fsSL "https://proxy.golang.org/github.com/nickheyer/matrix/@v/${GITHUB_REF_NAME}.info" || true
+        run: curl -fsSL "https://proxy.golang.org/github.com/lotekrelay/matrix/@v/${GITHUB_REF_NAME}.info" || true

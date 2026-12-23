@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	m "github.com/nickheyer/matrix"
+	m "github.com/lotekrelay/matrix"
 )
 
 // Just exploring some of the capabilities of even locked down terminal renderers like vscode's xterm (no kitty graphics protocol)

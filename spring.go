@@ -64,15 +64,24 @@ func (s *Spring) Step(dt time.Duration) (float64, bool) {
 		return s.Value, false
 	}
 	sec := min(dt.Seconds(), 0.1)
-	const maxStep = 1.0 / 240.0
-	steps := max(1, int(math.Ceil(sec/maxStep)))
-	h := sec / float64(steps)
 	invMass := 1.0 / cfg.Mass
-	for range steps {
-		disp := s.Value - s.Target
-		acc := (-cfg.Stiffness*disp - cfg.Damping*s.Velocity) * invMass
-		s.Velocity += acc * h
-		s.Value += s.Velocity * h
+	// The integrator is stable only while a step is short against both the damping and the
+	// stiffness per unit of mass, so a heavily damped or very light spring takes more of them.
+	maxStep := min(1.0/240.0, cfg.Mass/cfg.Damping, math.Sqrt(cfg.Mass/cfg.Stiffness))
+	if n := math.Ceil(sec / maxStep); n > 1<<12 {
+		// Too stiff to follow step by step. One implicit step over the frame is stable for any
+		// parameters, and still lets a heavily overdamped spring creep.
+		s.Velocity = (cfg.Mass*s.Velocity - cfg.Stiffness*(s.Value-s.Target)*sec) /
+			(cfg.Mass + cfg.Damping*sec + cfg.Stiffness*sec*sec)
+		s.Value += s.Velocity * sec
+	} else {
+		h := sec / n
+		for range int(n) {
+			disp := s.Value - s.Target
+			acc := (-cfg.Stiffness*disp - cfg.Damping*s.Velocity) * invMass
+			s.Velocity += acc * h
+			s.Value += s.Velocity * h
+		}
 	}
 	if s.atRest(cfg.Precision) {
 		s.Value = s.Target

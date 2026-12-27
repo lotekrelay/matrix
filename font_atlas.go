@@ -4,12 +4,15 @@ import (
 	"image"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
+	"unicode"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gomono"
 	"golang.org/x/image/font/gofont/gomonobold"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 )
 
@@ -25,26 +28,21 @@ type cachedGlyph struct {
 type glyphKey struct {
 	r     rune
 	bold  bool
-	cjk   bool
 	px    int
 	cellW int
 }
 
 type fontAtlas struct {
 	mu      sync.RWMutex
-	regFont *opentype.Font
-	bldFont *opentype.Font
-	symFont *opentype.Font
-	cjkFont *opentype.Font
+	fonts   [4]*opentype.Font // By fontRole, nil if there is none.
+	lookup  sfnt.Buffer
 	faces   map[faceKey]font.Face
 	metrics map[faceKey]fontMetrics
 	glyphs  map[glyphKey]cachedGlyph
 }
 
 type faceKey struct {
-	bold bool
-	sym  bool
-	cjk  bool
+	role fontRole
 	px   int
 }
 
@@ -71,24 +69,17 @@ func newFontAtlas() *fontAtlas {
 		metrics: make(map[faceKey]fontMetrics),
 		glyphs:  make(map[glyphKey]cachedGlyph, 512),
 	}
-	a.regFont = loadFirstFont(fontPaths(fontMonoRegular))
+	for role := range a.fonts {
+		a.fonts[role] = loadFirstFont(fontPaths(fontRole(role)))
+	}
 	// With no system monospace font, fall back to the bundled Go Mono rather
 	// than drawing no text at all.
-	embedded := a.regFont == nil
-	if embedded {
-		a.regFont, _ = opentype.Parse(gomono.TTF)
-	}
-	a.bldFont = loadFirstFont(fontPaths(fontMonoBold))
-	if a.bldFont == nil {
-		a.bldFont = a.regFont
-		if embedded {
-			if f, err := opentype.Parse(gomonobold.TTF); err == nil {
-				a.bldFont = f
-			}
+	if a.fonts[fontMonoRegular] == nil {
+		a.fonts[fontMonoRegular], _ = opentype.Parse(gomono.TTF)
+		if a.fonts[fontMonoBold] == nil {
+			a.fonts[fontMonoBold], _ = opentype.Parse(gomonobold.TTF)
 		}
 	}
-	a.symFont = loadFirstFont(fontPaths(fontSymbol))
-	a.cjkFont = loadFirstFont(fontPaths(fontCJK))
 	return a
 }
 
@@ -160,30 +151,27 @@ func loadFirstFont(paths []string) *opentype.Font {
 	return nil
 }
 
+// isCJKRune reports whether r belongs to the scripts of East Asia, their punctuation and their full-width
+// and half-width forms, which a CJK font draws in one style.
 func isCJKRune(r rune) bool {
-	return (r >= 0x3040 && r <= 0x30FF) ||
-		(r >= 0xFF60 && r <= 0xFF9F) ||
-		(r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0xAC00 && r <= 0xD7AF)
+	return (r >= 0x1100 && r <= 0x11FF) || // Hangul Jamo
+		(r >= 0x2E80 && r <= 0x9FFF) || // Radicals, punctuation, kana, Bopomofo, ideographs
+		(r >= 0xA960 && r <= 0xA97F) || (r >= 0xAC00 && r <= 0xD7FF) || // Hangul
+		(r >= 0xF900 && r <= 0xFAFF) || (r >= 0xFE30 && r <= 0xFE4F) || // Compatibility forms
+		(r >= 0xFF00 && r <= 0xFFEF) || // Full-width and half-width forms
+		(r >= 0x20000 && r <= 0x3FFFF) // Rare ideographs
 }
 
 func (a *fontAtlas) faceForLocked(k faceKey) (font.Face, fontMetrics) {
 	if f, ok := a.faces[k]; ok {
 		return f, a.metrics[k]
 	}
-	src := a.regFont
-	if k.cjk && a.cjkFont != nil {
-		src = a.cjkFont
-	} else if k.sym && a.symFont != nil {
-		src = a.symFont
-	} else if k.bold && a.bldFont != nil {
-		src = a.bldFont
-	}
+	src := a.fonts[k.role]
 	if src == nil {
 		return nil, fontMetrics{}
 	}
 	size := float64(k.px)
-	if k.cjk {
+	if k.role == fontCJK {
 		size *= 0.92
 	}
 	face, err := opentype.NewFace(src, &opentype.FaceOptions{
@@ -227,64 +215,80 @@ func copyAlphaMask(dr image.Rectangle, mask image.Image, maskp image.Point) []by
 	return buf
 }
 
-func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) (cachedGlyph, fontMetrics) {
+// missingGlyph is the box drawn for a rune that no font has, or nothing if the rune has no look of its own.
+func missingGlyph(r rune, fm fontMetrics, cellW, px int) cachedGlyph {
+	if unicode.IsSpace(r) || unicode.In(r, unicode.Cc, unicode.Cf, unicode.M, unicode.Z) {
+		return cachedGlyph{}
+	}
+	w, h := max(3, cellW*3/5), max(5, px*3/4)
+	box := cachedGlyph{alpha: make([]byte, w*h), w: w, h: h, ox: (cellW - w) / 2, oy: -h, fm: fm, ok: true}
+	for i := range box.alpha {
+		if x, y := i%w, i/w; x == 0 || x == w-1 || y == 0 || y == h-1 {
+			box.alpha[i] = 255
+		}
+	}
+	return box
+}
+
+// glyph returns r drawn in the first font that has it.
+func (a *fontAtlas) glyph(r rune, bold bool, cellW, cellH int) cachedGlyph {
 	px := max(8, int(float64(cellH)*0.72))
-	cjk := isCJKRune(r) && a.cjkFont != nil
-	gk := glyphKey{r: r, bold: bold && !cjk, cjk: cjk, px: px, cellW: cellW}
-	fk := faceKey{bold: gk.bold, cjk: gk.cjk, px: px}
+	gk := glyphKey{r: r, bold: bold, px: px, cellW: cellW}
 
 	a.mu.RLock()
 	if g, ok := a.glyphs[gk]; ok {
 		a.mu.RUnlock()
-		return g, g.fm
+		return g
 	}
 	a.mu.RUnlock()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if g, ok := a.glyphs[gk]; ok {
-		return g, g.fm
+		return g
 	}
 
-	face, fm := a.faceForLocked(fk)
-	if face == nil {
-		return cachedGlyph{}, fontMetrics{}
+	order := []fontRole{fontMonoRegular, fontSymbol, fontCJK}
+	if bold {
+		order = slices.Insert(order, 0, fontMonoBold)
 	}
-	dr, mask, maskp, adv, ok := face.Glyph(fixed.P(0, 0), r)
-	if !ok && cjk {
-		fk.cjk = false
-		face, fm = a.faceForLocked(fk)
-		if face != nil {
-			dr, mask, maskp, adv, ok = face.Glyph(fixed.P(0, 0), r)
-		}
-	}
-	if (!ok || mask == nil || dr.Empty()) && r != ' ' && a.symFont != nil {
-		sfk := faceKey{sym: true, px: px}
-		if sface, sfm := a.faceForLocked(sfk); sface != nil {
-			if sdr, smask, smaskp, sadv, sok := sface.Glyph(fixed.P(0, 0), r); sok && smask != nil && !sdr.Empty() {
-				dr, mask, maskp, adv, ok, fm = sdr, smask, smaskp, sadv, sok, sfm
-			}
-		}
+	if isCJKRune(r) {
+		order = slices.Insert(order, 0, fontCJK)
 	}
 	if len(a.glyphs) >= 4096 {
 		clear(a.glyphs)
 	}
-	if !ok || mask == nil || dr.Empty() {
-		cg := cachedGlyph{fm: fm, ok: false}
+	for _, role := range order {
+		if a.fonts[role] == nil {
+			continue
+		}
+		if id, err := a.fonts[role].GlyphIndex(&a.lookup, r); err != nil || id == 0 {
+			continue
+		}
+		face, fm := a.faceForLocked(faceKey{role, px})
+		if face == nil {
+			continue
+		}
+		dr, mask, maskp, adv, ok := face.Glyph(fixed.P(0, 0), r)
+		if !ok {
+			continue
+		}
+		cg := cachedGlyph{fm: fm}
+		if !dr.Empty() {
+			cg = cachedGlyph{
+				alpha: copyAlphaMask(dr, mask, maskp),
+				w:     dr.Dx(),
+				h:     dr.Dy(),
+				ox:    dr.Min.X + (cellW-adv.Round())/2,
+				oy:    dr.Min.Y,
+				fm:    fm,
+				ok:    true,
+			}
+		}
 		a.glyphs[gk] = cg
-		return cg, fm
+		return cg
 	}
-
-	advPx := adv.Round()
-	cg := cachedGlyph{
-		alpha: copyAlphaMask(dr, mask, maskp),
-		w:     dr.Dx(),
-		h:     dr.Dy(),
-		ox:    dr.Min.X + (cellW-advPx)/2,
-		oy:    dr.Min.Y,
-		fm:    fm,
-		ok:    true,
-	}
-	a.glyphs[gk] = cg
-	return cg, fm
+	_, fm := a.faceForLocked(faceKey{fontMonoRegular, px})
+	a.glyphs[gk] = missingGlyph(r, fm, cellW, px)
+	return a.glyphs[gk]
 }

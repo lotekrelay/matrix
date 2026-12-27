@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"unicode"
@@ -18,7 +19,8 @@ type StyleRange struct {
 }
 
 // StyleRanges splits s into non-overlapping styled [Span] runs starting from base and applying
-// each [StyleRange] in order. Out-of-bounds offsets are clamped, empty or inverted ranges are
+// each [StyleRange] in order. A range that begins or ends inside a grapheme cluster takes in the
+// whole cluster. Out-of-bounds offsets are clamped, empty or inverted ranges are
 // skipped, unsorted or overlapping ranges are merged in input order, and adjacent identical styles
 // are coalesced.
 func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
@@ -33,6 +35,25 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 		start, end int
 		style      Style
 	}
+	// cluster returns the ends of the grapheme cluster around offset i, or i twice if one begins there.
+	from, to, state := 0, 0, -1
+	cluster := func(i int) (int, int) {
+		if i == 0 || i == len(s) || s[i-1] < utf8.RuneSelf && s[i] < utf8.RuneSelf && s[i] != '\n' {
+			return i, i
+		}
+		if i < from {
+			from, to, state = 0, 0, -1
+		}
+		for to <= i {
+			var text string
+			text, _, _, _, state = nextCluster(s[to:], state)
+			from, to = to, to+len(text)
+		}
+		if i == from {
+			return i, i
+		}
+		return from, to
+	}
 	valid := make([]clampedRange, 0, len(ranges))
 	sortedDisjoint := true
 	prevEnd := 0
@@ -40,17 +61,13 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 		if r.Start >= r.End {
 			continue
 		}
-		st := clampInt(r.Start, 0, len(s))
-		en := clampInt(r.End, 0, len(s))
+		st := clamp(r.Start, 0, len(s))
+		en := clamp(r.End, 0, len(s))
 		if st >= en {
 			continue
 		}
-		for st > 0 && st < len(s) && !utf8.RuneStart(s[st]) {
-			st--
-		}
-		for en > 0 && en < len(s) && !utf8.RuneStart(s[en]) {
-			en++
-		}
+		st, _ = cluster(st)
+		_, en = cluster(en)
 		if st < prevEnd {
 			sortedDisjoint = false
 		}
@@ -69,7 +86,7 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 		if a >= b {
 			return
 		}
-		if hasRun && runEnd == a && runStyle.Equal(st) {
+		if hasRun && runEnd == a && sameStyle(&runStyle, &st) {
 			runEnd = b
 			return
 		}
@@ -120,150 +137,226 @@ func StyleRanges(s string, base Style, ranges ...StyleRange) []Span {
 
 // FuzzyMatch matches query as a case-insensitive subsequence of candidate, returning a relevance
 // score (favoring word-start and consecutive hits), the matched 0-based rune indices, and whether
-// every rune in query matched.
+// every rune in query matched. Of all the ways to match it takes the one with the highest score, and
+// of those the leftmost.
 func FuzzyMatch(query, candidate string) (score int, positions []int, ok bool) {
-	if query == "" {
+	q := foldQuery(query)
+	if len(q) == 0 {
 		return 1, nil, true
 	}
-	if isASCIIString(query) && isASCIIString(candidate) {
-		var stackBuf [64]byte
-		qLower := stackBuf[:0]
-		if len(query) > len(stackBuf) {
-			qLower = make([]byte, 0, len(query))
+	if !q.match(candidate) {
+		return 0, nil, false
+	}
+	var few [64]rune
+	text := few[:0]
+	for _, r := range candidate {
+		text = append(text, r)
+	}
+	n := len(text)
+	// best[i*n+j] is the highest score of the first i+1 runes of the query with the last of them at
+	// text[j], or 0 if it cannot be there.
+	var small [512]int
+	best := small[:]
+	if len(q)*n > len(best) {
+		best = make([]int, len(q)*n)
+	}
+	hit := func(j int) int {
+		if j == 0 || text[j-1] == ' ' || text[j-1] == ':' || text[j-1] == '-' {
+			return fuzzyHit + fuzzyWordStart
 		}
-		for i := range len(query) {
-			qLower = append(qLower, lowerASCIIByte(query[i]))
+		return fuzzyHit
+	}
+	last := 0
+	for i, r := range q {
+		before := 0 // The best of the row above, up to the column before the last.
+		for j := i; j < n; j++ {
+			run := 0
+			if i > 0 && j > 0 {
+				run = best[(i-1)*n+j-1]
+				before = max(before, run)
+			}
+			if foldRune(text[j]) != r || i > 0 && before == 0 {
+				continue
+			}
+			if run > 0 {
+				run += fuzzyRun
+			}
+			best[i*n+j] = hit(j) + max(before, run)
+			if i == len(q)-1 && best[i*n+j] > score {
+				score, last = best[i*n+j], j
+			}
 		}
-		return fuzzyMatchASCII(qLower, candidate, true)
 	}
-	return fuzzyMatchRunes([]rune(strings.ToLower(query)), candidate, true)
-}
-
-type fuzzyMatcher struct {
-	empty  bool
-	ascii  bool
-	qASCII []byte
-	qRunes []rune
-}
-
-func newFuzzyMatcher(query string) fuzzyMatcher {
-	if query == "" {
-		return fuzzyMatcher{empty: true}
-	}
-	if isASCIIString(query) {
-		qa := make([]byte, len(query))
-		qr := make([]rune, len(query))
-		for i := range len(query) {
-			b := lowerASCIIByte(query[i])
-			qa[i], qr[i] = b, rune(b)
+	positions = make([]int, len(q))
+	left := score
+	for i := len(q) - 1; ; i-- {
+		positions[i] = last
+		if i == 0 {
+			return score, positions, true
 		}
-		return fuzzyMatcher{ascii: true, qASCII: qa, qRunes: qr}
+		left -= hit(last)
+		row := best[(i-1)*n:][:last]
+		if last--; row[last] > 0 && row[last]+fuzzyRun == left {
+			left = row[last]
+		} else {
+			last = slices.Index(row, left)
+		}
 	}
-	return fuzzyMatcher{qRunes: []rune(strings.ToLower(query))}
 }
 
-func (m fuzzyMatcher) match(candidate string) (score int, ok bool) {
-	if m.empty {
-		return 1, true
+// What a matched rune adds to a score, and what it adds more at the start of a word and right behind the
+// match before it.
+const (
+	fuzzyHit       = 10
+	fuzzyWordStart = 15
+	fuzzyRun       = 12
+)
+
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r
 	}
-	if m.ascii && isASCIIString(candidate) {
-		score, _, ok = fuzzyMatchASCII(m.qASCII, candidate, false)
-		return score, ok
-	}
-	score, _, ok = fuzzyMatchRunes(m.qRunes, candidate, false)
-	return score, ok
+	return unicode.ToLower(r)
 }
 
-func (m fuzzyMatcher) narrows(prev fuzzyMatcher) bool {
-	if prev.empty || m.empty || len(prev.qRunes) > len(m.qRunes) {
-		return false
+// rankedText is what a query finds an option of a list or a command by.
+type rankedText struct {
+	title, group, description string
+	keywords                  []string
+}
+
+// rankedMatch is an item that a query found, and the runes of its title that match.
+type rankedMatch struct {
+	index       int
+	rank, score int
+	positions   []int
+}
+
+// Ranks of a match, best last: the description, a keyword or the group, the title, the start of the title or
+// of a keyword, and the whole title or a whole keyword.
+const (
+	rankDescription = iota
+	rankKeyword
+	rankTitle
+	rankPrefix
+	rankExact
+)
+
+// rankMatches returns the items that match query, best first, or without a query all of them as they are.
+// What the user typed in full, or the start of it, outranks letters that only appear in order somewhere in a
+// title, so typing the name of an item always finds it first.
+func rankMatches(items int, query string, text func(i int) rankedText) []rankedMatch {
+	out := make([]rankedMatch, 0, items)
+	for i := range items {
+		if query == "" {
+			out = append(out, rankedMatch{index: i})
+		} else if m, ok := text(i).match(query); ok {
+			m.index = i
+			out = append(out, m)
+		}
 	}
-	pi := 0
-	for _, r := range m.qRunes {
-		if r == prev.qRunes[pi] {
-			if pi++; pi == len(prev.qRunes) {
+	if query != "" {
+		slices.SortStableFunc(out, func(a, b rankedMatch) int {
+			return cmp.Or(cmp.Compare(b.rank, a.rank), cmp.Compare(b.score, a.score))
+		})
+	}
+	return out
+}
+
+func (t rankedText) match(query string) (best rankedMatch, ok bool) {
+	take := func(rank, score int) {
+		if !ok || rank > best.rank || rank == best.rank && score > best.score {
+			best.rank, best.score, ok = rank, score, true
+		}
+	}
+	fuzzy := func(rank int, text string) (positions []int) {
+		score, positions, matched := FuzzyMatch(query, text)
+		if matched {
+			take(rank, score)
+		}
+		return positions
+	}
+	folded, title := strings.ToLower(query), strings.ToLower(StripANSI(t.title))
+	titleBonus := 0
+	if title == folded {
+		titleBonus = 2
+	} else if strings.Contains(title, folded) {
+		titleBonus = 1
+	}
+	// named ranks a name by how much of it the query spells from its start.
+	named := func(name string) {
+		switch {
+		case name == folded:
+			take(rankExact, titleBonus)
+		case strings.HasPrefix(name, folded):
+			// A shorter name that starts with the query is the closer one; ties prefer a title match.
+			take(rankPrefix, titleBonus-len(name)*4)
+		}
+	}
+	named(title)
+	// Whatever ranks the item, the title shows which of its letters match.
+	best.positions = fuzzy(rankTitle, StripANSI(t.title))
+	for _, keyword := range t.keywords {
+		named(strings.ToLower(keyword))
+		fuzzy(rankKeyword, keyword)
+	}
+	if t.group != "" {
+		fuzzy(rankKeyword, StripANSI(t.group)+" "+StripANSI(t.title))
+	}
+	fuzzy(rankDescription, StripANSI(t.description))
+	return best, ok
+}
+
+// foldedQuery is what a user searches for, with its case folded.
+type foldedQuery []rune
+
+func foldQuery(query string) foldedQuery {
+	m := make(foldedQuery, 0, len(query))
+	for _, r := range query {
+		m = append(m, foldRune(r))
+	}
+	return m
+}
+
+// in returns where s contains the query at or after byte from, or -1.
+func (m foldedQuery) in(s string, from int) (start, end int) {
+	for i := from; i < len(s) && len(m) > 0; {
+		n, at := 0, i
+		for n < len(m) && at < len(s) {
+			r, size := utf8.DecodeRuneInString(s[at:])
+			if foldRune(r) != m[n] {
+				break
+			}
+			at += size
+			n++
+		}
+		if n == len(m) {
+			return i, at
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+	}
+	return -1, -1
+}
+
+// match reports whether candidate contains the query as a subsequence. Lists and tables keep
+// the order of their source, so they filter by it and have no use for a score.
+func (m foldedQuery) match(candidate string) bool {
+	if len(m) == 0 {
+		return true
+	}
+	i := 0
+	for _, r := range candidate {
+		if foldRune(r) == m[i] {
+			if i++; i == len(m) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func fuzzyMatchASCII(qLower []byte, candidate string, wantPos bool) (score int, positions []int, ok bool) {
-	qn, cn := len(qLower), len(candidate)
-	if cn < qn {
-		return 0, nil, false
-	}
-	qi, prevMatch := 0, -2
-	for ci := range cn {
-		if lowerASCIIByte(candidate[ci]) == qLower[qi] {
-			score += 10
-			if ci == 0 || candidate[ci-1] == ' ' || candidate[ci-1] == ':' || candidate[ci-1] == '-' {
-				score += 15
-			}
-			if ci == prevMatch+1 {
-				score += 12
-			}
-			prevMatch = ci
-			if qi++; qi == qn {
-				ok = true
-				break
-			}
-		}
-	}
-	if !ok || !wantPos {
-		return score, nil, ok
-	}
-	positions = make([]int, qn)
-	for ci, pi := 0, 0; ci < cn && pi < qn; ci++ {
-		if lowerASCIIByte(candidate[ci]) == qLower[pi] {
-			positions[pi] = ci
-			pi++
-		}
-	}
-	return score, positions, true
-}
-
-func fuzzyMatchRunes(qr []rune, candidate string, wantPos bool) (score int, positions []int, ok bool) {
-	qn := len(qr)
-	if qn == 0 {
-		return 1, nil, true
-	}
-	qi, prevMatch, ci := 0, -2, 0
-	var prevRune rune
-	for _, r := range candidate {
-		if unicode.ToLower(r) == qr[qi] {
-			score += 10
-			if ci == 0 || prevRune == ' ' || prevRune == ':' || prevRune == '-' {
-				score += 15
-			}
-			if ci == prevMatch+1 {
-				score += 12
-			}
-			prevMatch = ci
-			if qi++; qi == qn {
-				ok = true
-				break
-			}
-		}
-		prevRune = r
-		ci++
-	}
-	if !ok || !wantPos {
-		return score, nil, ok
-	}
-	positions = make([]int, qn)
-	pi, ci := 0, 0
-	for _, r := range candidate {
-		if unicode.ToLower(r) == qr[pi] {
-			positions[pi] = ci
-			if pi++; pi == qn {
-				break
-			}
-		}
-		ci++
-	}
-	return score, positions, true
 }
 
 // styleRuneIndices splits s into minimal [Span] runs applying matched to grapheme clusters
@@ -274,7 +367,7 @@ func styleRuneIndices(s string, runeIndices []int, matched, unmatched Style) []S
 	if s == "" {
 		return nil
 	}
-	if len(runeIndices) == 0 || matched.Equal(unmatched) {
+	if len(runeIndices) == 0 || sameStyle(&matched, &unmatched) {
 		return []Span{{Text: s, Style: unmatched}}
 	}
 
@@ -380,7 +473,7 @@ func classifyWordCluster(cluster string) wordClass {
 // boundary strictly before pos (or 0 if none), skipping preceding whitespace and stepping across
 // one contiguous run of word characters, punctuation, or symbols/emoji.
 func prevWordBoundary(clusters []string, pos int) int {
-	pos = clampInt(pos, 0, len(clusters))
+	pos = clamp(pos, 0, len(clusters))
 	if pos <= 0 {
 		return 0
 	}
@@ -402,7 +495,7 @@ func prevWordBoundary(clusters []string, pos int) int {
 // one contiguous run of word characters, punctuation, or symbols/emoji.
 func nextWordBoundary(clusters []string, pos int) int {
 	n := len(clusters)
-	pos = clampInt(pos, 0, n)
+	pos = clamp(pos, 0, n)
 	if pos >= n {
 		return n
 	}

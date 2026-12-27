@@ -2,12 +2,10 @@ package matrix
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
-
-	"github.com/rivo/uniseg"
 )
 
 func (r *reconciler) computeLayout(root *HostNode, width, height int) {
@@ -17,9 +15,7 @@ func (r *reconciler) computeLayout(root *HostNode, width, height int) {
 	lp := layoutPass{gen: layoutGen.Add(1), pending: root.pendingOnLayout[:0]}
 	root.pendingOnLayout = nil
 	viewport := Rect{X: 0, Y: 0, W: width, H: height}
-	rootW := clampDim(width, root.style.Width, root.style.MinWidth, root.style.MaxWidth, width)
-	rootH := clampDim(height, root.style.Height, root.style.MinHeight, root.style.MaxHeight, height)
-	layoutNode(root, 0, 0, rootW, rootH, viewport, &lp)
+	layoutNode(root, 0, 0, root.style.clampW(width, width), root.style.clampH(height, height), viewport, &lp)
 	if len(lp.pending) > 0 {
 		r.RunWithUrgentLane(func() {
 			for i, n := range lp.pending {
@@ -148,17 +144,97 @@ func flowExtent(n *HostNode, offX, offY int) Rect {
 	return r
 }
 
+// boxAxis is what a style says about the width or the height of its box.
+type boxAxis struct {
+	size, min, max Dimension
+	m0, m1         int // Margins before and after the box.
+	start, end     OptInt
+}
+
+func (s *Style) axis(horizontal bool) boxAxis {
+	if horizontal {
+		return boxAxis{s.Width, s.MinWidth, s.MaxWidth, s.Margin.Left, s.Margin.Right, s.Left, s.Right}
+	}
+	return boxAxis{s.Height, s.MinHeight, s.MaxHeight, s.Margin.Top, s.Margin.Bottom, s.Top, s.Bottom}
+}
+
+func (a *boxAxis) margins() int { return a.m0 + a.m1 }
+
+func (a *boxAxis) dependsOnParent() bool {
+	return a.size.dependsOnParent() || a.min.dependsOnParent() || a.max.dependsOnParent()
+}
+
+// indefinite is a without the percentages, for a parent whose size is not known.
+func (a boxAxis) indefinite() boxAxis {
+	a.size, a.min, a.max = a.size.indefiniteAuto(), a.min.indefiniteAuto(), a.max.indefiniteAuto()
+	return a
+}
+
+// bounds is the range the size is kept in. The minimum wins over the maximum, and both over the bounds of
+// a clamp() around [Auto].
+func (a *boxAxis) bounds(avail int) (lo, hi float64) {
+	lo, hi = a.size.autoBounds(avail)
+	least, _ := a.min.exact(avail)
+	most, ok := a.max.exact(avail)
+	if !ok {
+		most = math.Inf(1)
+	}
+	return clamp(lo, least, most), clamp(hi, least, most)
+}
+
+func (a *boxAxis) clamp(v, avail int) int {
+	lo, hi := a.bounds(avail)
+	return wholeCells(clamp(float64(v), lo, hi))
+}
+
+func (s *Style) clampW(v, avail int) int {
+	a := s.axis(true)
+	return a.clamp(v, avail)
+}
+
+func (s *Style) clampH(v, avail int) int {
+	a := s.axis(false)
+	return a.clamp(v, avail)
+}
+
+// clampIndefiniteW is clampW for a parent whose width is not known.
+func (s *Style) clampIndefiniteW(v int) int {
+	a := s.axis(true).indefinite()
+	return a.clamp(v, 0)
+}
+
+// flexFlow is a flex container with the room it has along and across its main axis.
+type flexFlow struct {
+	parent                *HostNode
+	row, wrap             bool
+	mainAvail, crossAvail int
+	mainGap, crossGap     int
+	mode                  measureMode // How its content is measured: as usual or for its least height.
+}
+
+func newFlexFlow(n *HostNode, w, h int, mode measureMode) flexFlow {
+	s := &n.style
+	f := flexFlow{parent: n, mode: mode, row: s.FlexDirection.IsRow(), wrap: s.FlexWrap == Wrap,
+		mainAvail: h, crossAvail: w, mainGap: s.effectiveRowGap(), crossGap: s.effectiveColGap()}
+	if f.row {
+		f.mainAvail, f.crossAvail, f.mainGap, f.crossGap = w, h, f.crossGap, f.mainGap
+	}
+	return f
+}
+
+// flexItem holds its main sizes unrounded: the items of a line are rounded together, so that percentages
+// which add up to the whole line fill it.
 type flexItem struct {
 	node      *HostNode
-	flexBase  int
-	hypMain   int
-	mainSize  int
-	crossSize int
+	flexBase  float64
+	hypMain   float64
 	target    float64
 	violation float64
+	minMain   float64
+	maxMain   float64
+	mainSize  int
+	crossSize int
 	frozen    bool
-	minMain   int
-	maxMain   int
 	grow      float64
 	shrink    float64
 	marginM0  int
@@ -168,76 +244,73 @@ type flexItem struct {
 	fixedCros bool
 }
 
+func (it *flexItem) marginM() int { return it.marginM0 + it.marginM1 }
+func (it *flexItem) marginC() int { return it.marginC0 + it.marginC1 }
+
 func isStretched(parent, ch *HostNode) bool {
 	align := ch.style.AlignSelf.OrDefault(parent.style.AlignItems.OrDefault(AlignStretch))
 	return align == AlignStretch
 }
 
-func newFlexItem(parent, ch *HostNode, isRow, wrap bool, mainAvail, crossAvail int, it *flexItem) {
-	*it = flexItem{
-		node:   ch,
-		grow:   ch.style.FlexGrow,
-		shrink: ch.style.effectiveShrink(),
+// itemMode is how to measure ch as part of the container. A column's items that do not shrink are never
+// less than their usual size.
+func (f *flexFlow) itemMode(ch *HostNode) measureMode {
+	if !f.row && ch.style.effectiveShrink() == 0 {
+		return 0
 	}
-	m := ch.style.Margin
-	if isRow {
-		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Left, m.Right, m.Top, m.Bottom
-		it.minMain = rowItemMinWidth(ch, mainAvail)
-		it.maxMain = resolveAxisMax(ch.style.Width, ch.style.MaxWidth, mainAvail)
-	} else {
-		it.marginM0, it.marginM1, it.marginC0, it.marginC1 = m.Top, m.Bottom, m.Left, m.Right
-		it.minMain, it.maxMain = resolveAxisBounds(ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, mainAvail)
-	}
-	availM := max(0, mainAvail-it.marginM0-it.marginM1)
-	availC := max(0, crossAvail-it.marginC0-it.marginC1)
-
-	if b, ok := ch.style.FlexBasis.Resolve(mainAvail); ok {
-		it.flexBase = b
-	} else if isRow {
-		if rw, ok := ch.style.Width.Resolve(mainAvail); ok {
-			it.flexBase = rw
-		} else {
-			it.flexBase, _, _ = measureContent(ch, availM, availC)
-		}
-	} else if rh, ok := ch.style.Height.Resolve(mainAvail); ok {
-		it.flexBase = rh
-	} else {
-		it.flexBase = columnItemHeight(ch, crossAvail, availC, availM, !wrap && isStretched(parent, ch))
-	}
-	it.hypMain = clampIntBounds(it.flexBase, it.minMain, it.maxMain)
+	return f.mode
 }
 
-// rowItemMinWidth is a row item's minimum width: MinWidth when set (including
-// explicit Cells(0) to opt out of automatic sizing), otherwise its automatic
-// minimum (CSS min-width: auto), so shrinking does not break a word in two.
-// Clipping items keep no automatic minimum.
-func rowItemMinWidth(ch *HostNode, mainAvail int) int {
+func (f *flexFlow) item(ch *HostNode) flexItem {
 	s := &ch.style
-	if mw, ok := s.MinWidth.Resolve(mainAvail); ok {
-		return mw
+	mode := f.itemMode(ch)
+	main, cross := ch.axis(f.row, mode), s.axis(!f.row)
+	it := flexItem{
+		node: ch, grow: s.FlexGrow, shrink: s.effectiveShrink(),
+		marginM0: main.m0, marginM1: main.m1, marginC0: cross.m0, marginC1: cross.m1,
 	}
-	loBound := 0
-	if s.Width.unit == unitClamp && s.Width.prefU == unitAuto {
-		if lo, ok := resolveDimAtom(s.Width.loU, s.Width.loVal, mainAvail); ok {
-			loBound = lo
-		}
+	it.minMain, it.maxMain = main.bounds(f.mainAvail)
+	basis, hasBasis := s.FlexBasis.exact(f.mainAvail)
+	if hasBasis {
+		it.flexBase = basis
+	} else if size, ok := main.size.exact(f.mainAvail); ok {
+		it.flexBase = size
+	} else if f.row {
+		w, _, _ := measureContent(ch, max(0, f.mainAvail-it.marginM()), max(0, f.crossAvail-it.marginC()), 0)
+		it.flexBase = float64(w)
+	} else {
+		_, h, _ := f.columnItemSize(ch, mode)
+		it.flexBase = float64(h)
 	}
-	if s.Overflow != OverflowVisible {
-		return loBound
+	// A column item without a basis is at least as high as its automatic minimum, which counts only once
+	// the item shrinks.
+	if f.row || hasBasis {
+		it.minMain = f.itemMin(ch)
 	}
-	auto := minContentWidth(ch)
-	if rw, ok := s.Width.Resolve(mainAvail); ok {
-		auto = min(auto, rw)
+	it.hypMain = clamp(it.flexBase, it.minMain, it.maxMain)
+	return it
+}
+
+// itemMin is the least room an item takes along the main axis: its minimum size when set (including explicit
+// Cells(0) to opt out of automatic sizing), otherwise its automatic minimum (CSS min-width and min-height:
+// auto), so shrinking neither breaks a word in two nor cuts off lines. Clipping items keep no automatic minimum.
+func (f *flexFlow) itemMin(ch *HostNode) float64 {
+	main := ch.axis(f.row, f.itemMode(ch))
+	lo, hi := main.bounds(f.mainAvail)
+	if _, ok := main.min.exact(f.mainAvail); ok || ch.style.Overflow != OverflowVisible {
+		return lo
 	}
-	if mw, ok := s.MaxWidth.Resolve(mainAvail); ok {
-		auto = min(auto, mw)
+	if size, ok := main.size.exact(f.mainAvail); ok {
+		hi = min(hi, size)
 	}
-	if s.Width.unit == unitClamp && s.Width.prefU == unitAuto {
-		if hi, ok := resolveDimAtom(s.Width.hiU, s.Width.hiVal, mainAvail); ok {
-			auto = min(auto, hi)
-		}
+	if hi <= lo {
+		return lo
 	}
-	return max(loBound, auto)
+	if f.row {
+		return clamp(float64(minContentWidth(ch)), lo, hi)
+	}
+	_, h, _ := f.columnItemSize(ch, leastHeight|anyHeight)
+	return clamp(float64(h), lo, hi)
 }
 
 // minContentWidth is the narrowest border-box width at which n's text needs no
@@ -296,84 +369,63 @@ func minContentContribution(ch *HostNode) int {
 	} else {
 		w = minContentWidth(ch)
 	}
-	return clampDim(max(0, w), ch.style.Width.indefiniteAuto(), ch.style.MinWidth.indefiniteAuto(), ch.style.MaxWidth.indefiniteAuto(), 0) + ch.style.Margin.Horizontal()
+	return ch.style.clampIndefiniteW(w) + ch.style.Margin.Horizontal()
 }
 
 // widestUnbreakable is the widest unbreakable segment (or, for character
 // wrapping, the widest grapheme) in text, matching WrapText's UAX #14 breaks.
 func widestUnbreakable(text string, chars bool) int {
-	if hasESCOrC1(text) {
-		text = StripANSI(text)
+	widest, run := 0, 0
+	var scan breakScan
+	for state := -1; text != ""; {
+		var tok textTok
+		tok, text, state = nextTok(text, state)
+		if scan.next(tok.r, tok.space) || tok.space || chars {
+			run = 0
+		}
+		if chars || !tok.space {
+			run += tok.w
+		}
+		widest = max(widest, run)
 	}
-	widest := 0
-	if chars {
-		gr := uniseg.NewGraphemes(text)
-		for gr.Next() {
-			widest = max(widest, gr.Width())
-		}
-		return widest
-	}
-	curW := 0
-	var prevR rune
-	hasPrev := false
-	hasContent := false
-	gr := uniseg.NewGraphemes(text)
-	for gr.Next() {
-		s := gr.Str()
-		r, rLen := utf8.DecodeRuneInString(s)
-		if r == '\n' || r == '\r' || (len(s) == rLen && isBreakingSpace(r)) {
-			widest = max(widest, curW)
-			curW = 0
-			hasPrev = false
-			hasContent = false
-			continue
-		}
-		gw := gr.Width()
-		if gw <= 0 && r != '\u200b' {
-			continue
-		}
-		if hasPrev && canBreakBetween(prevR, r, hasContent) {
-			widest = max(widest, curW)
-			curW = 0
-			hasContent = false
-		}
-		if !isBreakAfterChar(r) && !isBreakAfterProhibited(r) {
-			hasContent = true
-		}
-		curW += gw
-		prevR = r
-		hasPrev = true
-	}
-	return max(widest, curW)
+	return widest
 }
 
-func columnItemHeight(ch *HostNode, crossAvail, availC, availM int, stretched bool) int {
-	if rw, ok := ch.style.Width.Resolve(crossAvail); ok {
-		_, h, _, _ := cachedMeasure(ch, clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail), availM, true)
-		return h
-	}
-	if stretched {
-		_, h, _, _ := cachedMeasure(ch, clampDim(availC, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail), availM, true)
-		return h
-	}
-	w, h, _ := measureContent(ch, availC, availM)
-	if w = clampDim(w, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail); w > availC {
-		_, h, _, _ = cachedMeasure(ch, w, availM, true)
-	}
-	return h
+// columnItemSize is the width of a column's item and the height of its content at that width.
+func (f *flexFlow) columnItemSize(ch *HostNode, mode measureMode) (w, h int, dependsH bool) {
+	m := &ch.style.Margin
+	return fitWidth(ch, f.crossAvail, max(0, f.crossAvail-m.Horizontal()), max(0, f.mainAvail-m.Vertical()), !f.wrap && isStretched(f.parent, ch), mode)
 }
 
-func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool) {
-	outer := gaps
-	sumHyp := 0
+// fitWidth is the width of n in a box parentW wide, availW of it for n, and the height of its content at
+// that width. Without a width of its own n takes that of its content, or fills availW.
+func fitWidth(n *HostNode, parentW, availW, availH int, fill bool, mode measureMode) (w, h int, dependsH bool) {
+	w, ok := n.style.Width.Resolve(parentW)
+	if !ok && fill {
+		w, ok = availW, true
+	}
+	if !ok {
+		w, h, dependsH = measureContent(n, availW, availH, mode)
+	}
+	if w = n.style.clampW(w, parentW); ok || w > availW {
+		_, h, dependsH, _ = cachedMeasure(n, w, availH, mode|exactWidth)
+	}
+	return w, h, dependsH
+}
+
+// resolveLengths sizes the items of a line for avail cells, with those of the gaps between them.
+func (f *flexFlow) resolveLengths(items []flexItem, avail int) {
+	outer := (len(items) - 1) * f.mainGap
+	sumHyp := 0.0
 	for i := range items {
-		outer += items[i].marginM0 + items[i].marginM1
+		outer += items[i].marginM()
 		sumHyp += items[i].hypMain
 	}
-	free := avail - outer - sumHyp
-	if free == 0 || (free < 0 && !allowShrink) {
+	rounder := trackRounder{unit: 1}
+	free := float64(avail-outer) - sumHyp
+	if free == 0 || (free < 0 && f.parent.style.Overflow == OverflowScroll) {
 		for i := range items {
-			items[i].mainSize = items[i].hypMain
+			items[i].mainSize = rounder.take(items[i].hypMain)
 		}
 		return
 	}
@@ -385,12 +437,14 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 		factor := it.shrink
 		if growing {
 			factor = it.grow
+		} else if !f.row && factor > 0 {
+			it.minMain = f.itemMin(it.node)
 		}
 		it.frozen = factor <= 0 || (growing && it.flexBase > it.hypMain) || (!growing && it.flexBase < it.hypMain)
 		if it.frozen {
-			it.target = float64(it.hypMain)
+			it.target = it.hypMain
 		} else {
-			it.target = float64(it.flexBase)
+			it.target = it.flexBase
 		}
 		initialFree -= it.target
 	}
@@ -407,12 +461,12 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 				continue
 			}
 			unfrozen++
-			remaining -= float64(it.flexBase)
+			remaining -= it.flexBase
 			if growing {
 				sumFactor += it.grow
 			} else {
 				sumFactor += it.shrink
-				sumScaled += it.shrink * float64(it.flexBase)
+				sumScaled += it.shrink * it.flexBase
 			}
 		}
 		if unfrozen == 0 {
@@ -429,14 +483,14 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 			if it.frozen {
 				continue
 			}
-			t := float64(it.flexBase)
+			t := it.flexBase
 			switch {
 			case growing:
 				t += remaining * it.grow / sumFactor
 			case sumScaled > 0:
-				t += remaining * it.shrink * float64(it.flexBase) / sumScaled
+				t += remaining * it.shrink * it.flexBase / sumScaled
 			}
-			c := clampFloat(t, it.minMain, it.maxMain)
+			c := clamp(t, it.minMain, it.maxMain)
 			it.target = c
 			it.violation = c - t
 			totalViolation += c - t
@@ -457,17 +511,9 @@ func resolveFlexibleLengths(items []flexItem, avail, gaps int, allowShrink bool)
 		}
 	}
 
-	rounder := trackRounder{unit: 1}
 	for i := range items {
 		items[i].mainSize = rounder.take(items[i].target)
 	}
-}
-
-func clampFloat(v float64, minV, maxV int) float64 {
-	if maxV >= 0 {
-		v = min(v, float64(maxV))
-	}
-	return max(0, max(float64(minV), v))
 }
 
 func alignOffset(align AlignItems, container, item, m0, m1 int) int {
@@ -481,36 +527,45 @@ func alignOffset(align AlignItems, container, item, m0, m1 int) int {
 	}
 }
 
-func nextFlexLine(items []flexItem, start, mainAvail, mainGap int, wrap bool) int {
-	if !wrap || mainAvail <= 0 {
-		return len(items)
-	}
-	lineMain := 0
-	for i := start; i < len(items); i++ {
-		span := items[i].hypMain + items[i].marginM0 + items[i].marginM1
-		gapAdd := 0
-		if i > start {
-			gapAdd = mainGap
-		}
-		if i > start && lineMain+gapAdd+span > mainAvail {
-			return i
-		}
-		lineMain += gapAdd + span
-	}
-	return len(items)
+// exceeds reports whether size is more than avail once rounded.
+func exceeds(size float64, avail int) bool {
+	return math.Round(size+1e-9) > float64(avail)
 }
 
-func collectFlexItems(parent *HostNode, items []flexItem, isRow, wrap bool, mainAvail, crossAvail int) ([]flexItem, bool) {
-	hasAbs := false
-	for _, ch := range parent.children {
-		if ch.style.Position == PositionAbsolute {
-			hasAbs = true
-			continue
+// nextLine sizes the items that go on the next line, avail cells long, and returns them and the rest.
+func (f *flexFlow) nextLine(items []flexItem, avail int) (line, rest []flexItem) {
+	end := len(items)
+	if f.wrap && avail > 0 {
+		size := 0.0
+		for i := range items {
+			if size += items[i].hypMain + float64(items[i].marginM()); i > 0 && exceeds(size, avail) {
+				end = i
+				break
+			}
+			size += float64(f.mainGap)
 		}
-		items = append(items, flexItem{})
-		newFlexItem(parent, ch, isRow, wrap, mainAvail, crossAvail, &items[len(items)-1])
 	}
-	return items, hasAbs
+	f.resolveLengths(items[:end], avail)
+	return items[:end], items[end:]
+}
+
+var flexItemPool = sync.Pool{New: func() any { return new([]flexItem) }}
+
+// items returns the in-flow children in a pooled slice for putFlexItems.
+func (f *flexFlow) items() *[]flexItem {
+	items := flexItemPool.Get().(*[]flexItem)
+	for _, ch := range f.parent.children {
+		if ch.style.Position != PositionAbsolute {
+			*items = append(*items, f.item(ch))
+		}
+	}
+	return items
+}
+
+func putFlexItems(items *[]flexItem) {
+	clear(*items)
+	*items = (*items)[:0]
+	flexItemPool.Put(items)
 }
 
 func justifyOffset(j JustifyContent, rem, k, count int) int {
@@ -531,117 +586,12 @@ func justifyOffset(j JustifyContent, rem, k, count int) int {
 	return 0
 }
 
-var flexItemPool = sync.Pool{New: func() any { return new([]flexItem) }}
-
-func getFlexItems(n int) *[]flexItem {
-	p := flexItemPool.Get().(*[]flexItem)
-	if cap(*p) < n {
-		*p = make([]flexItem, 0, n)
-	}
-	*p = (*p)[:0]
-	return p
-}
-
-func putFlexItems(p *[]flexItem, n int) {
-	clear((*p)[:n])
-	flexItemPool.Put(p)
-}
-
-type flexLine struct {
-	start, end int
-	crossSize  int
-}
-
 func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
-	dir := parent.style.FlexDirection
-	isRow := dir.IsRow()
-	isRev := dir.IsReverse()
-	wrap := parent.style.FlexWrap == Wrap
+	f := newFlexFlow(parent, parent.contentRect.W, parent.contentRect.H, 0)
+	items := f.items()
+	defer putFlexItems(items)
 
-	innerW := parent.contentRect.W
-	innerH := parent.contentRect.H
-	mainAvail := innerH
-	crossAvail := innerW
-	mainGap := parent.style.effectiveRowGap()
-	crossGap := parent.style.effectiveColGap()
-	if isRow {
-		mainAvail = innerW
-		crossAvail = innerH
-		mainGap = parent.style.effectiveColGap()
-		crossGap = parent.style.effectiveRowGap()
-	}
-
-	var itemsBuf [8]flexItem
-	items := itemsBuf[:0]
-	if len(parent.children) > len(itemsBuf) {
-		pooled := getFlexItems(len(parent.children))
-		defer putFlexItems(pooled, len(parent.children))
-		items = *pooled
-	}
-	var hasAbs bool
-	items, hasAbs = collectFlexItems(parent, items, isRow, wrap, mainAvail, crossAvail)
-
-	var linesBuf [4]flexLine
-	lines := linesBuf[:0]
-	for start := 0; start < len(items); {
-		end := nextFlexLine(items, start, mainAvail, mainGap, wrap)
-		lines = append(lines, flexLine{start: start, end: end})
-		start = end
-	}
-
-	allowShrink := parent.style.Overflow != OverflowScroll
-	singleLine := len(lines) == 1
-	singleLineExtent := 0
-
-	for li := range lines {
-		line := &lines[li]
-		slice := items[line.start:line.end]
-		resolveFlexibleLengths(slice, mainAvail, max(0, len(slice)-1)*mainGap, allowShrink)
-
-		maxLineCross := 0
-		for i := range slice {
-			it := &slice[i]
-			ch := it.node
-			stretch := singleLine && isStretched(parent, ch)
-			availC := max(0, crossAvail-it.marginC0-it.marginC1)
-
-			if isRow {
-				if rh, ok := ch.style.Height.Resolve(crossAvail); ok {
-					it.crossSize = clampDim(rh, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
-					it.fixedCros = true
-				} else if stretch {
-					it.crossSize = clampDim(availC, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
-					it.fixedCros = true
-				} else {
-					_, ih, _, _ := flexedItemSize(it, max(0, mainAvail-it.marginM0-it.marginM1), availC)
-					it.crossSize = clampDim(ih, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
-				}
-			} else {
-				if rw, ok := ch.style.Width.Resolve(crossAvail); ok {
-					it.crossSize = clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
-					it.fixedCros = true
-				} else if stretch {
-					it.crossSize = clampDim(availC, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
-					it.fixedCros = true
-				} else {
-					iw, _ := measureIntrinsic(ch, availC, it.mainSize)
-					it.crossSize = clampDim(iw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
-				}
-			}
-			if spanC := it.crossSize + it.marginC0 + it.marginC1; spanC > maxLineCross {
-				maxLineCross = spanC
-			}
-		}
-		if singleLine {
-			// A single line is as tall as its container, even when an item
-			// overflows it; the overflow still counts toward the content size.
-			line.crossSize = crossAvail
-			singleLineExtent = maxLineCross
-		} else {
-			line.crossSize = maxLineCross
-		}
-	}
-
+	isRev := parent.style.FlexDirection.IsReverse()
 	justify := parent.style.JustifyContent
 	if isRev {
 		switch justify {
@@ -652,163 +602,214 @@ func layoutChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
 		}
 	}
 
-	totalContentMain := 0
-	crossCursor := 0
-	for li, line := range lines {
-		if li > 0 {
-			crossCursor += crossGap
-		}
-		slice := items[line.start:line.end]
-		count := len(slice)
-		sumMain := 0
-		for i := range slice {
-			sumMain += slice[i].mainSize + slice[i].marginM0 + slice[i].marginM1
-		}
-		gaps := max(0, count-1) * mainGap
-		rem := max(0, mainAvail-sumMain-gaps)
+	contentMain, contentCross, crossCursor := 0, 0, 0
+	for rest := *items; len(rest) > 0; {
+		var line []flexItem
+		line, rest = f.nextLine(rest, f.mainAvail)
+		single := len(line) == len(*items)
 
-		mainCursor := 0
-		for k := range count {
-			idx := k
-			if isRev {
-				idx = count - 1 - k
+		sumMain := (len(line) - 1) * f.mainGap
+		lineCross := 0
+		for i := range line {
+			it := &line[i]
+			sumMain += it.mainSize + it.marginM()
+			cross := it.node.style.axis(!f.row)
+			availC := max(0, f.crossAvail-it.marginC())
+			it.crossSize, it.fixedCros = cross.size.Resolve(f.crossAvail)
+			switch {
+			case it.fixedCros:
+			case single && isStretched(parent, it.node):
+				it.crossSize, it.fixedCros = availC, true
+			case f.row:
+				it.crossSize, _, _ = flexedItemSize(it, max(0, f.mainAvail-it.marginM()), availC, 0)
+			default:
+				it.crossSize, _ = measureIntrinsic(it.node, availC, it.mainSize)
 			}
-			it := &slice[idx]
+			it.crossSize = cross.clamp(it.crossSize, f.crossAvail)
+			lineCross = max(lineCross, it.crossSize+it.marginC())
+		}
+		contentMain = max(contentMain, sumMain)
+		contentCross = max(contentCross, crossCursor+lineCross)
+		if single {
+			// A single line is as tall as its container, even when an item
+			// overflows it; the overflow still counts toward the content size.
+			lineCross = f.crossAvail
+			contentCross = max(contentCross, lineCross)
+		}
+
+		mainCursor, rem := 0, f.mainAvail-sumMain
+		if rem < 0 {
+			// Overflow goes past the end of the line, which is on the left or at the top in reverse, unless
+			// it is to be scrolled into view: scrolling starts at the left and the top.
+			if isRev && parent.style.Overflow != OverflowScroll {
+				mainCursor = rem
+			}
+			rem = 0
+		}
+		for k := range line {
+			it := &line[k]
+			if isRev {
+				it = &line[len(line)-1-k]
+			}
 			ch := it.node
 			align := ch.style.AlignSelf.OrDefault(parent.style.AlignItems.OrDefault(AlignStretch))
-
-			itemCross := it.crossSize
 			if align == AlignStretch && !it.fixedCros {
-				stretched := max(0, line.crossSize-it.marginC0-it.marginC1)
-				if isRow {
-					itemCross = clampDim(stretched, ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, crossAvail)
-				} else {
-					itemCross = clampDim(stretched, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, crossAvail)
-				}
+				cross := ch.style.axis(!f.row)
+				it.crossSize = cross.clamp(max(0, lineCross-it.marginC()), f.crossAvail)
 			}
-
-			crossOffset := alignOffset(align, line.crossSize, itemCross, it.marginC0, it.marginC1)
-
-			mainPos := mainCursor + justifyOffset(justify, rem, k, count) + it.marginM0
-			var cx, cy, cw, chH int
-			if isRow {
-				cx = parent.contentRect.X + mainPos - parent.scrollX
-				cy = parent.contentRect.Y + crossCursor + crossOffset - parent.scrollY
-				cw = it.mainSize
-				chH = itemCross
-			} else {
-				cx = parent.contentRect.X + crossCursor + crossOffset - parent.scrollX
-				cy = parent.contentRect.Y + mainPos - parent.scrollY
-				cw = itemCross
-				chH = it.mainSize
+			r := Rect{
+				X: mainCursor + justifyOffset(justify, rem, k, len(line)) + it.marginM0,
+				Y: crossCursor + alignOffset(align, lineCross, it.crossSize, it.marginC0, it.marginC1),
+				W: it.mainSize, H: it.crossSize,
 			}
+			if !f.row {
+				r = Rect{X: r.Y, Y: r.X, W: r.H, H: r.W}
+			}
+			layoutNode(ch, parent.contentRect.X+r.X-parent.scrollX, parent.contentRect.Y+r.Y-parent.scrollY, r.W, r.H, childClip, lp)
 
-			layoutNode(ch, cx, cy, cw, chH, childClip, lp)
-
-			mainCursor += it.marginM0 + it.mainSize + it.marginM1 + mainGap
+			mainCursor += it.marginM() + it.mainSize + f.mainGap
 		}
-
-		if lineSpan := sumMain + gaps; lineSpan > totalContentMain {
-			totalContentMain = lineSpan
-		}
-		crossCursor += line.crossSize
-	}
-	totalContentCross := max(crossCursor, singleLineExtent)
-
-	if isRow {
-		parent.contentW = totalContentMain
-		parent.contentH = totalContentCross
-	} else {
-		parent.contentW = totalContentCross
-		parent.contentH = totalContentMain
+		crossCursor += lineCross + f.crossGap
 	}
 
-	if hasAbs {
+	parent.contentW, parent.contentH = contentMain, contentCross
+	if !f.row {
+		parent.contentW, parent.contentH = contentCross, contentMain
+	}
+	if len(*items) < len(parent.children) {
 		layoutAbsoluteChildren(parent, childClip, lp)
 	}
 }
 
+// absoluteSize is the size a gives an absolute child of a box size cells long: its own, or the one between
+// its two offsets.
+func (a *boxAxis) absoluteSize(size int) (int, bool) {
+	if v, ok := a.size.Resolve(size); ok {
+		return a.clamp(v, size), true
+	}
+	if a.start.Set && a.end.Set {
+		return a.clamp(max(0, size-a.start.Val-a.end.Val-a.margins()), size), true
+	}
+	return 0, false
+}
+
+// absoluteOffset is where a puts an absolute child size cells long in a box boxSize cells long.
+func (a *boxAxis) absoluteOffset(size, boxSize int) int {
+	if !a.start.Set && a.end.Set {
+		return boxSize - size - a.end.Val - a.m1
+	}
+	return a.start.or(0) + a.m0
+}
+
 func layoutAbsoluteChildren(parent *HostNode, childClip Rect, lp *layoutPass) {
+	box := parent.rect
 	for _, abs := range parent.children {
 		if abs.style.Position != PositionAbsolute {
 			continue
 		}
-		box := parent.rect
-		var w, h int
-		hasW := false
-		hasH := false
-
-		if rw, ok := abs.style.Width.Resolve(box.W); ok {
-			w = rw
-			hasW = true
-		} else if abs.style.Left.Set && abs.style.Right.Set {
-			w = max(0, box.W-abs.style.Left.Val-abs.style.Right.Val)
-			hasW = true
-		}
-		if rh, ok := abs.style.Height.Resolve(box.H); ok {
-			h = rh
-			hasH = true
-		} else if abs.style.Top.Set && abs.style.Bottom.Set {
-			h = max(0, box.H-abs.style.Top.Val-abs.style.Bottom.Val)
-			hasH = true
-		}
-
+		ax, ay := abs.style.axis(true), abs.style.axis(false)
+		w, hasW := ax.absoluteSize(box.W)
+		h, hasH := ay.absoluteSize(box.H)
 		if !hasW || !hasH {
-			var ih int
+			availW := max(0, box.W-ax.margins())
 			if hasW {
-				_, ih, _ = measureAtWidth(abs, clampDim(w, abs.style.Width, abs.style.MinWidth, abs.style.MaxWidth, box.W), box.H)
-			} else if w, ih = measureIntrinsic(abs, box.W, box.H); w > box.W {
-				_, ih, _ = measureAtWidth(abs, w, box.H)
+				availW = w
 			}
+			var content int
+			w, content, _ = fitWidth(abs, box.W, availW, max(0, box.H-ay.margins()), hasW, 0)
 			if !hasH {
-				h = ih
+				h = ay.clamp(content, box.H)
 			}
 		}
-		w = clampDim(w, abs.style.Width, abs.style.MinWidth, abs.style.MaxWidth, box.W)
-		h = clampDim(h, abs.style.Height, abs.style.MinHeight, abs.style.MaxHeight, box.H)
-
-		ax := box.X
-		ay := box.Y
-		if abs.style.Left.Set {
-			ax = box.X + abs.style.Left.Val
-		} else if abs.style.Right.Set {
-			ax = box.X + box.W - w - abs.style.Right.Val
-		}
-		if abs.style.Top.Set {
-			ay = box.Y + abs.style.Top.Val
-		} else if abs.style.Bottom.Set {
-			ay = box.Y + box.H - h - abs.style.Bottom.Val
-		}
-
-		layoutNode(abs, ax, ay, w, h, childClip, lp)
+		layoutNode(abs, box.X+ax.absoluteOffset(w, box.W), box.Y+ay.absoluteOffset(h, box.H), w, h, childClip, lp)
 	}
 }
 
 func measureIntrinsic(n *HostNode, maxW, maxH int) (int, int) {
-	w, h, _ := measure(n, maxW, maxH)
+	w, h, _ := measure(n, maxW, maxH, 0)
 	return w, h
 }
 
-func measure(n *HostNode, maxW, maxH int) (int, int, bool) {
-	w, h, d, _ := measureR(n, maxW, maxH)
+// measureMode says what a measurement is to find out. Without a flag that is the size n likes to have in
+// maxW by maxH cells.
+type measureMode uint8
+
+const (
+	exactWidth  measureMode = 1 << iota // maxW is the width of n.
+	leastHeight                         // Boxes that clip their content and have no height of their own count as empty.
+	anyHeight                           // The height n's own style gives it does not count.
+)
+
+func measure(n *HostNode, maxW, maxH int, mode measureMode) (int, int, bool) {
+	w, h, d, _ := measureR(n, maxW, maxH, mode)
 	return w, h, d
 }
 
-func measureR(n *HostNode, maxW, maxH int) (int, int, bool, widthRange) {
-	w, h, d, r := cachedMeasure(n, maxW, maxH, false)
-	return clampDim(w, n.style.Width, n.style.MinWidth, n.style.MaxWidth, maxW),
-		clampDim(h, n.style.Height, n.style.MinHeight, n.style.MaxHeight, maxH),
-		d, r
+func measureR(n *HostNode, maxW, maxH int, mode measureMode) (int, int, bool, widthRange) {
+	w, h, d, r := cachedMeasure(n, maxW, maxH, mode)
+	return n.style.clampW(w, maxW), n.clampMeasured(h, maxH, mode), d, r
 }
 
-func measureContent(n *HostNode, maxW, maxH int) (int, int, bool) {
-	w, h, d, _ := cachedMeasure(n, maxW, maxH, false)
+func measureContent(n *HostNode, maxW, maxH int, mode measureMode) (int, int, bool) {
+	w, h, d, _ := cachedMeasure(n, maxW, maxH, mode)
 	return w, h, d
 }
 
-func measureAtWidth(n *HostNode, w, maxH int) (int, int, bool) {
-	_, h, d, _ := cachedMeasure(n, w, maxH, true)
-	return w, clampDim(h, n.style.Height, n.style.MinHeight, n.style.MaxHeight, maxH), d
+func measureAtWidth(n *HostNode, w, maxH int, mode measureMode) (int, int, bool) {
+	_, h, d, _ := cachedMeasure(n, w, maxH, mode|exactWidth)
+	return w, n.clampMeasured(h, maxH, mode), d
+}
+
+func (n *HostNode) clampMeasured(h, maxH int, mode measureMode) int {
+	if mode == 0 {
+		return n.style.clampH(h, maxH)
+	}
+	vertical := n.axis(false, mode)
+	return vertical.clamp(h, maxH)
+}
+
+// axis is that of the style as measurements in mode see it.
+func (n *HostNode) axis(horizontal bool, mode measureMode) boxAxis {
+	a := n.style.axis(horizontal)
+	switch {
+	case horizontal || mode == 0:
+	case mode&anyHeight != 0:
+		a.size = Auto()
+	case mode&leastHeight != 0 && n.collapses():
+		lo, hi := a.size.indefiniteAuto().autoBounds(0)
+		insets := n.style.borderInsets().Vertical() + n.style.Padding.Vertical()
+		a.size = Cells(wholeCells(clamp(float64(insets), lo, hi)))
+	}
+	return a
+}
+
+// collapses reports whether n is a box that clips its content and has no height of its own.
+func (n *HostNode) collapses() bool {
+	if n.kind != kindBox || n.style.Overflow == OverflowVisible {
+		return false
+	}
+	_, fixed := n.style.Height.indefiniteAuto().isFixedCells()
+	return !fixed
+}
+
+// canCollapse reports whether the least height of n may be less than its usual one, because a box in it
+// that counts for its height collapses.
+func (n *HostNode) canCollapse() bool {
+	if n.kind != kindBox || n.style.Overflow != OverflowVisible {
+		return n.collapses()
+	}
+	n.validateMeasures()
+	if n.collapse == collapseUnknown {
+		n.collapse = collapseNever
+		column := n.style.Display == DisplayFlex && !n.style.FlexDirection.IsRow()
+		for _, ch := range n.children {
+			if ch.style.Position != PositionAbsolute && !(column && ch.style.effectiveShrink() == 0) && ch.canCollapse() {
+				n.collapse = collapsePossible
+				break
+			}
+		}
+	}
+	return n.collapse == collapsePossible
 }
 
 type widthRange struct{ lo, hi int }
@@ -838,24 +839,35 @@ func (r widthRange) shift(d int) widthRange {
 	return r
 }
 
-func cachedMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, widthRange) {
+// validateMeasures drops the measurements of n if it has changed since.
+func (n *HostNode) validateMeasures() {
 	if !n.intrinsicValid {
-		n.measureN, n.measureNext = 0, 0
+		n.measureN, n.measureNext, n.collapse = 0, 0, collapseUnknown
 		n.measureSpill = n.measureSpill[:0]
 		n.intrinsicValid = true
 	}
+}
+
+func cachedMeasure(n *HostNode, maxW, maxH int, mode measureMode) (int, int, bool, widthRange) {
+	n.validateMeasures()
+	if mode&leastHeight != 0 && !n.canCollapse() {
+		mode &^= leastHeight
+	}
+	if mode&anyHeight != 0 && n.style.Height.IsAuto() {
+		mode &^= anyHeight
+	}
 	for i := range n.measureN {
-		if e := &n.measureCache[i]; e.matches(maxW, maxH, exactW) {
+		if e := &n.measureCache[i]; e.matches(maxW, maxH, mode) {
 			return int(e.w), int(e.h), e.dependsH, e.widths()
 		}
 	}
 	for i := range n.measureSpill {
-		if e := &n.measureSpill[i]; e.matches(maxW, maxH, exactW) {
+		if e := &n.measureSpill[i]; e.matches(maxW, maxH, mode) {
 			return int(e.w), int(e.h), e.dependsH, e.widths()
 		}
 	}
-	w, h, dependsH, rng := computeMeasure(n, maxW, maxH, exactW)
-	entry, ok := newMeasureEntry(maxW, maxH, w, h, exactW, dependsH, rng)
+	w, h, dependsH, rng := computeMeasure(n, maxW, maxH, mode)
+	entry, ok := newMeasureEntry(maxW, maxH, w, h, mode, dependsH, rng)
 	if !ok {
 		return w, h, dependsH, onlyWidth(maxW)
 	}
@@ -875,7 +887,7 @@ func cachedMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, wi
 	return w, h, dependsH, entry.widths()
 }
 
-func newMeasureEntry(maxW, maxH, w, h int, exactW, dependsH bool, rng widthRange) (measureEntry, bool) {
+func newMeasureEntry(maxW, maxH, w, h int, mode measureMode, dependsH bool, rng widthRange) (measureEntry, bool) {
 	fits := func(v int) bool { return v > math.MinInt32 && v < math.MaxInt32 }
 	if !fits(maxW) || !fits(maxH) || !fits(w) || !fits(h) {
 		return measureEntry{}, false
@@ -887,7 +899,7 @@ func newMeasureEntry(maxW, maxH, w, h int, exactW, dependsH bool, rng widthRange
 	if rng.hi != math.MaxInt {
 		hi = int32(max(min(rng.hi, math.MaxInt32-1), maxW))
 	}
-	return measureEntry{lo: lo, hi: hi, maxH: int32(maxH), w: int32(w), h: int32(h), exactW: exactW, dependsH: dependsH}, true
+	return measureEntry{lo: lo, hi: hi, maxH: int32(maxH), w: int32(w), h: int32(h), mode: mode, dependsH: dependsH}, true
 }
 
 func (e *measureEntry) widths() widthRange {
@@ -901,14 +913,25 @@ func (e *measureEntry) widths() widthRange {
 	return r
 }
 
-func (e *measureEntry) matches(maxW, maxH int, exactW bool) bool {
-	return e.exactW == exactW && int(e.lo) <= maxW && maxW <= int(e.hi) &&
+func (e *measureEntry) matches(maxW, maxH int, mode measureMode) bool {
+	return e.mode == mode && int(e.lo) <= maxW && maxW <= int(e.hi) &&
 		maxW > math.MinInt32 && maxW < math.MaxInt32 && (!e.dependsH || int(e.maxH) == maxH)
 }
 
-func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, widthRange) {
+func computeMeasure(n *HostNode, maxW, maxH int, mode measureMode) (int, int, bool, widthRange) {
 	s := &n.style
+	vertical := n.axis(false, mode)
+	if mode&leastHeight != 0 && n.collapses() {
+		w, _, dependsH, rng := cachedMeasure(n, maxW, maxH, mode&^leastHeight)
+		h, _ := vertical.size.Resolve(maxH)
+		return w, vertical.clamp(h, maxH), dependsH || vertical.dependsOnParent(), rng
+	}
+	exactW := mode&exactWidth != 0
 	border := s.borderInsets()
+	if mode&anyHeight != 0 && s.Morph {
+		w, fixed := s.Width.isFixedCells()
+		border = s.morphEdges(w, fixed, 0, false)
+	}
 	extraW := border.Horizontal() + s.Padding.Horizontal()
 	extraH := border.Vertical() + s.Padding.Vertical()
 
@@ -917,21 +940,24 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	rng := onlyWidth(maxW)
 	if !exactW {
 		if rw, ok := s.Width.Resolve(maxW); ok {
-			boundW = clampDim(rw, s.Width, s.MinWidth, s.MaxWidth, maxW)
+			boundW = s.clampW(rw, maxW)
 			hasW = true
 			if _, fixed := s.Width.isFixedCells(); fixed && !s.MinWidth.dependsOnParent() && !s.MaxWidth.dependsOnParent() {
 				rng = anyWidth
 			}
 		} else {
-			boundW = clampDim(maxW, s.Width, s.MinWidth, s.MaxWidth, maxW)
+			boundW = s.clampW(maxW, maxW)
 		}
 	}
-	boundH := clampDim(maxH, s.Height, s.MinHeight, s.MaxHeight, maxH)
-	rh, hasH := s.Height.Resolve(maxH)
-	if hasH {
-		boundH = clampDim(rh, s.Height, s.MinHeight, s.MaxHeight, maxH)
+	boundH, hasH := vertical.size.Resolve(maxH)
+	if !hasH {
+		boundH = maxH
 	}
-	dependsH := s.Height.dependsOnParent() || s.MinHeight.dependsOnParent() || s.MaxHeight.dependsOnParent()
+	boundH = vertical.clamp(boundH, maxH)
+	dependsH := vertical.dependsOnParent()
+	if hasW && hasH {
+		return boundW, boundH, dependsH, rng
+	}
 	innerDependsH := !hasH || dependsH
 	innerMaxW := max(0, boundW-extraW)
 	innerMaxH := max(0, boundH-extraH)
@@ -959,7 +985,7 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 				}
 				break
 			}
-			lines := wrapStyledSpans(n.spans, n.style, availTextW, s.TextWrap)
+			lines := wrapSpans(n.spans, s.Direction, availTextW, s.TextWrap, true)
 			maxLineW := 0
 			for _, ln := range lines {
 				if ln.width > maxLineW {
@@ -1014,11 +1040,12 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 		var cw, ch int
 		var contentDependsH bool
 		if s.Display == DisplayGrid {
-			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH, hasW, hasH)
+			cw, ch, contentDependsH = measureGridIntrinsic(n, innerMaxW, innerMaxH, hasW, hasH, mode&leastHeight)
 		} else {
-			stash := percentsAsAuto(n, !hasW, !hasH)
-			cw, ch, contentDependsH, cr = measureFlexContent(n, innerMaxW, innerMaxH, extraW, hasW)
-			restorePercents(stash)
+			var stash sizeStash
+			stash.percentsAsAuto(n, !hasW, !hasH)
+			cw, ch, contentDependsH, cr = measureFlexContent(n, innerMaxW, innerMaxH, extraW, hasW, mode&leastHeight)
+			stash.restore()
 		}
 		w = cw + extraW
 		h = ch + extraH
@@ -1036,86 +1063,78 @@ func computeMeasure(n *HostNode, maxW, maxH int, exactW bool) (int, int, bool, w
 	return w, h, dependsH, rng
 }
 
-type percentStash struct {
-	node                   *HostNode
-	width, height, base    Dimension
-	minW, maxW, minH, maxH Dimension
-	cache                  measureCacheState
+type savedSizes struct {
+	node                                  *HostNode
+	width, minW, maxW, height, minH, maxH Dimension
+	basis                                 Dimension
+	cache                                 measureCacheState
 }
 
-// percentsAsAuto makes n's children's percentage sizes auto, with fresh
-// measure caches, along each axis where n's own size is not yet definite.
-// Layout later resolves them against n's final size; measuring them against
-// the space merely available made the two passes disagree. restorePercents
-// undoes it.
-func percentsAsAuto(n *HostNode, indefW, indefH bool) *[]percentStash {
+// sizeStash holds the sizes and measure caches of nodes that are measured as if they had other sizes.
+type sizeStash struct{ saved *[]savedSizes }
+
+var sizeStashPool = sync.Pool{New: func() any { return new([]savedSizes) }}
+
+// save keeps the sizes and measurements of n until restore and leaves it without measurements.
+func (st *sizeStash) save(n *HostNode) {
+	if st.saved == nil {
+		st.saved = sizeStashPool.Get().(*[]savedSizes)
+	}
+	s := &n.style
+	*st.saved = append(*st.saved, savedSizes{n, s.Width, s.MinWidth, s.MaxWidth, s.Height, s.MinHeight, s.MaxHeight, s.FlexBasis, n.measureCacheState})
+	n.measureCacheState = measureCacheState{}
+}
+
+func (st *sizeStash) restore() {
+	if st.saved == nil {
+		return
+	}
+	for _, old := range slices.Backward(*st.saved) {
+		s := &old.node.style
+		s.Width, s.MinWidth, s.MaxWidth, s.Height, s.MinHeight, s.MaxHeight, s.FlexBasis = old.width, old.minW, old.maxW, old.height, old.minH, old.maxH, old.basis
+		old.node.measureCacheState = old.cache
+	}
+	clear(*st.saved)
+	*st.saved = (*st.saved)[:0]
+	sizeStashPool.Put(st.saved)
+	st.saved = nil
+}
+
+// percentsAsAuto makes the percentage sizes of n's children auto along each axis where n's own size is not
+// yet definite. Layout later resolves them against n's final size; measuring them against the space merely
+// available made the two passes disagree.
+func (st *sizeStash) percentsAsAuto(n *HostNode, indefW, indefH bool) {
+	if !indefW && !indefH {
+		return
+	}
 	indefMain := indefH
 	if n.style.FlexDirection.IsRow() {
 		indefMain = indefW
 	}
-	var stash *[]percentStash
 	for _, ch := range n.children {
-		autoW := indefW && ch.style.Width.dependsOnParent()
-		autoMinW := indefW && ch.style.MinWidth.dependsOnParent()
-		autoMaxW := indefW && ch.style.MaxWidth.dependsOnParent()
-		autoH := indefH && ch.style.Height.dependsOnParent()
-		autoMinH := indefH && ch.style.MinHeight.dependsOnParent()
-		autoMaxH := indefH && ch.style.MaxHeight.dependsOnParent()
-		autoB := indefMain && ch.style.FlexBasis.dependsOnParent()
-		if !autoW && !autoMinW && !autoMaxW && !autoH && !autoMinH && !autoMaxH && !autoB {
-			continue
-		}
-		if stash == nil {
-			stash = percentStashPool.Get().(*[]percentStash)
-		}
-		*stash = append(*stash, percentStash{
-			node: ch, width: ch.style.Width, height: ch.style.Height, base: ch.style.FlexBasis,
-			minW: ch.style.MinWidth, maxW: ch.style.MaxWidth, minH: ch.style.MinHeight, maxH: ch.style.MaxHeight,
-			cache: ch.measureCacheState,
-		})
-		if autoW {
-			ch.style.Width = ch.style.Width.indefiniteAuto()
-		}
-		if autoMinW {
-			ch.style.MinWidth = ch.style.MinWidth.indefiniteAuto()
-		}
-		if autoMaxW {
-			ch.style.MaxWidth = ch.style.MaxWidth.indefiniteAuto()
-		}
-		if autoH {
-			ch.style.Height = ch.style.Height.indefiniteAuto()
-		}
-		if autoMinH {
-			ch.style.MinHeight = ch.style.MinHeight.indefiniteAuto()
-		}
-		if autoMaxH {
-			ch.style.MaxHeight = ch.style.MaxHeight.indefiniteAuto()
-		}
-		if autoB {
-			ch.style.FlexBasis = ch.style.FlexBasis.indefiniteAuto()
-		}
-		ch.measureCacheState = measureCacheState{}
+		st.percentSizesAsAuto(ch, indefW, indefH, indefMain)
 	}
-	return stash
 }
 
-func restorePercents(stash *[]percentStash) {
-	if stash == nil {
-		return
+func (st *sizeStash) percentSizesAsAuto(n *HostNode, w, h, basis bool) {
+	saved := false
+	replace := func(on bool, dims ...*Dimension) {
+		for _, d := range dims {
+			if !on || !d.dependsOnParent() {
+				continue
+			}
+			if !saved {
+				st.save(n)
+				saved = true
+			}
+			*d = d.indefiniteAuto()
+		}
 	}
-	for i := range *stash {
-		s := &(*stash)[i]
-		ch := s.node
-		ch.style.Width, ch.style.Height, ch.style.FlexBasis = s.width, s.height, s.base
-		ch.style.MinWidth, ch.style.MaxWidth, ch.style.MinHeight, ch.style.MaxHeight = s.minW, s.maxW, s.minH, s.maxH
-		ch.measureCacheState = s.cache
-	}
-	clear(*stash)
-	*stash = (*stash)[:0]
-	percentStashPool.Put(stash)
+	s := &n.style
+	replace(w, &s.Width, &s.MinWidth, &s.MaxWidth)
+	replace(h, &s.Height, &s.MinHeight, &s.MaxHeight)
+	replace(basis, &s.FlexBasis)
 }
-
-var percentStashPool = sync.Pool{New: func() any { return new([]percentStash) }}
 
 func widestLine(s string) int {
 	widest := 0
@@ -1129,16 +1148,9 @@ func widestLine(s string) int {
 	}
 }
 
-func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW bool) (int, int, bool, widthRange) {
-	isRow := n.style.FlexDirection.IsRow()
-	wrap := n.style.FlexWrap == Wrap
-	mainGap := n.style.effectiveRowGap()
-	crossGap := n.style.effectiveColGap()
-	mainAvail := innerMaxH
-	if isRow {
-		mainGap, crossGap = crossGap, mainGap
-		mainAvail = innerMaxW
-	}
+func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW bool, mode measureMode) (int, int, bool, widthRange) {
+	f := newFlexFlow(n, innerMaxW, innerMaxH, mode)
+	isRow, wrap := f.row, f.wrap
 
 	cr := anyWidth
 	if wrap {
@@ -1147,11 +1159,11 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 	dependsH := false
 	count := 0
 	sumMain := 0
-	sumHyp := 0
+	sumHyp := 0.0
 	maxCross := 0
 	anyGrow := false
 	anyFlexBase := false
-	lineMain, lineHyp, lineCross, lineCount := 0, 0, 0, 0
+	lineMain, lineHyp, lineCross, lineCount := 0, 0.0, 0, 0
 	widestLineW, stackedCross := 0, 0
 	for _, ch := range n.children {
 		if ch.style.Position == PositionAbsolute {
@@ -1161,6 +1173,7 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		mV := ch.style.Margin.Vertical()
 		availW := max(0, innerMaxW-mH)
 		availH := max(0, innerMaxH-mV)
+		mode := f.itemMode(ch)
 		if innerMaxW-mH < 0 {
 			cr = onlyWidth(innerMaxW)
 		}
@@ -1168,22 +1181,21 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		var cw, chH int
 		var d bool
 		var r widthRange
-		var hyp int
 		if rw, ok := ch.style.Width.Resolve(innerMaxW); ok {
-			cw, chH, d = measureAtWidth(ch, clampDim(rw, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW), availH)
-			if ch.style.Width.dependsOnParent() || ch.style.MinWidth.dependsOnParent() || ch.style.MaxWidth.dependsOnParent() {
+			cw, chH, d = measureAtWidth(ch, ch.style.clampW(rw, innerMaxW), availH, mode)
+			if horizontal := ch.style.axis(true); horizontal.dependsOnParent() {
 				cr = onlyWidth(innerMaxW)
 			}
 		} else if !isRow && definiteW && !wrap && isStretched(n, ch) {
-			cw, chH, d = measureAtWidth(ch, clampDim(availW, ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW), availH)
+			cw, chH, d = measureAtWidth(ch, ch.style.clampW(availW, innerMaxW), availH, mode)
 		} else {
-			cw, chH, d, r = measureR(ch, availW, availH)
+			cw, chH, d, r = measureR(ch, availW, availH, mode)
 			cr = cr.intersect(r.shift(mH))
 			if !isRow && (wrap || !isStretched(n, ch)) {
 				if cw > availW {
 					natH := chH
 					var d2 bool
-					_, chH, d2 = measureAtWidth(ch, cw, availH)
+					_, chH, d2 = measureAtWidth(ch, cw, availH, mode)
 					d = d || d2
 					if chH != natH {
 						cr = cr.side(innerMaxW, cw+mH)
@@ -1193,40 +1205,40 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 				}
 			}
 		}
-		if isRow {
+		hyp := 0.0
+		if isRow || wrap {
+			it := f.item(ch)
+			hyp = it.hypMain
+			// Fractions of a cell depend on the other items.
+			anyFlexBase = anyFlexBase || hyp != math.Trunc(hyp)
 			// Layout never makes a row item narrower than its automatic minimum,
 			// so measure it at that width when the space available is smaller.
-			if floor := rowItemMinWidth(ch, innerMaxW); cw < floor {
+			if floor := wholeCells(it.minMain); isRow && cw < floor {
 				var d2 bool
-				cw, chH, d2 = measureAtWidth(ch, floor, availH)
+				cw, chH, d2 = measureAtWidth(ch, floor, availH, mode)
 				d = d || d2
 				cr = onlyWidth(innerMaxW)
 			}
-			base := cw
-			if b, ok := ch.style.FlexBasis.Resolve(innerMaxW); ok {
-				base = b
-				anyFlexBase = true
-				if ch.style.FlexBasis.dependsOnParent() {
+		}
+		if _, ok := ch.style.FlexBasis.exact(f.mainAvail); ok {
+			anyFlexBase = true
+			if ch.style.FlexBasis.dependsOnParent() {
+				if isRow {
 					cr = onlyWidth(innerMaxW)
+				} else {
+					d = true
 				}
 			}
-			hyp = clampIntBounds(base, rowItemMinWidth(ch, innerMaxW), resolveAxisMax(ch.style.Width, ch.style.MaxWidth, innerMaxW))
-		} else {
-			base := chH
-			if b, ok := ch.style.FlexBasis.Resolve(innerMaxH); ok {
-				base = b
-				anyFlexBase = true
-				d = d || ch.style.FlexBasis.dependsOnParent()
-			}
-			minH, maxH := resolveAxisBounds(ch.style.Height, ch.style.MinHeight, ch.style.MaxHeight, innerMaxH)
-			hyp = clampIntBounds(base, minH, maxH)
 		}
 		dependsH = dependsH || d
 		anyGrow = anyGrow || ch.style.FlexGrow > 0
 
-		outerMain, outerCross, outerHyp := cw+mH, chH+mV, hyp+mH
+		outerMain, outerCross, outerHyp := cw+mH, chH+mV, hyp+float64(mH)
 		if !isRow {
-			outerMain, outerCross, outerHyp = chH+mV, cw+mH, hyp+mV
+			outerMain, outerCross, outerHyp = chH+mV, cw+mH, hyp+float64(mV)
+		}
+		if whole := wholeCells(outerHyp); wrap && (whole > outerMain || ch.style.FlexGrow <= 0) {
+			outerMain = whole
 		}
 		count++
 		sumMain += outerMain
@@ -1234,14 +1246,14 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		maxCross = max(maxCross, outerCross)
 
 		if wrap {
-			if lineCount > 0 && lineHyp+mainGap+outerHyp > mainAvail {
+			if lineCount > 0 && exceeds(lineHyp+float64(f.mainGap)+outerHyp, f.mainAvail) {
 				widestLineW = max(widestLineW, lineMain)
-				stackedCross += lineCross + crossGap
+				stackedCross += lineCross + f.crossGap
 				lineMain, lineHyp, lineCross, lineCount = 0, 0, 0, 0
 			}
 			if lineCount > 0 {
-				lineMain += mainGap
-				lineHyp += mainGap
+				lineMain += f.mainGap
+				lineHyp += float64(f.mainGap)
 			}
 			lineMain += outerMain
 			lineHyp += outerHyp
@@ -1262,33 +1274,37 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 	if !isRow && !wrap {
 		lineW := innerMaxW
 		if !definiteW {
-			lineW = max(0, clampDim(maxCross+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
+			lineW = max(0, n.style.clampIndefiniteW(maxCross+extraW)-extraW)
 			d, varies := false, false
-			if sumMain, d, varies = stretchColumnItems(n, lineW, innerMaxW, innerMaxH, sumMain); varies {
+			if sumMain, d, varies = f.stretchColumnItems(lineW, sumMain); varies {
 				cr = cr.side(innerMaxW, lineW)
 			}
 			dependsH = dependsH || d
 		}
 		if anyFlexBase {
 			d := false
-			sumMain, d = columnFlexBasisHeight(n, lineW, innerMaxW, innerMaxH)
+			sumMain, d = f.basisMain(lineW)
 			dependsH = dependsH || d
 		}
+	} else if anyFlexBase && !wrap && !definiteW {
+		d := false
+		sumMain, d = f.basisMain(innerMaxH)
+		dependsH = dependsH || d
 	}
-	gaps := (count - 1) * mainGap
+	gaps := (count - 1) * f.mainGap
 	var mainSize, crossSize int
 	switch {
-	case wrap && mainAvail > 0:
+	case wrap && f.mainAvail > 0:
 		mainSize = max(widestLineW, lineMain)
 		crossSize = stackedCross + lineCross
 		lineW := innerMaxW
 		if isRow && !definiteW {
-			lineW = max(0, clampDim(mainSize+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
+			lineW = max(0, n.style.clampIndefiniteW(mainSize+extraW)-extraW)
 		}
 		if isRow && lineW <= innerMaxW && (anyGrow || anyFlexBase || widestLineW > lineW || lineMain > lineW) {
 			var flexedDependsH bool
 			var r widthRange
-			crossSize, flexedDependsH, r = measureShrunkRowHeight(n, lineW, innerMaxW, innerMaxH, mainGap, crossGap, true)
+			crossSize, flexedDependsH, r = f.shrunkRowHeight(lineW)
 			dependsH = dependsH || flexedDependsH
 			cr = cr.intersect(r)
 		}
@@ -1297,15 +1313,15 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 		crossSize = maxCross
 		lineW := innerMaxW
 		if !definiteW {
-			lineW = max(0, clampDim(mainSize+extraW, n.style.Width.indefiniteAuto(), n.style.MinWidth.indefiniteAuto(), n.style.MaxWidth.indefiniteAuto(), 0)-extraW)
+			lineW = max(0, n.style.clampIndefiniteW(mainSize+extraW)-extraW)
 		}
-		free := lineW - sumHyp - gaps
+		free := float64(lineW-gaps) - sumHyp
 		if anyFlexBase || free < 0 && n.style.Overflow != OverflowScroll || free > 0 && anyGrow {
 			cr = cr.side(innerMaxW, lineW)
 			if lineW <= innerMaxW {
 				var flexedDependsH bool
 				var r widthRange
-				crossSize, flexedDependsH, r = measureShrunkRowHeight(n, lineW, innerMaxW, innerMaxH, mainGap, crossGap, false)
+				crossSize, flexedDependsH, r = f.shrunkRowHeight(lineW)
 				dependsH = dependsH || flexedDependsH
 				cr = cr.intersect(r)
 			}
@@ -1320,90 +1336,77 @@ func measureFlexContent(n *HostNode, innerMaxW, innerMaxH, extraW int, definiteW
 	return crossSize, mainSize, dependsH, cr
 }
 
-func columnFlexBasisHeight(n *HostNode, lineW, innerMaxW, innerMaxH int) (int, bool) {
-	type colItem struct {
-		base, outer, minH, maxH int
-		grow, scaledShrink      float64
-	}
-	var buf [8]colItem
-	items := buf[:0]
-	dependsH := false
-	sumGrow, sumShrink := 0.0, 0.0
-	frac := math.Inf(-1)
-	for _, ch := range n.children {
-		if ch.style.Position == PositionAbsolute {
-			continue
-		}
-		cs := &ch.style
-		mH, mV := cs.Margin.Horizontal(), cs.Margin.Vertical()
-		availW, availH := max(0, innerMaxW-mH), max(0, innerMaxH-mV)
-		var h int
-		var d bool
-		hasBase := false
-		if rh, ok := cs.Height.Resolve(innerMaxH); ok {
-			h, hasBase = clampDim(rh, cs.Height, cs.MinHeight, cs.MaxHeight, innerMaxH), true
-			d = cs.Height.dependsOnParent() || cs.MinHeight.dependsOnParent() || cs.MaxHeight.dependsOnParent()
-		} else if rw, ok := cs.Width.Resolve(innerMaxW); ok {
-			_, h, d = measureAtWidth(ch, clampDim(rw, cs.Width, cs.MinWidth, cs.MaxWidth, innerMaxW), availH)
-		} else if isStretched(n, ch) {
-			_, h, d = measureAtWidth(ch, clampDim(max(0, lineW-mH), cs.Width, cs.MinWidth, cs.MaxWidth, innerMaxW), availH)
-		} else {
-			var cw int
-			if cw, h, d = measure(ch, availW, availH); cw > availW {
-				_, h, d = measureAtWidth(ch, cw, availH)
+// basisMain is the main size, without the gaps, of a line of items of which some have a flex basis. In it
+// each item has room for its content if growing or shrinking from the basis can get it there. The container
+// has crossAvail cells across the line.
+func (f flexFlow) basisMain(crossAvail int) (size int, dependsH bool) {
+	f.crossAvail = crossAvail
+	pooled := f.items()
+	defer putFlexItems(pooled)
+	items := *pooled
+	// What an item takes of the free space per unit of its factor.
+	share, sumGrow := math.Inf(-1), 0.0
+	for i := range items {
+		it := &items[i]
+		mode := f.itemMode(it.node)
+		main := it.node.axis(f.row, mode)
+		content, ok := main.size.exact(f.mainAvail)
+		if !ok {
+			var cells int
+			var d bool
+			if f.row {
+				cells, _, d = measureContent(it.node, max(0, f.mainAvail-it.marginM()), max(0, crossAvail-it.marginC()), 0)
+			} else {
+				_, cells, d = f.columnItemSize(it.node, mode)
 			}
+			content = float64(cells)
+			dependsH = dependsH || d
 		}
-		base := h
-		if hasBase {
-			base, _ = cs.Height.Resolve(innerMaxH)
-		}
-		if b, ok := cs.FlexBasis.Resolve(innerMaxH); ok {
-			base = b
-			d = d || cs.FlexBasis.dependsOnParent()
-		}
-		dependsH = dependsH || d
-		minH, maxH := resolveAxisBounds(cs.Height, cs.MinHeight, cs.MaxHeight, innerMaxH)
-		it := colItem{base: base, outer: mV, minH: minH, maxH: maxH,
-			grow: cs.FlexGrow, scaledShrink: cs.effectiveShrink() * float64(base)}
-		var f float64
-		switch diff := float64(h - base); {
+		dependsH = dependsH || !f.row && (main.dependsOnParent() || it.node.style.FlexBasis.dependsOnParent())
+		need := 0.0
+		switch diff := clamp(content, it.minMain, it.maxMain) - it.flexBase; {
 		case diff > 0 && it.grow >= 1:
-			f = diff / it.grow
+			need = diff / it.grow
 		case diff > 0:
-			f = diff * it.grow
-		case diff < 0 && it.scaledShrink > 0:
-			f = diff / it.scaledShrink
+			need = diff * it.grow
 		case diff < 0:
-			f = math.Inf(-1)
+			need = diff / (it.shrink * it.flexBase)
 		}
-		frac = max(frac, f)
+		share = max(share, need)
 		sumGrow += it.grow
-		sumShrink += cs.effectiveShrink()
-		items = append(items, it)
 	}
-	switch {
-	case math.IsInf(frac, -1):
-		frac = 0
-	case frac > 0 && sumGrow < 1:
-		frac /= sumGrow
-	case frac < 0 && sumShrink < 1:
-		frac *= sumShrink
+	if share > 0 && sumGrow < 1 {
+		share /= sumGrow
 	}
-	sum := 0
 	rounder := trackRounder{unit: 1}
-	for _, it := range items {
-		size := float64(it.base)
-		if frac > 0 {
-			size += it.grow * frac
-		} else {
-			size += it.scaledShrink * frac
+	laid := 0
+	for i := range items {
+		it := &items[i]
+		length := it.flexBase
+		if share > 0 {
+			length += it.grow * share
+		} else if it.shrink > 0 {
+			length += it.shrink * it.flexBase * share
 		}
-		sum += rounder.take(clampFloat(size, it.minH, it.maxH)) + it.outer
+		size += rounder.take(clamp(length, it.minMain, it.maxMain)) + it.marginM()
 	}
-	return sum, dependsH
+	// Items whose factors do not add up to 1 do not shrink that far.
+	f.resolveLengths(items, size+(len(items)-1)*f.mainGap)
+	for i := range items {
+		laid += items[i].mainSize + items[i].marginM()
+	}
+	if laid > size {
+		size = 0
+		rounder = trackRounder{unit: 1}
+		for i := range items {
+			size += rounder.take(items[i].hypMain) + items[i].marginM()
+		}
+	}
+	return size, dependsH
 }
 
-func stretchColumnItems(n *HostNode, lineW, innerMaxW, innerMaxH, sumMain int) (int, bool, bool) {
+func (f *flexFlow) stretchColumnItems(lineW, sumMain int) (int, bool, bool) {
+	n, innerMaxW, innerMaxH := f.parent, f.crossAvail, f.mainAvail
 	fits := lineW <= innerMaxW
 	dependsH := false
 	sum := sumMain
@@ -1413,120 +1416,61 @@ func stretchColumnItems(n *HostNode, lineW, innerMaxW, innerMaxH, sumMain int) (
 		}
 		mH, mV := ch.style.Margin.Horizontal(), ch.style.Margin.Vertical()
 		availW, availH := max(0, innerMaxW-mH), max(0, innerMaxH-mV)
-		sw := clampDim(max(0, lineW-mH), ch.style.Width, ch.style.MinWidth, ch.style.MaxWidth, innerMaxW)
-		cw, chH, _ := measure(ch, availW, availH)
+		sw := ch.style.clampW(max(0, lineW-mH), innerMaxW)
+		mode := f.itemMode(ch)
+		cw, chH, _ := measure(ch, availW, availH, mode)
 		if sw == cw && (cw <= availW || !fits) {
 			continue
 		}
 		if !fits {
 			return sumMain, false, true
 		}
-		_, h, d := measureAtWidth(ch, sw, availH)
+		_, h, d := measureAtWidth(ch, sw, availH, mode)
 		sum += h - chH
 		dependsH = dependsH || d
 	}
 	return sum, dependsH, sum != sumMain
 }
 
-func measureShrunkRowHeight(n *HostNode, lineW, innerMaxW, innerMaxH, mainGap, crossGap int, wrap bool) (int, bool, widthRange) {
-	var itemsBuf [8]flexItem
-	items := itemsBuf[:0]
-	if len(n.children) > len(itemsBuf) {
-		pooled := getFlexItems(len(n.children))
-		defer putFlexItems(pooled, len(n.children))
-		items = *pooled
-	}
-	items, _ = collectFlexItems(n, items, true, wrap, innerMaxW, innerMaxH)
-	allowShrink := n.style.Overflow != OverflowScroll
-	total := 0
+// shrunkRowHeight is the height of a row whose lines are lineW cells long.
+func (f *flexFlow) shrunkRowHeight(lineW int) (int, bool, widthRange) {
+	items := f.items()
+	defer putFlexItems(items)
+	total := -f.crossGap
 	dependsH := false
 	rng := anyWidth
-	for start := 0; start < len(items); {
-		end := nextFlexLine(items, start, lineW, mainGap, wrap)
-		line := items[start:end]
-		resolveFlexibleLengths(line, lineW, max(0, len(line)-1)*mainGap, allowShrink)
+	for rest := *items; len(rest) > 0; {
+		var line []flexItem
+		line, rest = f.nextLine(rest, lineW)
 		lineCross := 0
 		for i := range line {
 			it := &line[i]
-			availC := max(0, innerMaxH-it.marginC0-it.marginC1)
-			_, h, d, r := flexedItemSize(it, max(0, innerMaxW-it.marginM0-it.marginM1), availC)
-			lineCross = max(lineCross, h+it.marginC0+it.marginC1)
+			h, d, r := flexedItemSize(it, max(0, f.mainAvail-it.marginM()), max(0, f.crossAvail-it.marginC()), f.itemMode(it.node))
+			lineCross = max(lineCross, h+it.marginC())
 			dependsH = dependsH || d
-			rng = rng.intersect(r.shift(it.marginM0 + it.marginM1))
+			rng = rng.intersect(r.shift(it.marginM()))
 		}
-		if start > 0 {
-			total += crossGap
-		}
-		total += lineCross
-		start = end
+		total += lineCross + f.crossGap
 	}
-	if rng.lo > innerMaxW || rng.hi < innerMaxW {
-		rng = onlyWidth(innerMaxW)
+	if rng.lo > f.mainAvail || rng.hi < f.mainAvail {
+		rng = onlyWidth(f.mainAvail)
 	}
 	return total, dependsH, rng
 }
 
-func flexedItemSize(it *flexItem, availM, availC int) (int, int, bool, widthRange) {
+// flexedItemSize measures an item at its flexed main size and returns its cross size.
+func flexedItemSize(it *flexItem, availM, availC int, mode measureMode) (int, bool, widthRange) {
 	ch := it.node
 	rng := anyWidth
-	if it.mainSize == it.hypMain && ch.style.Width.IsAuto() && ch.style.FlexBasis.IsAuto() {
+	if float64(it.mainSize) == it.hypMain && ch.style.Width.IsAuto() && ch.style.FlexBasis.IsAuto() {
 		rng = rng.side(availM, it.mainSize)
 		if it.mainSize <= availM {
-			w, h, d, r := measureR(ch, availM, availC)
+			w, h, d, r := measureR(ch, availM, availC, mode)
 			if rng = rng.intersect(r); w == it.mainSize {
-				return w, h, d, rng
+				return h, d, rng
 			}
 		}
 	}
-	w, h, d := measureAtWidth(ch, it.mainSize, availC)
-	return w, h, d, rng
-}
-
-func clampIntBounds(val, minV, maxV int) int {
-	if maxV >= 0 && val > maxV {
-		val = maxV
-	}
-	if val < minV {
-		val = minV
-	}
-	return max(0, val)
-}
-
-func clampDim(val int, dim, minD, maxD Dimension, avail int) int {
-	val = dim.clampIntrinsic(val, avail)
-	if maxV, ok := maxD.Resolve(avail); ok && val > maxV {
-		val = maxV
-	}
-	if minV, ok := minD.Resolve(avail); ok && val < minV {
-		val = minV
-	}
-	return max(0, val)
-}
-
-func resolveAxisMax(dim, maxD Dimension, avail int) int {
-	maxV := -1
-	if dim.unit == unitClamp && dim.prefU == unitAuto {
-		if hi, ok := resolveDimAtom(dim.hiU, dim.hiVal, avail); ok {
-			maxV = hi
-		}
-	}
-	if hi, ok := maxD.Resolve(avail); ok {
-		if maxV < 0 || hi < maxV {
-			maxV = hi
-		}
-	}
-	return maxV
-}
-
-func resolveAxisBounds(dim, minD, maxD Dimension, avail int) (minV, maxV int) {
-	maxV = resolveAxisMax(dim, maxD, avail)
-	if dim.unit == unitClamp && dim.prefU == unitAuto {
-		if lo, ok := resolveDimAtom(dim.loU, dim.loVal, avail); ok {
-			minV = lo
-		}
-	}
-	if lo, ok := minD.Resolve(avail); ok {
-		minV = max(minV, lo)
-	}
-	return minV, maxV
+	_, h, d := measureAtWidth(ch, it.mainSize, availC, mode)
+	return h, d, rng
 }

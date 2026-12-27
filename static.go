@@ -1,38 +1,43 @@
 package matrix
 
 import (
-	"context"
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"time"
 )
 
 // RenderString reconciles, lays out, paints, and encodes node once into a styled ANSI string
 // without starting a terminal event loop or touching raw terminal state.
 //
-// Supported [Option] values are [WithWindowSize] (default width 80; omitted or non-positive height
-// auto-sizes to content height up to 4096 rows), [WithTheme], [WithAutoTheme], [WithColorProfile],
-// [WithCapabilities], [WithEnv], and [WithRenderMode]. Live pixel protocols (Kitty, iTerm2, Sixel)
-// cannot be negotiated in static output and fall back to cell/half-block rendering.
+// These are the [Option] values it honors; the others configure a live [Root] and have no effect:
+//   - [WithWindowSize] sets the width (default 80) and the height (default the height of the content,
+//     up to 4096 rows).
+//   - [WithTheme] sets the theme. [WithAutoTheme] picks the dark or the light one when COLORFGBG or
+//     [WithCapabilities] tells the terminal background, and otherwise leaves the theme of [WithTheme],
+//     or the dark one without it.
+//   - [WithRenderMode] sets the render mode of that theme. Pixel protocols (Kitty, iTerm2, Sixel)
+//     need a live terminal, so pixels always fall back to cell/half-block rendering.
+//   - [WithCapabilities] sets the terminal capabilities. Without it they are detected from the
+//     environment, which [WithEnv] replaces. [WithColorProfile] overrides their color profile only.
+//   - [WithClock] sets the clock components read the time from. Timers set on it never fire.
+//
+// Effects run, and node is rendered until neither they nor anything else changes state any more, or for
+// 64 renders if that never happens. Background work, such as the loader of [UseAsync], does not start.
 func RenderString(node Node, opts ...Option) string {
 	return renderNodeString(node, buildOptions(opts))
 }
 
-// Fprint renders node once and writes the encoded output to w. It accepts the same [Option] values
-// as [RenderString] ([WithWindowSize], [WithTheme], [WithAutoTheme], [WithColorProfile],
-// [WithCapabilities], [WithEnv], and [WithRenderMode]), defaulting to width 80 and auto-sizing
-// height up to 4096 rows with cell/half-block fallback for pixel protocols. When neither
-// [WithColorProfile] nor [WithCapabilities] is provided, Fprint selects [ProfilePlain] for non-TTY
-// writers (unless forced via CLICOLOR_FORCE or FORCE_COLOR) and [DetectCapabilities] for TTYs.
+// Fprint renders node once like [RenderString], honoring the same [Option] values, and writes the
+// output to w. When neither [WithColorProfile] nor [WithCapabilities] is given and w is not a
+// terminal, it uses [ProfilePlain] unless CLICOLOR_FORCE or FORCE_COLOR forces color.
 func Fprint(w io.Writer, node Node, opts ...Option) error {
 	if w == nil {
 		return errors.New("matrix: nil writer")
 	}
 	o := buildOptions(opts)
 	if !o.HasColorProfile && !o.HasCaps {
-		if !isWriterTTY(w) && !envColorForced(envLookupOrOS(o)) {
+		if _, forced, _ := parseColorEnv(envLookupOrOS(o)); !forced && !isTTY(w) {
 			o.ColorProfile = ProfilePlain
 			o.HasColorProfile = true
 		}
@@ -44,6 +49,7 @@ func Fprint(w io.Writer, node Node, opts ...Option) error {
 const (
 	defaultStaticWidth  = 80
 	maxAutoStaticHeight = 4096
+	maxStaticPasses     = 64
 )
 
 func envLookupOrOS(o options) func(string) string {
@@ -51,11 +57,6 @@ func envLookupOrOS(o options) func(string) string {
 		return envLookup(o.Env)
 	}
 	return os.Getenv
-}
-
-func isWriterTTY(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	return ok && isFileTTY(f)
 }
 
 func inlineBlockHeight(container *HostNode, maxRows int) int {
@@ -82,13 +83,7 @@ func renderNodeString(node Node, o options) string {
 	} else {
 		caps = detectCapabilitiesFromEnv(envLookupOrOS(o))
 	}
-	if o.HasColorProfile {
-		caps.ColorProfile = o.ColorProfile
-		if o.ColorProfile != ProfilePlain && !o.HasCaps {
-			caps.OSC8 = true
-		}
-	}
-	sanitizePlainCapabilities(&caps)
+	o.overrideColorProfile(&caps)
 	// Static string output cannot negotiate live pixel placements, so fall back to cell/half-block rendering.
 	caps.KittyGraphics = false
 	caps.ITerm2Graphics = false
@@ -96,32 +91,7 @@ func renderNodeString(node Node, o options) string {
 	caps.NoInput = true
 	profile := caps.ColorProfile
 
-	th := o.Theme
-	if o.AutoTheme {
-		if caps.HasBackground {
-			if caps.BackgroundIsDark {
-				if o.DarkTheme.initialized {
-					th = o.DarkTheme
-				} else {
-					th = DefaultDarkTheme()
-				}
-			} else {
-				if o.LightTheme.initialized {
-					th = o.LightTheme
-				} else {
-					th = DefaultLightTheme()
-				}
-			}
-		} else if !o.HasTheme && o.DarkTheme.initialized {
-			th = o.DarkTheme
-		}
-	}
-	if !th.initialized {
-		th = DefaultDarkTheme()
-	}
-	if o.HasRenderMode {
-		th.RenderMode = o.RenderMode
-	}
+	th := o.pick(ModeAuto, caps)
 
 	fixedH := o.WindowHeight > 0
 	layoutH := o.WindowHeight
@@ -129,13 +99,12 @@ func renderNodeString(node Node, o options) string {
 		layoutH = maxAutoStaticHeight
 	}
 
-	host := newHostTree()
-	svc := &staticRuntimeServices{w: w, h: layoutH, theme: th, caps: caps}
-	rec := newReconciler(host, svc)
+	e := newStaticRoot(w, layoutH, th, caps, o.Clock)
+	host, rec := e.host, e.reconciler
 	defer rec.Unmount()
 
-	rec.Render(ThemeContext.Provider(th, node))
-	rec.PerformWork(0)
+	e.rootEl = node
+	rec.Render(e.buildRootElement())
 
 	fitH := layoutH
 	runLayout := func() {
@@ -148,7 +117,7 @@ func renderNodeString(node Node, o options) string {
 			host.Root.style.Width = Cells(w)
 			host.Root.style.Height = Auto()
 			host.Root.intrinsicValid = false
-			_, measuredH, _ := measureAtWidth(host.Root, w, maxAutoStaticHeight)
+			_, measuredH, _ := measureAtWidth(host.Root, w, maxAutoStaticHeight, 0)
 			fitH = max(1, min(measuredH, maxAutoStaticHeight))
 			host.Root.style.Height = Cells(fitH)
 			rec.computeLayout(host.Root, w, fitH)
@@ -157,13 +126,14 @@ func renderNodeString(node Node, o options) string {
 			rec.computeLayout(p, w, fitH)
 		}
 	}
-	runLayout()
-	for pass := 0; pass < maxLayoutPasses && rec.HasPendingUrgentWork(); pass++ {
-		committed, _ := rec.PerformWork(0)
-		if !committed {
+	// As live, effects run after the layout of the commit they belong to, and what they and layout
+	// observers change is rendered next.
+	for range maxStaticPasses {
+		if rec.PerformWork(0) {
+			runLayout()
+		} else if !rec.HasPendingWork() {
 			break
 		}
-		runLayout()
 	}
 
 	if !fixedH && len(host.Root.children) == 0 && len(host.Portals) == 0 {
@@ -175,49 +145,39 @@ func renderNodeString(node Node, o options) string {
 	baseBG, baseFG := themeBaseColors(th, true)
 	paintTree(host.Root, host.Portals, buf, baseBG, baseFG)
 
-	var dr diffRenderer
-	return string(dr.encodeStaticRows(buf, profile))
+	return string(e.renderer.encodeStaticRows(buf, profile))
 }
 
-// staticRuntimeServices supplies read-only viewport/theme/capability info during one-shot static rendering.
-type staticRuntimeServices struct {
-	w, h    int
-	theme   Theme
-	caps    Capabilities
-	overlay overlayState
+// newStaticRoot returns a [Root] for one render of w by h cells. It has no terminal and is already
+// stopped, so nothing it is asked to do reaches a terminal or outlives the render.
+func newStaticRoot(w, h int, th Theme, caps Capabilities, clk Clock) *Root {
+	if clk == nil {
+		clk = &engineRealClock{}
+	}
+	e := &Root{
+		width:         w,
+		height:        h,
+		theme:         th,
+		updateTheme:   func(func(*Override)) {},
+		caps:          caps,
+		clock:         staticClock{clk},
+		lastInputAt:   clk.Now(),
+		windowFocused: true,
+		renderer:      &diffRenderer{},
+		focus:         newFocusManager(nil),
+		host:          newHostTree(),
+	}
+	e.shuttingDown.Store(true)
+	e.reconciler = newReconciler(e.host, e)
+	return e
 }
 
-func (s *staticRuntimeServices) WindowSize() Rect                          { return Rect{W: s.w, H: s.h} }
-func (s *staticRuntimeServices) subscribeWindowSize(func(Rect)) Cleanup    { return func() {} }
-func (s *staticRuntimeServices) WindowFocused() bool                       { return true }
-func (s *staticRuntimeServices) subscribeWindowFocus(func(bool)) Cleanup   { return func() {} }
-func (s *staticRuntimeServices) registerFocus(string, bool) Cleanup        { return func() {} }
-func (s *staticRuntimeServices) subscribeFocus(func(string)) Cleanup       { return func() {} }
-func (s *staticRuntimeServices) ActiveFocusID() string                     { return "" }
-func (s *staticRuntimeServices) FocusVisible() bool                        { return false }
-func (s *staticRuntimeServices) SetFocus(string)                           {}
-func (s *staticRuntimeServices) Blur()                                     {}
-func (s *staticRuntimeServices) MoveFocus(FocusDirection) bool             { return false }
-func (s *staticRuntimeServices) hasOtherFocusable(string) bool             { return false }
-func (s *staticRuntimeServices) subscribeKey(func(*KeyEvent)) Cleanup      { return func() {} }
-func (s *staticRuntimeServices) registerFrame(func(time.Duration)) Cleanup { return func() {} }
-func (s *staticRuntimeServices) registerBeforeQuit(func() bool) Cleanup    { return func() {} }
-func (s *staticRuntimeServices) subscribeResume(func()) Cleanup            { return func() {} }
-func (s *staticRuntimeServices) spawnWorker(context.Context, func(context.Context)) {
-}
-func (s *staticRuntimeServices) Clock() Clock                      { return nil }
-func (s *staticRuntimeServices) Capabilities() Capabilities        { return s.caps }
-func (s *staticRuntimeServices) copyClipboard(string, bool)        {}
-func (s *staticRuntimeServices) requestClipboardRead(bool)         {}
-func (s *staticRuntimeServices) readClipboard(bool) (string, bool) { return "", false }
-func (s *staticRuntimeServices) subscribeClipboard(func(string, bool)) Cleanup {
-	return func() {}
-}
-func (s *staticRuntimeServices) SetTheme(Theme)          {}
-func (s *staticRuntimeServices) Theme() Theme            { return s.theme }
-func (s *staticRuntimeServices) PrintAbove(...Node)      {}
-func (s *staticRuntimeServices) Suspend() error          { return nil }
-func (s *staticRuntimeServices) Exec(*exec.Cmd) error    { return nil }
-func (s *staticRuntimeServices) quit()                   {}
-func (s *staticRuntimeServices) appHandle() AppHandle    { return noopAppHandle }
-func (s *staticRuntimeServices) overlays() *overlayState { return &s.overlay }
+// static reports whether e renders once, with no terminal, as [newStaticRoot] makes it.
+func (e *Root) static() bool { return e.term == nil }
+
+// staticClock tells the time of the [Clock] it wraps and schedules nothing: a one-shot render has no
+// later frame for a timer to change.
+type staticClock struct{ Clock }
+
+func (staticClock) AfterFunc(time.Duration, func()) Cleanup { return func() {} }
+func (staticClock) Every(time.Duration, func()) Cleanup     { return func() {} }

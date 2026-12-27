@@ -273,22 +273,23 @@ func TestNeoStudioTextModeShadowSwitchToggle(t *testing.T) {
 		posBefore[label] = [2]int{x, y}
 	}
 
-	// Locate a bottom half-block shadow cell ('▀') beneath the Raised deck tile.
+	// Forced text mode frames a surface in flush hairlines and casts no shadow behind it, so the
+	// Shadow switch shows in the ink of the frame. Locate the bottom hairline ('▔') of the Raised tile.
 	raisedX, raisedY := posBefore["Raised"][0], posBefore["Raised"][1]
-	shadowRow := -1
+	edgeRow := -1
 	for y := raisedY + 1; y < raisedY+5; y++ {
-		if h.Screen().At(raisedX, y).Rune == '▀' {
-			shadowRow = y
+		if h.Screen().At(raisedX, y).Rune == '▔' {
+			edgeRow = y
 			break
 		}
 	}
-	if shadowRow < 0 {
-		t.Fatalf("could not find bottom half-block edge beneath Raised at (%d,%d)", raisedX, raisedY)
+	if edgeRow < 0 {
+		t.Fatalf("could not find bottom hairline edge beneath Raised at (%d,%d)", raisedX, raisedY)
 	}
 	canvasBG := h.Screen().At(0, 0).BG
-	shadowBGOn := h.Screen().At(raisedX, shadowRow).BG
-	if shadowBGOn == canvasBG || shadowBGOn.Luminance() >= canvasBG.Luminance() {
-		t.Fatalf("expected darkened drop-shadow BG (%v) vs canvas (%v) with Shadow ON", shadowBGOn, canvasBG)
+	edgeOn := h.Screen().At(raisedX, edgeRow)
+	if edgeOn.BG != canvasBG {
+		t.Fatalf("expected the hairline to sit on the canvas (%v) with no shadow halo, got %v", canvasBG, edgeOn.BG)
 	}
 
 	// Click the Shadow switch directly to turn Shadow OFF.
@@ -302,8 +303,12 @@ func TestNeoStudioTextModeShadowSwitchToggle(t *testing.T) {
 			t.Fatalf("clicking Shadow OFF shifted %q from (%d,%d) to (%d,%d)", label, want[0], want[1], nx, ny)
 		}
 	}
-	if shadowBGOff := h.Screen().At(raisedX, shadowRow).BG; shadowBGOff != canvasBG {
-		t.Fatalf("expected Shadow OFF to remove drop shadow (got %v, want canvas %v)", shadowBGOff, canvasBG)
+	edgeOff := h.Screen().At(raisedX, edgeRow)
+	if edgeOff.Rune != '▔' || edgeOff.BG != canvasBG {
+		t.Fatalf("expected Shadow OFF to keep the hairline on the canvas, got %q on %v", edgeOff.Rune, edgeOff.BG)
+	}
+	if edgeOff.FG == edgeOn.FG {
+		t.Fatalf("expected Shadow OFF to dim the hairline, still %v", edgeOff.FG)
 	}
 
 	// Click the EXACT same coordinates again to turn Shadow back ON.
@@ -316,8 +321,8 @@ func TestNeoStudioTextModeShadowSwitchToggle(t *testing.T) {
 			t.Fatalf("clicking Shadow ON shifted %q from (%d,%d) to (%d,%d)", label, want[0], want[1], nx, ny)
 		}
 	}
-	if shadowBGBack := h.Screen().At(raisedX, shadowRow).BG; shadowBGBack != shadowBGOn {
-		t.Fatalf("expected Shadow back ON to restore drop shadow %v, got %v", shadowBGOn, shadowBGBack)
+	if edgeBack := h.Screen().At(raisedX, edgeRow).FG; edgeBack != edgeOn.FG {
+		t.Fatalf("expected Shadow back ON to restore the hairline ink %v, got %v", edgeOn.FG, edgeBack)
 	}
 }
 

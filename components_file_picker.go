@@ -3,7 +3,6 @@ package matrix
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -112,8 +111,9 @@ func matchesNormalizedExt(name string, normExts []string) bool {
 	if len(normExts) == 0 {
 		return true
 	}
-	ext := strings.ToLower(filepath.Ext(name))
-	return slices.Contains(normExts, ext)
+	// Match on the end of the name so a compound extension such as ".tar.gz" can be allowed.
+	lower := strings.ToLower(name)
+	return slices.ContainsFunc(normExts, func(ext string) bool { return strings.HasSuffix(lower, ext) })
 }
 
 func loadFilePickerDir(ctx context.Context, reqDir string) (fpDirSnapshot, error) {
@@ -202,32 +202,9 @@ func formatFilePickerErr(err error) string {
 	return err.Error()
 }
 
-func formatFileSize(n int64) string {
-	if n < 0 {
-		n = 0
-	}
-	const (
-		kb = 1024
-		mb = 1024 * kb
-		gb = 1024 * mb
-		tb = 1024 * gb
-	)
-	switch {
-	case n >= tb:
-		return fmt.Sprintf("%.1f TB", float64(n)/tb)
-	case n >= gb:
-		return fmt.Sprintf("%.1f GB", float64(n)/gb)
-	case n >= mb:
-		return fmt.Sprintf("%.1f MB", float64(n)/mb)
-	case n >= kb:
-		return fmt.Sprintf("%.1f KB", float64(n)/kb)
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
-}
-
 var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	th := UseTheme(c)
+	words := UseWords(c)
 	autoID := UseID(c)
 	listID := p.ID
 	if listID == "" {
@@ -268,6 +245,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 	nav := resolveNav(navState)
 	curDir := nav.dir
 	query := nav.query
+	match := strings.TrimSpace(query) // As the list filters.
 
 	showHidden := hiddenState.show
 	if hiddenState.prop != p.ShowHidden {
@@ -363,7 +341,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		if r.isParent {
 			return ""
 		}
-		return r.name
+		return StripANSI(r.name)
 	}
 
 	selIdx := 0
@@ -380,7 +358,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 		}
 		if !found {
 			if nav.selKey != "" {
-				selIdx = clampInt(nav.lastIdx, 0, len(rows)-1)
+				selIdx = clamp(nav.lastIdx, 0, len(rows)-1)
 			} else {
 				selIdx = 0
 			}
@@ -389,11 +367,11 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 
 	activeIdx := selIdx
 	hasActive := len(rows) > 0
-	if hasActive && query != "" {
-		if _, _, ok := FuzzyMatch(query, filterKey(rows[activeIdx])); !ok {
+	if hasActive && match != "" {
+		if _, _, ok := FuzzyMatch(match, filterKey(rows[activeIdx])); !ok {
 			hasActive = false
 			for i, r := range rows {
-				if _, _, ok := FuzzyMatch(query, filterKey(r)); ok {
+				if _, _, ok := FuzzyMatch(match, filterKey(r)); ok {
 					activeIdx = i
 					hasActive = true
 					break
@@ -478,35 +456,35 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 
 	var badges []Node
 	if showHidden {
-		badges = append(badges, Text(".*", NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()))
+		badges = append(badges, Text(".*", NewStyle().FGColor(th.Primary).Bold().WrapMode(WrapNone).Shrink(0)))
 	}
 	if len(normExts) > 0 {
-		badges = append(badges, Text(strings.Join(normExts, ","), NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()))
+		badges = append(badges, Text(strings.Join(normExts, ","), NewStyle().FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0)))
 	}
 	var badgeRow Node
 	if len(badges) > 0 {
-		badgeRow = Row(Props{Style: NewStyle().GapAll(1).Fixed()}, badges...)
+		badgeRow = Row(Props{Style: NewStyle().GapAll(1).Shrink(0)}, badges...)
 	}
 
 	header := Row(Props{
 		Key: "fp-header",
-		Style: NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).GapAll(1).
+		Style: NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).GapAll(1).
 			BGColor(th.BGTinted).Justify(JustifySpaceBetween).Align(AlignCenter),
 	},
-		Text(displayDir, NewStyle().FGColor(th.FGHighlight).Bold().Grow(1).Truncate()),
+		Text(displayDir, NewStyle().FGColor(th.FGHighlight).Bold().Grow(1).WrapMode(WrapTruncate)),
 		badgeRow,
 	)
 
 	var statusLine Node
 	switch {
 	case isLoading:
-		statusLine = Text("Loading…", NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
+		statusLine = Text(words.Loading, NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).FGColor(th.FGSecondary).WrapMode(WrapTruncate)).Key("fp-status")
 	case readErr != nil:
-		statusLine = Text(formatFilePickerErr(readErr), NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.Error).Truncate()).Key("fp-status")
-	case query != "" && !hasActive:
-		statusLine = Text("No matching files", NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
+		statusLine = Text(formatFilePickerErr(readErr), NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).FGColor(th.Error).WrapMode(WrapTruncate)).Key("fp-status")
+	case match != "" && !hasActive:
+		statusLine = Text(words.NoFiles, NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).FGColor(th.FGSecondary).WrapMode(WrapTruncate)).Key("fp-status")
 	case realEntryCount == 0:
-		statusLine = Text("Empty directory", NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).FGColor(th.FGSecondary).Truncate()).Key("fp-status")
+		statusLine = Text(words.EmptyFolder, NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).FGColor(th.FGSecondary).WrapMode(WrapTruncate)).Key("fp-status")
 	}
 
 	vlSel := -1
@@ -528,12 +506,10 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 			updateNav(func(prev fpNavState) fpNavState {
 				cur := resolveNav(prev)
 				cur.query = v
-				cur.selKey = ""
-				cur.lastIdx = 0
 				return cur
 			})
 		},
-		Style: NewStyle().WPct(100).Grow(1),
+		Style: NewStyle().W(Pct(100)).Grow(1),
 		OnSelect: func(idx int, item fpRow) {
 			if isLoading {
 				return
@@ -575,7 +551,7 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 				if item.isParent || permStr == "" {
 					permStr = strings.Repeat(" ", 10)
 				}
-				permSt := NewStyle().W(10).FGColor(th.FGSecondary).NoWrapText().Fixed()
+				permSt := NewStyle().W(Cells(10)).FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0)
 				if dimmed {
 					permSt = permSt.FGColor(th.disabledInk()).Dim()
 				}
@@ -584,14 +560,14 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 
 			prefix := "  "
 			prefixFG := th.FGSecondary
-			displayName := item.name
+			displayName := StripANSI(item.name)
 			if item.isParent {
 				prefix = "↑ "
 				prefixFG = th.Primary
 			} else if item.isDir {
 				prefix = "▸ "
 				prefixFG = th.Primary
-				displayName = item.name + "/"
+				displayName += "/"
 			}
 
 			nameSt := NewStyle().FGColor(th.FG)
@@ -607,8 +583,8 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 			}
 
 			var positions []int
-			if query != "" && !item.isParent {
-				_, positions, _ = FuzzyMatch(query, item.name)
+			if match != "" && !item.isParent {
+				_, positions, _ = FuzzyMatch(match, filterKey(item))
 			}
 			var spans []Span
 			spans = append(spans, S(prefix, NewStyle().FGColor(prefixFG)))
@@ -621,19 +597,19 @@ var filePickerComp = Component(func(c *Ctx, p FilePickerProps) Node {
 
 			var sizeNode Node
 			if p.ShowSize && !item.isDir && !item.isParent {
-				szSt := NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()
+				szSt := NewStyle().FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0)
 				if dimmed {
 					szSt = szSt.FGColor(th.disabledInk()).Dim()
 				}
-				sizeNode = Text(formatFileSize(item.size), szSt)
+				sizeNode = Text(words.FileSize(item.size), szSt)
 			}
 
 			return Row(Props{
-				Style: NewStyle().WPct(100).H(1).BGColor(bg).PadTRBL(0, 1, 0, 0).GapAll(1).Align(AlignCenter),
+				Style: NewStyle().W(Pct(100)).H(Cells(1)).BGColor(bg).Pad(TRBL(0, 1, 0, 0)).GapAll(1).Align(AlignCenter),
 			},
-				Text(mark, NewStyle().FGColor(markFG).NoWrapText().Fixed()),
+				Text(mark, NewStyle().FGColor(markFG).WrapMode(WrapNone).Shrink(0)),
 				permNode,
-				RichText(Props{Style: NewStyle().Grow(1).Truncate()}, spans...),
+				RichText(Props{Style: NewStyle().Grow(1).WrapMode(WrapTruncate)}, spans...),
 				sizeNode,
 			)
 		},

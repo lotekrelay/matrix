@@ -1,76 +1,53 @@
 package matrix
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"sync"
 	"time"
 )
 
-// ThemeControls exposes live Neo theme state and mutators supplied by [Root] or a scoped [ThemeProvider].
-type ThemeControls struct {
-	Theme           Theme             // Resolved perceptual theme for the current scope.
-	Mode            ThemeMode         // Active light or dark theme mode.
-	Light           LightSource       // Active directional light source for morphonic relief.
-	RenderMode      SurfaceRenderMode // Active surface rendering protocol mode.
-	Density         Density           // Active spacing and padding density preset.
-	ShadowIntensity float64           // Resolved shadow contrast multiplier for the theme.
-
-	SetMode         func(ThemeMode)         // Sets the light or dark theme mode.
-	ToggleMode      func()                  // Toggles between light and dark theme modes.
-	SetLight        func(LightSource)       // Sets the directional light source.
-	CycleLight      func()                  // Advances to the next directional light source.
-	SetRenderMode   func(SurfaceRenderMode) // Sets the surface rendering protocol mode.
-	CycleRenderMode func()                  // Advances to the next surface rendering mode.
-	SetDensity      func(Density)           // Overrides the spacing density preset.
-	SetBackground   func(Color)             // Overrides the background seed color for the active mode.
-	SetText         func(Color)             // Overrides the foreground text seed color for the active mode.
-	ResetOverrides  func()                  // Clears background and text color overrides for the active mode.
-
-	active bool
+// themeControls are what [UseThemeControls] returns below a [Root] or a [ThemeProvider].
+type themeControls struct {
+	theme  Theme
+	update func(func(*Override))
 }
 
-// UseThemeControls returns the nearest ancestor [ThemeControls] from [Root] or a scoped [ThemeProvider].
-func UseThemeControls(c *Ctx) ThemeControls {
-	tc := UseContext(c, themeControlsContext)
-	th := UseTheme(c)
-	if !tc.active {
-		tc = defaultThemeControls()
-	}
-	if !tc.active || (th.initialized && tc.Theme != th) {
-		tc.Theme = th
-		tc.Mode = th.Mode
-		tc.Light = th.Light
-		tc.RenderMode = th.RenderMode
-		tc.Density = th.Density
-		tc.ShadowIntensity = th.ShadowIntensity
-	}
-	return tc
+var themeControlsContext = NewContext(themeControls{})
+
+// UseThemeControls returns the theme of the nearest [ThemeProvider], or of the [Root] outside any, and a
+// function that changes the [Override] it is made with:
+//
+//	th, update := matrix.UseThemeControls(c)
+//	toggle := func() { update(func(o *matrix.Override) { o.Mode = th.Mode.Toggle() }) }
+//	cycle := func() { update(func(o *matrix.Override) { o.Light = matrix.Some(th.Light.Next()) }) }
+//	reset := func() { update(func(o *matrix.Override) { *o = matrix.Override{} }) }
+//
+// The function given to update must be pure, as it may run more than once. Updates build on the ones before
+// them, also within one handler. They do nothing in the static root of [RenderString].
+//
+// A theme given to [ThemeContext] directly is a constant of the application that update could not change.
+// Below one, [UseTheme] returns that theme and UseThemeControls the one update does change.
+func UseThemeControls(c *Ctx) (theme Theme, update func(edit func(*Override))) {
+	ctl := Use(c, themeControlsContext)
+	ctl.theme.drawnWith(Use(c, defaultColorsContext))
+	return ctl.theme, ctl.update
 }
 
 // ThemeProviderProps configures a scoped [ThemeProvider].
 type ThemeProviderProps struct {
-	Density            Density                 // Spacing and padding density preset; defaults to inheriting from the parent theme.
-	DefaultMode        ThemeMode               // Initial uncontrolled theme mode when Mode is nil.
-	Mode               *ThemeMode              // Controlled light or dark theme mode owned by the parent.
-	DefaultLight       LightSource             // Initial uncontrolled directional light source when Light is nil.
-	Light              *LightSource            // Controlled directional light source owned by the parent.
-	DefaultRenderMode  SurfaceRenderMode       // Initial uncontrolled surface render mode when RenderMode is nil.
-	RenderMode         *SurfaceRenderMode      // Controlled surface render mode owned by the parent.
-	ShadowIntensity    float64                 // Shadow contrast multiplier passed to [BuildTheme].
-	Background         Color                   // Optional seed background color for theme generation.
-	Text               Color                   // Optional seed text color for theme generation.
-	Primary            Color                   // Optional seed primary accent color for theme generation.
-	DisableMotion      bool                    // Disables animations for descendants in this scope.
-	OnModeChange       func(ThemeMode)         // Invoked when the resolved theme mode changes.
-	OnLightChange      func(LightSource)       // Invoked when the directional light source changes.
-	OnRenderModeChange func(SurfaceRenderMode) // Invoked when the surface render mode changes.
-	Style              Style                   // Outer container layout and appearance overrides.
-	ID                 string                  // Element identifier for the provider container box.
+	DefaultOverride Override       // Initial uncontrolled override when Override is nil.
+	Override        *Override      // Controlled override owned by the parent.
+	OnChange        func(Override) // Invoked with the override that an update of [UseThemeControls] asks for.
+	Style           Style          // Outer container layout and appearance overrides.
+	ID              string         // Element identifier for the provider container box.
 }
 
-// ThemeProvider creates a scoped theme island for its subtree without mutating the [Root] theme.
-// For root-level theme switching, use [UseThemeControls] directly with [WithTheme] or [WithAutoTheme].
+// ThemeProvider gives its subtree a theme of its own: the theme around it with an [Override] laid over it.
+// Everything the override leaves open follows the theme around the provider, which stays as it is. For the
+// theme of the whole application, use [UseThemeControls] outside any provider with [WithTheme] or
+// [WithAutoTheme].
 func ThemeProvider(props ThemeProviderProps, children ...Node) *Element {
 	return themeProviderComp(props, children...)
 }
@@ -97,12 +74,12 @@ type SurfaceProps struct {
 	Wave         float64   // Normalized shadow-ripple animation phase; values above zero draw pulsing shadow waves.
 	WaveCoalesce bool      // Contracts shadow waves inward instead of expanding outward when Wave is positive.
 
-	Style        Style             // Layout and visual style overrides applied to the surface box.
+	Style        Style             // Layout and visual style of the surface box; what it says about the surface holds unless the prop for it is set too.
 	ID           string            // Element and focus identifier.
 	Focusable    bool              // Allows the surface to receive keyboard focus.
 	AutoFocus    bool              // Focuses the surface when mounted.
 	TabIndex     int               // Explicit tab order offset for keyboard focus traversal.
-	FocusTrap    bool              // Constrains Tab focus traversal within this surface subtree.
+	FocusTrap    bool              // Keeps focus inside this surface: Tab wraps in it, and nothing behind it can take the focus.
 	Cursor       Cursor            // Hardware terminal cursor position and style inside this surface.
 	Ref          any               // Host node handle receiver ([*Ref] to [*HostNode], func(*HostNode), or func(*HostNode) [Cleanup]).
 	OnClick      func(*MouseEvent) // Invoked on mouse click inside the surface.
@@ -110,7 +87,10 @@ type SurfaceProps struct {
 	OnMouseEnter func(*MouseEvent) // Invoked when the pointer enters the surface bounds.
 	OnMouseLeave func(*MouseEvent) // Invoked when the pointer leaves the surface bounds.
 	OnPaste      func(*PasteEvent) // Invoked on bracketed paste while focused or bubbling from descendants.
-	OnLayout     func(Rect)        // Invoked with the committed layout rectangle after layout changes.
+	OnLayout     func(Rect)        // Receives the committed layout rectangle; see [Props.OnLayout] for when it fires.
+
+	chip *iconChip // Draws the surface as a chip with an icon.
+	host *Props    // What the box of the surface is beside its looks, in place of the fields from ID on.
 }
 
 // Surface renders a declarative Neo morphonic container with cubic-bezier elevation and lighting transitions.
@@ -139,6 +119,8 @@ type CardProps struct {
 	Skeleton   bool      // Renders the card surface as a pulsing skeleton placeholder.
 	Style      Style     // Layout and visual style overrides applied to the card surface.
 	ID         string    // Element identifier; also prefixes the close button ID.
+
+	onClick func(*MouseEvent) // Invoked on a click inside the card that nothing in it took.
 }
 
 // Card renders an elevated Neo morphonic panel with optional header, subtitle, close affordance, and footer.
@@ -187,9 +169,9 @@ func Pill(props PillProps) *Element {
 	st := props.Style
 	st.Height = Cells(1)
 	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
+		st.Padding = XY(1, 0)
 	}
-	st.NoShrink = true
+	st.FlexShrink = -1
 	st.FlexDirection = FlexRow
 	st.JustifyContent = JustifyCenter
 	st.AlignItems = AlignCenter
@@ -201,7 +183,7 @@ func Pill(props PillProps) *Element {
 		Rounded:   RadiusPill,
 		Role:      props.Role,
 		Style:     st,
-	}, Text(text, NewStyle().Bold().NoWrapText()))
+	}, Text(text, NewStyle().Bold().WrapMode(WrapNone)))
 }
 
 // BadgeProps configures a compact status or counter [Badge].
@@ -315,31 +297,6 @@ func LoadingMatrix(props ...LoadingMatrixProps) *Element {
 	return loadingMatrixComp(p)
 }
 
-// UseCountdown counts down from duration while running, ticking on the active [Clock] at
-// interval (default 100ms). It returns the remaining duration (clamped >= 0), whether the
-// countdown has reached zero, and a reset callback restoring remaining to duration.
-func UseCountdown(c *Ctx, duration time.Duration, running bool, interval ...time.Duration) (remaining time.Duration, timedOut bool, reset func()) {
-	dur := max(0, duration)
-	rem, resetFn := useClockTicker(c, dur, running, interval,
-		func(cur time.Duration) bool { return cur > 0 },
-		func(prev, dt time.Duration) time.Duration {
-			if prev <= dt {
-				return 0
-			}
-			return prev - dt
-		},
-	)
-	return rem, rem <= 0, resetFn
-}
-
-// UseStopwatch tracks elapsed time while running, ticking on the active [Clock] at interval
-// (default 100ms). It returns the elapsed duration and a reset callback zeroing the stopwatch.
-func UseStopwatch(c *Ctx, running bool, interval ...time.Duration) (elapsed time.Duration, reset func()) {
-	return useClockTicker(c, 0, running, interval, nil,
-		func(prev, dt time.Duration) time.Duration { return prev + dt },
-	)
-}
-
 const (
 	refLinePx            = 24.0
 	progressBarPx        = 8.0
@@ -351,216 +308,61 @@ const (
 	progressIndetPhases  = 60
 )
 
-func defaultThemeControls() ThemeControls {
-	th := DefaultDarkTheme()
-	return ThemeControls{
-		Theme:           th,
-		Mode:            th.Mode,
-		Light:           th.Light,
-		RenderMode:      th.RenderMode,
-		Density:         th.Density,
-		ShadowIntensity: th.ShadowIntensity,
-		SetMode:         func(ThemeMode) {},
-		ToggleMode:      func() {},
-		SetLight:        func(LightSource) {},
-		CycleLight:      func() {},
-		SetRenderMode:   func(SurfaceRenderMode) {},
-		CycleRenderMode: func() {},
-		SetDensity:      func(Density) {},
-		SetBackground:   func(Color) {},
-		SetText:         func(Color) {},
-		ResetOverrides:  func() {},
-	}
-}
-
-// themeControlsContext carries interactive [ThemeControls] down the VDOM tree.
-var themeControlsContext = NewContext(defaultThemeControls())
-
-type themeModeOverrides struct {
-	bg, text [2]Color
-}
-
-func themeSlot(mode ThemeMode) int {
-	if mode == ModeLight {
-		return 0
-	}
-	return 1
-}
-
-type densityOverride struct {
-	set bool
-	val Density
+// themeScope holds the override of a mounted [ThemeProvider] with the updates that are not rendered yet.
+type themeScope struct {
+	mu       sync.Mutex
+	override Override
+	set      func(Override)
+	updates  int
 }
 
 var themeProviderComp = Component(func(c *Ctx, p ThemeProviderProps) Node {
-	parentTh := UseTheme(c)
-	parentMode := ModeDark
-	if parentTh.initialized && parentTh.Mode != ModeAuto {
-		parentMode = parentTh.Mode
-	}
-
-	localMode, setLocalMode := UseState(c, p.DefaultMode)
-	curMode := localMode
-	if p.Mode != nil {
-		curMode = *p.Mode
-	}
-	if curMode == ModeAuto {
-		curMode = parentMode
-	}
-	changeMode := func(next ThemeMode) {
-		if p.Mode == nil {
-			setLocalMode(next)
+	override, set := useControlValue(c, p.Override, p.DefaultOverride, p.OnChange)
+	rendered, count := UseUpdater(c, 0)
+	scope := useOnce(c, func() *themeScope { return &themeScope{override: override, set: set} })
+	UseInsertionEffect(c, func() Cleanup {
+		scope.mu.Lock()
+		defer scope.mu.Unlock()
+		scope.set = set
+		if rendered == scope.updates {
+			scope.override = override
 		}
-		if p.OnModeChange != nil {
-			resolved := next
-			if resolved == ModeAuto {
-				resolved = parentMode
+		return nil
+	})
+	update := useOnce(c, func() func(func(*Override)) {
+		return func(edit func(*Override)) {
+			var next Override
+			var set func(Override)
+			if editOverride(&scope.mu, &scope.override, edit, func() {
+				next, set = scope.override, scope.set
+				scope.updates++
+			}) {
+				set(next)
+				count(func(n int) int { return n + 1 })
 			}
-			p.OnModeChange(resolved)
 		}
-	}
+	})
 
-	localLight, setLocalLight := UseState(c, p.DefaultLight)
-	lightTouched, setLightTouched := UseState(c, false)
-	curLight := localLight
-	if p.Light != nil {
-		curLight = *p.Light
-	} else if !lightTouched && p.DefaultLight == LightTopLeft && parentTh.initialized {
-		curLight = parentTh.Light
-	}
-	changeLight := func(next LightSource) {
-		if p.Light == nil {
-			setLightTouched(true)
-			setLocalLight(next)
-		}
-		if p.OnLightChange != nil {
-			p.OnLightChange(next)
-		}
-	}
-
-	localRender, setLocalRender := UseState(c, p.DefaultRenderMode)
-	renderTouched, setRenderTouched := UseState(c, false)
-	curRender := localRender
-	if p.RenderMode != nil {
-		curRender = *p.RenderMode
-	} else if !renderTouched && p.DefaultRenderMode == RenderAuto && parentTh.initialized {
-		curRender = parentTh.RenderMode
-	}
-	changeRender := func(next SurfaceRenderMode) {
-		if p.RenderMode == nil {
-			setRenderTouched(true)
-			setLocalRender(next)
-		}
-		if p.OnRenderModeChange != nil {
-			p.OnRenderModeChange(next)
-		}
-	}
-
-	densityOv, setDensityOv := UseState(c, densityOverride{})
-	curDensity := p.Density
-	if densityOv.set {
-		curDensity = densityOv.val
-	} else if curDensity == DensityComfortable && parentTh.initialized && parentTh.Density != DensityComfortable {
-		curDensity = parentTh.Density
-	}
-
-	overrides, setOverrides := UseUpdater(c, themeModeOverrides{})
-	slot := themeSlot(curMode)
-	liveSlot := UseRef(c, slot)
-	liveSlot.Current = slot
-
-	bgSeed := p.Background
-	if overrides.bg[slot].IsSet() {
-		bgSeed = overrides.bg[slot]
-	}
-	fgSeed := p.Text
-	if overrides.text[slot].IsSet() {
-		fgSeed = overrides.text[slot]
-	}
-
-	th := UseMemo(c, func() Theme {
-		return BuildTheme(ThemeOpts{
-			Mode:            curMode,
-			Background:      bgSeed,
-			Text:            fgSeed,
-			Primary:         p.Primary,
-			Light:           curLight,
-			RenderMode:      curRender,
-			ShadowIntensity: p.ShadowIntensity,
-			DisableMotion:   p.DisableMotion,
-			Density:         curDensity,
-		})
-	}, curMode, bgSeed, fgSeed, p.Primary, curLight, curRender, p.ShadowIntensity, p.DisableMotion, curDensity)
-
-	setMode := func(m ThemeMode) {
-		resolved := m
-		if resolved == ModeAuto {
-			resolved = parentMode
-		}
-		liveSlot.Current = themeSlot(resolved)
-		changeMode(m)
-	}
-	controls := ThemeControls{
-		Theme:           th,
-		Mode:            curMode,
-		Light:           curLight,
-		RenderMode:      curRender,
-		Density:         curDensity,
-		ShadowIntensity: th.ShadowIntensity,
-		SetMode:         setMode,
-		ToggleMode:      func() { setMode(curMode.Toggle()) },
-		SetLight:        changeLight,
-		CycleLight:      func() { changeLight(curLight.Next()) },
-		SetRenderMode:   changeRender,
-		CycleRenderMode: func() { changeRender(curRender.Next()) },
-		SetDensity:      func(d Density) { setDensityOv(densityOverride{set: true, val: d}) },
-		SetBackground: func(col Color) {
-			idx := liveSlot.Current
-			setOverrides(func(o themeModeOverrides) themeModeOverrides {
-				o.bg[idx] = col
-				return o
-			})
-		},
-		SetText: func(col Color) {
-			idx := liveSlot.Current
-			setOverrides(func(o themeModeOverrides) themeModeOverrides {
-				o.text[idx] = col
-				return o
-			})
-		},
-		ResetOverrides: func() {
-			idx := liveSlot.Current
-			setOverrides(func(o themeModeOverrides) themeModeOverrides {
-				o.bg[idx] = NoColor
-				o.text[idx] = NoColor
-				return o
-			})
-		},
-		active: true,
-	}
+	subscribeContext(c, ThemeContext.id)
+	around := c.reconciler.contextTheme()
+	th := UseMemo(c, func() Theme { return override.resolve(around) }, around, override)
 
 	st := fillStyle(p.Style)
-	if !st.BG.IsSet() {
-		st.BG = th.BG
-	}
-	if !st.FG.IsSet() {
-		st.FG = th.FG
-	}
-
-	rootBox := Box(Props{ID: p.ID, Style: st}, c.Children()...)
-	return themeControlsContext.Provider(controls, ThemeContext.Provider(th, rootBox))
+	st.BG, st.FG = cmp.Or(st.BG, th.BG), cmp.Or(st.FG, th.FG)
+	return themeControlsContext.Provider(themeControls{theme: th, update: update},
+		ThemeContext.Provider(th, Box(Props{ID: p.ID, Style: st}, c.Children()...)))
 })
 
 // Visual animations share the root frame clock. Quantize elapsed time so a
 // slow terminal skips intermediate steps without accumulating timer work.
 func useAnimationSteps(c *Ctx, active bool, interval time.Duration, advance func(func(int) int)) {
-	services := c.services()
+	app := c.app()
 	UseLayoutEffect(c, func() Cleanup {
-		if !active || interval <= 0 || services == nil {
+		if !active || interval <= 0 {
 			return nil
 		}
 		var elapsed time.Duration
-		return services.registerFrame(func(dt time.Duration) {
+		return app.registerFrame(func(dt time.Duration) {
 			elapsed += dt
 			if elapsed >= interval {
 				steps := int(elapsed / interval)
@@ -611,28 +413,31 @@ var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	_, usePixels := isNativePixelProto(th.RenderMode, UseApp(c).Capabilities())
 	pulsePhase := useSkeletonPulse(c, p.Skeleton && th.Animations)
 
-	effElev := resolveElevation(p.Elevation, p.Hover, p.Active, p.Hovered, p.IsActive)
-	pressed := p.Pressed || (p.IsActive && effElev < 0 && p.Elevation >= 0)
+	st := p.Style.Surface()
+	elev := cmp.Or(p.Elevation, st.SurfaceElevation)
+	st.SurfaceHovered = st.SurfaceHovered || p.Hovered
+	st.SurfaceFocused = st.SurfaceFocused || p.Focused
+	st.SurfaceActive = st.SurfaceActive || p.IsActive
+	st.SurfaceElevation = resolveElevation(elev, p.Hover, p.Active, st.SurfaceHovered, st.SurfaceActive)
+	st.SurfacePressed = st.SurfacePressed || p.Pressed || (st.SurfaceActive && st.SurfaceElevation < 0 && elev >= 0)
+	if p.Skeleton {
+		st.SurfaceSkeleton, st.surfacePulsePhase = true, pulsePhase
+	}
 
 	tweenRef := UseRef(c, surfaceTween{})
 	tick, bumpTick := UseUpdater(c, 0)
 	target := surfaceTweenFrom{
 		Set:       true,
-		Elevation: effElev,
-		Pressed:   pressed,
-		Hovered:   p.Hovered,
-		Focused:   p.Focused,
-		Active:    p.IsActive,
+		Elevation: st.SurfaceElevation,
+		Pressed:   st.SurfacePressed,
+		Hovered:   st.SurfaceHovered,
+		Focused:   st.SurfaceFocused,
+		Active:    st.SurfaceActive,
 	}
-	tweenFrom, tweenT, running := tweenRef.Current.advance(target, tick, th.Animations && usePixels && !p.Skeleton)
+	tweenFrom, tweenT, running := tweenRef.Current.advance(target, tick, th.Animations && usePixels && !st.SurfaceSkeleton && p.chip == nil)
 
 	useAnimationSteps(c, running, surfaceTweenInterval, bumpTick)
 
-	st := p.Style
-	st.Morph = true
-	st.Border = BorderNone
-	st.SurfaceElevation = effElev
-	st.SurfacePressed = pressed
 	st.SurfaceConvex = st.SurfaceConvex || p.Convex
 	st.SurfaceGlass = st.SurfaceGlass || p.Glass
 	st.SurfaceFilled = st.SurfaceFilled || p.Filled
@@ -646,27 +451,28 @@ var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 	if p.Role != RoleDefault {
 		st.SurfaceRole = p.Role
 	}
-	st.SurfaceHovered = p.Hovered
-	st.SurfaceFocused = p.Focused
-	st.SurfaceActive = p.IsActive
-	st.SurfaceSkeleton = p.Skeleton
-	st.surfacePulsePhase = pulsePhase
 	if p.Wave > 0 {
 		st.surfaceWave = p.Wave
-		st.surfaceWaveElev = p.Elevation
+		st.surfaceWaveElev = elev
 		st.surfaceWaveCoalesce = p.WaveCoalesce
 	}
 	st.surfaceTween = tweenFrom
 	st.surfaceTweenT = tweenT
 
+	if p.chip != nil {
+		chip, host := *p.chip, *p.host
+		chip.morphVisual = morphVisualFromStyle(st.drawnWith(Use(c, defaultColorsContext)), &th)
+		host.Style = p.Style
+		host.Style.Morph, host.Style.BG = false, NoColor
+		return graphic(chip, host)
+	}
 	if !st.FG.IsSet() {
-		vis := morphVisualFromStyle(st, th)
+		vis := morphVisualFromStyle(st.drawnWith(Use(c, defaultColorsContext)), &th)
 		st.FG = surfaceTextColor(vis, &th)
 	}
 
-	return Box(Props{
+	host := Props{
 		ID:           p.ID,
-		Style:        st,
 		Focusable:    p.Focusable,
 		AutoFocus:    p.AutoFocus,
 		TabIndex:     p.TabIndex,
@@ -679,29 +485,44 @@ var surfaceComp = Component(func(c *Ctx, p SurfaceProps) Node {
 		OnMouseLeave: p.OnMouseLeave,
 		OnPaste:      p.OnPaste,
 		OnLayout:     p.OnLayout,
-	}, c.Children()...)
+	}
+	if p.host != nil {
+		host = *p.host
+	}
+	host.Style = st
+	return Box(host, surfaceDepthContext.Provider(st.SurfaceElevation, c.Children()...))
 })
+
+// surfaceDepthContext tells the controls inside a [Surface] its elevation, so a control on a recessed surface can pick a fill that
+// stands out from it. It is 0 outside any surface.
+var surfaceDepthContext = NewContext(0)
 
 var cardComp = Component(func(c *Ctx, p CardProps) Node {
 	th := UseTheme(c)
 
-	elev := p.Elevation
+	elev := cmp.Or(p.Elevation, p.Style.SurfaceElevation)
 	if elev == 0 && !p.Flat {
 		elev = DefaultElevation
 	}
 
 	var headerRow Node
-	if p.Header != nil || p.Title != "" || p.Closable {
+	if p.Header != nil || p.Title != "" || p.Subtitle != "" || p.Closable {
 		var left Node
 		if p.Header != nil {
 			left = p.Header
 		} else {
-			titleFG := th.accentOr(p.Role, th.FGHighlight)
-			tNode := Text(p.Title, NewStyle().FGColor(titleFG).Bold().Truncate())
+			titleFG := th.FGHighlight
+			if p.Role != RoleDefault {
+				titleFG = NoColor // The ink of the surface, which is that of the role.
+				if p.Style.FG.IsSet() {
+					titleFG = readableInk(th.RoleColor(p.Role), p.Style.BG.BlendOver(th.BG))
+				}
+			}
+			tNode := Text(p.Title, NewStyle().FGColor(titleFG).Bold().WrapMode(WrapTruncate))
 			if p.Subtitle != "" {
 				left = Col(Props{Style: NewStyle().Clip()},
 					tNode,
-					Text(p.Subtitle, NewStyle().FGColor(th.FGSecondary).Truncate()),
+					Text(p.Subtitle, NewStyle().FGColor(th.FGSecondary).WrapMode(WrapTruncate)),
 				)
 			} else {
 				left = tNode
@@ -717,11 +538,12 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 				Rounded:   RadiusPill,
 				HoverRole: RoleDanger,
 				OnClick:   p.OnClose,
+				closes:    true,
 			})
 		}
 
 		headerRow = Row(Props{
-			Style: NewStyle().WPct(100).Justify(JustifySpaceBetween).Align(AlignCenter).GapAll(1).Fixed(),
+			Style: NewStyle().W(Pct(100)).Justify(JustifySpaceBetween).Align(AlignCenter).GapAll(1).Shrink(0),
 		}, left, closeBtn)
 	}
 
@@ -732,13 +554,13 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 			justify = JustifyEnd
 		}
 		footerRow = Row(Props{
-			Style: NewStyle().WPct(100).Justify(justify).Align(AlignCenter).GapAll(1).Fixed(),
+			Style: NewStyle().W(Pct(100)).Justify(justify).Align(AlignCenter).GapAll(1).Shrink(0),
 		}, p.Footer, p.Action)
 	}
 
 	_, usePixels := isNativePixelProto(th.RenderMode, UseApp(c).Capabilities())
 	st := p.Style
-	if !st.BG.IsSet() && !p.Glass && !p.Skeleton && elev >= 0 && usePixels && p.Shadow {
+	if !st.BG.IsSet() && !p.Glass && !st.SurfaceGlass && !p.Skeleton && !st.SurfaceSkeleton && elev >= 0 && usePixels && p.Shadow {
 		st.BG = th.BG
 		if p.Tinted {
 			st.BG = th.BGTinted
@@ -746,7 +568,7 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 	}
 	st.FlexDirection = FlexColumn
 	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(th.Density.padding(), th.Density.padding()-1)
+		st.Padding = XY(th.Density.padding(), th.Density.padding()-1)
 	}
 	if st.Gap == 0 && th.Density != DensityCompact && (headerRow != nil || footerRow != nil) {
 		st.Gap = 1
@@ -768,6 +590,7 @@ var cardComp = Component(func(c *Ctx, p CardProps) Node {
 		Role:       p.Role,
 		Skeleton:   p.Skeleton,
 		Style:      st,
+		OnClick:    p.onClick,
 	}, headerRow, body, footerRow)
 })
 
@@ -833,12 +656,12 @@ func (d dividerGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 var dividerComp = Component(func(c *Ctx, p DividerProps) Node {
 	th := UseTheme(c)
 	data := dividerGraphic{Elev: p.Elevation, Vertical: p.Vertical, Glass: p.Glass}
-	st := p.Style.Fixed()
+	st := p.Style.Shrink(0)
 	if p.Vertical {
 		if st.Height.IsAuto() {
 			st.Height = Pct(100)
 		}
-		return graphic(data, Props{Style: st.W(1)})
+		return graphic(data, Props{Style: st.W(Cells(1))})
 	}
 	if st.Width.IsAuto() {
 		st.Width = Pct(100)
@@ -847,10 +670,10 @@ var dividerComp = Component(func(c *Ctx, p DividerProps) Node {
 	if p.Label == "" {
 		return graphic(data, Props{Style: st})
 	}
-	part := Props{Style: NewStyle().Grow(1).H(1)}
+	part := Props{Style: NewStyle().Grow(1).H(Cells(1))}
 	return Row(Props{Style: st.Align(AlignCenter).GapAll(1)},
 		graphic(data, part),
-		Text(p.Label, NewStyle().FGColor(th.FGSecondary).Truncate()),
+		Text(p.Label, NewStyle().FGColor(th.FGSecondary).WrapMode(WrapTruncate)),
 		graphic(data, part))
 })
 
@@ -1066,9 +889,9 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	if p.Indeterminate && !th.Animations {
 		tick = progressIndetPhases / 4
 	}
-	trackStyle := NewStyle().Grow(1).H(1)
+	trackStyle := NewStyle().Grow(1).H(Cells(1))
 	if !p.Style.Height.IsAuto() {
-		trackStyle = NewStyle().Grow(1).HPct(100)
+		trackStyle = NewStyle().Grow(1).H(Pct(100))
 	}
 	trackNode := graphic(progressGraphic{Frac: frac, BufFrac: bufFrac, Indet: p.Indeterminate, Phase: tick,
 		Elev: elev, Fill: fillCol, BufCol: bufCol}, Props{Style: trackStyle})
@@ -1085,16 +908,16 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 			pbState = ProgressWarning
 		}
 		winNode = Window(WindowProps{
-			Progress: NewProgressBar(pbState, int(math.Round(frac*100))),
+			Progress: &ProgressBar{State: pbState, Value: int(math.Round(frac * 100))},
 		})
 	}
 
 	var beforeNode, afterNode Node
 	if p.Label != "" {
-		beforeNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).Truncate())
+		beforeNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).WrapMode(WrapTruncate))
 	}
 	if p.ShowPercent && !p.Indeterminate {
-		afterNode = Text(fmt.Sprintf("%3d%%", int(math.Round(frac*100))), NewStyle().FGColor(fillCol).Bold().NoWrapText().Fixed())
+		afterNode = Text(fmt.Sprintf("%3d%%", int(math.Round(frac*100))), NewStyle().FGColor(fillCol).Bold().WrapMode(WrapNone).Shrink(0))
 	}
 
 	st := p.Style
@@ -1104,7 +927,7 @@ var progressComp = Component(func(c *Ctx, p ProgressProps) Node {
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
-	st.NoShrink = true
+	st.FlexShrink = -1
 	return Row(Props{ID: p.ID, Style: st}, winNode, beforeNode, trackNode, afterNode)
 })
 
@@ -1148,105 +971,15 @@ var spinnerComp = Component(func(c *Ctx, p SpinnerProps) Node {
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
-	st.NoShrink = true
+	st.FlexShrink = -1
 	if p.Label == "" {
-		return Text(glyph, st.FGColor(fg).Bold().NoWrapText())
+		return Text(glyph, st.FGColor(fg).Bold().WrapMode(WrapNone))
 	}
 	return Row(Props{Style: st},
-		Text(glyph, NewStyle().FGColor(fg).Bold().NoWrapText().Fixed()),
-		Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()),
+		Text(glyph, NewStyle().FGColor(fg).Bold().WrapMode(WrapNone).Shrink(0)),
+		Text(p.Label, NewStyle().FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0)),
 	)
 })
-
-type clockAnchor struct {
-	mu   sync.Mutex
-	last time.Time
-	dur  time.Duration
-}
-
-func (a *clockAnchor) mark(now time.Time) {
-	a.mu.Lock()
-	a.last = now
-	a.mu.Unlock()
-}
-
-func (a *clockAnchor) delta(now time.Time, fallback time.Duration) time.Duration {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.last.IsZero() {
-		a.last = now
-		return fallback
-	}
-	dt := now.Sub(a.last)
-	a.last = now
-	if dt <= 0 {
-		return fallback
-	}
-	return dt
-}
-
-func (a *clockAnchor) setDur(d time.Duration) {
-	a.mu.Lock()
-	a.dur = d
-	a.mu.Unlock()
-}
-
-func (a *clockAnchor) getDur() time.Duration {
-	a.mu.Lock()
-	d := a.dur
-	a.mu.Unlock()
-	return d
-}
-
-func clockNow(clk Clock) time.Time {
-	if clk != nil {
-		return clk.Now()
-	}
-	return time.Now()
-}
-
-func useClockTicker(
-	c *Ctx,
-	initial time.Duration,
-	running bool,
-	interval []time.Duration,
-	canTick func(cur time.Duration) bool,
-	step func(prev, dt time.Duration) time.Duration,
-) (time.Duration, func()) {
-	iv := 100 * time.Millisecond
-	if len(interval) > 0 && interval[0] > 0 {
-		iv = interval[0]
-	}
-	clk := c.clock()
-	val, setVal := UseUpdater(c, initial)
-	anchor := useOnce(c, func() *clockAnchor { return &clockAnchor{dur: initial} })
-	anchor.setDur(initial)
-
-	active := running && (canTick == nil || canTick(val))
-	UseEffect(c, func() Cleanup {
-		if active {
-			anchor.mark(clockNow(clk))
-		}
-		return nil
-	}, active)
-
-	tickIv := time.Duration(0)
-	if active {
-		tickIv = iv
-	}
-	UseInterval(c, tickIv, func() {
-		dt := anchor.delta(clockNow(clk), iv)
-		setVal(func(prev time.Duration) time.Duration { return step(prev, dt) })
-	})
-
-	resetFn := useOnce(c, func() func() {
-		return func() {
-			anchor.mark(clockNow(clk))
-			setVal(func(time.Duration) time.Duration { return anchor.getDur() })
-		}
-	})
-	return val, resetFn
-}
 
 func loadingMatrixScale(phase, r, c int) float64 {
 	t := phase - 2*(r+c)
@@ -1264,7 +997,7 @@ type loadingMatrixGraphic struct {
 	Accent Color
 }
 
-func (d loadingMatrixGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
+func (d loadingMatrixGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
 	ml := resolveMorphLighting(1, th.BG, th, th.Light)
 	canvas := okRGB(th.BG)
 	lit := okRGB(ml.lightPeak)
@@ -1358,11 +1091,11 @@ var loadingMatrixComp = Component(func(c *Ctx, p LoadingMatrixProps) Node {
 	phase := usePhase(c, th.Animations, iv, loadingMatrixPhases)
 
 	accent := th.RoleColor(p.Role)
-	gridNode := graphic(loadingMatrixGraphic{Dim: dim, Phase: phase, Accent: accent}, Props{Style: NewStyle().W(dim * 2).H(dim).Fixed()})
+	gridNode := graphic(loadingMatrixGraphic{Dim: dim, Phase: phase, Accent: accent}, Props{Style: NewStyle().W(Cells(dim * 2)).H(Cells(dim)).Shrink(0)})
 
 	var lblNode Node
 	if p.Label != "" {
-		lblNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+		lblNode = Text(p.Label, NewStyle().FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0))
 	}
 
 	st := p.Style
@@ -1371,7 +1104,7 @@ var loadingMatrixComp = Component(func(c *Ctx, p LoadingMatrixProps) Node {
 	if st.Gap == 0 && lblNode != nil {
 		st.Gap = 1
 	}
-	st.NoShrink = true
+	st.FlexShrink = -1
 	return Col(Props{Style: st}, gridNode, lblNode)
 })
 

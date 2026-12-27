@@ -10,7 +10,7 @@ const darwinFDSetSize = 1024
 // On Darwin, XNU poll(2) returns POLLNVAL immediately on /dev/tty, whereas
 // select(2) waits properly on the controlling TTY's input queue.
 func waitTTYReadable(inFd, wakeFd int) (inReady, wakeReady, inInvalid bool, err error) {
-	if inFd >= darwinFDSetSize || wakeFd < 0 || wakeFd >= darwinFDSetSize {
+	if inFd >= darwinFDSetSize || wakeFd >= darwinFDSetSize {
 		return waitTTYReadablePoll(inFd, wakeFd)
 	}
 	nfds := wakeFd + 1

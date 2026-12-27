@@ -11,15 +11,14 @@ type Store[T any] struct {
 	subs  subList[func()]
 }
 
-// NewStore creates a [*Store] initialized with initial.
-func NewStore[T any](initial T) *Store[T] {
-	return &Store[T]{val: initial}
-}
-
-// NewStoreWithEqual creates a [*Store] initialized with initial that uses equal to detect
-// unchanged updates. When equal is nil, default state identity applies.
-func NewStoreWithEqual[T any](initial T, equal func(a, b T) bool) *Store[T] {
-	return &Store[T]{val: initial, equal: equal}
+// NewStore creates a [*Store] initialized with initial. An optional equal decides whether an
+// update changed the value; without one, state identity does.
+func NewStore[T any](initial T, equal ...func(a, b T) bool) *Store[T] {
+	s := &Store[T]{val: initial}
+	if len(equal) > 0 {
+		s.equal = equal[0]
+	}
+	return s
 }
 
 // Get returns the current snapshot value.
@@ -54,7 +53,7 @@ func (s *Store[T]) Update(fn func(T) T) T {
 			return next, nil
 		}
 		s.val = next
-		return next, s.subs.clone()
+		return next, s.subs.snapshot(nil)
 	}()
 	for _, sub := range fns {
 		sub()
@@ -67,45 +66,26 @@ func (s *Store[T]) Subscribe(fn func()) Cleanup {
 	if fn == nil {
 		return func() {}
 	}
-	s.mu.Lock()
-	id := s.subs.add(fn)
-	s.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			s.mu.Lock()
-			s.subs.remove(id)
-			s.mu.Unlock()
-		})
-	}
+	return subscribeLocked(&s.mu, &s.subs, fn)
 }
 
 // UseStore subscribes the component to store and re-renders whenever its value changes.
 func UseStore[T any](c *Ctx, store *Store[T]) T {
-	sub := noopSubscribe
-	get := func() T { var zero T; return zero }
-	if store != nil {
-		sub = store.Subscribe
-		get = store.Get
-	}
-	return UseSyncExternalStore(c, sub, get, store)
+	return UseStoreSelect(c, store, func(v T) T { return v })
 }
 
-// UseStoreSelect subscribes to a derived slice of store, re-rendering only when the selected value changes.
-func UseStoreSelect[T, R any](c *Ctx, store *Store[T], selector func(T) R) R {
-	return UseStoreSelectWithEqual(c, store, selector, nil)
-}
-
-// UseStoreSelectWithEqual subscribes to a derived slice of store, re-rendering only when
-// equal reports that the selected value changed. When equal is nil, default value equality applies.
-func UseStoreSelectWithEqual[T, R any](c *Ctx, store *Store[T], selector func(T) R, equal func(a, b R) bool) R {
-	sub := noopSubscribe
+// UseStoreSelect subscribes to a derived slice of store, re-rendering only when the selected
+// value changes. An optional equal decides whether it changed; without one, value equality does.
+func UseStoreSelect[T, R any](c *Ctx, store *Store[T], selector func(T) R, equal ...func(a, b R) bool) R {
+	sub := func(func()) Cleanup { return func() {} }
 	get := func() R { var zero R; return zero }
 	if store != nil && selector != nil {
 		sub = store.Subscribe
 		get = func() R { return selector(store.Get()) }
 	}
-	return UseSyncExternalStoreWithEqual(c, sub, get, equal, store, selector != nil)
+	var eq func(a, b R) bool
+	if len(equal) > 0 {
+		eq = equal[0]
+	}
+	return UseSyncExternalStore(c, sub, get, eq, store, selector != nil)
 }
-
-func noopSubscribe(func()) Cleanup { return func() {} }

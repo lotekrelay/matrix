@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -34,26 +33,34 @@ type Buffer struct {
 	dirtyRows     []bool
 	images        []placement
 	externalDirty bool
-	opaque        bool
 	clipStack     []Rect
 	clip          Rect
 
-	retainToken  uint64
-	retainSeq    uint64
+	retainToken uint64
+	retainSeq   uint64
+	paintScope
+	backed []backedPaint
+	linkTable
+	imgIdx   imageIndex
+	imageIDs map[uint32]struct{} // Scratch space of settleImages.
+	subcells subcells            // Scratch space of forEachSubcell.
+}
+
+// paintScope is what is being repainted, a damaged region or a layer, and what that depends on
+// besides the cells of its own.
+type paintScope struct {
 	regionActive bool
 	regionCut    bool
 	region       Rect
-	regionRead   Rect
+	regionRead   Rect // Bounds the cells read outside region.
 
-	links   []string
-	linkMap map[string]uint32
+	layering bool // The scope is a layer.
+}
 
-	imgIdx imageIndex
-
-	// backdrop holds, for a layer's buffer, the cells it was painted over,
-	// and backdropClip the part of it that was visible then.
-	backdrop     []Cell
-	backdropClip Rect
+// backedPaint records that what is painted in all depends on the cells beneath it
+// in on. A repaint region that touches on grows to cover all.
+type backedPaint struct {
+	on, all Rect
 }
 
 // At returns the cell at (x, y) or a zero [Cell] if out of bounds.
@@ -107,7 +114,8 @@ func StringWidth(s string) int {
 	return uniseg.StringWidth(s)
 }
 
-// Truncate clips s to at most maxW display columns, appending ellipsis if truncated.
+// Truncate clips s to at most maxW display columns and ends it in ellipsis if that cut something off.
+// An ellipsis wider than maxW is left out.
 // ANSI SGR styles and OSC 8 hyperlinks are preserved and closed when present.
 func Truncate(s string, maxW int, ellipsis string) string {
 	if maxW <= 0 {
@@ -120,24 +128,26 @@ func Truncate(s string, maxW int, ellipsis string) string {
 		return s
 	}
 	ellW := StringWidth(ellipsis)
-	if ellW >= maxW {
+	if ellW > maxW {
 		ellipsis = ""
 		ellW = 0
 	}
-	budget := maxW - ellW
-	var sb strings.Builder
-	col := 0
-	gr := uniseg.NewGraphemes(s)
-	for gr.Next() {
-		w := gr.Width()
-		if col+w > budget {
+	head, _ := cutText(s, maxW-ellW)
+	return head + ellipsis
+}
+
+// cutText returns as much of the start of s as fits in maxW columns, and its width.
+func cutText(s string, maxW int) (head string, width int) {
+	rest := s
+	for state := -1; rest != ""; {
+		_, tail, _, w, next := nextCluster(rest, state)
+		if width+w > maxW {
 			break
 		}
-		sb.WriteString(gr.Str())
-		col += w
+		width += w
+		rest, state = tail, next
 	}
-	sb.WriteString(ellipsis)
-	return sb.String()
+	return s[:len(s)-len(rest)], width
 }
 
 // WrapText wraps or truncates s into display lines fitting maxW columns.
@@ -155,11 +165,10 @@ func WrapText(s string, maxW int, mode TextWrap) []string {
 		return rawLines
 	}
 	if mode == WrapTruncate {
-		out := make([]string, len(rawLines))
 		for i, line := range rawLines {
-			out[i] = Truncate(line, maxW, "…")
+			rawLines[i] = Truncate(line, maxW, "…")
 		}
-		return out
+		return rawLines
 	}
 
 	var out []string
@@ -172,14 +181,21 @@ func WrapText(s string, maxW int, mode TextWrap) []string {
 			out = append(out, raw)
 			continue
 		}
-		if mode == WrapChar {
-			out = append(out, wrapChars(raw, maxW)...)
-			continue
-		}
+		lw := newLineWrapper(len(raw), maxW, mode)
 		if isPurePrintableASCII(raw) {
-			out = append(out, wrapWordASCII(raw, maxW)...)
+			for i := range len(raw) {
+				lw.put(i, 1, rune(raw[i]), raw[i] == ' ')
+			}
 		} else {
-			out = append(out, wrapWordUnicode(raw, maxW)...)
+			for rest, state := raw, -1; rest != ""; {
+				var tok textTok
+				at := len(raw) - len(rest)
+				tok, rest, state = nextTok(rest, state)
+				lw.put(at, tok.w, tok.r, tok.space)
+			}
+		}
+		for _, r := range lw.finish(len(raw)) {
+			out = append(out, raw[r.from:r.to])
 		}
 	}
 	return out
@@ -190,8 +206,27 @@ func ExpandTabs(s string, tabWidth int) string {
 	if strings.IndexByte(s, '\t') < 0 {
 		return s
 	}
-	out, _ := expandTabsFromCol(s, tabWidth, 0)
-	return out
+	tabWidth = max(1, tabWidth)
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	for col := 0; ; {
+		i := strings.IndexAny(s, "\t\n")
+		if i < 0 {
+			sb.WriteString(s)
+			return sb.String()
+		}
+		sb.WriteString(s[:i])
+		if s[i] == '\n' {
+			sb.WriteByte('\n')
+			col = 0
+		} else {
+			col += StringWidth(s[:i])
+			pad := tabWidth - col%tabWidth
+			sb.WriteString(strings.Repeat(" ", pad))
+			col += pad
+		}
+		s = s[i+1:]
+	}
 }
 
 func blankCell(bg Color) Cell {
@@ -200,15 +235,6 @@ func blankCell(bg Color) Cell {
 		Width: 1,
 		FG:    DefaultColor,
 		BG:    bg.toCellColor(),
-	}
-}
-
-func transparentCell() Cell {
-	return Cell{
-		Rune:  0,
-		Width: 0,
-		FG:    NoColor,
-		BG:    NoColor,
 	}
 }
 
@@ -222,14 +248,6 @@ func wideContinuation(fg, bg, underline Color, attrs TextAttr, linkID uint32) Ce
 		Attrs:          attrs,
 		linkID:         linkID,
 	}
-}
-
-func (c Cell) isTransparent() bool {
-	return c.Rune == 0 && c.Width == 0 && c.Grapheme == "" && !c.FG.IsSet() && !c.BG.IsSet()
-}
-
-func (c Cell) isTint() bool {
-	return c.Rune == 0 && c.Width == 1 && c.Grapheme == "" && c.BG.IsSet() && !c.BG.IsOpaque()
 }
 
 func sameCell(a, b *Cell) bool {
@@ -257,29 +275,41 @@ func clearWideCell(c *Cell) {
 	c.Rune, c.Grapheme, c.Width = ' ', "", 1
 }
 
-func tintCell(dst *Cell, tint, backdrop Color) {
-	if dst.isTransparent() {
-		*dst = Cell{Width: 1, FG: NoColor, BG: tint.toCellColor()}
-		return
-	}
-	dst.BG = compositeOver(tint, dst.BG, backdrop)
+func tintCell(dst *Cell, tint Color, defaults *defaultColors) {
+	dst.BG = tint.blendOverToCell(&dst.BG, &defaults.bg)
 	if dst.FG.IsSet() {
-		dst.FG = compositeOver(tint, dst.FG, backdrop)
+		dst.FG = tint.blendOverToCell(&dst.FG, &defaults.fg)
 	}
 }
 
-func compositeOver(src, dst, backdrop Color) Color {
-	return src.blendOverToCell(dst, backdrop)
+// defaultColors is what a terminal draws [DefaultColor] in.
+type defaultColors struct {
+	fg, bg Color
 }
 
+func (c Capabilities) defaultColors() defaultColors {
+	return defaultColors{fg: c.defaultForeground(), bg: c.defaultBackdrop()}
+}
+
+// defaultBackdrop is the terminal's own background if that is known, and otherwise a neutral one for
+// its dark or light mode.
 func (c Capabilities) defaultBackdrop() Color {
-	if c.BackgroundColor.IsSet() && !c.BackgroundColor.IsDefault() {
-		return c.BackgroundColor.Alpha(1).toCellColor()
-	}
 	if c.HasBackground && !c.BackgroundIsDark {
-		return NeoWhiteSoft.toCellColor()
+		return concreteRGB(c.BackgroundColor, NeoWhiteSoft)
 	}
-	return NeoGrey.toCellColor()
+	return concreteRGB(c.BackgroundColor, NeoGrey)
+}
+
+// defaultForeground is the color of text that sets none: the terminal's own if that is known, and
+// otherwise one that reads on [Capabilities.defaultBackdrop].
+func (c Capabilities) defaultForeground() Color {
+	if c.ForegroundColor.IsSet() && !c.ForegroundColor.IsDefault() {
+		return RGB(c.ForegroundColor.R, c.ForegroundColor.G, c.ForegroundColor.B)
+	}
+	if c.defaultBackdrop().Luminance() < 0.5 {
+		return RGB(236, 239, 244)
+	}
+	return RGB(21, 24, 32)
 }
 
 func isNarrowRune(r rune) bool {
@@ -435,344 +465,8 @@ func canBreakBetween(prev, next rune, hasNonBreakContent bool) bool {
 	return hasNonBreakContent && isBreakAfterChar(prev) && !isBreakAfterChar(next)
 }
 
-func wrapWordASCII(raw string, maxW int) []string {
-	i := 0
-	n := len(raw)
-	for i < n && raw[i] == ' ' {
-		i++
-	}
-	if i >= n {
-		return []string{""}
-	}
-
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	onlyIndent := false
-	flush := func() {
-		if curW > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-			curW = 0
-			onlyIndent = false
-		}
-	}
-	writeHard := func(seg string) {
-		for len(seg) > 0 {
-			rem := maxW - curW
-			if rem <= 0 {
-				flush()
-				rem = maxW
-			}
-			take := min(len(seg), rem)
-			cur.WriteString(seg[:take])
-			curW += take
-			onlyIndent = false
-			seg = seg[take:]
-			if curW == maxW && len(seg) > 0 {
-				flush()
-			}
-		}
-	}
-	pushSeg := func(seg string, hadSpace bool) {
-		sw := len(seg)
-		if curW == 0 {
-			if sw <= maxW {
-				cur.WriteString(seg)
-				curW = sw
-				return
-			}
-			writeHard(seg)
-			return
-		}
-		sep := 0
-		if hadSpace {
-			sep = 1
-		}
-		if curW+sep+sw <= maxW {
-			if hadSpace {
-				cur.WriteByte(' ')
-			}
-			cur.WriteString(seg)
-			curW += sep + sw
-			onlyIndent = false
-			return
-		}
-		if onlyIndent {
-			writeHard(seg)
-			return
-		}
-		flush()
-		if sw <= maxW {
-			cur.WriteString(seg)
-			curW = sw
-			return
-		}
-		writeHard(seg)
-	}
-
-	if i > 0 {
-		lead := raw[:i]
-		for len(lead) > maxW {
-			out = append(out, lead[:maxW])
-			lead = lead[maxW:]
-		}
-		if len(lead) > 0 {
-			cur.WriteString(lead)
-			curW = len(lead)
-			onlyIndent = true
-		}
-	}
-
-	firstWord := true
-	for i < n {
-		hadSpace := false
-		for i < n && raw[i] == ' ' {
-			hadSpace = true
-			i++
-		}
-		if i >= n {
-			break
-		}
-		if firstWord {
-			hadSpace = false
-			firstWord = false
-		}
-		// Scan one non-space run, splitting at UAX #14 break opportunities (after '-' / '/').
-		hasContent := false
-		segStart := i
-		firstInRun := true
-		for i < n && raw[i] != ' ' {
-			c := rune(raw[i])
-			if i > segStart && canBreakBetween(rune(raw[i-1]), c, hasContent) {
-				pushSeg(raw[segStart:i], firstInRun && hadSpace)
-				firstInRun = false
-				segStart = i
-				hasContent = false
-			}
-			if !isBreakAfterChar(c) && !isBreakAfterProhibited(c) {
-				hasContent = true
-			}
-			i++
-		}
-		if i > segStart {
-			pushSeg(raw[segStart:i], firstInRun && hadSpace)
-		}
-	}
-	flush()
-	return out
-}
-
-func wrapWordUnicode(raw string, maxW int) []string {
-	type cluster struct {
-		str   string
-		w     int
-		r     rune
-		space bool
-	}
-	var cls []cluster
-	gr := uniseg.NewGraphemes(raw)
-	for gr.Next() {
-		s := gr.Str()
-		r, _ := utf8.DecodeRuneInString(s)
-		cls = append(cls, cluster{
-			str:   s,
-			w:     gr.Width(),
-			r:     r,
-			space: isBreakingSpace(r) && len(s) == utf8.RuneLen(r),
-		})
-	}
-
-	i := 0
-	n := len(cls)
-	for i < n && cls[i].space {
-		i++
-	}
-	if i >= n {
-		return []string{""}
-	}
-
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	onlyIndent := false
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-			curW = 0
-			onlyIndent = false
-		}
-	}
-	writeHardWrapped := func(seg []cluster) {
-		for _, c := range seg {
-			if curW+c.w > maxW && curW > 0 {
-				flush()
-			}
-			cur.WriteString(c.str)
-			curW += c.w
-			onlyIndent = false
-		}
-	}
-	pushSeg := func(seg []cluster, sw int, hadSpace bool) {
-		if cur.Len() == 0 {
-			if sw <= maxW {
-				for _, c := range seg {
-					cur.WriteString(c.str)
-				}
-				curW = sw
-				return
-			}
-			writeHardWrapped(seg)
-			return
-		}
-		sep := 0
-		if hadSpace {
-			sep = 1
-		}
-		if curW+sep+sw <= maxW {
-			if hadSpace {
-				cur.WriteByte(' ')
-			}
-			for _, c := range seg {
-				cur.WriteString(c.str)
-			}
-			curW += sep + sw
-			onlyIndent = false
-			return
-		}
-		if onlyIndent {
-			writeHardWrapped(seg)
-			return
-		}
-		flush()
-		if sw <= maxW {
-			for _, c := range seg {
-				cur.WriteString(c.str)
-			}
-			curW = sw
-			return
-		}
-		writeHardWrapped(seg)
-	}
-
-	if i > 0 {
-		for _, c := range cls[:i] {
-			if curW+c.w > maxW && curW > 0 {
-				flush()
-			}
-			cur.WriteString(c.str)
-			curW += c.w
-		}
-		if cur.Len() > 0 {
-			onlyIndent = true
-		}
-	}
-
-	firstWord := true
-	for i < n {
-		hadSpace := false
-		for i < n && cls[i].space {
-			hadSpace = true
-			i++
-		}
-		if i >= n {
-			break
-		}
-		if firstWord {
-			hadSpace = false
-			firstWord = false
-		}
-		hasContent := false
-		segStart := i
-		segW := 0
-		firstInRun := true
-		for i < n && !cls[i].space {
-			c := cls[i]
-			if i > segStart && canBreakBetween(cls[i-1].r, c.r, hasContent) {
-				pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
-				firstInRun = false
-				segStart = i
-				segW = 0
-				hasContent = false
-			}
-			if !isBreakAfterChar(c.r) && !isBreakAfterProhibited(c.r) {
-				hasContent = true
-			}
-			segW += c.w
-			i++
-		}
-		if i > segStart {
-			pushSeg(cls[segStart:i], segW, firstInRun && hadSpace)
-		}
-	}
-	flush()
-	return out
-}
-
-func expandTabsFromCol(s string, tabWidth, startCol int) (string, int) {
-	if tabWidth < 1 {
-		tabWidth = 1
-	}
-	if startCol < 0 {
-		startCol = 0
-	}
-	if strings.IndexByte(s, '\t') < 0 {
-		if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
-			return s, StringWidth(s[nl+1:])
-		}
-		return s, startCol + StringWidth(s)
-	}
-	var sb strings.Builder
-	sb.Grow(len(s) + 8)
-	col := startCol
-	for len(s) > 0 {
-		i := strings.IndexAny(s, "\t\n")
-		if i < 0 {
-			sb.WriteString(s)
-			col += StringWidth(s)
-			break
-		}
-		sb.WriteString(s[:i])
-		col += StringWidth(s[:i])
-		if s[i] == '\n' {
-			sb.WriteByte('\n')
-			col = 0
-		} else {
-			pad := tabWidth - col%tabWidth
-			for range pad {
-				sb.WriteByte(' ')
-			}
-			col += pad
-		}
-		s = s[i+1:]
-	}
-	return sb.String(), col
-}
-
 func isBreakingSpace(r rune) bool {
 	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f'
-}
-
-func wrapChars(s string, maxW int) []string {
-	var out []string
-	var sb strings.Builder
-	col := 0
-	gr := uniseg.NewGraphemes(s)
-	for gr.Next() {
-		w := gr.Width()
-		if col+w > maxW && col > 0 {
-			out = append(out, sb.String())
-			sb.Reset()
-			col = 0
-		}
-		sb.WriteString(gr.Str())
-		col += w
-	}
-	if sb.Len() > 0 {
-		out = append(out, sb.String())
-	}
-	return out
 }
 
 func isPurePrintableASCII(s string) bool {
@@ -785,307 +479,326 @@ func isPurePrintableASCII(s string) bool {
 	return true
 }
 
-type styledLine struct {
-	spans []Span
+// breakScan is the one rule for where text may break. Fed the clusters of a paragraph in order, it
+// tells the segments apart that a line has to keep whole.
+type breakScan struct {
+	prev    rune
+	inWord  bool // prev is part of a segment, not a space.
+	content bool // The segment holds more than break characters and opening brackets.
+}
+
+// next takes the cluster that starts with r and reports whether it begins a new segment.
+func (b *breakScan) next(r rune, space bool) bool {
+	if space {
+		*b = breakScan{}
+		return false
+	}
+	starts := !b.inWord || canBreakBetween(b.prev, r, b.content)
+	b.content = b.content && !starts || !isBreakAfterChar(r) && !isBreakAfterProhibited(r)
+	b.prev, b.inWord = r, true
+	return starts
+}
+
+// textRange is one wrapped line: the positions [from, to) of its paragraph and their width.
+type textRange struct{ from, to, width int }
+
+// lineWrapper breaks one paragraph into lines of maxW columns, at the ends of segments if it can and
+// between clusters if a segment is wider than a line or chars is set. Spaces at a break are dropped.
+type lineWrapper struct {
+	maxW  int
+	chars bool
+	scan  breakScan
+	lines []textRange
+
+	from, width int       // The open line and its width up to the last visible cluster.
+	gap         int       // The width of the spaces after that cluster.
+	inner       bool      // The paragraph is past its leading spaces, which stay on their line.
+	brk         textRange // The open line if it ends at the last break,
+	next, nextW int       // and the start and width of what then follows. next is 0 without a break.
+}
+
+func newLineWrapper(clusters, maxW int, mode TextWrap) lineWrapper {
+	return lineWrapper{maxW: maxW, chars: mode == WrapChar, lines: make([]textRange, 0, clusters/maxW+2)}
+}
+
+// put adds the cluster at position at, which starts with r and is w columns wide.
+func (lw *lineWrapper) put(at, w int, r rune, space bool) {
+	if !lw.chars {
+		inWord := lw.scan.inWord
+		starts := lw.scan.next(r, space)
+		if inWord && (starts || space) {
+			lw.brk = textRange{lw.from, at, lw.width}
+		}
+		if space && lw.inner {
+			lw.gap += w
+			return
+		}
+		if starts && lw.inner {
+			lw.next, lw.nextW = at, 0
+		}
+		lw.inner = lw.inner || !space
+	}
+	if lw.next > 0 && lw.width+lw.gap+w > lw.maxW {
+		lw.lines = append(lw.lines, lw.brk)
+		lw.from, lw.width, lw.gap, lw.next = lw.next, lw.nextW, 0, 0
+	}
+	if lw.width > 0 && lw.width+w > lw.maxW {
+		lw.lines = append(lw.lines, textRange{lw.from, at, lw.width})
+		lw.from, lw.width = at, 0
+	}
+	lw.width += lw.gap + w
+	lw.nextW += w
+	lw.gap = 0
+}
+
+// finish returns the lines of the paragraph, which ends at position end.
+func (lw *lineWrapper) finish(end int) []textRange {
+	switch {
+	case lw.chars || lw.scan.inWord:
+		lw.brk = textRange{lw.from, end, lw.width}
+	case !lw.inner:
+		return []textRange{{}}
+	}
+	return append(lw.lines, lw.brk)
+}
+
+// textTok is one grapheme cluster of a paragraph.
+type textTok struct {
+	text  string
+	w     int
+	r     rune
+	space bool
+	level uint8 // The embedding level of bidirectional text; see [resolveBidi].
+	tab   uint8 // 1 for the first of the blanks that a tab was expanded to and 2 for the others.
+	st    *Style
+}
+
+// source returns what t is in the text it was made from.
+func (t *textTok) source() string {
+	switch t.tab {
+	case 1:
+		return "\t"
+	case 2:
+		return ""
+	}
+	return t.text
+}
+
+// nextCluster splits the first grapheme cluster off s. It starts with r and is w columns wide. state
+// is -1 at first, then what the call before returned.
+func nextCluster(s string, state int) (cluster, rest string, r rune, w, newState int) {
+	if r, size := narrowRunePrefix(s); size > 0 {
+		return s[:size], s[size:], r, 1, -1
+	}
+	cluster, rest, w, newState = uniseg.FirstGraphemeClusterInString(s, state)
+	r, _ = utf8.DecodeRuneInString(cluster)
+	return cluster, rest, r, w, newState
+}
+
+// nextTok is [nextCluster] for wrapping.
+func nextTok(s string, state int) (tok textTok, rest string, newState int) {
+	tok.text, rest, tok.r, tok.w, newState = nextCluster(s, state)
+	tok.space = isBreakingSpace(tok.r) && (len(tok.text) == utf8.RuneLen(tok.r) || tok.r == '\r')
+	return tok, rest, newState
+}
+
+func joinToks(toks []textTok) string {
+	size := 0
+	for i := range toks {
+		size += len(toks[i].text)
+	}
+	var sb strings.Builder
+	sb.Grow(size)
+	for i := range toks {
+		sb.WriteString(toks[i].text)
+	}
+	return sb.String()
+}
+
+// tokSpans gathers clusters into spans.
+func tokSpans(toks []textTok) []Span {
+	var spans []Span
+	for len(toks) > 0 {
+		n := 1
+		for n < len(toks) && toks[n].st == toks[0].st {
+			n++
+		}
+		spans = append(spans, Span{Text: joinToks(toks[:n]), Style: *toks[0].st})
+		toks = toks[n:]
+	}
+	return spans
+}
+
+// textLine is one line of a text node: a plain text, or the clusters of a styled or bidirectional one in
+// logical order.
+type textLine struct {
+	text  string
+	toks  []textTok
 	width int
-	dir   TextDirection
+	bidi  bool          // toks have embedding levels.
+	dir   TextDirection // The base direction of the paragraph.
+	cut   bool          // The line ends in an ellipsis,
+	rest  []textTok     // which stands for these clusters.
+	lead  []textTok     // What the text has between the line before and this one: a line break, or the spaces it was wrapped at. Nil for the first line.
 }
 
-// wrapStyledSpans wraps a sequence of inline [Span] runs across maxW columns while preserving
-// per-span styles, attributes, and hyperlinks across line breaks.
-func wrapStyledSpans(spans []Span, base Style, maxW int, mode TextWrap) []styledLine {
-	return wrapStyledSpansOpts(spans, base, maxW, mode, true)
+// ellipsize ends the line in an ellipsis within maxW columns. The mark takes the style of the text
+// before it.
+func (ln *textLine) ellipsize(maxW int) {
+	if ln.cut {
+		return
+	}
+	ln.cut = true
+	if ln.toks == nil {
+		ln.text, ln.width = cutText(ln.text, maxW-1)
+		ln.text += "…"
+		ln.width++
+		return
+	}
+	mark := textTok{text: "…", w: 1, r: '…', level: ln.dir.level(), st: &Style{}}
+	kept := 0
+	ln.width = 1
+	for kept < len(ln.toks) && ln.width+ln.toks[kept].w <= maxW {
+		ln.width += ln.toks[kept].w
+		mark.st = ln.toks[kept].st
+		kept++
+	}
+	ln.toks, ln.rest = ln.toks[:kept:kept], ln.toks[kept:]
+	resetTrailing(ln.toks, mark.level)
+	ln.toks = append(ln.toks, mark)
 }
 
-func wrapStyledSpansOpts(spans []Span, base Style, maxW int, mode TextWrap, expandTabs bool) []styledLine {
+// visual returns the spans of the line in the order they are drawn in. It reorders toks.
+func (ln *textLine) visual() []Span {
+	if ln.bidi {
+		orderBidi(ln.toks, ln.dir)
+	}
+	return tokSpans(ln.toks)
+}
+
+// columns returns the column of each cluster of the line.
+func (ln *textLine) columns() []int {
+	order, cols := slices.Clone(ln.toks), make([]int, len(ln.toks))
+	for i := range order {
+		order[i].w = i // orderBidi leaves w alone.
+	}
+	if ln.bidi {
+		orderBidi(order, ln.dir)
+	}
+	x := 0
+	for i := range order {
+		cols[order[i].w] = x
+		x += ln.toks[order[i].w].w
+	}
+	return cols
+}
+
+// setLevels gives the clusters of a line the levels they have in the paragraph it was taken from.
+func (ln *textLine) setLevels(levels []uint8) {
+	kept := ln.toks
+	if ln.cut {
+		kept = kept[:len(kept)-1]
+	}
+	ln.bidi = true
+	for i := range min(len(kept), len(levels)) {
+		kept[i].level = levels[i]
+	}
+}
+
+// element returns a text node that shows the line on its own as it is in its paragraph.
+func (ln *textLine) element(st Style) *Element {
+	e := Text(ln.text, st)
+	if len(ln.toks) > 0 {
+		e = RichText(Props{Style: st}, tokSpans(ln.toks)...)
+	}
+	p := e.props.(*hostTextPayload)
+	p.lead, p.goesOn = joinToks(ln.lead), ln.lead != nil
+	if ln.bidi {
+		p.props.Style.Direction = ln.dir
+		for i := range ln.toks {
+			p.levels = append(p.levels, ln.toks[i].level)
+		}
+	}
+	return e
+}
+
+// indent returns the free columns before the line in a box w columns wide.
+func (ln *textLine) indent(w int, align TextAlign) int {
+	free := max(0, w-ln.width)
+	switch {
+	case align == TextCenter:
+		return free / 2
+	case align == TextRight, align == TextAuto && ln.dir == DirRTL:
+		return free
+	}
+	return 0
+}
+
+// hardBreak is the lead of a line that begins a paragraph.
+var hardBreak = []textTok{{text: "\n", r: '\n'}}
+
+// wrapSpans wraps a sequence of inline [Span] runs across maxW columns while preserving per-span
+// styles, attributes, and hyperlinks across line breaks. The embedding levels of bidirectional text are
+// those it has in its whole paragraph.
+func wrapSpans(spans []Span, dir TextDirection, maxW int, mode TextWrap, expandTabs bool) []textLine {
 	if maxW <= 0 || len(spans) == 0 {
 		return nil
 	}
-	type graphemeTok struct {
-		str   string
-		w     int
-		r     rune
-		space bool
-		nl    bool
-		st    *Style
-	}
-	var toks []graphemeTok
-	tabCol := 0
-	for _, sp := range spans {
-		merged := base.Merge(sp.Style)
-		text := sp.Text
-		if expandTabs {
-			text, tabCol = expandTabsFromCol(text, textTabWidth, tabCol)
+	var lines []textLine
+	var toks, lead []textTok
+	start, total := 0, 0
+	endPara := func() {
+		para := toks[start:len(toks):len(toks)]
+		ln := textLine{toks: para, width: total, lead: lead}
+		ln.bidi = dir == DirRTL || slices.ContainsFunc(para, func(t textTok) bool { return containsRTL(t.text) })
+		if ln.bidi {
+			ln.dir = resolveBidi(para, dir)
 		}
-		for idx, part := range strings.Split(text, "\n") {
+		if total > maxW && (mode == WrapWord || mode == WrapChar) {
+			lw, end := newLineWrapper(len(para), maxW, mode), 0
+			for i := range para {
+				lw.put(i, para[i].w, para[i].r, para[i].space)
+			}
+			for i, r := range lw.finish(len(para)) {
+				if i > 0 {
+					ln.lead = para[end:r.from:r.from]
+				}
+				ln.toks, ln.width, end = para[r.from:r.to:r.to], r.width, r.to
+				lines = append(lines, ln)
+			}
+			if lead = hardBreak; end < len(para) {
+				lead = append(para[end:], lead...)
+			}
+		} else {
+			if total > maxW && mode == WrapTruncate {
+				ln.ellipsize(maxW)
+			}
+			lines, lead = append(lines, ln), hardBreak
+		}
+		start, total = len(toks), 0
+	}
+	for i := range spans {
+		for idx, part := range strings.Split(spans[i].Text, "\n") {
 			if idx > 0 {
-				toks = append(toks, graphemeTok{nl: true, st: &merged})
+				endPara()
 			}
-			gr := uniseg.NewGraphemes(part)
-			for gr.Next() {
-				s := gr.Str()
-				w := gr.Width()
-				r, rLen := utf8.DecodeRuneInString(s)
-				isTab := !expandTabs && s == "\t"
-				if w <= 0 && !isTab && r != '\u200b' && !isBidiControlRune(r) {
-					continue
+			for state := -1; part != ""; {
+				var tok textTok
+				tok, part, state = nextTok(part, state)
+				tok.st = &spans[i].Style
+				if expandTabs && tok.text == "\t" {
+					tok.text, tok.r, tok.w, tok.tab = " ", ' ', 1, 1
+					for range textTabWidth - 1 - total%textTabWidth {
+						toks = append(toks, tok)
+						total, tok.tab = total+1, 2
+					}
 				}
-				toks = append(toks, graphemeTok{
-					str:   s,
-					w:     w,
-					r:     r,
-					space: len(s) == rLen && isBreakingSpace(r),
-					st:    &merged,
-				})
+				toks = append(toks, tok)
+				total += tok.w
 			}
 		}
 	}
-
-	// Share the merged style across graphemes in a run and flush the built
-	// string only when switching styles or ending a line (O(N) instead of O(N^2)).
-	var run strings.Builder
-	var current *Style
-	var lines []styledLine
-	var paraDir TextDirection
-	flushRun := func(line *styledLine) {
-		if run.Len() > 0 && len(line.spans) > 0 {
-			line.spans[len(line.spans)-1].Text = run.String()
-			run.Reset()
-		}
-		current = nil
-	}
-	pushLine := func(line *styledLine) {
-		flushRun(line)
-		line.dir = paraDir
-		lines = append(lines, *line)
-		*line = styledLine{}
-	}
-	appendTok := func(line *styledLine, str string, w int, st *Style) {
-		if str == "" {
-			return
-		}
-		if len(line.spans) == 0 || current != st {
-			flushRun(line)
-			current = st
-			line.spans = append(line.spans, Span{Style: *st})
-		}
-		run.WriteString(str)
-		line.width += w
-	}
-
-	var rawParagraphs [][]graphemeTok
-	start := 0
-	for i, tk := range toks {
-		if tk.nl {
-			rawParagraphs = append(rawParagraphs, toks[start:i])
-			start = i + 1
-		}
-	}
-	rawParagraphs = append(rawParagraphs, toks[start:])
-
-	for _, para := range rawParagraphs {
-		paraDir = base.Direction
-		if paraDir == DirAuto {
-			depth := 0
-			paraDir = DirLTR
-			for _, tk := range para {
-				if d, ok := stepDirection(tk.str, &depth); ok {
-					paraDir = d
-					break
-				}
-			}
-		}
-		if len(para) == 0 {
-			lines = append(lines, styledLine{dir: paraDir})
-			continue
-		}
-		switch mode {
-		case WrapNone:
-			var ln styledLine
-			for _, tk := range para {
-				appendTok(&ln, tk.str, tk.w, tk.st)
-			}
-			pushLine(&ln)
-
-		case WrapTruncate:
-			totalW := 0
-			for _, tk := range para {
-				totalW += tk.w
-			}
-			var ln styledLine
-			if totalW <= maxW {
-				for _, tk := range para {
-					appendTok(&ln, tk.str, tk.w, tk.st)
-				}
-			} else {
-				budget := max(0, maxW-1)
-				lastSt := &base
-				for _, tk := range para {
-					if ln.width+tk.w > budget {
-						break
-					}
-					appendTok(&ln, tk.str, tk.w, tk.st)
-					lastSt = tk.st
-				}
-				if maxW >= 1 {
-					appendTok(&ln, "…", 1, lastSt)
-				}
-			}
-			pushLine(&ln)
-
-		case WrapChar:
-			var ln styledLine
-			for _, tk := range para {
-				if ln.width+tk.w > maxW && ln.width > 0 {
-					pushLine(&ln)
-				}
-				appendTok(&ln, tk.str, tk.w, tk.st)
-			}
-			if ln.width > 0 || len(ln.spans) > 0 {
-				pushLine(&ln)
-			}
-
-		default: // WrapWord
-			totalW := 0
-			for _, tk := range para {
-				totalW += tk.w
-			}
-			if totalW <= maxW {
-				var ln styledLine
-				for _, tk := range para {
-					appendTok(&ln, tk.str, tk.w, tk.st)
-				}
-				pushLine(&ln)
-				continue
-			}
-
-			i := 0
-			n := len(para)
-			for i < n && para[i].space {
-				i++
-			}
-			if i >= n {
-				lines = append(lines, styledLine{dir: paraDir})
-				continue
-			}
-
-			var ln styledLine
-			onlyIndent := false
-			writeHardSpans := func(seg []graphemeTok) {
-				for _, tk := range seg {
-					if ln.width+tk.w > maxW && ln.width > 0 {
-						pushLine(&ln)
-					}
-					appendTok(&ln, tk.str, tk.w, tk.st)
-					onlyIndent = false
-				}
-			}
-			appendSeg := func(seg []graphemeTok, segW int, spaceSt *Style) {
-				if ln.width == 0 && len(ln.spans) == 0 {
-					if segW <= maxW {
-						for _, tk := range seg {
-							appendTok(&ln, tk.str, tk.w, tk.st)
-						}
-						return
-					}
-					writeHardSpans(seg)
-					return
-				}
-				sep := 0
-				if spaceSt != nil {
-					sep = 1
-				}
-				if ln.width+sep+segW <= maxW {
-					if spaceSt != nil {
-						appendTok(&ln, " ", 1, spaceSt)
-					}
-					for _, tk := range seg {
-						appendTok(&ln, tk.str, tk.w, tk.st)
-					}
-					onlyIndent = false
-					return
-				}
-				if onlyIndent {
-					writeHardSpans(seg)
-					return
-				}
-				pushLine(&ln)
-				onlyIndent = false
-				if segW <= maxW {
-					for _, tk := range seg {
-						appendTok(&ln, tk.str, tk.w, tk.st)
-					}
-					return
-				}
-				writeHardSpans(seg)
-			}
-
-			if i > 0 {
-				for _, tk := range para[:i] {
-					if ln.width+tk.w > maxW && ln.width > 0 {
-						pushLine(&ln)
-					}
-					appendTok(&ln, tk.str, tk.w, tk.st)
-				}
-				if ln.width > 0 || len(ln.spans) > 0 {
-					onlyIndent = true
-				}
-			}
-
-			firstWord := true
-			for i < n {
-				var spaceSt *Style
-				for i < n && para[i].space {
-					if spaceSt == nil {
-						spaceSt = para[i].st
-					}
-					i++
-				}
-				if i >= n {
-					break
-				}
-				if firstWord {
-					spaceSt = nil
-					firstWord = false
-				}
-				hasContent := false
-				segStart := i
-				segW := 0
-				firstInRun := true
-				for i < n && !para[i].space {
-					tk := para[i]
-					if i > segStart && canBreakBetween(para[i-1].r, tk.r, hasContent) {
-						var sp *Style
-						if firstInRun {
-							sp = spaceSt
-						}
-						appendSeg(para[segStart:i], segW, sp)
-						firstInRun = false
-						segStart = i
-						segW = 0
-						hasContent = false
-					}
-					if !isBreakAfterChar(tk.r) && !isBreakAfterProhibited(tk.r) {
-						hasContent = true
-					}
-					segW += tk.w
-					i++
-				}
-				if i > segStart {
-					var sp *Style
-					if firstInRun {
-						sp = spaceSt
-					}
-					appendSeg(para[segStart:i], segW, sp)
-				}
-			}
-			if ln.width > 0 || len(ln.spans) > 0 {
-				pushLine(&ln)
-			} else {
-				lines = append(lines, styledLine{dir: paraDir})
-			}
-		}
-	}
+	endPara()
 	return lines
 }
 
@@ -1098,7 +811,6 @@ func newBuffer(w, h int) *Buffer {
 		Cells:     make([]Cell, w*h),
 		dirtyRows: make([]bool, h),
 		clip:      Rect{W: w, H: h},
-		linkMap:   make(map[string]uint32, 16),
 	}
 	b.clear(DefaultColor)
 	return b
@@ -1127,13 +839,6 @@ func (b *Buffer) resize(w, h int) {
 
 func (b *Buffer) clear(bg Color) {
 	fillCells(b.Cells, blankCell(bg))
-	b.opaque = bg.IsSet() && bg.IsOpaque()
-	b.resetFrame()
-}
-
-func (b *Buffer) clearTransparent() {
-	fillCells(b.Cells, transparentCell())
-	b.opaque = false
 	b.resetFrame()
 }
 
@@ -1147,9 +852,10 @@ func (b *Buffer) resetFrame() {
 	clear(b.images)
 	b.images = b.images[:0]
 	b.imgIdx.n = -1
+	b.backed = b.backed[:0]
 	b.links = b.links[:0]
 	clear(b.linkMap)
-	b.retainToken, b.regionActive, b.regionCut, b.regionRead = 0, false, false, Rect{}
+	b.retainToken, b.paintScope = 0, paintScope{}
 }
 
 const maxRetainedLinks = 1024
@@ -1179,12 +885,18 @@ func (b *Buffer) beginRegion(r Rect, bg Color) Rect {
 		return Rect{}
 	}
 	// Rebuild whole intersecting placements so their source coordinates, IDs
-	// and stacking order survive a clipped paint. Preserve all other images.
+	// and stacking order survive a clipped paint, and everything painted by
+	// the cells beneath it that are in r. Preserve all others.
 	for {
 		before := r
 		for _, img := range b.images {
 			if !r.Intersect(img.rect).Empty() {
 				r = r.Union(img.rect)
+			}
+		}
+		for _, p := range b.backed {
+			if !r.Intersect(p.on).Empty() {
+				r = r.Union(p.all)
 			}
 		}
 		x0, x1 := r.X, r.X+r.W
@@ -1212,6 +924,7 @@ func (b *Buffer) beginRegion(r Rect, bg Color) Rect {
 		clear(b.images[len(kept):])
 		b.images, b.imgIdx.n = kept, -1
 	}
+	b.backed = slices.DeleteFunc(b.backed, func(p backedPaint) bool { return !r.Intersect(p.on).Empty() })
 	x0, x1 := r.X, r.X+r.W
 	first := b.Cells[r.Y*b.Width+x0 : r.Y*b.Width+x1]
 	fillCells(first, blankCell(bg))
@@ -1219,9 +932,6 @@ func (b *Buffer) beginRegion(r Rect, bg Color) Rect {
 	for y := r.Y + 1; y < r.Y+r.H; y++ {
 		copy(b.Cells[y*b.Width+x0:y*b.Width+x1], first)
 		b.dirtyRows[y] = true
-	}
-	if !(bg.IsSet() && bg.IsOpaque()) {
-		b.opaque = false
 	}
 	b.clip = r
 	b.region, b.regionActive = r, true
@@ -1248,18 +958,10 @@ func (b *Buffer) endRegion() Rect {
 	return r.Intersect(b.clip)
 }
 
+// blitRect copies region from src, a buffer of the same size without images.
 func (b *Buffer) blitRect(src *Buffer, region Rect) {
-	if src == nil {
-		return
-	}
 	vis := region.Intersect(b.clip)
 	if vis.Empty() {
-		return
-	}
-	if !src.opaque || src.Width != b.Width || src.Height != b.Height || len(src.images) > 0 {
-		b.pushClip(vis)
-		b.blit(src, 0, 0)
-		b.popClip()
 		return
 	}
 	relink := len(src.links) > 0
@@ -1293,100 +995,9 @@ func (b *Buffer) repairWideBoundary(rowBase, x int) {
 		}
 	}
 	if x < b.Width {
-		if right := &b.Cells[rowBase+x]; right.Width == 0 && !right.isTransparent() && (x == 0 || b.Cells[rowBase+x-1].Width != 2) {
+		if right := &b.Cells[rowBase+x]; right.Width == 0 && (x == 0 || b.Cells[rowBase+x-1].Width != 2) {
 			clearWideCell(right)
 		}
-	}
-}
-
-func (b *Buffer) blit(src *Buffer, dstX, dstY int) {
-	if src == nil || src.Width <= 0 || src.Height <= 0 {
-		return
-	}
-	dstRect := Rect{X: dstX, Y: dstY, W: src.Width, H: src.Height}
-	vis := dstRect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-
-	if src.opaque && dstX == 0 && dstY == 0 && src.Width == b.Width && src.Height == b.Height &&
-		vis.X == 0 && vis.Y == 0 && vis.W == b.Width && vis.H == b.Height &&
-		len(src.links) == 0 && len(src.images) == 0 {
-		copy(b.Cells, src.Cells)
-		for y := range b.dirtyRows {
-			b.dirtyRows[y] = true
-		}
-		return
-	}
-
-	backdrop := b.Caps.defaultBackdrop()
-	for y := vis.Y; y < vis.Y+vis.H; y++ {
-		sy := y - dstY
-		srcRow := sy * src.Width
-		dstRow := y * b.Width
-		b.dirtyRows[y] = true
-		for x := vis.X; x < vis.X+vis.W; x++ {
-			sx := x - dstX
-			if sc := &src.Cells[srcRow+sx]; sc.Width == 1 && sc.BG.IsOpaque() && (!sc.FG.IsSet() || sc.FG.IsOpaque()) {
-				if dst := &b.Cells[dstRow+x]; dst.Width == 1 {
-					under := dst.FG
-					*dst = *sc
-					if sc.linkID != 0 {
-						dst.linkID = b.internLink(src.linkURL(sc.linkID))
-					}
-					if !sc.FG.IsSet() {
-						dst.FG = under
-					}
-					continue
-				}
-			}
-			c := src.Cells[srcRow+sx]
-			if c.isTransparent() {
-				continue
-			}
-			if c.Width == 0 {
-				if b.regionActive && x == b.region.X && sx > 0 && x > 0 {
-					b.regionCut = true
-				}
-				continue
-			}
-			if c.isTint() {
-				tintCell(&b.Cells[dstRow+x], c.BG, backdrop)
-				continue
-			}
-			if c.linkID != 0 {
-				c.linkID = b.internLink(src.linkURL(c.linkID))
-			}
-			b.setCell(x, y, c)
-		}
-	}
-
-	for _, img := range src.images {
-		shifted := Rect{
-			X: img.rect.X + dstX,
-			Y: img.rect.Y + dstY,
-			W: img.rect.W,
-			H: img.rect.H,
-		}
-		clipped := shifted.Intersect(b.clip)
-		if clipped.Empty() {
-			continue
-		}
-		b.notePlacement(shifted)
-		cp := img
-		cp.rect = clipped
-		if clipped != shifted && img.pixels.valid() {
-			cp.src = normalizeSourceRect(img.pixels, subSourceRect(img.sourceRect(), shifted, clipped))
-		}
-		idx := b.imageIndex()
-		cp.id = idx.uniqueID(cp.id)
-		if cp.zIndex < 0 {
-			cp.zIndex = max(cp.zIndex, idx.nextUnderlayZIndex(b.images, clipped))
-		} else {
-			cp.zIndex = max(cp.zIndex, idx.nextZIndex(b.images, clipped))
-		}
-		b.images = append(b.images, cp)
-		idx.appended(b.images)
 	}
 }
 
@@ -1404,12 +1015,21 @@ func (b *Buffer) popClip() {
 
 func (b *Buffer) clipRect() Rect { return b.clip }
 
-func (b *Buffer) internLink(url string) uint32 {
+// linkTable numbers the hyperlinks of cells from 1.
+type linkTable struct {
+	links   []string
+	linkMap map[string]uint32
+}
+
+func (b *linkTable) internLink(url string) uint32 {
 	if url == "" {
 		return 0
 	}
 	if id, ok := b.linkMap[url]; ok {
 		return id
+	}
+	if b.linkMap == nil {
+		b.linkMap = make(map[string]uint32, 16)
 	}
 	b.links = append(b.links, url)
 	id := uint32(len(b.links))
@@ -1417,7 +1037,7 @@ func (b *Buffer) internLink(url string) uint32 {
 	return id
 }
 
-func (b *Buffer) linkURL(id uint32) string {
+func (b *linkTable) linkURL(id uint32) string {
 	if id == 0 || int(id) > len(b.links) {
 		return ""
 	}
@@ -1440,100 +1060,170 @@ func (b *Buffer) notePlacement(r Rect) {
 	}
 }
 
-// backdropAt returns dst's cell under layer cell i of r, with its hyperlink
-// re-interned into b; outside dst it is a transparent cell.
-func (b *Buffer) backdropAt(dst *Buffer, r Rect, i int) Cell {
-	x, y := r.X+i%r.W, r.Y+i/r.W
-	if x < 0 || y < 0 || x >= dst.Width || y >= dst.Height {
-		return transparentCell()
-	}
-	c := dst.Cells[y*dst.Width+x]
-	if c.linkID != 0 {
-		c.linkID = b.internLink(dst.linkURL(c.linkID))
-	}
-	return c
+// layerCache keeps what painting a layer did to a buffer, and all that it depended on, so that it
+// can be done again without painting. Rects are relative to the layer's.
+type layerCache struct {
+	linkTable
+	caps Capabilities
+	fg   Color
+
+	rect, target Rect // The layer, and the buffer it was painted into; not relative.
+	clip         Rect // The part of the layer that was visible.
+	edge         Rect // clip and a column on either side, where it may split wide characters.
+	reads        Rect // Bounds the cells outside clip that were read.
+
+	under, painted, around []Cell // edge before and after, and reads.
+
+	before, after []placement // All images if whole, and otherwise only the new ones.
+	whole         bool        // The layer changed images it was painted over.
+	backed        []backedPaint
+	cursor        cursorState
+
+	outer              paintScope
+	backedAt, imagesAt int
 }
 
-// layerClip is the part of layer rect r visible through dst's clip, in the
-// layer's own coordinates.
-func layerClip(dst *Buffer, r Rect) Rect {
-	c := dst.clip.Intersect(r)
-	c.X -= r.X
-	c.Y -= r.Y
-	return c
+func (r Rect) moved(dx, dy int) Rect {
+	return Rect{X: r.X + dx, Y: r.Y + dy, W: r.W, H: r.H}
 }
 
-// paintOver starts a repaint of layer buffer b, sized to r, over the cells
-// under r in dst: b begins as a copy of them and clipped as dst is, so what is
-// painted into it reads, blends and clips exactly as it would painted into dst.
-func (b *Buffer) paintOver(dst *Buffer, r Rect) {
-	b.clearTransparent()
-	b.backdrop = b.backdrop[:0]
-	for i := range r.W * r.H {
-		b.backdrop = append(b.backdrop, b.backdropAt(dst, r, i))
-	}
-	copy(b.Cells, b.backdrop)
-	b.backdropClip = layerClip(dst, r)
-	b.clip = b.backdropClip
+// place returns the clip and edge of a layer at r in buf.
+func (l *layerCache) place(buf *Buffer, r Rect) (clip, edge Rect) {
+	clip = buf.clip.Intersect(r)
+	edge = clip.Inset(XY(-1, 0)).Intersect(Rect{W: buf.Width, H: buf.Height})
+	return clip.moved(-r.X, -r.Y), edge.moved(-r.X, -r.Y)
 }
 
-// keepPainted reduces b to the cells painted since paintOver; the rest become
-// transparent, so blitting b writes only what the layer itself drew.
-func (b *Buffer) keepPainted() {
-	for i := range b.Cells {
-		if sameCell(&b.Cells[i], &b.backdrop[i]) {
-			b.Cells[i] = transparentCell()
-		}
-	}
-}
-
-// paintedOver reports whether the cells under r in dst are still the ones
-// layer buffer b was painted over.
-func (b *Buffer) paintedOver(dst *Buffer, r Rect) bool {
-	if len(b.backdrop) != r.W*r.H || b.backdropClip != layerClip(dst, r) {
+// holds reports whether painting the layer at r into buf would do what l recorded.
+func (l *layerCache) holds(buf *Buffer, r Rect, fg Color) bool {
+	clip, edge := l.place(buf, r)
+	if l.caps != buf.Caps || l.fg != fg || l.clip != clip || l.edge != edge || l.rect.W != r.W || l.rect.H != r.H {
 		return false
 	}
-	for i := range b.backdrop {
+	if l.whole || len(l.after) > 0 || !l.reads.Empty() {
+		if l.rect != r || l.target != (Rect{W: buf.Width, H: buf.Height}) {
+			return false
+		}
+	}
+	if l.whole {
+		if !slices.Equal(l.before, buf.images) {
+			return false
+		}
+	} else if buf.imagesTouch(clip.moved(r.X, r.Y)) {
+		return false
+	}
+	return l.same(buf, edge.moved(r.X, r.Y), l.under, Rect{}) &&
+		l.same(buf, l.reads.moved(r.X, r.Y), l.around, edge.moved(r.X, r.Y))
+}
+
+// same reports whether the cells of buf in r, except those in skip, are the saved ones.
+func (l *layerCache) same(buf *Buffer, r Rect, saved []Cell, skip Rect) bool {
+	for i := range saved {
 		x, y := r.X+i%r.W, r.Y+i/r.W
-		if x < 0 || y < 0 || x >= dst.Width || y >= dst.Height {
-			if !b.backdrop[i].isTransparent() {
-				return false
-			}
+		if skip.Contains(x, y) {
 			continue
 		}
-		c, s := dst.Cells[y*dst.Width+x], b.backdrop[i]
-		if dst.linkURL(c.linkID) != b.linkURL(s.linkID) {
+		c, s := buf.Cells[y*buf.Width+x], &saved[i]
+		if (c.linkID != 0 || s.linkID != 0) && buf.linkURL(c.linkID) != l.linkURL(s.linkID) {
 			return false
 		}
 		c.linkID = s.linkID
-		if !sameCell(&c, &s) {
+		if !sameCell(&c, s) {
 			return false
 		}
 	}
 	return true
 }
 
-// restoreContinuations follows a blit of layer at (x0, y0): where the layer
-// only recoloured the first half of a wide character, the blit rewrote its
-// second half too, which painting directly leaves as it was. Put it back.
-func (b *Buffer) restoreContinuations(layer *Buffer, x0, y0 int) {
-	for ly := range layer.Height {
-		for lx := range layer.Width - 1 {
-			i := ly*layer.Width + lx
-			if layer.Cells[i].Width != 2 || !layer.Cells[i+1].isTransparent() || layer.backdrop[i+1].Width != 0 {
-				continue
-			}
-			x, y := x0+lx+1, y0+ly
-			if !b.clip.Contains(x, y) || !b.clip.Contains(x-1, y) || b.Cells[y*b.Width+x-1].Width != 2 {
-				continue
-			}
-			c := layer.backdrop[i+1]
+// save copies the cells of buf in r to dst.
+func (l *layerCache) save(dst []Cell, buf *Buffer, r Rect) []Cell {
+	dst = dst[:0]
+	for y := r.Y; y < r.Bottom(); y++ {
+		for _, c := range buf.Cells[y*buf.Width+r.X : y*buf.Width+r.Right()] {
 			if c.linkID != 0 {
-				c.linkID = b.internLink(layer.linkURL(c.linkID))
+				c.linkID = l.internLink(buf.linkURL(c.linkID))
 			}
-			b.Cells[y*b.Width+x] = c
+			dst = append(dst, c)
 		}
 	}
+	return dst
+}
+
+// begin starts recording what is painted into buf as a layer at r, until end is called.
+func (l *layerCache) begin(buf *Buffer, r Rect, fg Color) {
+	l.caps, l.fg, l.rect, l.target = buf.Caps, fg, r, Rect{W: buf.Width, H: buf.Height}
+	l.links = l.links[:0]
+	clear(l.linkMap)
+	l.clip, l.edge = l.place(buf, r)
+	l.under = l.save(l.under, buf, l.edge.moved(r.X, r.Y))
+	l.before = nil
+	if l.whole = buf.imagesTouch(l.clip.moved(r.X, r.Y)); l.whole {
+		l.before = slices.Clone(buf.images)
+	}
+	l.outer, l.backedAt, l.imagesAt = buf.paintScope, len(buf.backed), len(buf.images)
+	buf.pushClip(r)
+	buf.paintScope = paintScope{regionActive: true, region: buf.clip, layering: true}
+}
+
+func (l *layerCache) end(buf *Buffer, cursor cursorState) {
+	r, inner := l.rect, buf.paintScope
+	buf.paintScope = l.outer
+	buf.popClip()
+	l.painted = l.save(l.painted, buf, l.edge.moved(r.X, r.Y))
+	// Nothing outside edge has changed since it was read.
+	reads := inner.regionRead.Intersect(l.target)
+	l.around = l.save(l.around, buf, reads)
+	l.reads = reads.moved(-r.X, -r.Y)
+	if l.whole {
+		l.imagesAt = 0
+	}
+	l.after = slices.Clone(buf.images[l.imagesAt:])
+	l.backed = l.backed[:0]
+	for _, p := range buf.backed[l.backedAt:] {
+		l.backed = append(l.backed, backedPaint{on: p.on.moved(-r.X, -r.Y), all: p.all.moved(-r.X, -r.Y)})
+	}
+	l.cursor = cursor
+	l.cursor.X -= r.X
+	l.cursor.Y -= r.Y
+	buf.notePlacement(reads)
+}
+
+// replay does to buf what was recorded, with the layer at r.
+func (l *layerCache) replay(buf *Buffer, r Rect) {
+	l.rect = r
+	edge := l.edge.moved(r.X, r.Y)
+	for i, c := range l.painted {
+		if c.linkID != 0 {
+			c.linkID = buf.internLink(l.linkURL(c.linkID))
+		}
+		buf.Cells[(edge.Y+i/edge.W)*buf.Width+edge.X+i%edge.W] = c
+	}
+	for y := edge.Y; y < edge.Bottom(); y++ {
+		buf.dirtyRows[y] = true
+	}
+	if l.whole {
+		buf.images, buf.imgIdx.n = slices.Replace(buf.images, 0, len(buf.images), l.after...), -1
+	} else {
+		for _, p := range l.after {
+			idx := buf.imageIndex()
+			buf.images = append(buf.images, p)
+			idx.appended(buf.images)
+		}
+	}
+	for _, p := range l.backed {
+		buf.backed = append(buf.backed, backedPaint{on: p.on.moved(r.X, r.Y), all: p.all.moved(r.X, r.Y)})
+	}
+	buf.notePlacement(l.reads.moved(r.X, r.Y))
+}
+
+func (b *Buffer) imagesTouch(r Rect) bool {
+	return slices.ContainsFunc(b.images, func(p placement) bool { return !p.rect.Intersect(r).Empty() })
+}
+
+// noteBacked records a [backedPaint].
+func (b *Buffer) noteBacked(on, all Rect) {
+	b.notePlacement(on)
+	b.backed = append(b.backed, backedPaint{on: on, all: all.Intersect(Rect{W: b.Width, H: b.Height})})
 }
 
 func (b *Buffer) noteRegionRead(x, y int) {
@@ -1557,11 +1247,11 @@ func (b *Buffer) setCell(x, y int, c Cell) {
 		clearWideCell(&b.Cells[idx+1])
 	}
 
-	backdrop := b.Caps.defaultBackdrop()
 	if !c.BG.IsSet() {
 		c.BG = existing.BG
 	} else if !c.BG.IsOpaque() {
-		c.BG = compositeOver(c.BG, existing.BG, backdrop)
+		backdrop := b.Caps.defaultBackdrop()
+		c.BG = c.BG.drawnAs(backdrop).blendOverToCell(&existing.BG, &backdrop)
 	} else {
 		c.BG = c.BG.toCellColor()
 	}
@@ -1569,7 +1259,8 @@ func (b *Buffer) setCell(x, y int, c Cell) {
 	if !c.FG.IsSet() {
 		c.FG = existing.FG
 	} else if !c.FG.IsOpaque() && c.BG.IsOpaque() {
-		c.FG = c.FG.blendOverToCell(c.BG, backdrop)
+		defaults := b.Caps.defaultColors()
+		c.FG = c.FG.drawnAs(defaults.fg).blendOverToCell(&c.BG, &defaults.bg)
 	} else {
 		c.FG = c.FG.toCellColor()
 	}
@@ -1659,73 +1350,29 @@ func (b *Buffer) fillRect(r Rect, bg Color, ch rune) {
 	if ch == 0 && !preserveGlyph {
 		ch = ' '
 	}
-	backdrop := b.Caps.defaultBackdrop()
-	ct := newCellTint(bg, backdrop)
-	bgCell := ct.srcCell
-
-	var (
-		hasLastBG           bool
-		lastInBG, lastOutBG Color
-		hasLastFG           bool
-		lastInFG, lastOutFG Color
-	)
+	defaults := b.Caps.defaultColors()
+	bg = bg.drawnAs(defaults.bg).toCellColor()
 	for y := ir.Y; y < ir.Y+ir.H; y++ {
 		rowBase := y * b.Width
 		b.dirtyRows[y] = true
-		if !preserveGlyph {
-			b.splitWideAtEdges(rowBase, ir.X, ir.X+ir.W)
-		}
+		row := b.Cells[rowBase+ir.X : rowBase+ir.X+ir.W]
 		if preserveGlyph {
-			row := b.Cells[rowBase+ir.X : rowBase+ir.X+ir.W]
+			var in, out Cell // The last cell that was tinted.
 			for i := range row {
-				dst := &row[i]
-				if dst.isTransparent() {
-					*dst = Cell{Width: 1, FG: NoColor, BG: bgCell}
+				c := &row[i]
+				if c.BG != in.BG || c.FG != in.FG || i == 0 {
+					in = *c
+					tintCell(c, bg, &defaults)
+					out = *c
 					continue
 				}
-				if hasLastBG && dst.BG == lastInBG {
-					dst.BG = lastOutBG
-				} else {
-					lastInBG = dst.BG
-					lastOutBG = ct.composite(dst.BG)
-					hasLastBG = true
-					dst.BG = lastOutBG
-				}
-				if dst.FG.IsSet() {
-					if hasLastFG && dst.FG == lastInFG {
-						dst.FG = lastOutFG
-					} else {
-						lastInFG = dst.FG
-						lastOutFG = ct.composite(dst.FG)
-						hasLastFG = true
-						dst.FG = lastOutFG
-					}
-				}
+				c.FG, c.BG = out.FG, out.BG
 			}
 			continue
 		}
-		for x := ir.X; x < ir.X+ir.W; x++ {
-			idx := rowBase + x
-			cell := Cell{
-				Rune:  ch,
-				Width: 1,
-				FG:    DefaultColor,
-				BG:    bgCell,
-			}
-			if !bg.IsSet() {
-				cell.BG = b.Cells[idx].BG
-			} else if !ct.opaque {
-				curBG := b.Cells[idx].BG
-				if hasLastBG && curBG == lastInBG {
-					cell.BG = lastOutBG
-				} else {
-					lastInBG = curBG
-					lastOutBG = ct.composite(curBG)
-					hasLastBG = true
-					cell.BG = lastOutBG
-				}
-			}
-			b.Cells[idx] = cell
+		b.splitWideAtEdges(rowBase, ir.X, ir.X+ir.W)
+		for i := range row {
+			row[i] = Cell{Rune: ch, Width: 1, FG: DefaultColor, BG: bg.blendOverToCell(&row[i].BG, &defaults.bg)}
 		}
 	}
 	if preserveGlyph && len(b.images) > 0 {
@@ -1750,153 +1397,105 @@ func (b *Buffer) drawShadow(r Rect, shadowColor Color) {
 	b.fillRect(Rect{X: r.X + 1, Y: r.Y + r.H, W: r.W - 1, H: 1}, shadowColor, 0)
 }
 
-func (b *Buffer) drawText(x, y, maxW int, s string, fg, bg, ulColor Color, attrs TextAttr, linkURL string) int {
+// textPen is how a run of text is drawn. Its color is fg, unless from and to are both set: then it
+// fades between them over fadeW columns, of which the text starts at column fadeAt.
+type textPen struct {
+	fg, bg, underline, from, to *Color
+	fadeAt, fadeW               int
+	attrs                       TextAttr
+	linkID                      uint32
+}
+
+// drawText draws the first line of s and returns the columns it took, at most maxW. Clusters without
+// a width take no cell.
+func (b *Buffer) drawText(x, y, maxW int, s string, pen *textPen) int {
 	if maxW <= 0 || s == "" || y < b.clip.Y || y >= b.clip.Y+b.clip.H {
 		return 0
 	}
-	var linkID uint32
-	if linkURL != "" {
-		linkID = b.internLink(linkURL)
-	}
-
-	direct := fg.IsSet() && fg.IsOpaque() && (!bg.IsSet() || bg.IsOpaque())
-	keepBG := !bg.IsSet()
+	fg, bg := pen.fg, pen.bg
 	cell := Cell{
 		Width:          1,
 		FG:             fg.toCellColor(),
 		BG:             bg.toCellColor(),
-		UnderlineColor: ulColor.toCellColor(),
-		Attrs:          attrs,
-		linkID:         linkID,
+		UnderlineColor: pen.underline.toCellColor(),
+		Attrs:          pen.attrs,
+		linkID:         pen.linkID,
 	}
-	rowBase := y * b.Width
-	clipX0, clipX1 := b.clip.X, b.clip.X+b.clip.W
-	dirty := false
-	putNarrow := func(cx int, r rune) {
-		if dst := &b.Cells[rowBase+cx]; direct && dst.Width == 1 {
-			under := dst.BG
-			*dst = cell
-			dst.Rune = r
-			if keepBG {
-				dst.BG = under
-			}
-			dirty = true
-			return
-		}
+	ascii := isPurePrintableASCII(s)
+	if !ascii {
+		s, _, _ = strings.Cut(s, "\n")
+	}
+	var fade okLabGradient
+	if pen.from.IsSet() && pen.to.IsSet() {
+		ink := b.Caps.defaultForeground()
+		fade = okLabGradient{toOKLabStop(pen.from.drawnAs(ink)), toOKLabStop(pen.to.drawnAs(ink))}
+	}
+	put := func(col int, r rune, grapheme string, w int) {
 		sc := cell
-		sc.FG, sc.BG, sc.Rune = fg, bg, r
-		b.setCell(cx, y, sc)
+		sc.FG, sc.BG, sc.Rune, sc.Grapheme, sc.Width = *fg, *bg, r, grapheme, uint8(w)
+		if fade != nil {
+			sc.FG = fade.at(float64(pen.fadeAt+col) / float64(max(1, pen.fadeW-1)))
+		}
+		b.setCell(x+col, y, sc)
 	}
 
-	if isPurePrintableASCII(s) {
-		n := min(len(s), maxW)
-		for i := max(0, clipX0-x); i < min(n, clipX1-x); i++ {
-			putNarrow(x+i, rune(s[i]))
+	// A narrow cell over a narrow cell in opaque colors needs no blending and no repair.
+	direct := fade == nil && fg.IsSet() && fg.IsOpaque() && (!bg.IsSet() || bg.IsOpaque())
+	keepBG, dirty := !bg.IsSet(), false
+	row := b.Cells[y*b.Width : (y+1)*b.Width]
+	first, end := max(0, b.clip.X-x), min(maxW, b.clip.X+b.clip.W-x)
+	narrow := func(col int, r rune) {
+		dst := &row[x+col]
+		if !direct || dst.Width != 1 {
+			put(col, r, "", 1)
+			return
 		}
-		if dirty {
-			b.dirtyRows[y] = true
+		if !keepBG {
+			dst.BG = cell.BG
 		}
-		return n
+		dst.Rune, dst.Grapheme = r, ""
+		dst.FG = cell.FG // Not in one assignment with the next, which copies both twice.
+		dst.UnderlineColor = cell.UnderlineColor
+		dst.Attrs, dst.linkID = cell.Attrs, cell.linkID
+		dirty = true
 	}
 
 	col := 0
-	state := -1
-	for len(s) > 0 {
-		if r, size := narrowRunePrefix(s); size > 0 {
-			if col+1 > maxW {
-				break
-			}
-			if cx := x + col; cx >= clipX0 && cx < clipX1 {
-				putNarrow(cx, r)
-			}
-			col++
-			s = s[size:]
-			state = -1
-			continue
+	if ascii {
+		col = min(len(s), maxW)
+		for i := first; i < min(col, end); i++ {
+			narrow(i, rune(s[i]))
 		}
+		s = ""
+	}
+	for state := -1; s != ""; {
 		var cluster string
+		var r rune
 		var w int
-		cluster, s, w, state = uniseg.FirstGraphemeClusterInString(s, state)
-		if cluster == "\n" || cluster == "\r" {
-			break
-		}
-		if w == 0 {
-			continue
-		}
+		cluster, s, r, w, state = nextCluster(s, state)
 		if col+w > maxW {
 			break
 		}
-		r, rLen := utf8.DecodeRuneInString(cluster)
-		sc := cell
-		sc.FG, sc.BG = fg, bg
-		sc.Rune, sc.Grapheme, sc.Width = r, "", uint8(w)
-		if rLen != len(cluster) {
-			if graphemePrintable(cluster) {
-				sc.Grapheme = cluster
-			} else {
-				sc.Rune = utf8.RuneError
-				sc.Width = 1
-				w = 1
+		switch grapheme := ""; {
+		case w == 0:
+		case w == 1 && len(cluster) == utf8.RuneLen(r):
+			if col >= first && col < end {
+				narrow(col, r)
 			}
+		default:
+			if len(cluster) != utf8.RuneLen(r) {
+				if isPlainText(cluster) {
+					grapheme = cluster
+				} else {
+					r, w = utf8.RuneError, 1
+				}
+			}
+			put(col, r, grapheme, w)
 		}
-		b.setCell(x+col, y, sc)
 		col += w
 	}
 	if dirty {
 		b.dirtyRows[y] = true
-	}
-	return col
-}
-
-func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColor Color, attrs TextAttr, linkURL string) int {
-	totalW := StringWidth(s)
-	if totalW <= 0 || maxW <= 0 {
-		return 0
-	}
-	var linkID uint32
-	if linkURL != "" {
-		linkID = b.internLink(linkURL)
-	}
-	totalW = min(totalW, maxW)
-	fromStop := toOKLabStop(from)
-	toStop := toOKLabStop(to)
-	col := 0
-	gr := uniseg.NewGraphemes(s)
-	for gr.Next() {
-		cluster := gr.Str()
-		w := gr.Width()
-		if w == 0 {
-			continue
-		}
-		if col+w > maxW {
-			break
-		}
-		t := 0.0
-		if totalW > 1 {
-			t = float64(col) / float64(totalW-1)
-		}
-		fg := lerpOKLabPrecomputed(from, to, fromStop, toStop, t)
-		r, rLen := utf8.DecodeRuneInString(cluster)
-		cell := Cell{
-			Rune:           r,
-			Width:          uint8(w),
-			FG:             fg,
-			BG:             bg,
-			Attrs:          attrs,
-			UnderlineColor: ulColor,
-			linkID:         linkID,
-		}
-		if rLen != len(cluster) {
-			if graphemePrintable(cluster) {
-				cell.Grapheme = cluster
-			} else {
-				cell.Rune = utf8.RuneError
-				cell.Width = 1
-				w = 1
-			}
-		}
-		b.setCell(x+col, y, cell)
-		col += w
 	}
 	return col
 }
@@ -1907,7 +1506,7 @@ func (b *Buffer) drawGradientText(x, y, maxW int, s string, from, to, bg, ulColo
 // the caller's spans.
 func (b *Buffer) drawTruncatedNarrowSpans(x, y, maxW int, spans []Span, base *Style, fg Color, mark string) {
 	if maxW <= 1 {
-		b.drawSpansLine(x, y, maxW, []Span{{Text: mark}}, base, fg, NoColor)
+		b.drawSpansLine(x, y, 0, maxW, []Span{{Text: mark}}, base, fg)
 		return
 	}
 	left := maxW - 1
@@ -1918,83 +1517,46 @@ func (b *Buffer) drawTruncatedNarrowSpans(x, y, maxW int, spans []Span, base *St
 			end += size
 			left--
 			if left == 0 {
-				col := b.drawSpansLine(x, y, maxW, spans[:i], base, fg, NoColor)
+				col := b.drawSpansLine(x, y, 0, maxW, spans[:i], base, fg)
 				tail := Span{Text: text[:end] + mark, Style: spans[i].Style}
-				b.drawSpansLine(x+col, y, maxW-col, []Span{tail}, base, fg, NoColor)
+				b.drawSpansLine(x, y, col, maxW, []Span{tail}, base, fg)
 				return
 			}
 		}
 	}
 }
 
-func (b *Buffer) drawSpansLine(x, y, maxW int, spans []Span, base *Style, fallbackFG, fallbackBG Color) int {
-	col := 0
-	var baseFG, baseBG, baseGradFrom, baseGradTo, baseUL Color
-	var baseAttrs TextAttr
-	var baseLink string
-	if base != nil {
-		baseFG, baseBG = base.FG, base.BG
-		baseGradFrom, baseGradTo = base.GradientFrom, base.GradientTo
-		baseUL, baseAttrs, baseLink = base.UnderlineColor, base.Attrs, base.LinkURL
-	}
+// drawSpansLine draws spans from column col of the line at x on, which is width columns wide, and returns
+// the column it ends at. What a span leaves unset comes from base, then from fg. A gradient of base
+// fades over the whole line, one of a span over its text.
+func (b *Buffer) drawSpansLine(x, y, col, width int, spans []Span, base *Style, fg Color) int {
 	for i := range spans {
-		rem := maxW - col
-		if rem <= 0 {
-			break
+		st := &spans[i].Style
+		pen := textPen{
+			fg:        firstSet(firstSet(&st.FG, &base.FG), &fg),
+			bg:        firstSet(&st.BG, &base.BG),
+			underline: firstSet(&st.UnderlineColor, &base.UnderlineColor),
+			from:      &base.GradientFrom,
+			to:        &base.GradientTo,
+			fadeAt:    col,
+			fadeW:     width,
+			attrs:     base.Attrs | st.Attrs,
+			linkID:    b.internLink(cmp.Or(st.LinkURL, base.LinkURL)),
 		}
-		sp := &spans[i]
-		st := &sp.Style
-		fg := st.FG
-		if !fg.IsSet() {
-			fg = baseFG
+		if st.GradientFrom.IsSet() || st.GradientTo.IsSet() {
+			pen.from, pen.to = firstSet(&st.GradientFrom, pen.from), firstSet(&st.GradientTo, pen.to)
+			pen.fadeAt, pen.fadeW = 0, min(StringWidth(spans[i].Text), width-col)
 		}
-		if !fg.IsSet() {
-			fg = fallbackFG
-		}
-		bg := st.BG
-		if !bg.IsSet() {
-			bg = baseBG
-		}
-		if !bg.IsSet() {
-			bg = fallbackBG
-		}
-		gradFrom := st.GradientFrom
-		if !gradFrom.IsSet() {
-			gradFrom = baseGradFrom
-		}
-		gradTo := st.GradientTo
-		if !gradTo.IsSet() {
-			gradTo = baseGradTo
-		}
-		ul := st.UnderlineColor
-		if !ul.IsSet() {
-			ul = baseUL
-		}
-		attrs := baseAttrs | st.Attrs
-		link := st.LinkURL
-		if link == "" {
-			link = baseLink
-		}
-		if gradFrom.IsSet() && gradTo.IsSet() {
-			col += b.drawGradientText(x+col, y, rem, sp.Text, gradFrom, gradTo, bg, ul, attrs, link)
-		} else {
-			col += b.drawText(x+col, y, rem, sp.Text, fg, bg, ul, attrs, link)
-		}
+		col += b.drawText(x+col, y, width-col, spans[i].Text, &pen)
 	}
 	return col
 }
 
-type borderSpec struct {
-	border     Border
-	sides      BorderSides
-	fg, bg     Color
-	sideColors [4]Color
-	gradient   []Color
-	gradOffset int
-	title      string
-	titleAlign TextAlign
-	titleDir   TextDirection
-	titleFG    Color
+func firstSet(a, b *Color) *Color {
+	if a.IsSet() {
+		return a
+	}
+	return b
 }
 
 func sanitizeBorderRune(r rune) rune {
@@ -2023,181 +1585,153 @@ func borderPerimeterLen(w, h int) int {
 	return 2*(w+h) - 4
 }
 
-func (b *Buffer) drawBorder(r Rect, spec borderSpec) {
-	if spec.border.IsZero() || r.W <= 0 || r.H <= 0 {
-		return
+// frameStrips returns the parts of r around inner, a rect inside it: the rows above and
+// below, then what is to its left and right.
+func frameStrips(r, inner Rect) [4]Rect {
+	return [4]Rect{
+		{X: r.X, Y: r.Y, W: r.W, H: inner.Y - r.Y},
+		{X: r.X, Y: inner.Bottom(), W: r.W, H: r.Bottom() - inner.Bottom()},
+		{X: r.X, Y: inner.Y, W: inner.X - r.X, H: inner.H},
+		{X: inner.Right(), Y: inner.Y, W: r.Right() - inner.Right(), H: inner.H},
 	}
-	g := Border{
-		TopLeft:     sanitizeBorderRune(spec.border.TopLeft),
-		Top:         sanitizeBorderRune(spec.border.Top),
-		TopRight:    sanitizeBorderRune(spec.border.TopRight),
-		Left:        sanitizeBorderRune(spec.border.Left),
-		Right:       sanitizeBorderRune(spec.border.Right),
-		BottomLeft:  sanitizeBorderRune(spec.border.BottomLeft),
-		Bottom:      sanitizeBorderRune(spec.border.Bottom),
-		BottomRight: sanitizeBorderRune(spec.border.BottomRight),
+}
+
+// eachEdge calls fn for every cell of the outline of r inside clip, with the sides of r the
+// cell is on: two for a corner, and opposite ones where r is a single row or column.
+func eachEdge(r, clip Rect, fn func(x, y int, side BorderSides)) {
+	clip = clip.Intersect(r)
+	for _, s := range frameStrips(r, r.InsetAll(1)) {
+		s = s.Intersect(clip)
+		for y := s.Y; y < s.Bottom(); y++ {
+			for x := s.X; x < s.Right(); x++ {
+				var side BorderSides
+				if y == r.Y {
+					side |= BorderTop
+				}
+				if y == r.Bottom()-1 {
+					side |= BorderBottom
+				}
+				if x == r.X {
+					side |= BorderLeft
+				}
+				if x == r.Right()-1 {
+					side |= BorderRight
+				}
+				fn(x, y, side)
+			}
+		}
+	}
+}
+
+// glyphs returns what b draws in each cell, by the sides the cell is on.
+func (b Border) glyphs() [13]rune {
+	out := [13]rune{
+		BorderTop: b.Top, BorderRight: b.Right, BorderBottom: b.Bottom, BorderLeft: b.Left,
+		BorderTop | BorderLeft: b.TopLeft, BorderTop | BorderRight: b.TopRight,
+		BorderBottom | BorderLeft: b.BottomLeft, BorderBottom | BorderRight: b.BottomRight,
+	}
+	for i, ch := range out {
+		out[i] = sanitizeBorderRune(ch)
+	}
+	return out
+}
+
+// drawBorder draws the given sides of border g around r, each cell in the color ink gives it. The
+// cells keep their background; those without one get under.
+func (b *Buffer) drawBorder(r Rect, g Border, sides BorderSides, under Color, ink func(x, y int, side BorderSides) Color) {
+	glyphs := g.glyphs()
+	eachEdge(r, b.clip, func(x, y int, side BorderSides) {
+		if sides != BorderAll {
+			side &= sides
+		}
+		if side&BorderTop != 0 {
+			side &^= BorderBottom
+		}
+		if side&BorderLeft != 0 {
+			side &^= BorderRight
+		}
+		if side == 0 {
+			return
+		}
+		bg := under
+		if cur := b.Cells[y*b.Width+x].BG; cur.IsSet() && !cur.IsDefault() {
+			bg = NoColor
+		}
+		b.setRune(x, y, glyphs[side], ink(x, y, side), bg)
+	})
+}
+
+// borderTitle returns the title in the border of a classic box at r, with a space on both sides, and the
+// column it begins at. The line is empty if the box shows none.
+func borderTitle(r Rect, st *Style) (title textLine, x int) {
+	row := r.Inset(st.borderInsets())
+	if st.BorderTitle == "" || !st.BorderSides.HasTop() || row.W < 3 {
+		return textLine{}, 0
+	}
+	text, _, _ := strings.Cut(StripANSI(st.BorderTitle), "\n")
+	title = wrapSpans([]Span{{Text: " " + text + " "}}, st.Direction, row.W, WrapTruncate, false)[0]
+	x = row.X + 1
+	switch {
+	case st.BorderTitleAlign == TextCenter:
+		x = row.X + (row.W-title.width)/2
+	case st.BorderTitleAlign == TextRight, st.BorderTitleAlign == TextAuto && title.dir == DirRTL:
+		x = row.Right() - 1 - title.width
+	}
+	return title, max(row.X, min(x, row.Right()-title.width))
+}
+
+// drawBoxBorder draws the border and title of a classic box at r. A side without a color of its
+// own shows st's gradient, which runs clockwise from the top left corner, or fg.
+func (b *Buffer) drawBoxBorder(r Rect, st *Style, fg Color) {
+	if r.Empty() {
+		return
 	}
 	const maxExtent = 1 << 30
 	r.W, r.H = min(r.W, maxExtent), min(r.H, maxExtent)
-	clip := b.clipRect()
-	clipX0, clipX1 := clip.X, clip.X+clip.W-1
-	clipY0, clipY1 := clip.Y, clip.Y+clip.H-1
-	x0, y0 := r.X, r.Y
-	x1, y1 := r.X+r.W-1, r.Y+r.H-1
+	grad := make(okLabGradient, 0, 8)
+	for _, c := range st.BorderGradient {
+		grad = append(grad, toOKLabStop(c.drawnAs(b.Caps.defaultForeground())))
+	}
+	perim := borderPerimeterLen(r.W, r.H)
+	step := 1.0 / float64(max(1, perim-1))
+	b.drawBorder(r, st.Border, st.BorderSides, NoColor, func(x, y int, side BorderSides) Color {
+		for _, i := range [...]int{0, 2, 3, 1} { // A corner is part of its row first.
+			if c := st.BorderColors[i]; side&(1<<i) != 0 && c.IsSet() {
+				return c
+			}
+		}
+		if len(grad) == 0 {
+			return fg
+		}
+		at := x - r.X
+		switch {
+		case side&BorderTop != 0, side&BorderBottom != 0 && r.H == 1:
+		case side&BorderRight != 0:
+			at = r.W - 1 + y - r.Y
+		case side&BorderBottom != 0:
+			at = r.W - 1 + r.H - 1 + r.Right() - 1 - x
+		case r.W == 1:
+			at = y - r.Y
+		default:
+			at = 2*(r.W-1) + r.H - 1 + r.Bottom() - 1 - y
+		}
+		return grad.at(float64(((at+st.BorderGradientOffset)%perim+perim)%perim) * step)
+	})
 
-	hasTop := spec.sides.HasTop()
-	hasBot := spec.sides.HasBottom()
-	hasLeft := spec.sides.HasLeft()
-	hasRight := spec.sides.HasRight()
-
-	var gradStops okLabGradient
-	perim := 0
-	invPerim := 0.0
-	if len(spec.gradient) > 0 {
-		perim = borderPerimeterLen(r.W, r.H)
-		gradStops.init(spec.gradient)
-		if perim > 1 {
-			invPerim = 1.0 / float64(perim-1)
-		}
-	}
-	gradAt := func(idx int) Color {
-		ci := ((idx+spec.gradOffset)%perim + perim) % perim
-		if perim <= 1 {
-			return spec.gradient[0]
-		}
-		return gradStops.at(float64(ci) * invPerim)
-	}
-	edgeFG := func(side, perimIdx int) Color {
-		if spec.sideColors[side].IsSet() {
-			return spec.sideColors[side]
-		}
-		if perim > 0 {
-			return gradAt(perimIdx)
-		}
-		return spec.fg
-	}
-	cornerFG := func(primary, secondary, perimIdx int) Color {
-		if spec.sideColors[primary].IsSet() {
-			return spec.sideColors[primary]
-		}
-		if spec.sideColors[secondary].IsSet() {
-			return spec.sideColors[secondary]
-		}
-		if perim > 0 {
-			return gradAt(perimIdx)
-		}
-		return spec.fg
-	}
-
-	if hasTop {
-		startX := x0
-		endX := x1
-		if hasLeft {
-			b.setRune(x0, y0, g.TopLeft, cornerFG(0, 3, 0), spec.bg)
-			startX++
-		}
-		if hasRight && (!hasLeft || x1 > x0) {
-			b.setRune(x1, y0, g.TopRight, cornerFG(0, 1, r.W-1), spec.bg)
-			endX--
-		}
-		for x := max(startX, clipX0); x <= min(endX, clipX1); x++ {
-			b.setRune(x, y0, g.Top, edgeFG(0, x-x0), spec.bg)
-		}
-		if spec.title != "" && endX-startX >= 2 {
-			avail := endX - startX + 1
-			padded := " " + spec.title + " "
-			tw := StringWidth(padded)
-			titleDir := spec.titleDir
-			if titleDir == DirAuto {
-				titleDir = DetectDirection(spec.title)
-			}
-			if tw > avail {
-				padded = Truncate(padded, avail, "…")
-				tw = StringWidth(padded)
-			}
-			visualTitle, resolvedDir := ReorderBidi(padded, titleDir)
-			tx := startX + 1
-			switch spec.titleAlign {
-			case TextCenter:
-				tx = startX + (avail-tw)/2
-			case TextRight:
-				tx = endX - tw
-			case TextAuto:
-				if resolvedDir == DirRTL {
-					tx = endX - tw
-				}
-			}
-			tx = max(startX, min(tx, endX+1-tw))
-			tfg := spec.titleFG
-			if !tfg.IsSet() {
-				tfg = edgeFG(0, tx-x0)
-			}
-			b.drawText(tx, y0, endX-tx+1, visualTitle, tfg, spec.bg, NoColor, AttrBold, "")
-		}
-	}
-
-	if hasBot && (!hasTop || y1 > y0) {
-		startX := x0
-		endX := x1
-		if hasLeft {
-			blIdx := 2*(r.W-1) + (r.H - 1)
-			if r.H == 1 {
-				blIdx = 0
-			}
-			b.setRune(x0, y1, g.BottomLeft, cornerFG(2, 3, blIdx), spec.bg)
-			startX++
-		}
-		if hasRight && (!hasLeft || x1 > x0) {
-			b.setRune(x1, y1, g.BottomRight, cornerFG(2, 1, (r.W-1)+(r.H-1)), spec.bg)
-			endX--
-		}
-		botBase := (r.W - 1) + (r.H - 1)
-		for x := max(startX, clipX0); x <= min(endX, clipX1); x++ {
-			idx := botBase + (x1 - x)
-			if r.H == 1 {
-				idx = x - x0
-			}
-			b.setRune(x, y1, g.Bottom, edgeFG(2, idx), spec.bg)
-		}
-	}
-
-	startY := y0
-	endY := y1
-	if hasTop {
-		startY++
-	}
-	if hasBot {
-		endY--
-	}
-	leftBase := 2*(r.W-1) + (r.H - 1)
-	for y := max(startY, clipY0); y <= min(endY, clipY1); y++ {
-		if hasLeft {
-			idx := leftBase + (y1 - y)
-			if r.W == 1 {
-				idx = y - y0
-			}
-			b.setRune(x0, y, g.Left, edgeFG(3, idx), spec.bg)
-		}
-		if hasRight && (!hasLeft || x1 > x0) {
-			b.setRune(x1, y, g.Right, edgeFG(1, (r.W-1)+(y-y0)), spec.bg)
-		}
-	}
+	title, x := borderTitle(r, st)
+	b.drawText(x, r.Y, title.width, joinSpanText(title.visual()), &textPen{
+		fg:        firstSet(firstSet(&st.FG, &st.BorderColors[0]), &fg),
+		bg:        &NoColor,
+		underline: &NoColor,
+		from:      &NoColor,
+		to:        &NoColor,
+		attrs:     AttrBold,
+	})
 }
 
 // kittyUnderlayBaseZ is the base Kitty z-index for underlay placements that draw
 // above cell backgrounds and beneath terminal text (-2^30 <= z < 0 per Kitty spec).
 const kittyUnderlayBaseZ int32 = -1 << 20
-
-// drawImage renders an immutable [Framebuffer] with its precomputed ContentHash and opacity.
-func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode) {
-	b.drawImageZ(id, rect, img, hash, opaque, mode, false)
-}
-
-// drawImageUnderlay renders an immutable [Framebuffer] at a negative Kitty z-index
-// (above cell backgrounds, beneath terminal text) without blanking existing cells.
-func (b *Buffer) drawImageUnderlay(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode) {
-	b.drawImageZ(id, rect, img, hash, opaque, mode, true)
-}
 
 func (b *Buffer) blankCellsPreserveBG(vis Rect) {
 	if vis.Empty() {
@@ -2215,7 +1749,10 @@ func (b *Buffer) blankCellsPreserveBG(vis Rect) {
 	}
 }
 
-func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode, underlay bool) {
+// drawImage renders an immutable [Framebuffer] with its precomputed ContentHash and opacity. An
+// underlay gets a negative Kitty z-index, above cell backgrounds and beneath terminal text, and
+// leaves the cells it covers as they are.
+func (b *Buffer) drawImage(id uint32, rect Rect, img *Framebuffer, hash uint64, opaque bool, mode GraphicsMode, underlay bool) {
 	if !img.valid() || rect.Empty() {
 		return
 	}
@@ -2230,10 +1767,10 @@ func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64,
 		b.blitHalfBlock(rect, img)
 		return
 	case GraphicsQuadrant:
-		b.blitQuadrant(rect, img)
+		b.blitMosaic(rect, img, 2, quadrantRune)
 		return
 	case GraphicsSextant:
-		b.blitSextant(rect, img)
+		b.blitMosaic(rect, img, 3, sextantRune)
 		return
 	case GraphicsBraille:
 		b.blitBraille(rect, img)
@@ -2249,15 +1786,7 @@ func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64,
 		src = normalizeSourceRect(img, subSourceRect(pixelRect{W: img.Width, H: img.Height}, rect, vis))
 	}
 
-	if id == 0 {
-		h := fnv32Offset
-		for _, v := range [4]int{vis.X, vis.Y, vis.W, vis.H} {
-			h = fnv32Step(h, uint32(v))
-		}
-		id = sanitizePlacementID(h)
-	}
 	idx := b.imageIndex()
-	id = idx.uniqueID(id)
 	useUnderlay := underlay && resolved == GraphicsKitty
 	var zIndex int32
 	if useUnderlay {
@@ -2292,6 +1821,7 @@ func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64,
 
 	b.images = append(b.images, placement{
 		id:       id,
+		base:     id,
 		rect:     vis,
 		protocol: resolved,
 		pixels:   img,
@@ -2306,20 +1836,14 @@ func (b *Buffer) drawImageZ(id uint32, rect Rect, img *Framebuffer, hash uint64,
 type imageIndex struct {
 	n    int
 	last uint32
-	ids  map[uint32]struct{}
 	rows [][]int32
 }
 
 func (b *Buffer) imageIndex() *imageIndex {
 	idx := &b.imgIdx
 	n := len(b.images)
-	if idx.n == n && len(idx.rows) == b.Height && idx.ids != nil && (n == 0 || b.images[n-1].id == idx.last) {
+	if idx.n == n && len(idx.rows) == b.Height && (n == 0 || b.images[n-1].base == idx.last) {
 		return idx
-	}
-	if idx.ids == nil {
-		idx.ids = make(map[uint32]struct{}, 64)
-	} else {
-		clear(idx.ids)
 	}
 	if cap(idx.rows) >= b.Height {
 		idx.rows = idx.rows[:b.Height]
@@ -2339,20 +1863,47 @@ func (b *Buffer) imageIndex() *imageIndex {
 func (ix *imageIndex) appended(images []placement) {
 	i := len(images) - 1
 	p := &images[i]
-	ix.ids[p.id] = struct{}{}
 	for y := max(p.rect.Y, 0); y < min(p.rect.Y+p.rect.H, len(ix.rows)); y++ {
 		ix.rows[y] = append(ix.rows[y], int32(i))
 	}
-	ix.n, ix.last = len(images), p.id
+	ix.n, ix.last = len(images), p.base
 }
 
-func (ix *imageIndex) uniqueID(id uint32) uint32 {
-	id = sanitizePlacementID(id)
-	for {
-		if _, taken := ix.ids[id]; !taken {
-			return id
+// settleImages puts the images in an order and gives them unique IDs that depend only on which images
+// there are, not on which of them this frame painted anew.
+func (b *Buffer) settleImages() {
+	if len(b.images) == 0 {
+		return
+	}
+	slices.SortFunc(b.images, func(p, q placement) int {
+		return cmp.Or(cmp.Compare(p.zIndex, q.zIndex), cmp.Compare(p.base, q.base),
+			cmp.Compare(p.rect.Y, q.rect.Y), cmp.Compare(p.rect.X, q.rect.X),
+			cmp.Compare(p.rect.H, q.rect.H), cmp.Compare(p.rect.W, q.rect.W),
+			cmp.Compare(p.src.Y, q.src.Y), cmp.Compare(p.src.X, q.src.X),
+			cmp.Compare(p.src.H, q.src.H), cmp.Compare(p.src.W, q.src.W),
+			cmp.Compare(p.hash, q.hash), cmp.Compare(p.protocol, q.protocol))
+	})
+	b.imgIdx.n = -1
+	if b.imageIDs == nil {
+		b.imageIDs = make(map[uint32]struct{}, 64)
+	}
+	clear(b.imageIDs)
+	for i := range b.images {
+		b.images[i].id = b.images[i].base
+		b.imageIDs[b.images[i].base] = struct{}{}
+	}
+	if len(b.imageIDs) == len(b.images) {
+		return
+	}
+	for i := range b.images {
+		p := &b.images[i]
+		if !slices.ContainsFunc(b.images[:i], func(q placement) bool { return q.base == p.base }) {
+			continue // The first one keeps it.
 		}
-		id = nextPlacementID(id)
+		for taken := true; taken; _, taken = b.imageIDs[p.id] {
+			p.id = nextPlacementID(p.id)
+		}
+		b.imageIDs[p.id] = struct{}{}
 	}
 }
 
@@ -2400,21 +1951,12 @@ type imageCoverKey struct {
 	cols, rows int
 }
 
-const (
-	imageCoverCacheMaxEntries = 4096
-	imageCoverCacheMaxBytes   = 4 << 20
-	imageCoverEntryOverhead   = 96
-)
+const imageCoverEntryOverhead = 96
 
 func (m *imageCoverMask) byteSize() int { return imageCoverEntryOverhead + len(m.cells) }
 
 var (
-	imageCoverMu    sync.Mutex
-	imageCoverCache = pixelCache[imageCoverKey, *imageCoverMask]{
-		m:          make(map[imageCoverKey]*imageCoverMask, 256),
-		maxEntries: imageCoverCacheMaxEntries,
-		maxBytes:   imageCoverCacheMaxBytes,
-	}
+	imageCoverCache  = pixelCache[imageCoverKey, *imageCoverMask]{maxEntries: 4096, maxBytes: 4 << 20}
 	opaqueImageCover = &imageCoverMask{all: true}
 )
 
@@ -2423,23 +1965,7 @@ func imageCoverFor(img *Framebuffer, hash uint64, cols, rows int) *imageCoverMas
 		return opaqueImageCover
 	}
 	key := imageCoverKey{hash: hash, w: img.Width, h: img.Height, cols: cols, rows: rows}
-	imageCoverMu.Lock()
-	if m, ok := imageCoverCache.m[key]; ok {
-		imageCoverMu.Unlock()
-		return m
-	}
-	imageCoverMu.Unlock()
-
-	mask := computeImageCover(img, cols, rows)
-
-	imageCoverMu.Lock()
-	if prev, ok := imageCoverCache.m[key]; ok {
-		imageCoverMu.Unlock()
-		return prev
-	}
-	imageCoverCache.put(key, mask)
-	imageCoverMu.Unlock()
-	return mask
+	return imageCoverCache.getOrBuild(key, func() *imageCoverMask { return computeImageCover(img, cols, rows) })
 }
 
 func computeImageCover(img *Framebuffer, cols, rows int) *imageCoverMask {
@@ -2483,31 +2009,6 @@ func computeImageCover(img *Framebuffer, cols, rows int) *imageCoverMask {
 	return &imageCoverMask{cols: cols, cells: cells}
 }
 
-func ensureUniqueImageID(id uint32, existingA, existingB []placement) uint32 {
-	id = sanitizePlacementID(id)
-	for {
-		conflict := false
-		for i := range existingA {
-			if existingA[i].id == id {
-				conflict = true
-				break
-			}
-		}
-		if !conflict {
-			for i := range existingB {
-				if existingB[i].id == id {
-					conflict = true
-					break
-				}
-			}
-		}
-		if !conflict {
-			return id
-		}
-		id = nextPlacementID(id)
-	}
-}
-
 func deriveSubPlacementID(baseID, pieceIdx uint32, sub Rect) uint32 {
 	h := fnv32Offset ^ baseID
 	for _, v := range [5]uint32{pieceIdx, uint32(sub.X), uint32(sub.Y), uint32(sub.W), uint32(sub.H)} {
@@ -2523,131 +2024,46 @@ type tintCacheKey struct {
 	r, g, b, a uint8
 }
 
-type tintCacheEntry struct {
-	pb    *Framebuffer
-	hash  uint64
-	stamp uint64
+type tintedImage struct {
+	pb   *Framebuffer
+	hash uint64
 }
 
-const (
-	tintCacheMaxEntries = 2048
-	tintCacheMaxBytes   = 96 << 20
-)
+func (t tintedImage) byteSize() int { return len(t.pb.Pix) }
 
-var tintCache = struct {
-	sync.Mutex
-	m                    map[tintCacheKey]*tintCacheEntry
-	bytes                int
-	clock                uint64
-	maxEntries, maxBytes int
-}{m: make(map[tintCacheKey]*tintCacheEntry, 64), maxEntries: tintCacheMaxEntries, maxBytes: tintCacheMaxBytes}
+var tintCache = pixelCache[tintCacheKey, tintedImage]{maxEntries: 2048, maxBytes: 96 << 20}
 
-func tintedPixels(src *Framebuffer, srcHash uint64, region pixelRect, tr, tg, tb, ta uint8) (*Framebuffer, uint64) {
+func tintedPixels(src *Framebuffer, srcHash uint64, region pixelRect, tr, tg, tb, ta uint8) tintedImage {
 	key := tintCacheKey{hash: srcHash, w: src.Width, h: src.Height, region: region, r: tr, g: tg, b: tb, a: ta}
-
-	tintCache.Lock()
-	tintCache.clock++
-	if e, ok := tintCache.m[key]; ok {
-		e.stamp = tintCache.clock
-		pb, hash := e.pb, e.hash
-		tintCache.Unlock()
-		return pb, hash
-	}
-	tintCache.Unlock()
-
-	pw, ph := src.Width, src.Height
-	cp := NewFramebuffer(pw, ph)
-
-	sa := uint32(ta)
-	invSA := 255 - sa
-	sR := uint32(tr)*sa + 127
-	sG := uint32(tg)*sa + 127
-	sB := uint32(tb)*sa + 127
-	srcPix := src.Pix[:pw*ph*4]
-	pix := cp.Pix[:pw*ph*4]
-	if region.X == 0 && region.Y == 0 && region.W == pw && region.H == ph {
-		for off := 0; off < len(srcPix); off += 4 {
-			a := srcPix[off+3]
-			if a == 0 {
-				continue
-			}
-			pix[off+0] = uint8((sR + uint32(srcPix[off+0])*invSA) / 255)
-			pix[off+1] = uint8((sG + uint32(srcPix[off+1])*invSA) / 255)
-			pix[off+2] = uint8((sB + uint32(srcPix[off+2])*invSA) / 255)
-			pix[off+3] = a
-		}
-	} else {
-		copy(pix, srcPix)
+	return tintCache.getOrBuild(key, func() tintedImage {
+		cp := NewFramebuffer(src.Width, src.Height)
+		copy(cp.Pix, src.Pix)
 		for py := region.Y; py < region.Y+region.H; py++ {
-			rowOff := py * pw * 4
-			for px := region.X; px < region.X+region.W; px++ {
-				off := rowOff + px*4
-				if pix[off+3] == 0 {
-					continue
+			row := cp.Pix[(py*cp.Width+region.X)*4 : (py*cp.Width+region.X+region.W)*4]
+			for off := 0; off < len(row); off += 4 {
+				if row[off+3] != 0 {
+					row[off] = over8(tr, row[off], ta)
+					row[off+1] = over8(tg, row[off+1], ta)
+					row[off+2] = over8(tb, row[off+2], ta)
 				}
-				pix[off+0] = uint8((sR + uint32(pix[off+0])*invSA) / 255)
-				pix[off+1] = uint8((sG + uint32(pix[off+1])*invSA) / 255)
-				pix[off+2] = uint8((sB + uint32(pix[off+2])*invSA) / 255)
 			}
 		}
-	}
 
-	h := fnv64Offset
-	h = fnv64Mix(h, srcHash)
-	h = fnv64Mix(h, uint64(src.Width)<<32|uint64(uint32(src.Height)))
-	h = fnv64Mix(h, uint64(uint32(region.X))<<32|uint64(uint32(region.Y)))
-	h = fnv64Mix(h, uint64(uint32(region.W))<<32|uint64(uint32(region.H)))
-	h = fnv64Mix(h, uint64(tr)<<24|uint64(tg)<<16|uint64(tb)<<8|uint64(ta))
-	h = fnv64Mix(h, 0x74696E74)
-
-	tintCache.Lock()
-	if e, ok := tintCache.m[key]; ok {
-		e.stamp = tintCache.clock
-		pb, hash := e.pb, e.hash
-		tintCache.Unlock()
-		return pb, hash
-	}
-	if len(cp.Pix) > tintCache.maxBytes {
-		tintCache.Unlock()
-		return cp, h
-	}
-	tintCache.m[key] = &tintCacheEntry{pb: cp, hash: h, stamp: tintCache.clock}
-	tintCache.bytes += len(cp.Pix)
-	if len(tintCache.m) > tintCache.maxEntries || tintCache.bytes > tintCache.maxBytes {
-		evictTintCacheLocked(key)
-	}
-	tintCache.Unlock()
-	return cp, h
-}
-
-func evictTintCacheLocked(keep tintCacheKey) {
-	type aged struct {
-		key   tintCacheKey
-		stamp uint64
-	}
-	order := make([]aged, 0, len(tintCache.m))
-	for k, e := range tintCache.m {
-		if k != keep {
-			order = append(order, aged{key: k, stamp: e.stamp})
-		}
-	}
-	slices.SortFunc(order, func(a, b aged) int { return cmp.Compare(a.stamp, b.stamp) })
-	for _, o := range order {
-		if len(tintCache.m) <= tintCache.maxEntries/2 && tintCache.bytes <= tintCache.maxBytes/2 {
-			break
-		}
-		tintCache.bytes -= len(tintCache.m[o.key].pb.Pix)
-		delete(tintCache.m, o.key)
-	}
+		h := fnv64Offset
+		h = fnv64Mix(h, srcHash)
+		h = fnv64Mix(h, uint64(src.Width)<<32|uint64(uint32(src.Height)))
+		h = fnv64Rect(h, region)
+		h = fnv64Mix(h, uint64(tr)<<24|uint64(tg)<<16|uint64(tb)<<8|uint64(ta))
+		h = fnv64Mix(h, 0x74696E74)
+		return tintedImage{pb: cp, hash: h}
+	})
 }
 
 func (b *Buffer) tintImagesInRect(r Rect, tint Color) {
 	if len(b.images) == 0 || r.Empty() || !tint.IsSet() || tint.IsOpaque() {
 		return
 	}
-	sr, sg, sb := tint.ResolveRGB()
-	sa := tint.A
-	if sa == 0 {
+	if tint.A == 0 {
 		return
 	}
 
@@ -2674,7 +2090,8 @@ func (b *Buffer) tintImagesInRect(r Rect, tint Color) {
 		if img.hash == 0 {
 			img.hash = img.pixels.ContentHash()
 		}
-		img.pixels, img.hash = tintedPixels(img.pixels, img.hash, region, sr, sg, sb, sa)
+		tinted := tintedPixels(img.pixels, img.hash, region, tint.R, tint.G, tint.B, tint.A)
+		img.pixels, img.hash = tinted.pb, tinted.hash
 	}
 }
 
@@ -2700,7 +2117,7 @@ func (b *Buffer) recoverPlacement(img placement) {
 	if n := img.control; n != nil {
 		if art, ok := n.pixelsData.(cellGraphic); ok {
 			b.pushClip(img.rect)
-			art.paintCells(b, n.contentRect, &n.theme)
+			art.paintCells(b, n.contentRect, n.theme)
 			b.popClip()
 			return
 		}
@@ -2720,10 +2137,6 @@ func (b *Buffer) occludeProtocolImagesInRect(r Rect, proto GraphicsMode) {
 	b.occludeImagesMasked(r, Rect{}, proto)
 }
 
-func (b *Buffer) occludeProtocolImagesMasked(r, opaqueFill Rect, proto GraphicsMode) {
-	b.occludeImagesMasked(r, opaqueFill, proto)
-}
-
 func (b *Buffer) blitExposedOccludedCells(img placement, inter, opaqueFill Rect) {
 	if inter.Empty() {
 		return
@@ -2733,19 +2146,8 @@ func (b *Buffer) blitExposedOccludedCells(img placement, inter, opaqueFill Rect)
 		b.blitPlacementCells(img, inter)
 		return
 	}
-	if cov == inter {
-		return
-	}
-	strips := [4]Rect{
-		{X: inter.X, Y: inter.Y, W: inter.W, H: cov.Y - inter.Y},
-		{X: inter.X, Y: cov.Y + cov.H, W: inter.W, H: (inter.Y + inter.H) - (cov.Y + cov.H)},
-		{X: inter.X, Y: cov.Y, W: cov.X - inter.X, H: cov.H},
-		{X: cov.X + cov.W, Y: cov.Y, W: (inter.X + inter.W) - (cov.X + cov.W), H: cov.H},
-	}
-	for _, s := range strips {
-		if !s.Empty() {
-			b.blitPlacementCells(img, s)
-		}
+	for _, s := range frameStrips(inter, cov) {
+		b.blitPlacementCells(img, s)
 	}
 }
 
@@ -2783,20 +2185,13 @@ func (b *Buffer) occludeImagesMasked(r, opaqueFill Rect, proto GraphicsMode) {
 			continue
 		}
 		src := img.sourceRect()
-		pieces := [4]Rect{
-			{X: orig.X, Y: orig.Y, W: orig.W, H: inter.Y - orig.Y},
-			{X: orig.X, Y: inter.Y + inter.H, W: orig.W, H: (orig.Y + orig.H) - (inter.Y + inter.H)},
-			{X: orig.X, Y: inter.Y, W: inter.X - orig.X, H: inter.H},
-			{X: inter.X + inter.W, Y: inter.Y, W: (orig.X + orig.W) - (inter.X + inter.W), H: inter.H},
-		}
-		for pi, sub := range pieces {
+		for pi, sub := range frameStrips(orig, inter) {
 			if sub.Empty() {
 				continue
 			}
-			subID := deriveSubPlacementID(img.id, uint32(pi+1), sub)
-			subID = ensureUniqueImageID(subID, next, b.images[idx+1:])
 			part := img
-			part.id, part.rect = subID, sub
+			part.base, part.rect = deriveSubPlacementID(img.base, uint32(pi+1), sub), sub
+			part.id = part.base
 			part.src = normalizeSourceRect(img.pixels, subSourceRect(src, orig, sub))
 			next = append(next, part)
 		}

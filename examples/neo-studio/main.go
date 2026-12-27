@@ -86,7 +86,7 @@ var scopedIsland = m.Component(func(c *m.Ctx, p islandProps) m.Node {
 		Shadow:    p.shadow,
 		Rounded:   m.RadiusMD,
 		Role:      p.role,
-		Style:     m.NewStyle().WPct(100).Flex(1).PadXY(2, 0).GapAll(1),
+		Style:     m.NewStyle().W(m.Pct(100)).Flex(1).Pad(m.XY(2, 0)).GapAll(1),
 	},
 		m.Switch(m.SwitchProps{
 			ID:       "island-sw",
@@ -107,7 +107,7 @@ var scopedIsland = m.Component(func(c *m.Ctx, p islandProps) m.Node {
 			OnChange:  setVal,
 		}),
 		m.Progress(m.ProgressProps{Value: val, ShowPercent: true, Role: p.role}),
-		m.HStack(
+		m.Row(m.Props{Style: m.NewStyle().GapAll(1)},
 			m.Button(m.ButtonProps{
 				ID:      "island-btn",
 				Label:   "Notify",
@@ -130,7 +130,7 @@ var scopedIsland = m.Component(func(c *m.Ctx, p islandProps) m.Node {
 				Rounded: m.RadiusSM,
 				OnClick: func() { setVal(0.72) },
 			}),
-		).Gap(1),
+		),
 	)
 })
 
@@ -145,17 +145,17 @@ func tokenSwatch(th m.Theme, name string, col m.Color, wide bool) m.Node {
 	}
 	var lch m.Node
 	if wide {
-		lch = m.Text(fmt.Sprintf("L=%.2f C=%.2f H=%3.0f°", l, ch, h), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+		lch = m.Text(fmt.Sprintf("L=%.2f C=%.2f H=%3.0f°", l, ch, h), m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone))
 	} else {
-		lch = m.Text(fmt.Sprintf("L=%.2f", l), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+		lch = m.Text(fmt.Sprintf("L=%.2f", l), m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone))
 	}
-	return m.HStack(
-		m.Text(swatchCh, m.NewStyle().FGColor(swatchFG).Fixed()),
-		m.Text(fmt.Sprintf("%-11s", name), m.NewStyle().Bold().Fixed()),
-		m.Text(comp.HexString(), m.NewStyle().FGColor(th.FGSecondary).Fixed()),
+	return m.Row(m.Props{Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).GapAll(1)},
+		m.Text(swatchCh, m.NewStyle().FGColor(swatchFG).Shrink(0)),
+		m.Text(fmt.Sprintf("%-11s", name), m.NewStyle().Bold().Shrink(0)),
+		m.Text(comp.HexString(), m.NewStyle().FGColor(th.FGSecondary).Shrink(0)),
 		m.Spacer(),
 		lch,
-	).Gap(1).Style(m.NewStyle().WPct(100).H(1).Fixed())
+	)
 }
 
 // --- Tab 4: 60 FPS 3-Layer Parallax Digital Rain ---
@@ -299,7 +299,7 @@ func (s dropStream) ageAt(y int) (int, bool) {
 
 func (snap rainSnapshot) renderRows(height int, p *rainPalette) []m.Node {
 	rows := make([]m.Node, height)
-	lineStyle := m.NewStyle().WPct(100).H(1).Fixed().NoWrapText().IgnorePointer()
+	lineStyle := m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).WrapMode(m.WrapNone).IgnorePointer()
 	spaces := strings.Repeat(" ", len(snap.near))
 	spans := make([]m.Span, 0, len(snap.near))
 	nGlyphs := uint32(len(rainGlyphs))
@@ -369,7 +369,7 @@ type rainCanvasProps struct {
 
 // rainCanvas isolates 60fps ticks so the rest of Neo Studio never reconciles on animation frames.
 var rainCanvas = m.Component(func(c *m.Ctx, p rainCanvasProps) m.Node {
-	snap, setSnap := m.UseStateInit(c, p.field.snapshot)
+	snap, setSnap := m.UseState(c, rainSnapshot{}, p.field.snapshot)
 	accum := m.UseRef(c, time.Duration(0))
 	prevField := m.UseRef(c, p.field)
 	if prevField.Current != p.field {
@@ -399,7 +399,7 @@ var rainCanvas = m.Component(func(c *m.Ctx, p rainCanvasProps) m.Node {
 	return m.Col(m.Props{
 		ID:        "rain-canvas",
 		Focusable: true,
-		Style:     m.NewStyle().WPct(100).HPct(100).Clip().BGColor(p.palette.canvas),
+		Style:     m.NewStyle().W(m.Pct(100)).H(m.Pct(100)).Clip().BGColor(p.palette.canvas),
 		OnKeyDown: func(ev *m.KeyEvent) {
 			if ev.Key == m.KeySpace && p.onPause != nil {
 				ev.StopPropagation()
@@ -487,8 +487,8 @@ func init() {
 		l := 0.20 + 0.42*float64(li)/float64(lutBands-1)
 		for hi := range lutHues {
 			hue := float64(hi) * (360.0 / float64(lutHues))
-			r, g, b := m.OKLCH(l, 0.14, hue).ResolveRGB()
-			plasmaLUT[li][hi] = [3]uint8{r, g, b}
+			col := m.OKLCH(l, 0.14, hue)
+			plasmaLUT[li][hi] = [3]uint8{col.R, col.G, col.B}
 		}
 	}
 	for i := range juliaLUT {
@@ -496,8 +496,8 @@ func init() {
 		l := 0.16 + 0.68*math.Pow(t, 0.72)
 		c := 0.08 + 0.12*math.Sin(t*math.Pi)
 		h := math.Mod(220+260*t, 360)
-		r, g, b := m.OKLCH(l, c, h).ResolveRGB()
-		juliaLUT[i] = [3]uint8{r, g, b}
+		col := m.OKLCH(l, c, h)
+		juliaLUT[i] = [3]uint8{col.R, col.G, col.B}
 	}
 	const trigScale = float64(trigN) / (2 * math.Pi)
 	for i := range sqrtLUTSize {
@@ -712,9 +712,7 @@ func themeBackdropStops(th m.Theme) ([3]uint8, [3]uint8) {
 		topC = m.Mix(th.BGInset, m.NeoBlack, 0.25)
 		botC = m.Mix(th.BGInset, m.NeoBlack, 0.52)
 	}
-	tr, tg, tb := topC.ResolveRGB()
-	br, bg, bb := botC.ResolveRGB()
-	return [3]uint8{tr, tg, tb}, [3]uint8{br, bg, bb}
+	return [3]uint8{topC.R, topC.G, topC.B}, [3]uint8{botC.R, botC.G, botC.B}
 }
 
 func clampU8(v float64) uint8 {
@@ -927,8 +925,8 @@ func drawLineAA3D(fb *m.Framebuffer, zbuf []float32, x0, y0 float64, iz0 float32
 	if w <= 0 || h <= 0 || len(zbuf) < w*h {
 		return
 	}
-	sr, sg, sb := col.ResolveRGB()
-	baseA := col.FloatAlpha()
+	sr, sg, sb := col.R, col.G, col.B
+	baseA := float64(col.A)
 	if baseA <= 0 {
 		return
 	}
@@ -941,7 +939,7 @@ func drawLineAA3D(fb *m.Framebuffer, zbuf []float32, x0, y0 float64, iz0 float32
 		if iz+bias < zbuf[zi] {
 			return
 		}
-		a := uint32(min(255.0, math.Round(baseA*cov*255.0)))
+		a := uint32(min(255.0, math.Round(baseA*cov)))
 		if a == 0 {
 			return
 		}
@@ -998,7 +996,7 @@ func fillSphere3D(fb *m.Framebuffer, zbuf []float32, cx, cy, rad int, iz float32
 	if w <= 0 || h <= 0 || rad < 0 || len(zbuf) < w*h {
 		return
 	}
-	sr, sg, sb := col.ResolveRGB()
+	sr, sg, sb := col.R, col.G, col.B
 	r2 := rad * rad
 	y0 := max(0, cy-rad)
 	y1 := min(h-1, cy+rad)
@@ -1414,7 +1412,7 @@ var galleryViewport = m.Component(func(c *m.Ctx, p galleryViewportProps) m.Node 
 	}
 
 	isDraggable3D := p.Scene == sceneTorus || p.Scene == sceneCrystal
-	st := m.NewStyle().WPct(100).HPct(100)
+	st := m.NewStyle().W(m.Pct(100)).H(m.Pct(100))
 	var onDown, onMove, onUp func(*m.MouseEvent)
 
 	if isDraggable3D {
@@ -1459,7 +1457,10 @@ var galleryViewport = m.Component(func(c *m.Ctx, p galleryViewportProps) m.Node 
 				setCrystalPitch(max(-1.4, min(1.4, crystalPitch+dy*0.08)))
 			}
 		}
-		onUp = func(*m.MouseEvent) {
+		onUp = func(ev *m.MouseEvent) {
+			if ev.Button != m.MouseLeft && ev.Button != m.MouseNone {
+				return
+			}
 			dragPrev.Current = [2]int{-1, -1}
 			if p.Scene == sceneTorus {
 				setTorusDragging(false)
@@ -1477,7 +1478,7 @@ var galleryViewport = m.Component(func(c *m.Ctx, p galleryViewportProps) m.Node 
 		}
 	}
 
-	return m.PixelsMode(p.Mode, req, m.Props{
+	return m.Pixels(p.Mode, req, m.Props{
 		ID:          focus.ID,
 		Focusable:   true,
 		Style:       st,
@@ -1543,9 +1544,9 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 		if tabHovered {
 			lblFG = th.FGHighlight
 		}
-		return m.PortalWith(m.PortalProps{ZIndex: 80},
+		return m.Portal(m.PortalProps{ZIndex: 80},
 			m.Box(m.Props{
-				Style: m.NewStyle().Absolute().LeftOffset(x).TopOffset(y).W(tabW).H(tabH).Clip(),
+				Style: m.NewStyle().Absolute().LeftOffset(x).TopOffset(y).W(m.Cells(tabW)).H(m.Cells(tabH)).Clip(),
 			},
 				m.Surface(m.SurfaceProps{
 					ID:        "btn-gallery-settings",
@@ -1556,7 +1557,7 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 					Glass:     p.Glass,
 					Rounded:   m.RadiusLG,
 					Role:      p.Role,
-					Style: m.NewStyle().WPct(100).H(tabH + 1).Fixed().Row().
+					Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(tabH + 1)).Shrink(0).Row().
 						Justify(m.JustifyCenter).Align(m.AlignCenter).GapAll(1).
 						CursorShape(m.MouseShapePointer),
 					OnMouseEnter: func(*m.MouseEvent) { setTabHovered(true) },
@@ -1567,8 +1568,8 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 						p.OnToggle()
 					},
 				},
-					m.Text("▲", m.NewStyle().Bold().FGColor(accent).NoWrapText().Fixed()),
-					m.Text("Settings", m.NewStyle().Bold().FGColor(lblFG).NoWrapText().Fixed()),
+					m.Text("▲", m.NewStyle().Bold().FGColor(accent).WrapMode(m.WrapNone).Shrink(0)),
+					m.Text("Settings", m.NewStyle().Bold().FGColor(lblFG).WrapMode(m.WrapNone).Shrink(0)),
 				).Key("gallery-tab-collapsed"),
 			),
 		)
@@ -1591,8 +1592,8 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 	y := max(area.Y, bottomEdge-panelH)
 
 	isRain := p.Scene == sceneRain
-	labelSt := m.NewStyle().W(7).FGColor(th.FGSecondary).NoWrapText().Fixed()
-	dimLabelSt := m.NewStyle().W(7).FGColor(th.FGSecondary).Dim().NoWrapText().Fixed()
+	labelSt := m.NewStyle().W(m.Cells(7)).FGColor(th.FGSecondary).WrapMode(m.WrapNone).Shrink(0)
+	dimLabelSt := m.NewStyle().W(m.Cells(7)).FGColor(th.FGSecondary).Dim().WrapMode(m.WrapNone).Shrink(0)
 
 	var paramLabel, paramVal, hintText string
 	var paramSlider, actionBtn m.Node
@@ -1646,23 +1647,23 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 		}).Key("gallery-pause")
 	}
 
-	valSt := m.NewStyle().W(5).AlignText(m.TextRight).Bold().FGColor(accent).NoWrapText().Fixed()
+	valSt := m.NewStyle().W(m.Cells(5)).AlignText(m.TextRight).Bold().FGColor(accent).WrapMode(m.WrapNone).Shrink(0)
 	blitterLbl := labelSt
 	paramLbl := labelSt
 	if isRain {
 		blitterLbl = dimLabelSt
 		paramLbl = dimLabelSt
-		valSt = m.NewStyle().W(5).AlignText(m.TextRight).FGColor(th.FGSecondary).Dim().NoWrapText().Fixed()
+		valSt = m.NewStyle().W(m.Cells(5)).AlignText(m.TextRight).FGColor(th.FGSecondary).Dim().WrapMode(m.WrapNone).Shrink(0)
 	}
 
-	hdrChevron := m.NewStyle().Bold().FGColor(th.FGSecondary).NoWrapText().Fixed()
+	hdrChevron := m.NewStyle().Bold().FGColor(th.FGSecondary).WrapMode(m.WrapNone).Shrink(0)
 	if hdrHovered {
-		hdrChevron = m.NewStyle().Bold().FGColor(accent).NoWrapText().Fixed()
+		hdrChevron = m.NewStyle().Bold().FGColor(accent).WrapMode(m.WrapNone).Shrink(0)
 	}
 
 	header := m.Box(m.Props{
 		ID: "btn-gallery-settings-close",
-		Style: m.NewStyle().WPct(100).H(1).Fixed().Row().
+		Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).Row().
 			Justify(m.JustifySpaceBetween).Align(m.AlignCenter).
 			CursorShape(m.MouseShapePointer),
 		OnMouseEnter: func(*m.MouseEvent) { setHdrHovered(true) },
@@ -1673,12 +1674,12 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 			p.OnToggle()
 		},
 	},
-		m.Text("Settings", m.NewStyle().Bold().FGColor(th.FGHighlight).NoWrapText()),
+		m.Text("Settings", m.NewStyle().Bold().FGColor(th.FGHighlight).WrapMode(m.WrapNone)),
 		m.Text("▼", hdrChevron),
 	)
 
-	rowStyle := m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter)
-	sceneRow := m.HStack(
+	rowStyle := m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).Align(m.AlignCenter)
+	sceneRow := m.Row(m.Props{Style: rowStyle.GapAll(1)},
 		m.Text("Scene", labelSt),
 		m.Select(m.SelectProps[sceneKind]{
 			ID:       "sel-scene",
@@ -1689,9 +1690,9 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 			Value:    &p.Scene,
 			OnChange: p.SetScene,
 		}),
-	).Gap(1).Style(rowStyle)
+	)
 
-	blitterRow := m.HStack(
+	blitterRow := m.Row(m.Props{Style: rowStyle.GapAll(1)},
 		m.Text("Blitter", blitterLbl),
 		m.Select(m.SelectProps[int]{
 			ID:       "sel-blitter",
@@ -1703,27 +1704,27 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 			Value:    &p.BlitterIdx,
 			OnChange: p.SetBlitter,
 		}),
-	).Gap(1).Style(rowStyle)
+	)
 
-	paramRow := m.HStack(
+	paramRow := m.Row(m.Props{Style: rowStyle.GapAll(1)},
 		m.Text(paramLabel, paramLbl),
 		paramSlider,
 		m.Text(paramVal, valSt),
-	).Gap(1).Style(rowStyle)
+	)
 
-	footerRow := m.HStack(
-		m.Text(hintText, m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate()),
+	footerRow := m.Row(m.Props{Style: rowStyle.GapAll(1)},
+		m.Text(hintText, m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone).WrapMode(m.WrapTruncate)),
 		m.Spacer(),
 		actionBtn,
-	).Gap(1).Style(rowStyle)
+	)
 
 	body := m.Col(m.Props{
-		Style: m.NewStyle().WPct(100).GapAll(bodyGap),
+		Style: m.NewStyle().W(m.Pct(100)).GapAll(bodyGap),
 	}, sceneRow, blitterRow, paramRow, footerRow)
 
-	return m.PortalWith(m.PortalProps{ZIndex: 80},
+	return m.Portal(m.PortalProps{ZIndex: 80},
 		m.Box(m.Props{
-			Style: m.NewStyle().Absolute().LeftOffset(x).TopOffset(y).W(panelW).H(panelH).Clip(),
+			Style: m.NewStyle().Absolute().LeftOffset(x).TopOffset(y).W(m.Cells(panelW)).H(m.Cells(panelH)).Clip(),
 		},
 			m.Surface(m.SurfaceProps{
 				ID:        "gallery-settings-sheet",
@@ -1732,7 +1733,7 @@ var settingsDock = m.Component(func(c *m.Ctx, p settingsDockProps) m.Node {
 				Glass:     p.Glass,
 				Rounded:   m.RadiusLG,
 				Role:      p.Role,
-				Style:     m.NewStyle().WPct(100).H(panelH+2).Fixed().Col().PadXY(2, 0).GapAll(0),
+				Style:     m.NewStyle().W(m.Pct(100)).H(m.Cells(panelH + 2)).Shrink(0).Col().Pad(m.XY(2, 0)).GapAll(0),
 			},
 				header,
 				m.Divider(),
@@ -1763,27 +1764,27 @@ var galleryTab = m.Component(func(c *m.Ctx, p galleryTabProps) m.Node {
 	zoom := m.UseSpring(c, targetZoom, m.SpringBouncy)
 
 	m.UseCommands(c,
-		m.Command("gallery-next-scene", "Next Scene", func() {
+		m.CommandItem{ID: "gallery-next-scene", Title: "Next Scene", Keys: []string{"]"}, Disabled: !p.active, Action: func() {
 			setScene(sceneKind((int(scene) + 1) % len(sceneChoices)))
-		}, "]").WithDisabled(!p.active),
-		m.Command("gallery-prev-scene", "Previous Scene", func() {
+		}},
+		m.CommandItem{ID: "gallery-prev-scene", Title: "Previous Scene", Keys: []string{"["}, Disabled: !p.active, Action: func() {
 			setScene(sceneKind((int(scene) + len(sceneChoices) - 1) % len(sceneChoices)))
-		}, "[").WithDisabled(!p.active),
-		m.Command("gallery-blitter", "Cycle Blitter", func() {
+		}},
+		m.CommandItem{ID: "gallery-blitter", Title: "Cycle Blitter", Keys: []string{"b"}, Disabled: !p.active || scene == sceneRain, Action: func() {
 			setBlitterIdx((blitterIdx + 1) % len(blitters))
-		}, "b").WithDisabled(!p.active || scene == sceneRain),
-		m.Command("gallery-settings", "Toggle Settings", func() {
+		}},
+		m.CommandItem{ID: "gallery-settings", Title: "Toggle Settings", Keys: []string{"h"}, Disabled: !p.active, Action: func() {
 			setSettingsOpen(!settingsOpen)
-		}, "h").WithDisabled(!p.active),
-		m.Command("gallery-pause", "Pause / Resume Scene", func() {
+		}},
+		m.CommandItem{ID: "gallery-pause", Title: "Pause / Resume Scene", Keys: []string{"space"}, Disabled: !p.active || scene == sceneTorus, Action: func() {
 			setPaused(!paused)
-		}, "space").WithDisabled(!p.active || scene == sceneTorus),
-		m.Command("gallery-zin", "Zoom In", func() {
+		}},
+		m.CommandItem{ID: "gallery-zin", Title: "Zoom In", Keys: []string{"+", "="}, Shortcut: "+", Disabled: !p.active || scene == sceneRain, Action: func() {
 			setTargetZoom(min(2.4, targetZoom+0.2))
-		}, "+", "=").WithDisabled(!p.active || scene == sceneRain),
-		m.Command("gallery-zout", "Zoom Out", func() {
+		}},
+		m.CommandItem{ID: "gallery-zout", Title: "Zoom Out", Keys: []string{"-"}, Disabled: !p.active || scene == sceneRain, Action: func() {
 			setTargetZoom(max(0.45, targetZoom-0.2))
-		}, "-").WithDisabled(!p.active || scene == sceneRain),
+		}},
 	)
 
 	rainPal := m.UseMemo(c, func() rainPalette {
@@ -1853,7 +1854,7 @@ var galleryTab = m.Component(func(c *m.Ctx, p galleryTabProps) m.Node {
 	}
 	return m.Box(m.Props{
 		Ref:   ref,
-		Style: m.NewStyle().WPct(100).HPct(100).Clip().BGColor(stageBG),
+		Style: m.NewStyle().W(m.Pct(100)).H(m.Pct(100)).Clip().BGColor(stageBG),
 	}, stage, dockNode)
 })
 
@@ -1864,8 +1865,8 @@ func roleTile(label string, role m.ColorRole, glass bool) m.Node {
 		Glass:     glass,
 		Rounded:   m.RadiusSM,
 		Role:      role,
-		Style:     m.NewStyle().WPct(100).H(3).Justify(m.JustifyCenter).Align(m.AlignCenter),
-	}, m.Text(label, m.NewStyle().Bold().NoWrapText()))
+		Style:     m.NewStyle().W(m.Pct(100)).H(m.Cells(3)).Justify(m.JustifyCenter).Align(m.AlignCenter),
+	}, m.Text(label, m.NewStyle().Bold().WrapMode(m.WrapNone)))
 }
 
 var (
@@ -1875,13 +1876,11 @@ var (
 
 var studioBody = m.View(func(c *m.Ctx) m.Node {
 	app := m.UseApp(c)
-	tc := m.UseThemeControls(c)
-	th := tc.Theme
+	th, updateTheme := m.UseThemeControls(c)
 	win := m.UseWindowSize(c)
 	toast := m.UseToast(c)
 
 	seedIdx, setSeedIdx := m.UseState(c, 0)
-	density := tc.Density
 	activeTab, setActiveTab := m.UseState(c, "controls")
 	glass, setGlass := m.UseState(c, false)
 	convex, setConvex := m.UseState(c, false)
@@ -1905,7 +1904,12 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		if mode == m.ModeLight {
 			bg = seeds[i].Light
 		}
-		tc.SetBackground(bg)
+		updateTheme(func(o *m.Override) {
+			o.Background = bg
+			if mode != th.Mode {
+				o.Mode = mode
+			}
+		})
 	}
 
 	shuffleDeck := func() {
@@ -1917,15 +1921,15 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 	}
 
 	modeCmd := m.Command("mode", "Toggle Dark / Light", func() {
-		next := tc.Mode.Toggle()
-		tc.SetMode(next)
-		applySeed(seedIdx, next)
+		applySeed(seedIdx, th.Mode.Toggle())
 	}, "m")
 	lightCmd := m.Command("light", "Rotate Light Source", func() {
-		tc.CycleLight()
+		updateTheme(func(o *m.Override) { o.Light = m.Some(th.Light.Next()) })
 	}, "l")
-	shaderCmd := m.Command("shader", "Cycle Render Mode", tc.CycleRenderMode, "p")
-	seedCmd := m.Command("seed", "Next Palette Seed", func() { applySeed(seedIdx+1, tc.Mode) }, "c")
+	shaderCmd := m.Command("shader", "Cycle Render Mode", func() {
+		updateTheme(func(o *m.Override) { o.RenderMode = m.Some(th.RenderMode.Next()) })
+	}, "p")
+	seedCmd := m.Command("seed", "Next Palette Seed", func() { applySeed(seedIdx+1, th.Mode) }, "c")
 	glassCmd := m.Command("glass", "Toggle Glass", func() { setGlass(!glass) }, "g")
 	orderCmd := m.Command("shuffle", "Reorder Elevation Deck", shuffleDeck, "o")
 	paletteCmd := m.Command("palette", "Commands", func() { setShowPalette(true) }, "ctrl+k")
@@ -1953,18 +1957,16 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 	}
 
 	keyRow := func(k, desc string) m.Node {
-		return m.HStack(
-			m.Text(k, m.NewStyle().W(8).Bold().FGColor(th.RoleColor(role)).NoWrapText().Fixed()),
-			m.Text(desc, m.NewStyle().FGColor(th.FGSecondary).NoWrapText()),
+		return m.Row(m.Props{},
+			m.Text(k, m.NewStyle().W(m.Cells(8)).Bold().FGColor(th.RoleColor(role)).WrapMode(m.WrapNone).Shrink(0)),
+			m.Text(desc, m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone)),
 		)
 	}
 	keysPopover := m.Popover(m.PopoverProps{
 		Open:    showKeys,
-		Width:   36,
-		Height:  12,
 		OnClose: func() { setShowKeys(false) },
-		Content: m.VStack(
-			m.Heading("Shortcuts"),
+		Content: m.Col(m.Props{},
+			m.Text("Shortcuts", m.NewStyle().Bold().WrapMode(m.WrapTruncate)),
 			keyRow("M / L", "Theme / Light angle"),
 			keyRow("C / P", "Palette / Render mode"),
 			keyRow("G / V", "Glass / Convex"),
@@ -1983,16 +1985,16 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		OnClick: func() { setShowKeys(!showKeys) },
 	}))
 
-	header := m.HStack(
-		m.Text("Neo Studio", m.NewStyle().Bold().Gradient(th.Primary, m.Mix(th.Primary, th.FGHighlight, 0.55)).Fixed()),
-		m.Text("·", m.NewStyle().FGColor(th.FGSecondary).Fixed()),
-		m.Text(fmt.Sprintf("%s · %s · %s", seeds[seedIdx].Name, tc.Mode, tc.Light),
-			m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate()),
+	header := m.Row(m.Props{Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(3)).Shrink(0).Align(m.AlignCenter).GapAll(1)},
+		m.Text("Neo Studio", m.NewStyle().Bold().Gradient(th.Primary, m.Mix(th.Primary, th.FGHighlight, 0.55)).Shrink(0)),
+		m.Text("·", m.NewStyle().FGColor(th.FGSecondary).Shrink(0)),
+		m.Text(fmt.Sprintf("%s · %s · %s", seeds[seedIdx].Name, th.Mode, th.Light),
+			m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone).WrapMode(m.WrapTruncate)),
 		m.Spacer(),
 		paletteCmd.Button(m.ButtonProps{Label: "Ctrl+K", Variant: m.ButtonFlat, Rounded: m.RadiusSM}),
 		m.ToastTrigger(m.ToastTriggerProps{ID: "btn-notifs"}),
 		keysPopover,
-	).Gap(1).Style(m.NewStyle().WPct(100).H(3).Fixed().Align(m.AlignCenter))
+	)
 
 	// 5-tile Elevation Deck with FLIP Spring Motion and accurate OKLCH surface readouts.
 	elevColor := func(depth int, tinted bool) m.Color {
@@ -2006,7 +2008,8 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			case depth < 0:
 				veil = th.ShadowDark.Alpha(0.45)
 			case tinted:
-				veil = accent.Alpha(th.GlassBGTinted.FloatAlpha())
+				_, _, _, a := th.GlassBGTinted.ToOKLCH()
+				veil = accent.Alpha(a)
 			default:
 				veil = th.GlassBG
 			}
@@ -2036,7 +2039,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		} else if tinted {
 			readout = fmt.Sprintf("%+d · Tint %.2f", depth, tileL)
 		}
-		detail := m.Text(readout, m.NewStyle().FGColor(th.FGSecondary).NoWrapText().Truncate())
+		detail := m.Text(readout, m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone).WrapMode(m.WrapTruncate))
 		tile := m.Surface(m.SurfaceProps{
 			Elevation: depth,
 			Glass:     glass,
@@ -2045,21 +2048,21 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			Rounded:   m.RadiusMD,
 			Role:      role,
 			Tinted:    tinted,
-			Style: m.NewStyle().WPct(100).HPct(100).Col().
+			Style: m.NewStyle().W(m.Pct(100)).H(m.Pct(100)).Col().
 				Justify(m.JustifyCenter).Align(m.AlignCenter),
 		},
-			m.Heading(spec.Name),
+			m.Text(spec.Name, m.NewStyle().Bold().WrapMode(m.WrapTruncate)),
 			detail,
 		)
 		tiles[i] = m.Motion(m.MotionProps{
 			Spring: m.SpringBouncy,
-			Style:  m.NewStyle().WPct(100).HPct(100),
+			Style:  m.NewStyle().W(m.Pct(100)).H(m.Pct(100)),
 		}, tile).Key("elev-" + spec.ID)
 	}
-	elevStyle := m.NewStyle().WPct(100).Fixed().
-		Grid(m.AutoFit(m.MinMax(m.TrackCells(12), m.Fr(1)))).
-		GridRows(m.TrackCells(tileH)).GapXY(2, 1)
-	elevStyle.GridAutoRows = m.TrackCells(tileH)
+	elevStyle := m.NewStyle().W(m.Pct(100)).Shrink(0).
+		Grid(m.AutoFit(m.MinMax(m.Track(m.Cells(12)), m.Fr(1)))).
+		GridRows(m.Track(m.Cells(tileH))).GapXY(2, 1)
+	elevStyle.GridAutoRows = m.Track(m.Cells(tileH))
 	elevDeck := m.Grid(m.Props{Style: elevStyle}, tiles...)
 
 	// Tab 1: Interactive Controls & Theme Surface Controls.
@@ -2074,10 +2077,9 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 	popoverNode := m.Popover(m.PopoverProps{
 		Open:    showPopover,
 		Width:   34,
-		Height:  9,
 		OnClose: func() { setShowPopover(false) },
-		Content: m.VStack(
-			m.Heading("Anchored Popover"),
+		Content: m.Col(m.Props{Style: m.NewStyle().GapAll(1)},
+			m.Text("Anchored Popover", m.NewStyle().Bold().WrapMode(m.WrapTruncate)),
 			m.Text("Flips at viewport edges, traps focus, and closes on Escape.",
 				m.NewStyle().FGColor(th.FGSecondary)),
 			m.Button(m.ButtonProps{
@@ -2087,22 +2089,22 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 				Role:    role,
 				OnClick: func() { setShowPopover(false) },
 			}),
-		).Gap(1),
+		),
 	}, popoverTrigger)
 
 	cardGap := 1
-	if tc.Density == m.DensityCompact {
+	if th.Density == m.DensityCompact {
 		cardGap = 0
 	}
-	ctrlCardStyle := m.NewStyle().WPct(100).PadXY(2, 0).GapAll(cardGap)
+	ctrlCardStyle := m.NewStyle().W(m.Pct(100)).Pad(m.XY(2, 0)).GapAll(cardGap)
 
 	// Shared responsive 2-column AutoFit grid inside a ScrollView
-	tabGridStyle := m.NewStyle().WPct(100).
-		Grid(m.AutoFit(m.MinMax(m.TrackCells(46), m.Fr(1)))).
-		GapXY(2, 1).PadXY(1, 1)
+	tabGridStyle := m.NewStyle().W(m.Pct(100)).
+		Grid(m.AutoFit(m.MinMax(m.Track(m.Cells(46)), m.Fr(1)))).
+		GapXY(2, 1).Pad(m.XY(1, 1))
 	tabGridStyle.MinHeight = m.Clamp(m.Auto(), m.Pct(100), m.Cells(22))
 	responsiveTab := func(cards ...m.Node) m.Node {
-		return m.ScrollView(m.ScrollViewProps{Style: m.NewStyle().WPct(100).Flex(1)},
+		return m.ScrollView(m.ScrollViewProps{Style: m.NewStyle().W(m.Pct(100)).Flex(1)},
 			m.Grid(m.Props{Style: tabGridStyle}, cards...),
 		)
 	}
@@ -2115,16 +2117,16 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Rounded:   m.RadiusMD,
 		Style:     ctrlCardStyle,
 	},
-		m.HStack(
+		m.Row(m.Props{Style: m.NewStyle().W(m.Pct(100)).WrapItems().GapXY(2, 0).Align(m.AlignCenter)},
 			m.Switch(m.SwitchProps{ID: "sw-glass", Label: "Glass", Checked: &glass, AutoFocus: true, Role: role, OnChange: setGlass}),
 			m.Switch(m.SwitchProps{ID: "sw-convex", Label: "Convex", Checked: &convex, Role: role, OnChange: setConvex}),
 			m.Switch(m.SwitchProps{ID: "sw-shadow", Label: "Shadow", Checked: &shadow, Role: role, OnChange: setShadow}),
 			m.Checkbox(m.CheckboxProps{ID: "cb-osc", Label: "Tab progress", Checked: &syncWin, Role: role, OnChange: setSyncWin}),
-		).Style(m.NewStyle().WPct(100).WrapItems().GapXY(2, 0).Align(m.AlignCenter)),
+		),
 		m.Grid(m.Props{
-			Style: m.NewStyle().WPct(100).Grid(m.Fr(5), m.Fr(2)).GapXY(2, 0),
+			Style: m.NewStyle().W(m.Pct(100)).Grid(m.Fr(5), m.Fr(2)).GapXY(2, 0),
 		},
-			m.VStack(
+			m.Col(m.Props{Style: m.NewStyle().W(m.Pct(100)).Justify(m.JustifyCenter).GapAll(1)},
 				m.Slider(m.SliderProps{
 					ID:        "sl-load",
 					Label:     "Load",
@@ -2144,12 +2146,14 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 					SyncWindow:  syncWin,
 					Role:        role,
 				}),
-			).Gap(1).Style(m.NewStyle().WPct(100).Justify(m.JustifyCenter)),
+			),
 			m.RadioGroup(m.RadioGroupProps[m.Density]{
-				ID:       "rg-density",
-				Value:    &density,
-				Role:     role,
-				OnChange: tc.SetDensity,
+				ID:    "rg-density",
+				Value: &th.Density,
+				Role:  role,
+				OnChange: func(d m.Density) {
+					updateTheme(func(o *m.Override) { o.Density = m.Some(d) })
+				},
 				Options: []m.Choice[m.Density]{
 					{Label: "Compact", Value: m.DensityCompact},
 					{Label: "Comfy", Value: m.DensityComfortable},
@@ -2166,7 +2170,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			Role:        role,
 			OnChange:    setSampleInput,
 		}),
-		m.HStack(
+		m.Row(m.Props{Style: m.NewStyle().WrapItems().GapXY(1, 0).Align(m.AlignCenter)},
 			m.Button(m.ButtonProps{ID: "v-solid", Label: "Solid", Variant: m.ButtonSolid, Rounded: m.RadiusSM, Role: role, Pulse: pulseBtn,
 				OnClick: func() {
 					next := !pulseBtn
@@ -2195,7 +2199,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 					})
 				}}),
 			popoverNode,
-		).Style(m.NewStyle().WrapItems().GapXY(1, 0).Align(m.AlignCenter)),
+		),
 	)
 
 	bgL, bgC, bgH, _ := th.BG.ToOKLCH()
@@ -2209,23 +2213,23 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Style:     ctrlCardStyle,
 	},
 		m.Grid(m.Props{
-			Style: m.NewStyle().WPct(100).Grid(m.Fr(3), m.Fr(2)).GapXY(1, 0),
+			Style: m.NewStyle().W(m.Pct(100)).Grid(m.Fr(3), m.Fr(2)).GapXY(1, 0),
 		},
 			m.Select(m.SelectProps[int]{
 				ID:         "sel-seed",
 				Filterable: true,
-				Style:      m.NewStyle().WPct(100).Rounded(m.RadiusSM),
+				Style:      m.NewStyle().W(m.Pct(100)).Rounded(m.RadiusSM),
 				Role:       role,
 				Options:    seedChoices,
 				Value:      &seedIdx,
 				OnChange: func(i int) {
-					applySeed(i, tc.Mode)
+					applySeed(i, th.Mode)
 					toast.Push(m.ToastItem{ID: "palette", Title: "Palette", Message: seeds[i].Name, Level: m.ToastSuccess})
 				},
 			}),
 			m.Select(m.SelectProps[m.ColorRole]{
 				ID:       "sel-role",
-				Style:    m.NewStyle().WPct(100).Rounded(m.RadiusSM),
+				Style:    m.NewStyle().W(m.Pct(100)).Rounded(m.RadiusSM),
 				Role:     role,
 				Options:  roleChoices,
 				Value:    &role,
@@ -2233,38 +2237,38 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			}),
 		),
 		m.Grid(m.Props{
-			Style: m.NewStyle().WPct(100).Grid(m.AutoFit(m.MinMax(m.TrackCells(14), m.Fr(1)))).GapXY(1, 1),
+			Style: m.NewStyle().W(m.Pct(100)).Grid(m.AutoFit(m.MinMax(m.Track(m.Cells(14)), m.Fr(1)))).GapXY(1, 1),
 		},
 			modeCmd.Button(m.ButtonProps{
 				VectorIcon: m.IconTheme,
-				Label:      tc.Mode.String(),
+				Label:      th.Mode.String(),
 				Variant:    m.ButtonRaised,
 				Rounded:    m.RadiusSM,
 				Role:       role,
-				Style:      m.NewStyle().WPct(100),
+				Style:      m.NewStyle().W(m.Pct(100)),
 			}),
 			lightCmd.Button(m.ButtonProps{
-				Label:   tc.Light.String(),
+				Label:   th.Light.String(),
 				Variant: m.ButtonRaised,
 				Rounded: m.RadiusSM,
-				Style:   m.NewStyle().WPct(100),
+				Style:   m.NewStyle().W(m.Pct(100)),
 			}),
 		),
 		m.Grid(m.Props{
-			Style: m.NewStyle().WPct(100).Grid(m.AutoFit(m.MinMax(m.TrackCells(14), m.Fr(1)))).GapXY(1, 1),
+			Style: m.NewStyle().W(m.Pct(100)).Grid(m.AutoFit(m.MinMax(m.Track(m.Cells(14)), m.Fr(1)))).GapXY(1, 1),
 		},
 			shaderCmd.Button(m.ButtonProps{
-				Label:   "Render: " + tc.RenderMode.String(),
+				Label:   "Render: " + th.RenderMode.String(),
 				Variant: m.ButtonFlat,
 				Rounded: m.RadiusSM,
-				Style:   m.NewStyle().WPct(100),
+				Style:   m.NewStyle().W(m.Pct(100)),
 			}),
 			orderCmd.Button(m.ButtonProps{
 				Label:   "Reorder",
 				Variant: m.ButtonSolid,
 				Rounded: m.RadiusSM,
 				Role:    role,
-				Style:   m.NewStyle().WPct(100),
+				Style:   m.NewStyle().W(m.Pct(100)),
 			}),
 		),
 	)
@@ -2272,7 +2276,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 	controlsTab := responsiveTab(controlsLeft, controlsRight)
 
 	// Tab 2: Derived OKLCH Palette + Nested Scoped Theme Island.
-	islandMode := tc.Mode.Toggle()
+	islandMode := th.Mode.Toggle()
 	islandSeed := seeds[(seedIdx+1)%len(seeds)]
 	islandBG := islandSeed.Dark
 	if islandMode == m.ModeLight {
@@ -2287,7 +2291,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Glass:     glass,
 		Shadow:    shadow,
 		Rounded:   m.RadiusMD,
-		Style:     m.NewStyle().WPct(100).PadXY(2, 0).GapAll(0),
+		Style:     m.NewStyle().W(m.Pct(100)).Pad(m.XY(2, 0)).GapAll(0),
 	},
 		tokenSwatch(th, "BG", th.BG, wideSwatches),
 		tokenSwatch(th, "BGInset", th.BGInset, wideSwatches),
@@ -2302,13 +2306,10 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		tokenSwatch(th, "Error", th.Error, wideSwatches),
 	)
 
-	islandPanel := m.Box(m.Props{Style: m.NewStyle().WPct(100)},
+	islandPanel := m.Box(m.Props{Style: m.NewStyle().W(m.Pct(100))},
 		m.ThemeProvider(m.ThemeProviderProps{
-			Mode:       &islandMode,
-			Background: islandBG,
-			Light:      &tc.Light,
-			RenderMode: &tc.RenderMode,
-			Style:      m.NewStyle().WPct(100).HPct(100).PadAll(1),
+			Override: &m.Override{Mode: islandMode, Background: islandBG},
+			Style:    m.NewStyle().W(m.Pct(100)).H(m.Pct(100)).Pad(m.All(1)),
 		}, scopedIsland(islandProps{role: role, shadow: shadow})),
 	)
 
@@ -2322,7 +2323,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Glass:     glass,
 		Shadow:    shadow,
 		Rounded:   m.RadiusMD,
-		Style:     m.NewStyle().WPct(100).PadXY(2, 0).GapAll(1),
+		Style:     m.NewStyle().W(m.Pct(100)).Pad(m.XY(2, 0)).GapAll(1),
 	},
 		m.TextArea(m.TextAreaProps{
 			ID:              "studio-code",
@@ -2334,11 +2335,11 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			Style:           m.NewStyle().Flex(1),
 			OnChange:        setCodeText,
 		}),
-		m.HStack(
+		m.Row(m.Props{Style: m.NewStyle().Align(m.AlignCenter).Shrink(0)},
 			m.LoadingMatrix(m.LoadingMatrixProps{Label: "Loading", Role: role}),
 			m.Spacer(),
-			m.Text(fmt.Sprintf("%d chars", len(codeText)), m.NewStyle().Bold().FGColor(th.Success).NoWrapText()),
-		).Style(m.NewStyle().Align(m.AlignCenter).Fixed()),
+			m.Text(fmt.Sprintf("%d chars", len(codeText)), m.NewStyle().Bold().FGColor(th.Success).WrapMode(m.WrapNone)),
+		),
 	)
 
 	disclosureCard := m.Card(m.CardProps{
@@ -2348,7 +2349,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Glass:     glass,
 		Shadow:    shadow,
 		Rounded:   m.RadiusMD,
-		Style:     m.NewStyle().WPct(100).PadXY(2, 0).GapAll(1),
+		Style:     m.NewStyle().W(m.Pct(100)).Pad(m.XY(2, 0)).GapAll(1),
 	},
 		m.Accordion(m.AccordionProps{
 			ID:       "studio-acc",
@@ -2359,8 +2360,8 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 					Title:    "Semantic Surfaces",
 					Expanded: true,
 					Content: m.Grid(m.Props{
-						Style: m.NewStyle().WPct(100).
-							Grid(m.AutoFit(m.MinMax(m.TrackCells(9), m.Fr(1)))).
+						Style: m.NewStyle().W(m.Pct(100)).
+							Grid(m.AutoFit(m.MinMax(m.Track(m.Cells(9)), m.Fr(1)))).
 							GapXY(1, 1),
 					},
 						roleTile("Primary", m.RolePrimary, glass),
@@ -2377,7 +2378,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 						Skeleton: true,
 						Glass:    glass,
 						Rounded:  m.RadiusSM,
-						Style:    m.NewStyle().WPct(100).H(3),
+						Style:    m.NewStyle().W(m.Pct(100)).H(m.Cells(3)),
 					}),
 				},
 			},
@@ -2399,7 +2400,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 		Rounded:     m.RadiusSM,
 		Role:        role,
 		OnChange:    setActiveTab,
-		Style:       m.NewStyle().WPct(100).Flex(1),
+		Style:       m.NewStyle().W(m.Pct(100)).Flex(1),
 		Items: []m.TabItem{
 			{ID: "controls", Label: "Controls", Content: controlsTab},
 			{ID: "tokens", Label: "Palette & Island", Content: tokensTab},
@@ -2412,9 +2413,9 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 	if win.H < 38 {
 		rootPadY = 0
 	}
-	return m.VStack(
+	return m.Col(m.Props{Style: m.NewStyle().W(m.Pct(100)).H(m.Pct(100)).Pad(m.XY(2, rootPadY)).GapAll(1)},
 		m.Window(m.WindowProps{
-			Title: fmt.Sprintf("Neo Studio · %s (%s)", seeds[seedIdx].Name, tc.Mode),
+			Title: fmt.Sprintf("Neo Studio · %s (%s)", seeds[seedIdx].Name, th.Mode),
 		}),
 		header,
 		elevDeck,
@@ -2426,7 +2427,7 @@ var studioBody = m.View(func(c *m.Ctx) m.Node {
 			Commands: paletteCommands,
 			OnClose:  func() { setShowPalette(false) },
 		}),
-	).Gap(1).Style(m.NewStyle().WPct(100).HPct(100).PadXY(2, rootPadY))
+	)
 })
 
 var studio = m.View(func(*m.Ctx) m.Node {

@@ -24,7 +24,7 @@ func (e *Root) revealFocused() bool {
 	}
 	root, portals := e.host.Root, e.host.Portals
 	target := fm.anchor.node
-	if target == nil || target.focusID != id || !isNodeMounted(root, portals, target) {
+	if target == nil || target.props.ID != id || !isNodeMounted(root, portals, target) {
 		target = findFocusedNode(root, portals, id)
 	}
 	if target == nil || target.rect.Empty() {
@@ -53,14 +53,13 @@ func (e *Root) revealFocused() bool {
 	if outer == nil || (!reveal && !changed) {
 		return false
 	}
-	return e.revealThroughParents(target)
+	return e.revealThroughParents(target, target.rect)
 }
 
-// revealThroughParents projects the target through pending scroll offsets from
+// revealThroughParents projects goal, a part of the target, through pending scroll offsets from
 // the inside out so nested controlled and uncontrolled scroll parents update in
 // a single pass.
-func (e *Root) revealThroughParents(target *HostNode) bool {
-	goal := target.rect
+func (e *Root) revealThroughParents(target *HostNode, goal Rect) bool {
 	caret := Rect{}
 	caretSearched := false
 	shiftX, shiftY := 0, 0
@@ -91,13 +90,13 @@ func (e *Root) revealThroughParents(target *HostNode) bool {
 			x := revealOffset(p.scrollX, goal.X, goal.W, view.X, view.W, maxX)
 			y := revealOffset(p.scrollY, goal.Y, goal.H, view.Y, view.H, maxY)
 			dx, dy := p.scrollX-x, p.scrollY-y
-			if (dx != 0 || dy != 0) && (!p.controlledScroll || p.handlers.OnScroll != nil) {
-				if !p.controlledScroll {
+			if (dx != 0 || dy != 0) && (p.props.Scroll == nil || p.props.OnScroll != nil) {
+				if p.props.Scroll == nil {
 					p.scrollX, p.scrollY = x, y
 					p.markLayoutOnlyDirty()
 					p.paintDirty = true
 				}
-				if fn := p.handlers.OnScroll; fn != nil {
+				if fn := p.props.OnScroll; fn != nil {
 					e.reconciler.RunWithUrgentLane(func() { fn(ScrollOffset{X: x, Y: y}) })
 				}
 				changed = true
@@ -118,19 +117,14 @@ func revealOffset(offset, pos, size, start, span, limit int) int {
 	return min(limit, max(0, offset+delta))
 }
 
-func activeCaret(n *HostNode) Rect {
-	if n.cursor.Active {
-		x, y := n.contentRect.X+n.cursor.X, n.contentRect.Y+n.cursor.Y
-		if n.contentRect.Contains(x, y) {
-			return Rect{X: x, Y: y, W: 1, H: 1}
+func activeCaret(n *HostNode) (caret Rect) {
+	walk([]*HostNode{n}, func(n *HostNode) bool {
+		if x, y := n.contentRect.X+n.props.Cursor.X, n.contentRect.Y+n.props.Cursor.Y; n.props.Cursor.Active && n.contentRect.Contains(x, y) {
+			caret = Rect{X: x, Y: y, W: 1, H: 1}
 		}
-	}
-	for _, child := range n.children {
-		if caret := activeCaret(child); !caret.Empty() {
-			return caret
-		}
-	}
-	return Rect{}
+		return !caret.Empty()
+	})
+	return caret
 }
 
 // revealViewport reserves space occupied by sticky siblings of p without

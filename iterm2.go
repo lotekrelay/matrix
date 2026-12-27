@@ -39,75 +39,46 @@ func iterm2AppendImage(dst []byte, pb *Framebuffer, cols, rows int) []byte {
 	return append(dst, '\x07')
 }
 
-// tmuxWrapPassthrough wraps an escape sequence payload inside a tmux DCS
-// passthrough envelope (requires tmux `allow-passthrough on`), doubling internal ESC bytes.
-func tmuxWrapPassthrough(dst, seq []byte) []byte {
-	dst = append(dst, "\x1bPtmux;"...)
-	for _, b := range seq {
-		if b == 0x1b {
-			dst = append(dst, 0x1b, 0x1b)
-		} else {
-			dst = append(dst, b)
-		}
+// frameGraphics makes the graphics commands dst[from:], each ended by ST or BEL and with the cursor
+// position it draws at, reach the terminal of caps. Every graphics command but Sixel goes through here:
+//   - tmux draws Sixel itself, in the right pane, and says so in its DA1 reply, so Sixel is sent bare.
+//   - tmux knows neither the Kitty nor the iTerm2 protocol. Their commands go to the terminal outside it in
+//     passthrough envelopes (tmux needs `allow-passthrough on`), and so do the cursor positions, because
+//     tmux leaves the real cursor where it last drew. Those count from the corner of the outer terminal,
+//     which tmux gives an application no way to know, so these protocols are used inside tmux only if
+//     MATRIX_GRAPHICS or [WithCapabilities] asks for them.
+//
+// Each command gets an envelope of its own, as tmux drops one that outgrows its input buffer.
+func frameGraphics(dst []byte, from int, caps Capabilities) []byte {
+	if !caps.InTmux {
+		return dst
 	}
-	return append(dst, "\x1b\\"...)
+	seq := bytes.Clone(dst[from:])
+	dst = dst[:from]
+	for len(seq) > 0 {
+		n := len(seq)
+		if i := bytes.Index(seq, []byte("\x1b\\")); i >= 0 {
+			n = i + 2
+		}
+		dst = append(dst, "\x1bPtmux;"...)
+		dst = append(dst, bytes.ReplaceAll(seq[:n], []byte{0x1b}, []byte{0x1b, 0x1b})...)
+		dst = append(dst, "\x1b\\"...)
+		seq = seq[n:]
+	}
+	return dst
 }
 
-// encodeFullPixelFrame encodes a unified composited RGBA framebuffer for in-terminal
-// full-frame presentation across Kitty Graphics, iTerm2 OSC 1337, or DEC Sixel.
-func encodeFullPixelFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capabilities, frameID uint32) ([]byte, bool) {
-	if !fb.valid() || cols <= 0 || rows <= 0 {
-		return dst, false
-	}
-	origLen := len(dst)
-	syncOut := caps.SyncOutput
+// iterm2AppendFrame draws fb over the whole screen, as one synchronized update when syncOut is set.
+func iterm2AppendFrame(dst []byte, fb *Framebuffer, cols, rows int, caps Capabilities, syncOut bool) []byte {
 	if syncOut {
 		dst = append(dst, seqBeginSyncOutput...)
 	}
 	dst = append(dst, seqHideCursor...)
-	dst = appendCursorPos(dst, 1, 1)
-
-	var innerBuf []byte
-	target := &dst
-	if caps.InTmux {
-		target = &innerBuf
-	}
-
-	ok := false
-	switch {
-	case caps.KittyGraphics:
-		// Ping-pong between two dedicated image IDs outside kittyStore's ID range:
-		// zero flicker on swap and bounded GPU memory.
-		const fullFrameIDBase uint32 = 0x4E590000
-		curID := fullFrameIDBase + 1 + (frameID & 1)
-		prevID := fullFrameIDBase + 1 + ((frameID ^ 1) & 1)
-		*target = kittyAppendTransmit(*target, fb, curID, true)
-		*target = kittyAppendPlace(*target, kittyPlaceOptions{
-			ImageID:     curID,
-			PlacementID: 1,
-			Cols:        cols,
-			Rows:        rows,
-		})
-		if frameID > 1 {
-			*target = kittyAppendDelete(*target, prevID)
-		}
-		ok = true
-	case caps.ITerm2Graphics:
-		*target = iterm2AppendImage(*target, fb, cols, rows)
-		ok = true
-	case caps.Sixel:
-		*target = sixelAppendImage(*target, fb)
-		ok = true
-	}
-
-	if !ok {
-		return dst[:origLen], false
-	}
-	if caps.InTmux {
-		dst = tmuxWrapPassthrough(dst, innerBuf)
-	}
+	from := len(dst)
+	dst = iterm2AppendImage(appendCursorPos(dst, 1, 1), fb, cols, rows)
+	dst = frameGraphics(dst, from, caps)
 	if syncOut {
 		dst = append(dst, seqEndSyncOutput...)
 	}
-	return dst, true
+	return dst
 }

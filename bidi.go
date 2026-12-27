@@ -1,10 +1,10 @@
 package matrix
 
 import (
-	"strings"
+	"iter"
+	"slices"
 	"unicode/utf8"
 
-	"github.com/rivo/uniseg"
 	"golang.org/x/text/unicode/bidi"
 )
 
@@ -12,51 +12,39 @@ import (
 // first strong directional character according to UAX #9 rules P2 and P3.
 // Characters inside explicit isolate sequences (LRI, RLI, FSI through matching
 // PDI) are skipped, and [DirLTR] is returned when no strong character exists.
-func DetectDirection(text string) TextDirection {
-	depth := 0
-	dir, _ := stepDirection(text, &depth)
-	return dir
-}
+func DetectDirection(text string) TextDirection { return firstStrong(text, false) }
 
-func stepDirection(text string, isolateDepth *int) (TextDirection, bool) {
-	depth := *isolateDepth
+// firstStrong is [DetectDirection]. If isolated, text begins inside an isolate and only what comes before
+// its PDI counts.
+func firstStrong(text string, isolated bool) TextDirection {
+	depth := 0
 	for i := 0; i < len(text); {
-		b := text[i]
-		if b < utf8.RuneSelf {
+		if b := text[i]; b < utf8.RuneSelf {
 			if depth == 0 && ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) {
-				*isolateDepth = depth
-				return DirLTR, true
+				return DirLTR
 			}
 			i++
 			continue
 		}
-		p, sz := bidi.LookupString(text[i:])
-		if sz <= 0 {
-			i++
-			continue
-		}
-		i += sz
-		switch p.Class() {
-		case bidi.LRI, bidi.RLI, bidi.FSI:
+		p, size := bidi.LookupString(text[i:])
+		i += max(size, 1)
+		switch cls := p.Class(); {
+		case size == 0:
+		case cls == bidi.LRI || cls == bidi.RLI || cls == bidi.FSI:
 			depth++
-		case bidi.PDI:
-			if depth > 0 {
-				depth--
+		case cls == bidi.PDI:
+			if isolated && depth == 0 {
+				return DirLTR
 			}
-		case bidi.L:
-			if depth == 0 {
-				*isolateDepth = depth
-				return DirLTR, true
-			}
-		case bidi.R, bidi.AL:
-			if depth == 0 {
-				*isolateDepth = depth
-				return DirRTL, true
-			}
+			depth = max(0, depth-1)
+		case depth > 0:
+		case cls == bidi.L:
+			return DirLTR
+		case cls == bidi.R || cls == bidi.AL:
+			return DirRTL
 		}
 	}
-	*isolateDepth = depth
-	return DirLTR, false
+	return DirLTR
 }
 
 // ReorderBidi reorders text into terminal visual display order according to
@@ -67,53 +55,15 @@ func stepDirection(text string, isolateDepth *int) (TextDirection, bool) {
 // When dir is [DirLTR] or [DirAuto] and text contains no RTL or bidirectional
 // control characters, ReorderBidi returns text untouched without allocating.
 func ReorderBidi(text string, dir TextDirection) (visual string, resolved TextDirection) {
-	if text == "" {
-		if dir == DirRTL {
-			return "", DirRTL
-		}
-		return "", DirLTR
-	}
 	if dir != DirRTL && !containsRTL(text) {
 		return text, DirLTR
 	}
-	if !hasParagraphSeparator(text) {
-		return reorderBidiLine(text, dir)
+	// Plain text is one span: there is one reordering, and the styled one carries it.
+	spans, resolved := ReorderBidiSpans([]Span{{Text: text}}, dir)
+	if len(spans) == 0 {
+		return "", resolved
 	}
-
-	var sb strings.Builder
-	sb.Grow(len(text))
-	resolved = DirLTR
-	if dir == DirRTL {
-		resolved = DirRTL
-	}
-	haveResolved := false
-	start := 0
-	for i := 0; i < len(text); {
-		r, sz := utf8.DecodeRuneInString(text[i:])
-		if isParagraphSeparator(r) {
-			if i > start {
-				seg, segDir := reorderBidiLine(text[start:i], dir)
-				sb.WriteString(seg)
-				if !haveResolved {
-					resolved = segDir
-					haveResolved = true
-				}
-			}
-			sb.WriteString(text[i : i+sz])
-			i += sz
-			start = i
-			continue
-		}
-		i += sz
-	}
-	if start < len(text) {
-		seg, segDir := reorderBidiLine(text[start:], dir)
-		sb.WriteString(seg)
-		if !haveResolved {
-			resolved = segDir
-		}
-	}
-	return sb.String(), resolved
+	return spans[0].Text, resolved
 }
 
 // ReorderBidiSpans reorders styled inline [Span] runs into terminal visual
@@ -125,152 +75,113 @@ func ReorderBidi(text string, dir TextDirection) (visual string, resolved TextDi
 // control characters, ReorderBidiSpans returns spans untouched without
 // allocating.
 func ReorderBidiSpans(spans []Span, dir TextDirection) (visual []Span, resolved TextDirection) {
-	if len(spans) == 0 {
-		if dir == DirRTL {
-			return spans, DirRTL
-		}
-		return spans, DirLTR
-	}
-	hasRTL := false
-	totalBytes := 0
-	for i := range spans {
-		t := spans[i].Text
-		totalBytes += len(t)
-		if !hasRTL && containsRTL(t) {
-			hasRTL = true
-		}
-	}
-	if totalBytes == 0 {
-		if dir == DirRTL {
-			return spans, DirRTL
-		}
-		return spans, DirLTR
-	}
-	if dir != DirRTL && !hasRTL {
-		return spans, DirLTR
-	}
-
-	var jb strings.Builder
-	jb.Grow(totalBytes)
-	spanEnds := make([]int, len(spans))
-	for i := range spans {
-		jb.WriteString(spans[i].Text)
-		spanEnds[i] = jb.Len()
-	}
-	joined := jb.String()
-
-	type spanCluster struct {
-		text    string
-		spanIdx int
-		level   uint8
-		sep     bool
-	}
-
-	clusters := make([]spanCluster, 0, len(joined))
-	spanIdx := 0
-	byteOff := 0
-	hasSep := false
-	rem := joined
-	state := -1
-	for len(rem) > 0 {
-		var cl string
-		cl, rem, _, state = uniseg.FirstGraphemeClusterInString(rem, state)
-		for spanIdx < len(spanEnds)-1 && byteOff >= spanEnds[spanIdx] {
-			spanIdx++
-		}
-		r, _ := utf8.DecodeRuneInString(cl)
-		sep := isParagraphSeparator(r)
-		if sep {
-			hasSep = true
-		}
-		clusters = append(clusters, spanCluster{
-			text:    cl,
-			spanIdx: spanIdx,
-			sep:     sep,
-		})
-		byteOff += len(cl)
-	}
-
 	resolved = DirLTR
 	if dir == DirRTL {
 		resolved = DirRTL
+	} else if !slices.ContainsFunc(spans, func(sp Span) bool { return containsRTL(sp.Text) }) {
+		return spans, resolved
 	}
-	applySegment := func(seg []spanCluster, segText string, setResolved *bool) {
-		if len(seg) == 0 {
+	text := joinSpanText(spans)
+	toks := make([]textTok, 0, utf8.RuneCountInString(text))
+	at, sp, end := 0, -1, 0
+	for state := -1; text != ""; {
+		var tok textTok
+		tok.text, text, tok.r, tok.w, state = nextCluster(text, state)
+		for at >= end {
+			sp++
+			end += len(spans[sp].Text)
+		}
+		tok.st = &spans[sp].Style
+		at += len(tok.text)
+		toks = append(toks, tok)
+	}
+	first := true
+	for para := range bidiParagraphs(toks) {
+		base := resolveBidi(para, dir)
+		if first {
+			resolved, first = base, false
+		}
+		orderBidi(para, base)
+	}
+	return tokSpans(toks), resolved
+}
+
+// level returns the embedding level of a paragraph with base direction d.
+func (d TextDirection) level() uint8 {
+	if d == DirRTL {
+		return 1
+	}
+	return 0
+}
+
+// bidiParagraphs yields the paragraphs of UAX #9 in toks, without the separators between them.
+func bidiParagraphs(toks []textTok) iter.Seq[[]textTok] {
+	return func(yield func([]textTok) bool) {
+		start := 0
+		for i := range toks {
+			if isParagraphSeparator(toks[i].r) {
+				if i > start && !yield(toks[start:i]) {
+					return
+				}
+				start = i + 1
+			}
+		}
+		if start < len(toks) {
+			yield(toks[start:])
+		}
+	}
+}
+
+// resolveBidi sets the embedding levels of whole paragraphs and returns their base direction, which is
+// that of their first strong character if dir is [DirAuto].
+func resolveBidi(toks []textTok, dir TextDirection) TextDirection {
+	if dir == DirAuto {
+		dir = DetectDirection(joinToks(toks))
+	}
+	for para := range bidiParagraphs(toks) {
+		levels := bidiLevels(joinToks(para), dir)
+		at := 0
+		for i := range para {
+			para[i].level = levels[at]
+			at += utf8.RuneCountInString(para[i].text)
+		}
+	}
+	return dir
+}
+
+// orderBidi puts the clusters of a line whose levels are resolved in visual order (UAX #9 rules L1, L2 and L4).
+func orderBidi(line []textTok, base TextDirection) {
+	for part := range bidiParagraphs(line) {
+		resetTrailing(part, base.level())
+		highest, lowestOdd := uint8(0), uint8(bidiMaxDepth+2)
+		for i := range part {
+			lvl := part[i].level
+			highest = max(highest, lvl)
+			if lvl&1 != 0 {
+				lowestOdd = min(lowestOdd, lvl)
+				part[i].text = mirrorCluster(part[i].text)
+			}
+		}
+		for lvl := highest; lvl >= lowestOdd; lvl-- {
+			for i := 0; i < len(part); i++ {
+				from := i
+				for i < len(part) && part[i].level >= lvl {
+					i++
+				}
+				slices.Reverse(part[from:i])
+			}
+		}
+	}
+}
+
+// resetTrailing gives the white space and controls that end a line the base level (UAX #9 rule L1).
+func resetTrailing(line []textTok, base uint8) {
+	for i := len(line) - 1; i >= 0; i-- {
+		if p, _ := bidi.LookupRune(line[i].r); !isBidiSpace(p.Class()) {
 			return
 		}
-		levels, segDir := computeBidiLevels(segText, dir)
-		if !*setResolved {
-			resolved = segDir
-			*setResolved = true
-		}
-		baseLevel := uint8(0)
-		if segDir == DirRTL {
-			baseLevel = 1
-		}
-		runeIdx := 0
-		for i := range seg {
-			if runeIdx < len(levels) {
-				seg[i].level = levels[runeIdx]
-			} else {
-				seg[i].level = baseLevel
-			}
-			runeIdx += utf8.RuneCountInString(seg[i].text)
-		}
-		reorderClustersL2(seg, func(c spanCluster) uint8 { return c.level })
-		for i := range seg {
-			if seg[i].level&1 != 0 {
-				seg[i].text = mirrorCluster(seg[i].text)
-			}
-		}
+		line[i].level = base
 	}
-
-	haveResolved := false
-	if !hasSep {
-		applySegment(clusters, joined, &haveResolved)
-	} else {
-		segStart := 0
-		segByteStart := 0
-		curByte := 0
-		for i := range clusters {
-			if clusters[i].sep {
-				if i > segStart {
-					applySegment(clusters[segStart:i], joined[segByteStart:curByte], &haveResolved)
-				}
-				curByte += len(clusters[i].text)
-				segStart = i + 1
-				segByteStart = curByte
-				continue
-			}
-			curByte += len(clusters[i].text)
-		}
-		if segStart < len(clusters) {
-			applySegment(clusters[segStart:], joined[segByteStart:], &haveResolved)
-		}
-	}
-
-	out := make([]Span, 0, len(spans))
-	var run strings.Builder
-	curSpan := -1
-	flush := func() {
-		if curSpan >= 0 && run.Len() > 0 {
-			out = append(out, Span{
-				Text:  run.String(),
-				Style: spans[curSpan].Style,
-			})
-			run.Reset()
-		}
-	}
-	for i := range clusters {
-		c := clusters[i]
-		if c.spanIdx != curSpan {
-			flush()
-			curSpan = c.spanIdx
-		}
-		run.WriteString(c.text)
-	}
-	flush()
-	return out, resolved
 }
 
 const bidiMaxDepth = 125
@@ -319,16 +230,6 @@ func isRTLOrBidiControl(r rune) bool {
 	return false
 }
 
-func isBidiControlRune(r rune) bool {
-	switch r {
-	case '\u061c', '\u200e', '\u200f',
-		'\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
-		'\u2066', '\u2067', '\u2068', '\u2069':
-		return true
-	}
-	return false
-}
-
 func isParagraphSeparator(r rune) bool {
 	switch r {
 	case '\n', '\r', '\u001c', '\u001d', '\u001e', '\u0085', '\u2029':
@@ -337,94 +238,9 @@ func isParagraphSeparator(r rune) bool {
 	return false
 }
 
-func hasParagraphSeparator(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b == '\n' || b == '\r' || b == 0x1c || b == 0x1d || b == 0x1e {
-			return true
-		}
-		if b >= utf8.RuneSelf {
-			r, sz := utf8.DecodeRuneInString(s[i:])
-			if r == '\u0085' || r == '\u2029' {
-				return true
-			}
-			i += sz - 1
-		}
-	}
-	return false
-}
-
-func reorderBidiLine(line string, dir TextDirection) (string, TextDirection) {
-	if line == "" {
-		if dir == DirRTL {
-			return "", DirRTL
-		}
-		return "", DirLTR
-	}
-	levels, resolved := computeBidiLevels(line, dir)
-	baseLevel := uint8(0)
-	if resolved == DirRTL {
-		baseLevel = 1
-	}
-
-	hasOdd := false
-	for _, lvl := range levels {
-		if lvl&1 != 0 {
-			hasOdd = true
-			break
-		}
-	}
-	if !hasOdd {
-		return line, resolved
-	}
-
-	type textCluster struct {
-		text  string
-		level uint8
-	}
-	clusters := make([]textCluster, 0, len(levels))
-	rem := line
-	state := -1
-	runeIdx := 0
-	for len(rem) > 0 {
-		var cl string
-		cl, rem, _, state = uniseg.FirstGraphemeClusterInString(rem, state)
-		lvl := baseLevel
-		if runeIdx < len(levels) {
-			lvl = levels[runeIdx]
-		}
-		clusters = append(clusters, textCluster{text: cl, level: lvl})
-		runeIdx += utf8.RuneCountInString(cl)
-	}
-
-	reorderClustersL2(clusters, func(c textCluster) uint8 { return c.level })
-
-	var sb strings.Builder
-	sb.Grow(len(line))
-	for _, c := range clusters {
-		if c.level&1 != 0 {
-			sb.WriteString(mirrorCluster(c.text))
-		} else {
-			sb.WriteString(c.text)
-		}
-	}
-	return sb.String(), resolved
-}
-
-func computeBidiLevels(text string, dir TextDirection) ([]uint8, TextDirection) {
-	detected := DetectDirection(text)
-	resolved := detected
-	switch dir {
-	case DirLTR:
-		resolved = DirLTR
-	case DirRTL:
-		resolved = DirRTL
-	}
-	baseLevel := uint8(0)
-	if resolved == DirRTL {
-		baseLevel = 1
-	}
-
+// bidiLevels returns the embedding level of every rune of a paragraph with base direction dir.
+func bidiLevels(text string, dir TextDirection) []uint8 {
+	baseLevel := dir.level()
 	classes := make([]bidi.Class, 0, len(text))
 	hasExplicit := false
 	for i := 0; i < len(text); {
@@ -440,7 +256,7 @@ func computeBidiLevels(text string, dir TextDirection) ([]uint8, TextDirection) 
 	n := len(classes)
 	levels := make([]uint8, n)
 	if n == 0 {
-		return levels, resolved
+		return levels
 	}
 	for i := range levels {
 		levels[i] = baseLevel
@@ -448,9 +264,9 @@ func computeBidiLevels(text string, dir TextDirection) ([]uint8, TextDirection) 
 
 	var para bidi.Paragraph
 	syntheticPrefix := false
-	if resolved == DirRTL {
+	if dir == DirRTL {
 		_, _ = para.SetString(text, bidi.DefaultDirection(bidi.RightToLeft))
-	} else if detected == DirRTL {
+	} else if DetectDirection(text) == DirRTL {
 		// Prepend U+200E (LRM) to force paragraph embedding level 0 because
 		// x/text/unicode/bidi's DefaultDirection(LeftToRight) leaves the level implicit.
 		syntheticPrefix = true
@@ -460,12 +276,12 @@ func computeBidiLevels(text string, dir TextDirection) ([]uint8, TextDirection) 
 	}
 	order, err := para.Order()
 	if err != nil || order.NumRuns() == 0 {
-		return levels, resolved
+		return levels
 	}
 
 	var expLevels []uint8
 	if hasExplicit {
-		expLevels = computeExplicitLevels(classes, baseLevel)
+		expLevels = computeExplicitLevels(text, classes, baseLevel)
 	}
 
 	prevStrong := bidi.ON
@@ -535,7 +351,7 @@ func computeBidiLevels(text string, dir TextDirection) ([]uint8, TextDirection) 
 	if hasExplicit {
 		applyRuleL1(levels, classes, baseLevel)
 	}
-	return levels, resolved
+	return levels
 }
 
 func isExplicitControlClass(c bidi.Class) bool {
@@ -547,7 +363,7 @@ func isExplicitControlClass(c bidi.Class) bool {
 	return false
 }
 
-func computeExplicitLevels(classes []bidi.Class, baseLevel uint8) []uint8 {
+func computeExplicitLevels(text string, classes []bidi.Class, baseLevel uint8) []uint8 {
 	type status struct {
 		level   uint8
 		isolate bool
@@ -559,7 +375,10 @@ func computeExplicitLevels(classes []bidi.Class, baseLevel uint8) []uint8 {
 	overflowEmbedding := 0
 	validIsolate := 0
 
-	for i, cls := range classes {
+	i := -1
+	for at, r := range text {
+		i++
+		cls := classes[i]
 		cur := stack[len(stack)-1].level
 		switch cls {
 		case bidi.RLE, bidi.RLO:
@@ -580,7 +399,7 @@ func computeExplicitLevels(classes []bidi.Class, baseLevel uint8) []uint8 {
 			}
 		case bidi.RLI, bidi.LRI, bidi.FSI:
 			exp[i] = cur
-			rtl := cls == bidi.RLI || (cls == bidi.FSI && detectClassDirection(classes[i+1:]) == DirRTL)
+			rtl := cls == bidi.RLI || (cls == bidi.FSI && firstStrong(text[at+utf8.RuneLen(r):], true) == DirRTL)
 			var next uint8
 			if rtl {
 				next = (cur + 1) | 1
@@ -621,30 +440,6 @@ func computeExplicitLevels(classes []bidi.Class, baseLevel uint8) []uint8 {
 		}
 	}
 	return exp
-}
-
-func detectClassDirection(classes []bidi.Class) TextDirection {
-	depth := 0
-	for _, cls := range classes {
-		switch cls {
-		case bidi.LRI, bidi.RLI, bidi.FSI:
-			depth++
-		case bidi.PDI:
-			if depth == 0 {
-				return DirLTR
-			}
-			depth--
-		case bidi.L:
-			if depth == 0 {
-				return DirLTR
-			}
-		case bidi.R, bidi.AL:
-			if depth == 0 {
-				return DirRTL
-			}
-		}
-	}
-	return DirLTR
 }
 
 func level2NumericPrefix(classes []bidi.Class, prevStrongAL bool) int {
@@ -742,56 +537,19 @@ func level2NumericPrefix(classes []bidi.Class, prevStrongAL bool) int {
 	return end
 }
 
-func applyRuleL1(levels []uint8, classes []bidi.Class, baseLevel uint8) {
-	isL1Resettable := func(c bidi.Class) bool {
-		switch c {
-		case bidi.WS, bidi.FSI, bidi.LRI, bidi.RLI, bidi.PDI,
-			bidi.LRE, bidi.RLE, bidi.LRO, bidi.RLO, bidi.PDF, bidi.BN:
-			return true
-		}
-		return false
-	}
-	for i, c := range classes {
-		if c == bidi.S || c == bidi.B {
-			levels[i] = baseLevel
-			for j := i - 1; j >= 0 && isL1Resettable(classes[j]); j-- {
-				levels[j] = baseLevel
-			}
-		}
-	}
-	for j := len(classes) - 1; j >= 0 && isL1Resettable(classes[j]); j-- {
-		levels[j] = baseLevel
-	}
+// isBidiSpace reports whether rule L1 resets characters of class c.
+func isBidiSpace(c bidi.Class) bool {
+	return c == bidi.WS || c == bidi.BN || isExplicitControlClass(c)
 }
 
-func reorderClustersL2[T any](items []T, levelOf func(T) uint8) {
-	var maxLevel uint8
-	lowestOdd := uint8(bidiMaxDepth + 2)
-	for _, item := range items {
-		lvl := levelOf(item)
-		if lvl > maxLevel {
-			maxLevel = lvl
-		}
-		if lvl&1 != 0 && lvl < lowestOdd {
-			lowestOdd = lvl
-		}
-	}
-	if lowestOdd > maxLevel {
-		return
-	}
-	for lvl := int(maxLevel); lvl >= int(lowestOdd); lvl-- {
-		for i := 0; i < len(items); i++ {
-			if int(levelOf(items[i])) < lvl {
-				continue
+// applyRuleL1 gives tabs and the white space before them the base level.
+func applyRuleL1(levels []uint8, classes []bidi.Class, baseLevel uint8) {
+	for i, c := range classes {
+		if c == bidi.S {
+			levels[i] = baseLevel
+			for j := i - 1; j >= 0 && isBidiSpace(classes[j]); j-- {
+				levels[j] = baseLevel
 			}
-			end := i + 1
-			for end < len(items) && int(levelOf(items[end])) >= lvl {
-				end++
-			}
-			for l, r := i, end-1; l < r; l, r = l+1, r-1 {
-				items[l], items[r] = items[r], items[l]
-			}
-			i = end
 		}
 	}
 }

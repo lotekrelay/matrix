@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 // GraphicsMode selects how a declarative [Pixels] or [Framebuffer] element is rasterized to the terminal.
@@ -221,16 +222,7 @@ func (fb *Framebuffer) Clear(c Color) {
 	if len(fb.Pix) < 4 {
 		return
 	}
-	r, g, b := c.ResolveRGB()
-	a := c.A
-	if r == 0 && g == 0 && b == 0 && a == 0 {
-		clear(fb.Pix)
-		return
-	}
-	fb.Pix[0] = r
-	fb.Pix[1] = g
-	fb.Pix[2] = b
-	fb.Pix[3] = a
+	fb.Pix[0], fb.Pix[1], fb.Pix[2], fb.Pix[3] = c.R, c.G, c.B, c.A
 	for filled := 4; filled < len(fb.Pix); filled *= 2 {
 		copy(fb.Pix[filled:], fb.Pix[:filled])
 	}
@@ -266,36 +258,25 @@ func (fb *Framebuffer) SetPixel(x, y int, c Color) {
 	if x < 0 || y < 0 || x >= fb.Width || y >= fb.Height || !c.IsSet() {
 		return
 	}
-	sr, sg, sb := c.ResolveRGB()
-	blendStraightOver(fb.Pix, (y*fb.Width+x)*4, sr, sg, sb, c.A)
+	blendStraightOver(fb.Pix, (y*fb.Width+x)*4, c.R, c.G, c.B, c.A)
 }
 
 // FillRect fills an axis-aligned pixel rectangle (x, y, w, h) with c.
 func (fb *Framebuffer) FillRect(x, y, w, h int, c Color) {
-	if !fb.valid() || w <= 0 || h <= 0 || !c.IsSet() {
+	if !fb.valid() || c.A == 0 {
 		return
 	}
-	x0 := max(0, x)
-	y0 := max(0, y)
-	x1 := min(fb.Width, x+w)
-	y1 := min(fb.Height, y+h)
+	x0, x1 := clipSpan(x, w, fb.Width)
+	y0, y1 := clipSpan(y, h, fb.Height)
 	if x0 >= x1 || y0 >= y1 {
 		return
 	}
-	sa := c.A
-	if sa == 0 {
-		return
-	}
-	if sa == 255 {
-		sr, sg, sb := c.ResolveRGB()
+	if c.A == 255 {
 		rowBytes := (x1 - x0) * 4
 		stride := fb.Width * 4
 		firstOff := y0*stride + x0*4
 		firstRow := fb.Pix[firstOff : firstOff+rowBytes]
-		firstRow[0] = sr
-		firstRow[1] = sg
-		firstRow[2] = sb
-		firstRow[3] = 255
+		firstRow[0], firstRow[1], firstRow[2], firstRow[3] = c.R, c.G, c.B, 255
 		for filled := 4; filled < rowBytes; filled *= 2 {
 			copy(firstRow[filled:], firstRow[:filled])
 		}
@@ -312,49 +293,81 @@ func (fb *Framebuffer) FillRect(x, y, w, h int, c Color) {
 	}
 }
 
+// clipSpan is the part of the n pixels from start on that lies in [0, limit). It is empty if from >= to.
+func clipSpan(start, n, limit int) (from, to int) {
+	if n <= 0 {
+		return 0, 0
+	}
+	if start <= limit-n {
+		limit = start + n
+	}
+	return max(0, start), limit
+}
+
 // StrokeRect outlines a 1-pixel rectangle border at (x, y, w, h) in c.
 func (fb *Framebuffer) StrokeRect(x, y, w, h int, c Color) {
 	if w <= 0 || h <= 0 || !c.IsSet() {
 		return
 	}
-	fb.DrawLine(x, y, x+w-1, y, c)
+	fb.FillRect(x, y, w, 1, c)
 	if h > 1 {
-		fb.DrawLine(x, y+h-1, x+w-1, y+h-1, c)
+		fb.FillRect(x, y+h-1, w, 1, c)
 	}
-	if h > 2 {
-		fb.DrawLine(x, y+1, x, y+h-2, c)
-		if w > 1 {
-			fb.DrawLine(x+w-1, y+1, x+w-1, y+h-2, c)
-		}
+	fb.FillRect(x, y+1, 1, h-2, c)
+	if w > 1 {
+		fb.FillRect(x+w-1, y+1, 1, h-2, c)
 	}
 }
 
 // DrawLine draws an integer Bresenham line from (x0, y0) to (x1, y1).
 func (fb *Framebuffer) DrawLine(x0, y0, x1, y1 int, c Color) {
-	dx := absInt(x1 - x0)
-	dy := absInt(y1 - y0)
-	sx := -1
-	if x0 < x1 {
-		sx = 1
+	if !fb.valid() || !c.IsSet() {
+		return
 	}
-	sy := -1
-	if y0 < y1 {
-		sy = 1
+	distance := func(p, q int) uint64 { return uint64(max(p, q)) - uint64(min(p, q)) }
+	// a runs along the axis on which the line is longer, b across it.
+	a0, a1, b0, b1, limit := x0, x1, y0, y1, fb.Width
+	steep := distance(y0, y1) > distance(x0, x1)
+	if steep {
+		a0, a1, b0, b1, limit = y0, y1, x0, x1, fb.Height
 	}
-	err := dx - dy
+	if max(a0, a1) < 0 || min(a0, a1) >= limit {
+		return
+	}
+	along, across := distance(a0, a1), distance(b0, b1)
+	a, end := clamp(a0, 0, limit-1), clamp(a1, 0, limit-1)
+	// At a, the line is steps + rem/along pixels away from b0.
+	var steps, rem uint64
+	if along > 0 {
+		hi, lo := bits.Mul64(distance(a0, a), across)
+		steps, rem = bits.Div64(hi, lo, along)
+	}
 	for {
-		fb.SetPixel(x0, y0, c)
-		if x0 == x1 && y0 == y1 {
-			break
+		off := int(steps)
+		if rem > along-rem {
+			off++
 		}
-		e2 := 2 * err
-		if e2 > -dy {
-			err -= dy
-			x0 += sx
+		if b1 < b0 {
+			off = -off
 		}
-		if e2 < dx {
-			err += dx
-			y0 += sy
+		if steep {
+			fb.SetPixel(b0+off, a, c)
+		} else {
+			fb.SetPixel(a, b0+off, c)
+		}
+		if a == end {
+			return
+		}
+		if a0 < a1 {
+			a++
+		} else {
+			a--
+		}
+		if rem >= along-across {
+			rem -= along - across
+			steps++
+		} else {
+			rem += across
 		}
 	}
 }
@@ -366,14 +379,13 @@ func (fb *Framebuffer) DrawLineAA(x0, y0, x1, y1 float64, c Color) {
 		math.IsInf(x0, 0) || math.IsInf(y0, 0) || math.IsInf(x1, 0) || math.IsInf(y1, 0) {
 		return
 	}
-	r, g, b := c.ResolveRGB()
 	baseA := float64(c.A)
 	plot := func(x, y int, cov float64) {
 		if cov <= 0 {
 			return
 		}
 		if a := uint8(math.Round(baseA * min(1, cov))); a > 0 {
-			fb.SetPixel(x, y, RGBA(r, g, b, a))
+			fb.SetPixel(x, y, RGBA(c.R, c.G, c.B, a))
 		}
 	}
 	absDX := math.Abs(x1 - x0)
@@ -484,17 +496,20 @@ func (fb *Framebuffer) DrawCircle(cx, cy, r int, c Color) {
 		fb.SetPixel(cx, cy, c)
 		return
 	}
+	// The four points that quarter turns make of (dx, dy).
+	turns := func(dx, dy int) {
+		fb.SetPixel(cx+dx, cy+dy, c)
+		fb.SetPixel(cx-dy, cy+dx, c)
+		fb.SetPixel(cx-dx, cy-dy, c)
+		fb.SetPixel(cx+dy, cy-dx, c)
+	}
 	x, y := r, 0
 	err := 1 - r
 	for x >= y {
-		fb.SetPixel(cx+x, cy+y, c)
-		fb.SetPixel(cx+y, cy+x, c)
-		fb.SetPixel(cx-y, cy+x, c)
-		fb.SetPixel(cx-x, cy+y, c)
-		fb.SetPixel(cx-x, cy-y, c)
-		fb.SetPixel(cx-y, cy-x, c)
-		fb.SetPixel(cx+y, cy-x, c)
-		fb.SetPixel(cx+x, cy-y, c)
+		turns(x, y)
+		if y > 0 && x > y { // Otherwise (y, x) is one of the same four.
+			turns(y, x)
+		}
 		y++
 		if err < 0 {
 			err += 2*y + 1
@@ -505,23 +520,19 @@ func (fb *Framebuffer) DrawCircle(cx, cy, r int, c Color) {
 	}
 }
 
-// FillCircle draws a filled circle centered at (cx, cy) with radius r.
+// FillCircle draws a filled circle with smooth edges, centered at (cx, cy). Like the outline of
+// [Framebuffer.DrawCircle] it reaches r pixels from the center pixel to each side.
 func (fb *Framebuffer) FillCircle(cx, cy, r int, c Color) {
-	if r < 0 || !c.IsSet() {
+	if r < 0 || !fb.valid() || !c.IsSet() {
 		return
 	}
-	r2 := r * r
-	y0 := max(0, cy-r)
-	y1 := min(fb.Height-1, cy+r)
-	for py := y0; py <= y1; py++ {
-		dy := py - cy
-		dxMax := int(math.Floor(math.Sqrt(float64(r2 - dy*dy))))
-		x0 := max(0, cx-dxMax)
-		x1 := min(fb.Width-1, cx+dxMax)
-		for px := x0; px <= x1; px++ {
-			fb.SetPixel(px, py, c)
-		}
-	}
+	fb.fillCircle(float64(cx)+0.5, float64(cy)+0.5, float64(r)+0.5, c)
+}
+
+func (fb *Framebuffer) fillCircle(cx, cy, rad float64, c Color) {
+	x0, x1 := int(max(0, cx-rad-1)), int(min(float64(fb.Width), cx+rad+2))
+	y0, y1 := int(max(0, cy-rad-1)), int(min(float64(fb.Height), cy+rad+2))
+	fillShape(fb, x0, y0, x1-x0, y1-y0, c, func(px, py float64) float64 { return math.Sqrt((px-cx)*(px-cx)+(py-cy)*(py-cy)) - rad })
 }
 
 // FillTriangle rasterizes a filled triangle with vertices (x0, y0), (x1, y1), and (x2, y2).
@@ -529,7 +540,8 @@ func (fb *Framebuffer) FillTriangle(x0, y0, x1, y1, x2, y2 int, c Color) {
 	fb.FillPolygon([][2]int{{x0, y0}, {x1, y1}, {x2, y2}}, c)
 }
 
-// FillPolygon rasterizes a filled simple polygon using scanline even-odd fill.
+// FillPolygon rasterizes a filled simple polygon using scanline even-odd fill. It fills the pixels whose
+// centers are inside, so polygons that share an edge neither overlap nor leave a gap there.
 func (fb *Framebuffer) FillPolygon(pts [][2]int, c Color) {
 	n := len(pts)
 	if n < 3 || !c.IsSet() {
@@ -552,42 +564,32 @@ func (fb *Framebuffer) FillPolygon(pts [][2]int, c Color) {
 		fy := float64(y) + 0.5
 		j := n - 1
 		for i := range n {
-			yi := float64(pts[i][1])
-			yj := float64(pts[j][1])
-			if (yi <= fy && yj > fy) || (yj <= fy && yi > fy) {
-				xi := float64(pts[i][0])
-				xj := float64(pts[j][0])
-				ix := xi + (fy-yi)*(xj-xi)/(yj-yi)
-				xs = append(xs, int(math.Round(ix)))
+			// From top to bottom, so that a shared edge is the same for both its polygons.
+			p, q := pts[i], pts[j]
+			if p[1] > q[1] {
+				p, q = q, p
+			}
+			px, py, qx, qy := float64(p[0]), float64(p[1]), float64(q[0]), float64(q[1])
+			if py <= fy && qy > fy {
+				ix := px + (fy-py)*(qx-px)/(qy-py)
+				xs = append(xs, int(math.Ceil(min(max(ix-0.5, 0), float64(fb.Width)))))
 			}
 			j = i
 		}
 		slices.Sort(xs)
 		for i := 0; i+1 < len(xs); i += 2 {
-			xStart := max(0, xs[i])
-			xEnd := min(fb.Width-1, xs[i+1])
-			for px := xStart; px <= xEnd; px++ {
-				fb.SetPixel(px, y, c)
-			}
+			fb.FillRect(xs[i], y, xs[i+1]-xs[i], 1, c)
 		}
 	}
 }
 
 // SubImage returns a copied sub-rectangle of fb clamped to bounds.
 func (fb *Framebuffer) SubImage(x, y, w, h int) *Framebuffer {
-	if !fb.valid() || w <= 0 || h <= 0 {
+	if !fb.valid() {
 		return NewFramebuffer(0, 0)
 	}
-	x0 := max(0, x)
-	y0 := max(0, y)
-	x1 := fb.Width
-	if x <= fb.Width-w {
-		x1 = x + w
-	}
-	y1 := fb.Height
-	if y <= fb.Height-h {
-		y1 = y + h
-	}
+	x0, x1 := clipSpan(x, w, fb.Width)
+	y0, y1 := clipSpan(y, h, fb.Height)
 	if x1 <= x0 || y1 <= y0 {
 		return NewFramebuffer(0, 0)
 	}
@@ -609,55 +611,147 @@ func (fb *Framebuffer) BlitScaled(src *Framebuffer) {
 	src.ScaleInto(fb, fb.Width, fb.Height)
 }
 
-// ScaleTo resizes fb to dstW x dstH using area-averaging box filtering when shrinking
-// and bilinear interpolation when enlarging.
+// ScaleTo returns fb scaled to dstW x dstH. An axis that shrinks averages the area each new pixel covers,
+// one that grows interpolates linearly.
 func (fb *Framebuffer) ScaleTo(dstW, dstH int) *Framebuffer {
 	out := NewFramebuffer(dstW, dstH)
 	fb.ScaleInto(out, dstW, dstH)
 	return out
 }
 
-// ScaleInto resizes fb into dst at dstW x dstH, reusing dst's backing slice across frames.
+// ScaleInto is [Framebuffer.ScaleTo] into dst, reusing dst's backing slice across frames.
 func (fb *Framebuffer) ScaleInto(dst *Framebuffer, dstW, dstH int) {
 	if dst == nil {
 		return
 	}
-	need, ok := framebufferBytes(dstW, dstH)
-	if !ok {
-		dst.Width = 0
-		dst.Height = 0
-		dst.Pix = dst.Pix[:0]
+	if dst == fb {
+		fb = &Framebuffer{Width: fb.Width, Height: fb.Height, Pix: slices.Clone(fb.Pix)}
+	}
+	dst.Resize(dstW, dstH)
+	if !fb.valid() || !dst.valid() {
 		return
 	}
-	if !fb.valid() {
-		dst.Resize(dstW, dstH)
-		return
-	}
-	if cap(dst.Pix) >= need {
-		dst.Pix = dst.Pix[:need]
-	} else {
-		dst.Pix = make([]byte, need)
-	}
-	dst.Width = dstW
-	dst.Height = dstH
-
 	if dstW == fb.Width && dstH == fb.Height {
-		copy(dst.Pix, fb.Pix[:need])
+		copy(dst.Pix, fb.Pix)
 		return
 	}
-	scaleX := float64(fb.Width) / float64(dstW)
-	scaleY := float64(fb.Height) / float64(dstH)
+	s := scalers.Get().(*scaler)
+	defer scalers.Put(s)
+	s.scale(dst, fb, pixelRect{W: fb.Width, H: fb.Height}, dstW, dstH, pixelRect{W: dstW, H: dstH})
+}
 
-	for dy := range dstH {
-		rowOff := dy * dstW * 4
-		for dx := range dstW {
-			r, g, b, a := fb.sampleAreaOrBilinear(dx, dy, scaleX, scaleY)
-			off := rowOff + dx*4
-			dst.Pix[off+0] = r
-			dst.Pix[off+1] = g
-			dst.Pix[off+2] = b
-			dst.Pix[off+3] = a
+// scaler holds the scratch space of one scaling operation.
+type scaler struct {
+	out   Framebuffer // For callers that need the result only for a moment.
+	cols  []scaleSpan
+	lines [2][]uint64 // The last source rows, scaled horizontally.
+	sum   []uint64
+}
+
+var scalers = sync.Pool{New: func() any { return new(scaler) }}
+
+// scaleSpan is the source pixels [first, last] that one scaled pixel is made of on one axis, and the
+// weights of the first, of the last, and of each between them.
+type scaleSpan struct {
+	first, last     int
+	head, tail, mid uint64
+}
+
+// scaleSpanAt returns the span of pixel i of an axis that is scaled from n to m pixels. The weights of
+// a span add up to n if the axis shrinks, else to 2m.
+func scaleSpanAt(i, n, m int) scaleSpan {
+	at, n64, m64 := int64(i), int64(n), int64(m)
+	if n >= m {
+		from, to := at*n64, (at+1)*n64 // In units of 1/m source pixels.
+		first, last := from/m64, (to-1)/m64
+		if first == last {
+			return scaleSpan{first: int(first), last: int(first), head: uint64(n)}
 		}
+		return scaleSpan{int(first), int(last), uint64((first+1)*m64 - from), uint64(to - last*m64), uint64(m)}
+	}
+	unit := 2 * m64
+	center := max(0, (2*at+1)*n64-m64) // Relative to the center of source pixel 0.
+	first, tail := center/unit, center%unit
+	if first >= n64-1 {
+		return scaleSpan{first: n - 1, last: n - 1, head: uint64(unit)}
+	}
+	return scaleSpan{first: int(first), last: int(first) + 1, head: uint64(unit - tail), tail: uint64(tail)}
+}
+
+// scale scales the rectangle src of fb to w x h pixels and draws the part win of the result into dst,
+// which takes the size of win.
+func (s *scaler) scale(dst, fb *Framebuffer, src pixelRect, w, h int, win pixelRect) {
+	dst.Resize(win.W, win.H)
+	s.cols = s.cols[:0]
+	for x := range win.W {
+		s.cols = append(s.cols, scaleSpanAt(win.X+x, src.W, w))
+	}
+	n := win.W * 4
+	s.sum = slices.Grow(s.sum[:0], n)[:n]
+	for i := range s.lines {
+		s.lines[i] = slices.Grow(s.lines[i][:0], n)[:n]
+	}
+	held := [2]int{-1, -1}
+	total := uint64(1) // The weight of all source pixels of one scaled pixel.
+	for _, axis := range [2][2]int{{src.W, w}, {src.H, h}} {
+		if axis[0] >= axis[1] {
+			total *= uint64(axis[0])
+		} else {
+			total *= 2 * uint64(axis[1])
+		}
+	}
+	for y := range win.H {
+		clear(s.sum)
+		span := scaleSpanAt(win.Y+y, src.H, h)
+		for sy := span.first; sy <= span.last; sy++ {
+			line := s.lines[sy&1]
+			if held[sy&1] != sy {
+				held[sy&1] = sy
+				off := ((src.Y+sy)*fb.Width + src.X) * 4
+				s.scaleLine(line, fb.Pix[off:off+src.W*4])
+			}
+			weight := span.mid
+			switch sy {
+			case span.first:
+				weight = span.head
+			case span.last:
+				weight = span.tail
+			}
+			for i, v := range line {
+				s.sum[i] += v * weight
+			}
+		}
+		for off := y * n; off < (y+1)*n; off += 4 {
+			sum, px := s.sum[off-y*n:][:4:4], dst.Pix[off:][:4:4]
+			if a := (sum[3] + total/2) / total; a > 0 {
+				px[0] = uint8((sum[0] + sum[3]/2) / sum[3])
+				px[1] = uint8((sum[1] + sum[3]/2) / sum[3])
+				px[2] = uint8((sum[2] + sum[3]/2) / sum[3])
+				px[3] = uint8(a)
+			}
+		}
+	}
+}
+
+// scaleLine sums the premultiplied pixels of a source row for each scaled column.
+func (s *scaler) scaleLine(line []uint64, row []byte) {
+	for i, span := range s.cols {
+		p := row[span.first*4 : span.last*4+4]
+		a := uint64(p[3]) * span.head
+		r, g, b := uint64(p[0])*a, uint64(p[1])*a, uint64(p[2])*a
+		if len(p) > 4 {
+			q := p[len(p)-4:]
+			w := uint64(q[3]) * span.tail
+			r, g, b, a = r+uint64(q[0])*w, g+uint64(q[1])*w, b+uint64(q[2])*w, a+w
+			var mr, mg, mb, ma uint64
+			for p = p[4 : len(p)-4]; len(p) >= 4; p = p[4:] {
+				w := uint64(p[3])
+				mr, mg, mb, ma = mr+uint64(p[0])*w, mg+uint64(p[1])*w, mb+uint64(p[2])*w, ma+w
+			}
+			r, g, b, a = r+mr*span.mid, g+mg*span.mid, b+mb*span.mid, a+ma*span.mid
+		}
+		out := line[i*4:][:4:4]
+		out[0], out[1], out[2], out[3] = r, g, b, a
 	}
 }
 
@@ -733,7 +827,8 @@ type pixelRect struct {
 func (p pixelRect) empty() bool { return p.W <= 0 || p.H <= 0 }
 
 type placement struct {
-	id       uint32
+	id       uint32 // base unless another placement has that, see [Buffer.settleImages].
+	base     uint32 // Tells what was painted where, whatever else is on the screen.
 	rect     Rect
 	protocol GraphicsMode
 	pixels   *Framebuffer
@@ -773,10 +868,10 @@ func subSourceRect(src pixelRect, full, sub Rect) pixelRect {
 	if full.W <= 0 || full.H <= 0 || src.W <= 0 || src.H <= 0 {
 		return src
 	}
-	x0 := clampInt(src.X+(sub.X-full.X)*src.W/full.W, src.X, src.X+src.W)
-	x1 := clampInt(src.X+(sub.X+sub.W-full.X)*src.W/full.W, x0, src.X+src.W)
-	y0 := clampInt(src.Y+(sub.Y-full.Y)*src.H/full.H, src.Y, src.Y+src.H)
-	y1 := clampInt(src.Y+(sub.Y+sub.H-full.Y)*src.H/full.H, y0, src.Y+src.H)
+	x0 := clamp(src.X+(sub.X-full.X)*src.W/full.W, src.X, src.X+src.W)
+	x1 := clamp(src.X+(sub.X+sub.W-full.X)*src.W/full.W, x0, src.X+src.W)
+	y0 := clamp(src.Y+(sub.Y-full.Y)*src.H/full.H, src.Y, src.Y+src.H)
+	y1 := clamp(src.Y+(sub.Y+sub.H-full.Y)*src.H/full.H, y0, src.Y+src.H)
 	if x1 <= x0 {
 		if x0 >= src.X+src.W {
 			x0 = src.X + src.W - 1
@@ -832,114 +927,15 @@ func blendOverOpaque(pix []byte, off int, r, g, b, a uint8) {
 		pix[off], pix[off+1], pix[off+2], pix[off+3] = r, g, b, 255
 		return
 	}
-	au, ia := uint32(a), uint32(255-a)
-	pix[off] = uint8((uint32(r)*au + uint32(pix[off])*ia + 127) / 255)
-	pix[off+1] = uint8((uint32(g)*au + uint32(pix[off+1])*ia + 127) / 255)
-	pix[off+2] = uint8((uint32(b)*au + uint32(pix[off+2])*ia + 127) / 255)
+	pix[off] = over8(r, pix[off], a)
+	pix[off+1] = over8(g, pix[off+1], a)
+	pix[off+2] = over8(b, pix[off+2], a)
 	pix[off+3] = 255
 }
 
 func blendStraightOver(pix []byte, off int, sr, sg, sb, sa uint8) {
-	if sa == 0 {
-		return
-	}
-	if sa == 255 || pix[off+3] == 0 {
-		pix[off], pix[off+1], pix[off+2], pix[off+3] = sr, sg, sb, sa
-		return
-	}
-	da := uint32(pix[off+3])
-	sAlpha := uint32(sa)
-	invSA := 255 - sAlpha
-	outA := sAlpha + (da*invSA+127)/255
-	if outA == 0 {
-		return
-	}
-	denom := outA * 255
-	half := denom / 2
-	r := (uint32(sr)*sAlpha*255 + uint32(pix[off+0])*da*invSA + half) / denom
-	g := (uint32(sg)*sAlpha*255 + uint32(pix[off+1])*da*invSA + half) / denom
-	b := (uint32(sb)*sAlpha*255 + uint32(pix[off+2])*da*invSA + half) / denom
-	pix[off+0] = uint8(min(r, 255))
-	pix[off+1] = uint8(min(g, 255))
-	pix[off+2] = uint8(min(b, 255))
-	pix[off+3] = uint8(min(outA, 255))
-}
-
-func (fb *Framebuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) (uint8, uint8, uint8, uint8) {
-	return fb.sampleRectAreaOrBilinear(0, 0, fb.Width, fb.Height, dx, dy, scaleX, scaleY)
-}
-
-func (fb *Framebuffer) sampleRectAreaOrBilinear(rx, ry, rw, rh, dx, dy int, scaleX, scaleY float64) (uint8, uint8, uint8, uint8) {
-	if scaleX >= 1.0 && scaleY >= 1.0 {
-		sx0 := rx + int(float64(dx)*scaleX)
-		sy0 := ry + int(float64(dy)*scaleY)
-		sx1 := max(sx0+1, rx+int(math.Ceil(float64(dx+1)*scaleX)))
-		sy1 := max(sy0+1, ry+int(math.Ceil(float64(dy+1)*scaleY)))
-		sx0 = clampInt(sx0, rx, rx+rw-1)
-		sy0 = clampInt(sy0, ry, ry+rh-1)
-		sx1 = clampInt(sx1, sx0+1, rx+rw)
-		sy1 = clampInt(sy1, sy0+1, ry+rh)
-
-		stepX := max(1, (sx1-sx0)/4)
-		stepY := max(1, (sy1-sy0)/4)
-
-		var sumR, sumG, sumB, sumA, count uint64
-		for sy := sy0; sy < sy1; sy += stepY {
-			rowBase := sy * fb.Width * 4
-			for sx := sx0; sx < sx1; sx += stepX {
-				off := rowBase + sx*4
-				a := uint64(fb.Pix[off+3])
-				sumR += uint64(fb.Pix[off+0]) * a
-				sumG += uint64(fb.Pix[off+1]) * a
-				sumB += uint64(fb.Pix[off+2]) * a
-				sumA += a
-				count++
-			}
-		}
-		if count == 0 || sumA == 0 {
-			return 0, 0, 0, 0
-		}
-		avgA := uint8((sumA + count/2) / count)
-		avgR := uint8((sumR + sumA/2) / sumA)
-		avgG := uint8((sumG + sumA/2) / sumA)
-		avgB := uint8((sumB + sumA/2) / sumA)
-		return avgR, avgG, avgB, avgA
-	}
-
-	fx := float64(rx) + (float64(dx)+0.5)*scaleX - 0.5
-	fy := float64(ry) + (float64(dy)+0.5)*scaleY - 0.5
-	x0 := int(math.Floor(fx))
-	y0 := int(math.Floor(fy))
-	wx := fx - float64(x0)
-	wy := fy - float64(y0)
-	x1 := clampInt(x0+1, rx, rx+rw-1)
-	y1 := clampInt(y0+1, ry, ry+rh-1)
-	x0 = clampInt(x0, rx, rx+rw-1)
-	y0 = clampInt(y0, ry, ry+rh-1)
-
-	get := func(px, py int) (float64, float64, float64, float64) {
-		off := (py*fb.Width + px) * 4
-		a := float64(fb.Pix[off+3])
-		return float64(fb.Pix[off+0]) * a, float64(fb.Pix[off+1]) * a, float64(fb.Pix[off+2]) * a, a
-	}
-	r00, g00, b00, a00 := get(x0, y0)
-	r10, g10, b10, a10 := get(x1, y0)
-	r01, g01, b01, a01 := get(x0, y1)
-	r11, g11, b11, a11 := get(x1, y1)
-
-	w00 := (1 - wx) * (1 - wy)
-	w10 := wx * (1 - wy)
-	w01 := (1 - wx) * wy
-	w11 := wx * wy
-
-	a := a00*w00 + a10*w10 + a01*w01 + a11*w11
-	if a < 0.5 {
-		return 0, 0, 0, 0
-	}
-	r := (r00*w00 + r10*w10 + r01*w01 + r11*w11) / a
-	g := (g00*w00 + g10*w10 + g01*w01 + g11*w11) / a
-	b := (b00*w00 + b10*w10 + b01*w01 + b11*w11) / a
-	return clampByte(r), clampByte(g), clampByte(b), clampByte(a)
+	d := pix[off : off+4 : off+4]
+	d[0], d[1], d[2], d[3] = overStraight(sr, sg, sb, sa, d[0], d[1], d[2], d[3])
 }
 
 // contentHashAndOpacity computes fb's 64-bit XXH64 digest and reports whether every pixel
@@ -1038,43 +1034,67 @@ func xxh64RGBA(b []byte, seed uint64) (uint64, bool) {
 	return h, opaque
 }
 
-func blendRGBOverCellBG(r, g, b, a uint8, cellBG, backdrop Color) Color {
-	if a == 0 {
-		return cellBG.toCellColor()
-	}
-	if a == 255 {
-		return RGB(r, g, b)
-	}
-	dst := cellBG
-	if !dst.IsSet() || dst.IsDefault() {
-		dst = backdrop
-	}
-	if !dst.IsSet() || dst.IsDefault() {
-		return RGB(r, g, b)
-	}
-	if dst.kind != colorOKLCH && dst.A == 255 {
-		sa := uint32(a)
-		inv := 255 - sa
-		return RGB(
-			uint8((uint32(r)*sa+uint32(dst.R)*inv+127)/255),
-			uint8((uint32(g)*sa+uint32(dst.G)*inv+127)/255),
-			uint8((uint32(b)*sa+uint32(dst.B)*inv+127)/255),
-		)
-	}
-	return RGBA(r, g, b, a).blendOverToCell(dst, backdrop)
+// subcells are the pixels of one cell, row by row.
+type subcells struct {
+	rgb   [8][3]uint8
+	alpha [8]uint8
 }
 
-func (b *Buffer) writeBlitCell(cellRow []Cell, cx, cy int, ch rune, fg, bg Color) {
-	fg = fg.toCellColor()
-	bg = bg.toCellColor()
-	if dst := &cellRow[cx]; dst.Width == 1 && fg.IsOpaque() && (bg.IsOpaque() || !bg.IsSet()) {
-		if !bg.IsSet() {
-			bg = dst.BG
-		}
-		*dst = Cell{Rune: ch, Width: 1, FG: fg, BG: bg}
+// over is pixel i on a cell with the background under.
+func (px *subcells) over(i int, under, backdrop *Color) Color {
+	c := RGBA(px.rgb[i][0], px.rgb[i][1], px.rgb[i][2], px.alpha[i])
+	if c.A == 255 {
+		return c
+	}
+	return c.blendOverToCell(under, backdrop)
+}
+
+// forEachSubcell calls draw with the subW x subH pixels of each visible cell of rect that shows any of
+// fb, which it scales to fill rect.
+func (b *Buffer) forEachSubcell(rect Rect, fb *Framebuffer, subW, subH int, draw func(cx, cy int, px *subcells)) {
+	vis := rect.Intersect(b.clip)
+	if !fb.valid() || vis.Empty() {
 		return
 	}
-	b.setRune(cx, cy, ch, fg, bg)
+	w, h := rect.W*subW, rect.H*subH
+	win := pixelRect{X: (vis.X - rect.X) * subW, Y: (vis.Y - rect.Y) * subH, W: vis.W * subW, H: vis.H * subH}
+	if fb.Width != w || fb.Height != h {
+		s := scalers.Get().(*scaler)
+		defer scalers.Put(s)
+		s.scale(&s.out, fb, pixelRect{W: fb.Width, H: fb.Height}, w, h, win)
+		fb, win.X, win.Y = &s.out, 0, 0
+	}
+	px := &b.subcells
+	for cy := range vis.H {
+		for cx := range vis.W {
+			i, seen := 0, uint8(0)
+			for row := range subH {
+				off := ((win.Y+cy*subH+row)*fb.Width + win.X + cx*subW) * 4
+				for p := fb.Pix[off : off+subW*4]; len(p) >= 4; p = p[4:] {
+					px.rgb[i], px.alpha[i] = [3]uint8{p[0], p[1], p[2]}, p[3]
+					seen |= p[3]
+					i++
+				}
+			}
+			if seen != 0 {
+				draw(vis.X+cx, vis.Y+cy, px)
+			}
+		}
+	}
+}
+
+// writeBlitCell is setRune for colors that went through [Color.toCellColor], as those of pixels and cells have.
+func (b *Buffer) writeBlitCell(cx, cy int, ch rune, fg, bg Color) {
+	dst := &b.Cells[cy*b.Width+cx]
+	if dst.Width != 1 || !fg.IsOpaque() || (bg.IsSet() && !bg.IsOpaque()) {
+		b.setRune(cx, cy, ch, fg, bg)
+		return
+	}
+	if !bg.IsSet() {
+		bg = dst.BG
+	}
+	*dst = Cell{Rune: ch, Width: 1, FG: fg, BG: bg}
+	b.dirtyRows[cy] = true
 }
 
 // A terminal with a color-keyed glyph cache ([Capabilities.ColorKeyedGlyphs]) rasterizes a
@@ -1088,30 +1108,6 @@ const keyedMergeDistSq = 108
 func keyedChannel(v uint8) uint8 {
 	q := (uint16(v)*63 + 127) / 255
 	return uint8(q<<2 | q>>4)
-}
-
-func keyedRGB(c [3]uint8) [3]uint8 {
-	return [3]uint8{keyedChannel(c[0]), keyedChannel(c[1]), keyedChannel(c[2])}
-}
-
-func meanRGB(a, c [3]uint8) [3]uint8 {
-	return [3]uint8{
-		uint8((uint16(a[0]) + uint16(c[0]) + 1) / 2),
-		uint8((uint16(a[1]) + uint16(c[1]) + 1) / 2),
-		uint8((uint16(a[2]) + uint16(c[2]) + 1) / 2),
-	}
-}
-
-// keyedPair fits the two colors of a cell to a color-keyed glyph cache. It returns the same
-// color twice when the cell should be drawn with one.
-func keyedPair(a, c [3]uint8) (qa, qc [3]uint8) {
-	if rgbDistSq(a, c) > keyedMergeDistSq {
-		if qa, qc = keyedRGB(a), keyedRGB(c); qa != qc {
-			return qa, qc
-		}
-	}
-	m := meanRGB(a, c)
-	return m, m
 }
 
 // meanSamples is the color a cell's subpixels average to.
@@ -1134,99 +1130,49 @@ func keyedColor(c Color) Color {
 	return RGB(keyedChannel(c.R), keyedChannel(c.G), keyedChannel(c.B))
 }
 
-// keyedColors is [keyedPair] for two opaque RGB colors, and leaves any others alone.
+// keyedColors fits the two colors of a cell to a color-keyed glyph cache. It returns the same color twice
+// when the cell should be drawn with one, and leaves any but opaque RGB colors alone.
 func keyedColors(a, c Color) (Color, Color) {
 	if a.kind != colorRGB || c.kind != colorRGB || a.A != 255 || c.A != 255 {
 		return a, c
 	}
-	qa, qc := keyedPair([3]uint8{a.R, a.G, a.B}, [3]uint8{c.R, c.G, c.B})
-	return RGB(qa[0], qa[1], qa[2]), RGB(qc[0], qc[1], qc[2])
+	pair := [2][3]uint8{{a.R, a.G, a.B}, {c.R, c.G, c.B}}
+	if rgbDistSq(pair[0], pair[1]) > keyedMergeDistSq {
+		if qa, qc := keyedColor(a), keyedColor(c); qa != qc {
+			return qa, qc
+		}
+	}
+	m := meanSamples(pair[:])
+	return m, m
 }
 
 func (b *Buffer) blitHalfBlock(rect Rect, fb *Framebuffer) {
-	if b == nil || !fb.valid() || rect.Empty() {
-		return
-	}
-	vis := rect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-	dstPixW := rect.W
-	dstPixH := rect.H * 2
-	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH
-	pixStride := fb.Width * 4
-	scaleX := float64(fb.Width) / float64(dstPixW)
-	scaleY := float64(fb.Height) / float64(dstPixH)
-	backdrop := b.Caps.defaultBackdrop()
-	keyed := b.Caps.ColorKeyedGlyphs
-
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		ly := cy - rect.Y
-		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
-		rowDirty := false
-		topRowOff := (ly * 2) * pixStride
-		botRowOff := topRowOff + pixStride
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			lx := cx - rect.X
-			var tr, tg, tb, ta, br, bg, bb, ba uint8
-			if exact {
-				lx4 := lx * 4
-				tOff := topRowOff + lx4
-				bOff := botRowOff + lx4
-				tr, tg, tb, ta = pix[tOff], pix[tOff+1], pix[tOff+2], pix[tOff+3]
-				br, bg, bb, ba = pix[bOff], pix[bOff+1], pix[bOff+2], pix[bOff+3]
-			} else {
-				tr, tg, tb, ta = fb.sampleAreaOrBilinear(lx, ly*2, scaleX, scaleY)
-				br, bg, bb, ba = fb.sampleAreaOrBilinear(lx, ly*2+1, scaleX, scaleY)
-			}
-			if (ta | ba) == 0 {
-				continue
-			}
-			if (ta & ba) == 255 {
-				if keyed {
-					qa, qc := keyedPair([3]uint8{tr, tg, tb}, [3]uint8{br, bg, bb})
-					tr, tg, tb, br, bg, bb = qa[0], qa[1], qa[2], qc[0], qc[1], qc[2]
-				}
-				topC := RGB(tr, tg, tb)
-				botC := RGB(br, bg, bb)
-				if topC == botC {
-					b.writeBlitCell(cellRow, cx, cy, ' ', topC, topC)
-				} else {
-					b.writeBlitCell(cellRow, cx, cy, '▀', topC, botC)
-				}
-				rowDirty = true
-				continue
-			}
-			existingBG := cellRow[cx].BG
-			topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG, backdrop)
-			botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG, backdrop)
+	backdrop, keyed := b.Caps.defaultBackdrop(), b.Caps.ColorKeyedGlyphs
+	b.forEachSubcell(rect, fb, 1, 2, func(cx, cy int, px *subcells) {
+		under := b.Cells[cy*b.Width+cx].BG
+		top, bot := px.over(0, &under, &backdrop), px.over(1, &under, &backdrop)
+		switch {
+		case px.alpha[0] == 0:
 			if keyed {
-				switch {
-				case ta == 0:
-					botC = keyedColor(botC)
-				case ba == 0:
-					topC = keyedColor(topC)
-				default:
-					topC, botC = keyedColors(topC, botC)
-				}
+				bot = keyedColor(bot)
 			}
-			switch {
-			case ta == 0 && ba > 0:
-				b.writeBlitCell(cellRow, cx, cy, '▄', botC, existingBG)
-			case ba == 0 && ta > 0:
-				b.writeBlitCell(cellRow, cx, cy, '▀', topC, existingBG)
-			case topC == botC:
-				b.writeBlitCell(cellRow, cx, cy, ' ', topC, topC)
-			default:
-				b.writeBlitCell(cellRow, cx, cy, '▀', topC, botC)
+			b.writeBlitCell(cx, cy, '▄', bot, under)
+			return
+		case px.alpha[1] == 0:
+			if keyed {
+				top = keyedColor(top)
 			}
-			rowDirty = true
+			b.writeBlitCell(cx, cy, '▀', top, under)
+			return
+		case keyed:
+			top, bot = keyedColors(top, bot)
 		}
-		if rowDirty {
-			b.dirtyRows[cy] = true
+		if top == bot {
+			b.writeBlitCell(cx, cy, ' ', top, top)
+		} else {
+			b.writeBlitCell(cx, cy, '▀', top, bot)
 		}
-	}
+	})
 }
 
 var quadrantGlyphs = [16]rune{
@@ -1261,120 +1207,44 @@ func sextantRune(mask uint8) rune {
 	}
 }
 
-func (b *Buffer) blitQuadrant(rect Rect, fb *Framebuffer) {
-	b.blitSubcell2xN(rect, fb, 2, quadrantRune)
-}
-
-func (b *Buffer) blitSextant(rect Rect, fb *Framebuffer) {
-	b.blitSubcell2xN(rect, fb, 3, sextantRune)
-}
-
-func (b *Buffer) blitSubcell2xN(rect Rect, fb *Framebuffer, subH int, glyph func(uint8) rune) {
-	if b == nil || !fb.valid() || rect.Empty() {
-		return
-	}
-	vis := rect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-	dstPixW := rect.W * 2
-	dstPixH := rect.H * subH
-	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH
-	pixStride := fb.Width * 4
-	scaleX := float64(fb.Width) / float64(dstPixW)
-	scaleY := float64(fb.Height) / float64(dstPixH)
-	backdrop := b.Caps.defaultBackdrop()
-	keyed := b.Caps.ColorKeyedGlyphs
-	n := subH * 2
-
-	var samplesBuf [6][3]uint8
-	var rawBuf [6][4]uint8
-	samples := samplesBuf[:n]
-	raw := rawBuf[:n]
-
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		ly := cy - rect.Y
-		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
-		rowDirty := false
-		rBase := (ly * subH) * pixStride
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			lx := cx - rect.X
-			if exact {
-				lx8 := lx * 8
-				for row := range subH {
-					o := rBase + row*pixStride + lx8
-					raw[row*2] = [4]uint8{pix[o], pix[o+1], pix[o+2], pix[o+3]}
-					raw[row*2+1] = [4]uint8{pix[o+4], pix[o+5], pix[o+6], pix[o+7]}
-				}
-			} else {
-				px0, py0 := lx*2, ly*subH
-				for row := range subH {
-					i := row * 2
-					raw[i][0], raw[i][1], raw[i][2], raw[i][3] = fb.sampleAreaOrBilinear(px0, py0+row, scaleX, scaleY)
-					raw[i+1][0], raw[i+1][1], raw[i+1][2], raw[i+1][3] = fb.sampleAreaOrBilinear(px0+1, py0+row, scaleX, scaleY)
-				}
-			}
-			allOpaque := uint8(255)
-			anyOpaque := uint8(0)
-			for i := range n {
-				allOpaque &= raw[i][3]
-				anyOpaque |= raw[i][3]
-			}
-			if anyOpaque == 0 {
+// blitMosaic draws 2 x subH pixels per cell in the two colors that suit them best. glyph gives the
+// character for the pixels in the first color.
+func (b *Buffer) blitMosaic(rect Rect, fb *Framebuffer, subH int, glyph func(uint8) rune) {
+	backdrop, keyed := b.Caps.defaultBackdrop(), b.Caps.ColorKeyedGlyphs
+	b.forEachSubcell(rect, fb, 2, subH, func(cx, cy int, px *subcells) {
+		under := b.Cells[cy*b.Width+cx].BG
+		samples := px.rgb[:2*subH]
+		opaque, clearMask := true, uint8(0)
+		for i := range samples {
+			if px.alpha[i] == 255 {
 				continue
 			}
-
-			var mask uint8
-			var fg, bg Color
-			if allOpaque == 255 {
-				for i := range n {
-					samples[i] = [3]uint8{raw[i][0], raw[i][1], raw[i][2]}
-				}
-				mask, fg, bg = partitionTwoColors(samples)
-				if keyed && fg != bg {
-					if fg, bg = keyedColors(fg, bg); fg == bg {
-						mask, bg = 0, meanSamples(samples)
-					}
-				}
-			} else {
-				existingBG := cellRow[cx].BG
-				var clearMask uint8
-				for i := range n {
-					p := raw[i]
-					c := blendRGBOverCellBG(p[0], p[1], p[2], p[3], existingBG, backdrop)
-					if p[3] == 0 {
-						clearMask |= 1 << uint(i)
-						if !c.IsSet() || c.IsDefault() {
-							c = backdrop
-						}
-					}
-					cr, cg, cb := c.ResolveRGB()
-					samples[i] = [3]uint8{cr, cg, cb}
-				}
-				mask, fg, bg = subpixelColors(samples, clearMask, existingBG)
-				if keyed {
-					// The background can be the cell's own, which has to stay as it is.
-					if fg = keyedColor(fg); bg != existingBG {
-						bg = keyedColor(bg)
-					}
-				}
+			opaque = false
+			if px.alpha[i] == 0 {
+				clearMask |= 1 << uint(i)
 			}
-			r := glyph(mask)
-			switch r {
-			case ' ':
-				b.writeBlitCell(cellRow, cx, cy, ' ', bg, bg)
-			case '█':
-				b.writeBlitCell(cellRow, cx, cy, ' ', fg, fg)
-			default:
-				b.writeBlitCell(cellRow, cx, cy, r, fg, bg)
+			c := concreteRGB(px.over(i, &under, &backdrop), backdrop)
+			samples[i] = [3]uint8{c.R, c.G, c.B}
+		}
+		var mask uint8
+		var fg, bg Color
+		if opaque {
+			mask, fg, bg = partitionTwoColors(samples, keyed)
+		} else if mask, fg, bg = subpixelColors(samples, clearMask, under); keyed {
+			// The background can be the cell's own, which has to stay as it is.
+			if fg = keyedColor(fg); bg != under {
+				bg = keyedColor(bg)
 			}
-			rowDirty = true
 		}
-		if rowDirty {
-			b.dirtyRows[cy] = true
+		switch r := glyph(mask); r {
+		case ' ':
+			b.writeBlitCell(cx, cy, ' ', bg, bg)
+		case '█':
+			b.writeBlitCell(cx, cy, ' ', fg, fg)
+		default:
+			b.writeBlitCell(cx, cy, r, fg, bg)
 		}
-	}
+	})
 }
 
 var brailleBit = [4][2]uint8{
@@ -1384,224 +1254,117 @@ var brailleBit = [4][2]uint8{
 	{0x40, 0x80},
 }
 
-func (b *Buffer) blitBraille(rect Rect, fb *Framebuffer) {
-	if b == nil || !fb.valid() || rect.Empty() {
-		return
-	}
-	vis := rect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-	dstPixW := rect.W * 2
-	dstPixH := rect.H * 4
-	pix := fb.Pix
-	exact := fb.Width == dstPixW && fb.Height == dstPixH
-	pixStride := fb.Width * 4
-	scaleX := float64(fb.Width) / float64(dstPixW)
-	scaleY := float64(fb.Height) / float64(dstPixH)
-	keyed := b.Caps.ColorKeyedGlyphs
-
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		ly := cy - rect.Y
-		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
-		rowDirty := false
-		rowBase := (ly * 4) * pixStride
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			lx := cx - rect.X
-			existingBG := cellRow[cx].BG
-			bgR, bgG, bgB := existingBG.ResolveRGB()
-			bgRGB := [3]uint8{bgR, bgG, bgB}
-			bgUnset := !existingBG.IsSet() || existingBG.IsDefault()
-
-			var mask uint8
-			var sumR, sumG, sumB, litCount uint32
-			var samples [8][3]uint8
-			opaque := 0
-			for sy := range 4 {
-				syOff := rowBase + sy*pixStride + lx*8
-				for sx := range 2 {
-					var r, g, bl, a uint8
-					if exact {
-						off := syOff + sx*4
-						r, g, bl, a = pix[off], pix[off+1], pix[off+2], pix[off+3]
-					} else {
-						r, g, bl, a = fb.sampleAreaOrBilinear(lx*2+sx, ly*4+sy, scaleX, scaleY)
-					}
-					rgb := [3]uint8{r, g, bl}
-					samples[sy*2+sx] = rgb
-					if a == 255 {
-						opaque++
-					}
-					if a < 64 {
-						continue
-					}
-					if bgUnset || rgbDistSq(rgb, bgRGB) >= 400 {
-						mask |= brailleBit[sy][sx]
-						sumR += uint32(r)
-						sumG += uint32(g)
-						sumB += uint32(bl)
-						litCount++
-					}
-				}
-			}
-			if bgUnset && opaque == len(samples) {
-				// Over the terminal's own background every opaque pixel differs
-				// from it, so lighting them all would lose the shape. Split the
-				// cell into its two colors instead: dots for the smaller group.
-				b.writeBrailleTwoColor(cellRow, cx, cy, samples[:], keyed)
-				rowDirty = true
-				continue
-			}
-			if mask == 0 {
-				continue
-			}
-			fr := uint8((sumR + litCount/2) / litCount)
-			fgC := uint8((sumG + litCount/2) / litCount)
-			fbl := uint8((sumB + litCount/2) / litCount)
-			ink := RGB(fr, fgC, fbl)
-			if keyed {
-				ink = keyedColor(ink)
-			}
-			b.writeBlitCell(cellRow, cx, cy, rune(0x2800+int(mask)), ink, NoColor)
-			rowDirty = true
-		}
-		if rowDirty {
-			b.dirtyRows[cy] = true
+// brailleRune is the pattern with a dot for each pixel in mask, which counts them row by row.
+func brailleRune(mask uint8) rune {
+	r := rune(0x2800)
+	for i := range 8 {
+		if mask>>i&1 != 0 {
+			r |= rune(brailleBit[i/2][i%2])
 		}
 	}
+	return r
 }
 
-func (b *Buffer) writeBrailleTwoColor(cellRow []Cell, cx, cy int, samples [][3]uint8, keyed bool) {
-	split, fg, bg := partitionTwoColors(samples)
-	if keyed && fg != bg {
-		if fg, bg = keyedColors(fg, bg); fg == bg {
-			bg = meanSamples(samples)
+func (b *Buffer) blitBraille(rect Rect, fb *Framebuffer) {
+	keyed := b.Caps.ColorKeyedGlyphs
+	b.forEachSubcell(rect, fb, 2, 4, func(cx, cy int, px *subcells) {
+		under := b.Cells[cy*b.Width+cx].BG
+		unset := !under.IsSet() || under.IsDefault()
+		if unset && px.alpha == [8]uint8{255, 255, 255, 255, 255, 255, 255, 255} {
+			// Over the terminal's own background every opaque pixel differs
+			// from it, so lighting them all would lose the shape. Split the
+			// cell into its two colors instead: dots for the smaller group.
+			mask, fg, bg := partitionTwoColors(px.rgb[:], keyed)
+			if fg == bg {
+				b.writeBlitCell(cx, cy, ' ', bg, bg)
+				return
+			}
+			if bits.OnesCount8(mask) > 4 {
+				mask, fg, bg = ^mask, bg, fg
+			}
+			b.writeBlitCell(cx, cy, brailleRune(mask), fg, bg)
+			return
 		}
-	}
-	if fg == bg {
-		b.writeBlitCell(cellRow, cx, cy, ' ', bg, bg)
-		return
-	}
-	if bits.OnesCount8(split) > len(samples)/2 {
-		split, fg, bg = ^split, bg, fg
-	}
-	var mask uint8
-	for i := range samples {
-		if split&(1<<uint(i)) != 0 {
-			mask |= brailleBit[i/2][i%2]
+		var mask uint8
+		lit := px.rgb[:0]
+		for i, c := range px.rgb {
+			if px.alpha[i] >= 64 && (unset || rgbDistSq(c, [3]uint8{under.R, under.G, under.B}) >= 400) {
+				mask |= 1 << uint(i)
+				lit = append(lit, c)
+			}
 		}
-	}
-	b.writeBlitCell(cellRow, cx, cy, rune(0x2800+int(mask)), fg, bg)
+		if mask == 0 {
+			return
+		}
+		ink := meanSamples(lit)
+		if keyed {
+			ink = keyedColor(ink)
+		}
+		b.writeBlitCell(cx, cy, brailleRune(mask), ink, NoColor)
+	})
 }
 
 const asciiRamp = " .:-=+*#%@"
 
 func (b *Buffer) blitASCII(rect Rect, fb *Framebuffer) {
-	if b == nil || !fb.valid() || rect.Empty() {
-		return
-	}
-	vis := rect.Intersect(b.clip)
-	if vis.Empty() {
-		return
-	}
-	pix := fb.Pix
-	exact := fb.Width == rect.W && fb.Height == rect.H
-	pixStride := fb.Width * 4
-	scaleX := float64(fb.Width) / float64(rect.W)
-	scaleY := float64(fb.Height) / float64(rect.H)
-	backdrop := b.Caps.defaultBackdrop()
-	keyed := b.Caps.ColorKeyedGlyphs
-
-	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
-		ly := cy - rect.Y
-		cellRow := b.Cells[cy*b.Width : (cy+1)*b.Width]
-		rowDirty := false
-		rowOff := ly * pixStride
-		for cx := vis.X; cx < vis.X+vis.W; cx++ {
-			lx := cx - rect.X
-			var r, g, bl, a uint8
-			if exact {
-				off := rowOff + lx*4
-				r, g, bl, a = pix[off], pix[off+1], pix[off+2], pix[off+3]
-			} else {
-				r, g, bl, a = fb.sampleAreaOrBilinear(lx, ly, scaleX, scaleY)
-			}
-			if a < 64 {
-				continue
-			}
-			c := blendRGBOverCellBG(r, g, bl, a, cellRow[cx].BG, backdrop)
-			if keyed {
-				c = keyedColor(c)
-			}
-			cr, cg, cb := c.ResolveRGB()
-			lum := (299*int(cr) + 587*int(cg) + 114*int(cb)) / 1000
-			idx := lum * (len(asciiRamp) - 1) / 255
-			b.writeBlitCell(cellRow, cx, cy, rune(asciiRamp[idx]), c, NoColor)
-			rowDirty = true
+	backdrop, keyed := b.Caps.defaultBackdrop(), b.Caps.ColorKeyedGlyphs
+	b.forEachSubcell(rect, fb, 1, 1, func(cx, cy int, px *subcells) {
+		if px.alpha[0] < 64 {
+			return
 		}
-		if rowDirty {
-			b.dirtyRows[cy] = true
+		c := px.over(0, &b.Cells[cy*b.Width+cx].BG, &backdrop)
+		if keyed {
+			c = keyedColor(c)
 		}
-	}
+		lum := (299*int(c.R) + 587*int(c.G) + 114*int(c.B)) / 1000
+		b.writeBlitCell(cx, cy, rune(asciiRamp[lum*(len(asciiRamp)-1)/255]), c, NoColor)
+	})
 }
 
-func partitionTwoColors(samples [][3]uint8) (mask uint8, fg, bg Color) {
-	n := len(samples)
-	if n == 0 {
-		return 0, DefaultColor, DefaultColor
-	}
+// partitionTwoColors sorts samples into those nearer to one and to the other of the two that differ most.
+// mask holds the latter, whose mean is fg. The mask is empty and both colors are the mean of all if the
+// samples hardly differ, or if the cell should have one color for a color-keyed glyph cache.
+func partitionTwoColors(samples [][3]uint8, keyed bool) (mask uint8, fg, bg Color) {
 	bestDist := -1
-	iA, iB := 0, 0
-	for i := range n {
-		for j := i + 1; j < n; j++ {
+	var a, c [3]uint8
+	for i := range samples {
+		for j := i + 1; j < len(samples); j++ {
 			if d := rgbDistSq(samples[i], samples[j]); d > bestDist {
-				bestDist = d
-				iA, iB = i, j
+				bestDist, a, c = d, samples[i], samples[j]
 			}
 		}
 	}
-	if bestDist <= 6 {
-		if bestDist <= 0 {
-			c := RGB(samples[0][0], samples[0][1], samples[0][2])
-			return 0, c, c
+	if bestDist > 6 {
+		var sum [2][3]uint32
+		var count [2]uint32
+		for i, s := range samples {
+			group := 0
+			if rgbDistSq(s, c) < rgbDistSq(s, a) {
+				group = 1
+				mask |= 1 << uint(i)
+			}
+			for ch := range s {
+				sum[group][ch] += uint32(s[ch])
+			}
+			count[group]++
 		}
-		c := meanSamples(samples)
-		return 0, c, c
-	}
-
-	cA := samples[iA]
-	cB := samples[iB]
-	var sumAR, sumAG, sumAB, cntA uint32
-	var sumBR, sumBG, sumBB, cntB uint32
-	for i, s := range samples {
-		if rgbDistSq(s, cB) < rgbDistSq(s, cA) {
-			mask |= 1 << uint(i)
-			sumBR += uint32(s[0])
-			sumBG += uint32(s[1])
-			sumBB += uint32(s[2])
-			cntB++
-		} else {
-			sumAR += uint32(s[0])
-			sumAG += uint32(s[1])
-			sumAB += uint32(s[2])
-			cntA++
+		mean := func(g int) Color {
+			n := count[g]
+			return RGB(uint8((sum[g][0]+n/2)/n), uint8((sum[g][1]+n/2)/n), uint8((sum[g][2]+n/2)/n))
+		}
+		if fg, bg = mean(1), mean(0); keyed {
+			fg, bg = keyedColors(fg, bg)
+		}
+		if fg != bg {
+			return mask, fg, bg
 		}
 	}
-	if cntA == 0 {
-		c := RGB(uint8(sumBR/cntB), uint8(sumBG/cntB), uint8(sumBB/cntB))
-		return (1 << uint(n)) - 1, c, c
-	}
-	if cntB == 0 {
-		c := RGB(uint8(sumAR/cntA), uint8(sumAG/cntA), uint8(sumAB/cntA))
-		return 0, c, c
-	}
-	bg = RGB(uint8((sumAR+cntA/2)/cntA), uint8((sumAG+cntA/2)/cntA), uint8((sumAB+cntA/2)/cntA))
-	fg = RGB(uint8((sumBR+cntB/2)/cntB), uint8((sumBG+cntB/2)/cntB), uint8((sumBB+cntB/2)/cntB))
-	return mask, fg, bg
+	m := meanSamples(samples)
+	return 0, m, m
 }
 
 func subpixelColors(samples [][3]uint8, clearMask uint8, cellBG Color) (mask uint8, fg, bg Color) {
-	mask, fg, bg = partitionTwoColors(samples)
+	mask, fg, bg = partitionTwoColors(samples, false)
 	all := uint8(1)<<uint(len(samples)) - 1
 	switch background := ^mask & all; {
 	case clearMask == 0:

@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,15 +31,6 @@ type da1Event struct {
 
 func (e da1Event) isInputEvent() {}
 
-func (e da1Event) hasParam(p int) bool {
-	for _, v := range e.Params {
-		if v == p {
-			return true
-		}
-	}
-	return false
-}
-
 type decrpmEvent struct {
 	Mode   int
 	Status int
@@ -50,16 +42,13 @@ func (e decrpmEvent) supported() bool {
 	return e.Status == 1 || e.Status == 2 || e.Status == 3
 }
 
-type kittyKeyboardEvent struct {
-	Flags int
-}
+type kittyKeyboardEvent struct{}
 
 func (kittyKeyboardEvent) isInputEvent() {}
 
 type kittyGraphicsEvent struct {
-	ID      int
-	Message string
-	OK      bool
+	ID int
+	OK bool
 }
 
 func (kittyGraphicsEvent) isInputEvent() {}
@@ -144,7 +133,6 @@ type probeState struct {
 	sawDA1         bool
 	sawKittyKbd    bool
 	sawKittyGfx    bool
-	sawSixel       bool
 	sawOSC11       bool
 }
 
@@ -163,12 +151,7 @@ func (s *probeState) applyEvent(ev Event) (consumed bool, done bool) {
 		if s.caps.GraphicsPinned {
 			return true, true
 		}
-		if e.hasParam(4) {
-			s.sawSixel = true
-			s.caps.Sixel = true
-		} else {
-			s.caps.Sixel = false
-		}
+		s.caps.Sixel = slices.Contains(e.Params, 4)
 		return true, true
 
 	case decrpmEvent:
@@ -231,6 +214,11 @@ func (s *probeState) applyEvent(ev Event) (consumed bool, done bool) {
 	case colorSchemeEvent:
 		s.caps.Probed = true
 		if !s.sawOSC11 || s.sawDA1 {
+			if s.caps.BackgroundIsDark != e.Dark {
+				// The probed colors belong to the scheme the terminal has left.
+				s.caps.ForegroundColor, s.caps.HasForeground = NoColor, false
+				s.caps.BackgroundColor = NoColor
+			}
 			s.caps.HasBackground = true
 			s.caps.BackgroundIsDark = e.Dark
 		}
@@ -255,13 +243,14 @@ func (s *probeState) finalize() Capabilities {
 	if s.probedKittyGfx && !s.sawKittyGfx {
 		caps.KittyGraphics = false
 	}
-	if !s.sawSixel {
-		caps.Sixel = false
-		if caps.InVSCode {
-			// VS Code loads @xterm/addon-image (both Sixel & iTerm2 OSC 1337) only when
-			// terminal.integrated.enableImages is enabled, advertising DA1 param 4.
-			caps.ITerm2Graphics = false
-		}
+	if caps.InTmux || caps.InScreen {
+		// XTVERSION can reveal a multiplexer the environment did not; see [frameGraphics].
+		caps.KittyGraphics, caps.ITerm2Graphics = false, false
+	}
+	if !caps.Sixel && caps.InVSCode {
+		// VS Code loads @xterm/addon-image (both Sixel & iTerm2 OSC 1337) only when
+		// terminal.integrated.enableImages is enabled, advertising DA1 param 4.
+		caps.ITerm2Graphics = false
 	}
 	return caps
 }

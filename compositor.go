@@ -4,15 +4,26 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"unicode/utf8"
 )
 
 // RenderFramebuffer composites the current mounted UI tree directly into a
 // HiDPI RGBA [Framebuffer] using Matrix's unified pixel renderer, regardless
-// of the host terminal's display capabilities.
-func (e *Root) RenderFramebuffer(cellW, cellH int) *Framebuffer {
+// of the host terminal's display capabilities. The image is the caller's to
+// keep. Called from another goroutine while [Root.Run] is active, it waits for
+// the loop to draw the image between frames, and returns nil if the root stops first.
+func (e *Root) RenderFramebuffer(cellW, cellH int) (fb *Framebuffer) {
 	if e == nil {
 		return nil
 	}
+	_ = e.onLoop(func() error {
+		fb = e.renderFramebuffer(cellW, cellH)
+		return nil
+	}, nil)
+	return fb
+}
+
+func (e *Root) renderFramebuffer(cellW, cellH int) *Framebuffer {
 	e.flushSync()
 	e.mu.Lock()
 	w, h := e.width, e.height
@@ -25,8 +36,9 @@ func (e *Root) RenderFramebuffer(cellW, cellH int) *Framebuffer {
 		cellH = defaultCellH
 	}
 	baseBG, baseFG := themeBaseColors(th, false)
-	fb := e.ensureCompositor(cellW, cellH).CompositeTree(e.host.Root, e.host.Portals, w, h, baseBG, baseFG)
-	return fb
+	fb := e.ensureCompositor(cellW, cellH).CompositeTree(e.host.Root, e.host.Portals, w, h, baseBG, baseFG, e.drawCaps())
+	// The compositor draws every frame into the same buffer: hand back a copy.
+	return fb.SubImage(0, 0, fb.Width, fb.Height)
 }
 
 func (e *Root) ensureCompositor(cellW, cellH int) *pixelCompositor {
@@ -105,10 +117,14 @@ func treeHasMorphSurface(root *HostNode, portals []*HostNode) bool {
 	return false
 }
 
-func mirrorBufferCells(dst, src *Buffer) {
-	if dst == nil || src == nil || src.Width <= 0 || src.Height <= 0 {
+// mirrorFront makes Front show the cells of src, which reached the terminal as pixels.
+func (d *diffRenderer) mirrorFront(src *Buffer) {
+	if src == nil || src.Width <= 0 || src.Height <= 0 {
 		return
 	}
+	d.frontMu.Lock()
+	defer d.frontMu.Unlock()
+	dst := d.Front
 	total := src.Width * src.Height
 	if cap(dst.Cells) >= total {
 		dst.Cells = dst.Cells[:total]
@@ -122,6 +138,34 @@ func mirrorBufferCells(dst, src *Buffer) {
 	}
 	dst.Width, dst.Height = src.Width, src.Height
 	copy(dst.Cells, src.Cells)
+}
+
+// coverWithSixel puts frame, an image of the whole screen, over the cells of Back as a Sixel placement like
+// any other, and in place of those in Back. The last row shows its cells; see
+// [diffRenderer.keepSixelOffLastRow].
+func (d *diffRenderer) coverWithSixel(frame *Framebuffer) {
+	d.keepSixelOffLastRow()
+	rows := d.Back.Height - 1
+	d.Cursor.Visible = d.Cursor.Visible && d.Cursor.Y >= rows
+	if rows < 1 {
+		return
+	}
+	d.frontMu.Lock()
+	defer d.frontMu.Unlock()
+	// Changes to covered cells need not be sent.
+	d.syncFrontLinks()
+	copy(d.Front.Cells, d.Back.Cells[:rows*d.Back.Width])
+	top := &Framebuffer{Width: frame.Width, Height: frame.Height / d.Back.Height * rows, Pix: frame.Pix}
+	clear(d.Back.images)
+	d.Back.images = append(d.Back.images[:0], placement{
+		id:       1,
+		rect:     Rect{W: d.Back.Width, H: rows},
+		protocol: GraphicsSixel,
+		pixels:   top,
+		hash:     top.ContentHash(),
+		opaque:   true,
+	})
+	d.Back.imgIdx.n = -1
 }
 
 // pixelCompositor rasterizes an entire Matrix scene (OKLCH analytic SDF cards,
@@ -173,28 +217,15 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 	}
 	fb := pc.fb
 
-	defBG := resolveDefaultRGB(baseBG, RGB(21, 24, 32))
-	defFG := resolveDefaultRGB(baseFG, RGB(236, 239, 244))
+	defBG := concreteRGB(baseBG, buf.Caps.defaultBackdrop())
+	defFG := concreteRGB(baseFG, buf.Caps.defaultForeground())
 
 	// 1. Paint solid cell backgrounds.
-	pix := fb.Pix
-	stride := pw * 4
+	fb.Clear(defBG)
 	for y := range buf.Height {
-		rowIdx := y * buf.Width
-		py0 := y * ch
 		for x := range buf.Width {
-			c := buf.Cells[rowIdx+x]
-			r, g, b := defBG[0], defBG[1], defBG[2]
-			if c.BG.IsSet() && !c.BG.IsDefault() {
-				r, g, b = c.BG.R, c.BG.G, c.BG.B
-			}
-			px0 := x * cw
-			for dy := range ch {
-				off := (py0+dy)*stride + px0*4
-				for range cw {
-					pix[off], pix[off+1], pix[off+2], pix[off+3] = r, g, b, 255
-					off += 4
-				}
+			if _, bg := cellRGB(&buf.Cells[y*buf.Width+x], defFG, defBG); bg != defBG {
+				fb.FillRect(x*cw, y*ch, cw, ch, bg)
 			}
 		}
 	}
@@ -219,53 +250,25 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 
 	// 2. Anti-aliased OpenType glyphs + crisp geometric vector lines/blocks/braille.
 	for y := range buf.Height {
-		rowIdx := y * buf.Width
-		py0 := y * ch
 		for x := range buf.Width {
-			c := buf.Cells[rowIdx+x]
+			c := &buf.Cells[y*buf.Width+x]
 			if c.Width == 0 {
 				continue
 			}
 			r := c.Rune
-			if r == 0 || r == ' ' {
-				if c.Grapheme == "" {
-					continue
-				}
-				for _, gr := range c.Grapheme {
-					r = gr
-					break
-				}
+			if (r == 0 || r == ' ') && c.Grapheme != "" {
+				r, _ = utf8.DecodeRuneInString(c.Grapheme)
 			}
-			fr, fg, fbCol := defFG[0], defFG[1], defFG[2]
-			if c.FG.IsSet() && !c.FG.IsDefault() {
-				fr, fg, fbCol = c.FG.R, c.FG.G, c.FG.B
+			fg, _ := cellRGB(c, defFG, defBG)
+			px, py, w := x*cw, y*ch, cw*int(c.Width)
+			if r != 0 && r != ' ' && !drawVectorGlyph(fb, px, py, w, ch, r, fg) {
+				pc.drawGlyph(fb, px, py, w, ch, r, c.Attrs, fg)
 			}
-			if c.Attrs.Has(AttrDim) {
-				br, bg, bb := defBG[0], defBG[1], defBG[2]
-				if c.BG.IsSet() && !c.BG.IsDefault() {
-					br, bg, bb = c.BG.R, c.BG.G, c.BG.B
-				}
-				fr = uint8((int(fr)*6 + int(br)*4) / 10)
-				fg = uint8((int(fg)*6 + int(bg)*4) / 10)
-				fbCol = uint8((int(fbCol)*6 + int(bb)*4) / 10)
-			}
-			px0 := x * cw
-			cellSpanW := cw * max(1, int(c.Width))
-
-			if drawVectorGlyph(fb, px0, py0, cellSpanW, ch, r, fr, fg, fbCol) {
-				continue
-			}
-			pc.drawGlyph(fb, px0, py0, cellSpanW, ch, r, c.Attrs.Has(AttrBold), fr, fg, fbCol)
-
-			if c.Attrs.Has(AttrUnderline) {
-				ur, ug, ub := fr, fg, fbCol
-				if c.UnderlineColor.IsSet() && !c.UnderlineColor.IsDefault() {
-					ur, ug, ub = c.UnderlineColor.R, c.UnderlineColor.G, c.UnderlineColor.B
-				}
-				fb.FillRect(px0, py0+ch-max(1, ch/10), cellSpanW, max(1, ch/14), RGBA(ur, ug, ub, 220))
+			if c.Attrs&underlineAttrs != 0 {
+				drawUnderline(fb, px, py, w, cw, ch, c.Attrs, concreteRGB(c.UnderlineColor, fg))
 			}
 			if c.Attrs.Has(AttrStrikethrough) {
-				fb.FillRect(px0, py0+ch/2, cellSpanW, max(1, ch/14), RGBA(fr, fg, fbCol, 220))
+				fb.FillRect(px, py+ch/2, w, max(1, ch/14), fg.Alpha(ruleAlpha))
 			}
 		}
 	}
@@ -281,19 +284,16 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 
 	// 4. Crisp cursor indicator for active text inputs/editors.
 	if cursor.Visible && cursor.X >= 0 && cursor.X < buf.Width && cursor.Y >= 0 && cursor.Y < buf.Height {
-		cr, cg, cb := defFG[0], defFG[1], defFG[2]
-		if cursor.Color.IsSet() && !cursor.Color.IsDefault() {
-			cr, cg, cb = cursor.Color.R, cursor.Color.G, cursor.Color.B
-		}
+		c := concreteRGB(cursor.Color, defFG)
 		cx, cy := cursor.X*cw, cursor.Y*ch
 		switch cursor.Shape {
 		case CursorBar:
-			fb.FillRect(cx, cy+ch/10, max(2, cw/5), ch-ch/5, RGBA(cr, cg, cb, 235))
+			fb.FillRect(cx, cy+ch/10, max(2, cw/5), ch-ch/5, RGBA(c.R, c.G, c.B, 235))
 		case CursorUnderline:
 			barH := max(2, ch/10)
-			fb.FillRect(cx, cy+ch-barH, cw, barH, RGBA(cr, cg, cb, 235))
+			fb.FillRect(cx, cy+ch-barH, cw, barH, RGBA(c.R, c.G, c.B, 235))
 		default:
-			fb.FillRect(cx, cy+ch/12, cw, ch-ch/6, RGBA(cr, cg, cb, 140))
+			fb.FillRect(cx, cy+ch/12, cw, ch-ch/6, RGBA(c.R, c.G, c.B, 140))
 		}
 	}
 
@@ -301,8 +301,9 @@ func (pc *pixelCompositor) CompositeBuffer(buf *Buffer, baseBG, baseFG Color, cu
 }
 
 // CompositeTree paints a Matrix host tree with unified pixel capabilities enabled
-// and composites the complete scene into a single RGBA [Framebuffer].
-func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, cols, rows int, baseBG, baseFG Color) *Framebuffer {
+// and composites the complete scene into a single RGBA [Framebuffer]. Cells that set no color get the
+// default ones of the terminal that host describes.
+func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, cols, rows int, baseBG, baseFG Color, host Capabilities) *Framebuffer {
 	if cols <= 0 || rows <= 0 {
 		return nil
 	}
@@ -320,20 +321,22 @@ func (pc *pixelCompositor) CompositeTree(root *HostNode, portals []*HostNode, co
 		CellWidthPx:   pc.cellW,
 		CellHeightPx:  pc.cellH,
 	}
+	pc.workBG.Caps.setDefaultColors(host)
 	pc.workBG.externalDirty = true
 	res := paintTree(root, portals, pc.workBG, baseBG, baseFG)
 	return pc.CompositeBuffer(pc.workBG, baseBG, baseFG, res.Cursor)
 }
 
-func (pc *pixelCompositor) drawGlyph(fb *Framebuffer, px0, py0, cellW, cellH int, r rune, bold bool, fr, fg, fbCol uint8) {
+func (pc *pixelCompositor) drawGlyph(fb *Framebuffer, px0, py0, cellW, cellH int, r rune, attrs TextAttr, c Color) {
 	if pc.atlas == nil {
 		return
 	}
-	cg, fm := pc.atlas.glyph(r, bold, cellW, cellH)
+	cg := pc.atlas.glyph(r, attrs.Has(AttrBold), cellW, cellH)
 	if !cg.ok || cg.w <= 0 || cg.h <= 0 {
 		return
 	}
 	// Symmetrical vertical centering using font ascent/descent metrics.
+	fm := cg.fm
 	baselineY := py0 + (cellH+fm.ascent-fm.descent)/2
 	dstX0 := px0 + cg.ox
 	dstY0 := baselineY + cg.oy
@@ -348,27 +351,88 @@ func (pc *pixelCompositor) drawGlyph(fb *Framebuffer, px0, py0, cellW, cellH int
 		if dy < 0 || dy >= fh {
 			continue
 		}
-		srcRow := sy * cg.w
-		dstRow := dy * stride
-		for sx := range cg.w {
-			a := alpha[srcRow+sx]
-			if a == 0 {
-				continue
+		row := alpha[sy*cg.w : (sy+1)*cg.w]
+		x0, frac := dstX0, 0
+		if attrs.Has(AttrItalic) {
+			// Slant the upright glyph by a fifth around half its cap height, in 1/256 pixels.
+			shift := (2*(baselineY-dy) - fm.ascent*2/3) * 256 / 10
+			x0, frac = x0+shift>>8, shift&0xFF
+		}
+		prev := 0
+		for sx := range cg.w + 1 {
+			cur := 0
+			if sx < cg.w {
+				cur = int(row[sx])
 			}
-			dx := dstX0 + sx
-			if dx < 0 || dx >= fw {
-				continue
+			a := uint8((cur*(256-frac) + prev*frac) >> 8)
+			prev = cur
+			if dx := x0 + sx; dx >= 0 && dx < fw {
+				blendOverOpaque(pix, dy*stride+dx*4, c.R, c.G, c.B, a)
 			}
-			blendOverOpaque(pix, dstRow+dx*4, fr, fg, fbCol, a)
 		}
 	}
 }
 
-func resolveDefaultRGB(c, fallback Color) [3]uint8 {
-	if c.IsSet() && !c.IsDefault() {
-		return [3]uint8{c.R, c.G, c.B}
+// concreteRGB is c as opaque RGB, or fallback if c leaves the color to the terminal.
+func concreteRGB(c, fallback Color) Color {
+	if !c.IsSet() || c.IsDefault() {
+		c = fallback
 	}
-	return [3]uint8{fallback.R, fallback.G, fallback.B}
+	return RGB(c.R, c.G, c.B)
+}
+
+// cellRGB returns the colors c is drawn in, with reverse video and dimming applied.
+func cellRGB(c *Cell, defFG, defBG Color) (fg, bg Color) {
+	fg, bg = concreteRGB(c.FG, defFG), concreteRGB(c.BG, defBG)
+	if c.Attrs.Has(AttrReverse) {
+		fg, bg = bg, fg
+	}
+	if c.Attrs.Has(AttrDim) {
+		dim := func(f, b uint8) uint8 { return uint8((int(f)*6 + int(b)*4) / 10) }
+		fg = RGB(dim(fg.R, bg.R), dim(fg.G, bg.G), dim(fg.B, bg.B))
+	}
+	return fg, bg
+}
+
+// ruleAlpha is the opacity of the lines under and through text.
+const ruleAlpha = 0.86
+
+// drawUnderline draws the underline of a cell that is w pixels wide. Its pattern follows the position in
+// fb and not in the cell, so it runs on from one cell to the next.
+func drawUnderline(fb *Framebuffer, x, y, w, cw, ch int, attrs TextAttr, c Color) {
+	thick := max(1, ch/14)
+	period, on := 1, 1
+	switch {
+	case attrs.Has(AttrCurlyUnderline):
+		amp, half := max(1, float64(ch)/16), max(1, float64(ch)/14)/2
+		mid := float64(y+ch) - amp - half
+		h := int(math.Ceil(2 * (amp + half)))
+		fillShape(fb, x, y+ch-h, w, h, c, func(px, py float64) float64 {
+			return math.Abs(py-mid-amp*math.Sin(2*math.Pi*px/float64(cw))) - half
+		})
+		return
+	case attrs.Has(AttrDottedUnderline):
+		period, on = 2*thick, thick
+	case attrs.Has(AttrDashedUnderline):
+		period, on = cw, max(1, cw*3/5)
+	}
+	for px := x; px < x+w; px++ {
+		if px%period < on {
+			fb.FillRect(px, y+ch-max(1, ch/10), 1, thick, c.Alpha(ruleAlpha))
+		}
+	}
+}
+
+// fillShape fills with c what a shape covers of a pixel rectangle, with smooth edges. dist gives the
+// distance of a point from the edge of the shape, negative inside it.
+func fillShape(fb *Framebuffer, x, y, w, h int, c Color, dist func(px, py float64) float64) {
+	for py := max(0, y); py < min(fb.Height, y+h); py++ {
+		for px := max(0, x); px < min(fb.Width, x+w); px++ {
+			if cov := clamp01(0.5 - dist(float64(px)+0.5, float64(py)+0.5)); cov > 0 {
+				blendStraightOver(fb.Pix, (py*fb.Width+px)*4, c.R, c.G, c.B, clampByte(cov*float64(c.A)))
+			}
+		}
+	}
 }
 
 func blitFramebufferAlpha(dst, src *Framebuffer, dstX, dstY, dstW, dstH int, srcClip pixelRect) {
@@ -377,10 +441,10 @@ func blitFramebufferAlpha(dst, src *Framebuffer, dstX, dstY, dstW, dstH int, src
 	}
 	sx0, sy0, sw, sh := 0, 0, src.Width, src.Height
 	if !srcClip.empty() {
-		sx0 = clampInt(srcClip.X, 0, src.Width)
-		sy0 = clampInt(srcClip.Y, 0, src.Height)
-		sw = clampInt(srcClip.W, 0, src.Width-sx0)
-		sh = clampInt(srcClip.H, 0, src.Height-sy0)
+		sx0 = clamp(srcClip.X, 0, src.Width)
+		sy0 = clamp(srcClip.Y, 0, src.Height)
+		sw = clamp(srcClip.W, 0, src.Width-sx0)
+		sh = clamp(srcClip.H, 0, src.Height-sy0)
 	}
 	if sw <= 0 || sh <= 0 {
 		return
@@ -394,62 +458,27 @@ func blitFramebufferAlpha(dst, src *Framebuffer, dstX, dstY, dstW, dstH int, src
 		return
 	}
 
-	dstPix := dst.Pix
-	srcPix := src.Pix
-	dstStride := dst.Width * 4
-	srcStride := src.Width * 4
-
-	// Fast 1:1 path (the common case for native HiDPI compositor frames).
+	win := pixelRect{X: xStart - dstX, Y: yStart - dstY, W: xEnd - xStart, H: yEnd - yStart}
 	if sw == dstW && sh == dstH {
-		for y := yStart; y < yEnd; y++ {
-			sy := sy0 + (y - dstY)
-			sOff := sy*srcStride + (sx0+(xStart-dstX))*4
-			dOff := y*dstStride + xStart*4
-			for x := xStart; x < xEnd; x++ {
-				blendOverOpaque(dstPix, dOff, srcPix[sOff], srcPix[sOff+1], srcPix[sOff+2], srcPix[sOff+3])
-				sOff += 4
-				dOff += 4
-			}
-		}
-		return
+		sx0, sy0 = sx0+win.X, sy0+win.Y
+	} else {
+		s := scalers.Get().(*scaler)
+		defer scalers.Put(s)
+		s.scale(&s.out, src, pixelRect{X: sx0, Y: sy0, W: sw, H: sh}, dstW, dstH, win)
+		src, sx0, sy0 = &s.out, 0, 0
 	}
-
-	// Premultiplied area/bilinear scaling when physical image size differs from cell span.
-	scaleX := float64(sw) / float64(dstW)
-	scaleY := float64(sh) / float64(dstH)
-	for y := yStart; y < yEnd; y++ {
-		dy := y - dstY
-		dOff := y*dstStride + xStart*4
-		for x := xStart; x < xEnd; x++ {
-			sr, sg, sb, sa := src.sampleRectAreaOrBilinear(sx0, sy0, sw, sh, x-dstX, dy, scaleX, scaleY)
-			blendOverOpaque(dstPix, dOff, sr, sg, sb, sa)
+	for y := range win.H {
+		sOff := ((sy0+y)*src.Width + sx0) * 4
+		dOff := ((yStart+y)*dst.Width + xStart) * 4
+		for range win.W {
+			blendOverOpaque(dst.Pix, dOff, src.Pix[sOff], src.Pix[sOff+1], src.Pix[sOff+2], src.Pix[sOff+3])
+			sOff += 4
 			dOff += 4
 		}
 	}
 }
 
-func fillCircleAA(fb *Framebuffer, cx, cy, rad float64, r, g, b uint8) {
-	x0 := max(0, int(math.Floor(cx-rad-1)))
-	y0 := max(0, int(math.Floor(cy-rad-1)))
-	x1 := min(fb.Width-1, int(math.Ceil(cx+rad+1)))
-	y1 := min(fb.Height-1, int(math.Ceil(cy+rad+1)))
-	pix := fb.Pix
-	stride := fb.Width * 4
-	for y := y0; y <= y1; y++ {
-		dy := float64(y) + 0.5 - cy
-		off := y*stride + x0*4
-		for x := x0; x <= x1; x++ {
-			dx := float64(x) + 0.5 - cx
-			if cov := clamp01(0.5 - (math.Hypot(dx, dy) - rad)); cov > 0 {
-				blendOverOpaque(pix, off, r, g, b, clampByte(cov*255))
-			}
-			off += 4
-		}
-	}
-}
-
-func drawVectorGlyph(fb *Framebuffer, px, py, cw, ch int, r rune, cr, cg, cb uint8) bool {
-	solid := RGB(cr, cg, cb)
+func drawVectorGlyph(fb *Framebuffer, px, py, cw, ch int, r rune, solid Color) bool {
 	switch r {
 	case '─':
 		lw := max(1, ch/14)
@@ -485,7 +514,7 @@ func drawVectorGlyph(fb *Framebuffer, px, py, cw, ch int, r rune, cr, cg, cb uin
 		return true
 	case '●':
 		rad := max(2.0, float64(min(cw, ch))*0.30)
-		fillCircleAA(fb, float64(px)+float64(cw)*0.5, float64(py)+float64(ch)*0.5, rad, cr, cg, cb)
+		fb.fillCircle(float64(px)+float64(cw)*0.5, float64(py)+float64(ch)*0.5, rad, solid)
 		return true
 	case '\uE0B6', '\uE0B4':
 		rad := float64(ch) * 0.5
@@ -495,42 +524,26 @@ func drawVectorGlyph(fb *Framebuffer, px, py, cw, ch int, r rune, cr, cg, cb uin
 		}
 		cy := float64(py) + rad
 		kx := rad / max(1.0, float64(cw))
-		pix := fb.Pix
-		stride := fb.Width * 4
-		for dy := range ch {
-			y := py + dy
-			if y < 0 || y >= fb.Height {
-				continue
-			}
-			fy := float64(y) + 0.5 - cy
-			off := y*stride + px*4
-			for dx := range cw {
-				x := px + dx
-				if x >= 0 && x < fb.Width {
-					fx := (float64(x) + 0.5 - cx) * kx
-					if cov := clamp01(0.5 - (math.Hypot(fx, fy) - rad)); cov > 0 {
-						blendOverOpaque(pix, off, cr, cg, cb, clampByte(cov*255))
-					}
-				}
-				off += 4
-			}
-		}
+		fillShape(fb, px, py, cw, ch, solid, func(x, y float64) float64 { return math.Hypot((x-cx)*kx, y-cy) - rad })
 		return true
 	}
-	if idx := slices.Index(quadrantGlyphs[1:], r); idx >= 0 {
-		mask := idx + 1
-		hw, hh := cw/2, ch/2
-		if mask&0x01 != 0 {
-			fb.FillRect(px, py, hw, hh, solid)
+	mask, rows := slices.Index(quadrantGlyphs[:], r), 2
+	if r >= 0x1FB00 && r <= 0x1FB3B { // The inverse of sextantRune.
+		mask, rows = int(r-0x1FB00)+1, 3
+		if mask >= 0x15 {
+			mask++
 		}
-		if mask&0x02 != 0 {
-			fb.FillRect(px+hw, py, cw-hw, hh, solid)
+		if mask >= 0x2A {
+			mask++
 		}
-		if mask&0x04 != 0 {
-			fb.FillRect(px, py+hh, hw, ch-hh, solid)
-		}
-		if mask&0x08 != 0 {
-			fb.FillRect(px+hw, py+hh, cw-hw, ch-hh, solid)
+	}
+	if mask > 0 {
+		for i := range 2 * rows {
+			if mask>>i&1 != 0 {
+				x0, x1 := cw*(i%2)/2, cw*(i%2+1)/2
+				y0, y1 := ch*(i/2)/rows, ch*(i/2+1)/rows
+				fb.FillRect(px+x0, py+y0, x1-x0, y1-y0, solid)
+			}
 		}
 		return true
 	}
@@ -545,7 +558,7 @@ func drawVectorGlyph(fb *Framebuffer, px, py, cw, ch int, r rune, cr, cg, cb uin
 				if bits&int(brailleBit[sy][sx]) != 0 {
 					cx := float64(px) + (float64(sx)+0.5)*float64(cw)*0.5
 					cy := float64(py) + (float64(sy)+0.5)*float64(ch)*0.25
-					fillCircleAA(fb, cx, cy, rad, cr, cg, cb)
+					fb.fillCircle(cx, cy, rad, solid)
 				}
 			}
 		}

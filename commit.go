@@ -46,10 +46,16 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 	r.hostSync = r.hostSync[:0]
 
 	r.portalScratch = r.portalScratch[:0]
-	collectPortals(finishedWork, &r.portalScratch)
+	walkStatic(finishedWork, flagPortalStatic, func(f *fiber) {
+		node, _ := f.StateNode.(*HostNode)
+		r.portalScratch = append(r.portalScratch, node)
+	})
 
 	r.windowScratch = r.windowScratch[:0]
-	collectWindows(finishedWork, &r.windowScratch)
+	walkStatic(finishedWork, flagWindowStatic, func(f *fiber) {
+		wp, _ := f.PendingProps.(WindowProps)
+		r.windowScratch = append(r.windowScratch, wp)
+	})
 
 	r.mu.Lock()
 	r.root.current = finishedWork
@@ -83,9 +89,9 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 		r.suspenseLists = r.suspenseLists[:0]
 	}
 
-	if len(r.root.host.layoutNotify) > 0 || len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 {
-		// Updates scheduled from layout observers, layout effects, and refs
-		// are urgent, so they render before this commit is painted.
+	if len(r.root.host.layoutNotify) > 0 || len(r.pendingLayoutDestroys) > 0 || len(r.refAttach) > 0 || len(r.pendingLayoutEffects) > 0 || len(r.caughtBoundaries) > 0 {
+		// Updates scheduled from layout observers, layout effects, refs, and
+		// OnError are urgent, so they render before this commit is painted.
 		r.RunWithUrgentLane(func() {
 			r.root.host.resetAfterCommit()
 			for _, d := range r.pendingLayoutDestroys {
@@ -101,6 +107,11 @@ func (r *reconciler) commitRoot(finishedWork *fiber, committedLanes laneMask) {
 			r.runEffects(r.pendingLayoutEffects)
 			clear(r.pendingLayoutEffects)
 			r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
+			for _, eb := range r.caughtBoundaries {
+				r.reportCaught(eb, eb.CapturedError, eb.CapturedStack)
+			}
+			clear(r.caughtBoundaries)
+			r.caughtBoundaries = r.caughtBoundaries[:0]
 		})
 	}
 
@@ -119,18 +130,9 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 		return
 	}
 
-	pushedCtx := false
-	if f.Tag == tagContextProvider {
-		if p, ok := f.PendingProps.(contextProviderProps); ok {
-			r.contextStack = append(r.contextStack, contextEntry{id: p.ContextID, value: p.Value})
-			pushedCtx = true
-		}
+	if r.pushProvider(f) {
+		defer r.popContext()
 	}
-	defer func() {
-		if pushedCtx {
-			r.popContext()
-		}
-	}()
 
 	if f.Flags&flagChildDeletion != 0 {
 		for _, del := range f.Deletions {
@@ -176,8 +178,14 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 		}
 		r.refAttach = append(r.refAttach, f)
 	}
+	if f.Flags&flagAutoFocus != 0 {
+		r.root.host.requestAutoFocus(f.StateNode.(*HostNode).props)
+	}
 	if f.Tag == tagSuspenseList && f.Flags&flagUpdate != 0 && !inHidden {
 		r.suspenseLists = append(r.suspenseLists, f)
+	}
+	if f.Tag == tagErrorBoundary && f.Flags&flagDidCapture != 0 {
+		r.caughtBoundaries = append(r.caughtBoundaries, f)
 	}
 
 	if f.Flags&(flagUpdate|flagCallbacks) != 0 {
@@ -196,11 +204,7 @@ func (r *reconciler) commitMutationEffects(f *fiber, inHidden bool) {
 }
 
 func (r *reconciler) stageEffect(eff *effect) {
-	if eff.state != nil {
-		eff.state.mu.Lock()
-		eff.state.cleaned = false
-		eff.state.mu.Unlock()
-	}
+	eff.state.cleaned = false
 	eff.queuedPass = r.passSeq
 	switch eff.kind {
 	case effectInsertion:
@@ -211,35 +215,24 @@ func (r *reconciler) stageEffect(eff *effect) {
 	}
 }
 
-func prevMemoProps[P any](f *fiber) *P {
-	if f.Alternate == nil {
-		return nil
-	}
-	if p, ok := f.Alternate.MemoizedProps.(P); ok {
-		return &p
-	}
-	return nil
-}
-
 func (r *reconciler) commitHostUpdate(f *fiber, inHidden bool) {
 	node, ok := f.StateNode.(*HostNode)
 	if !ok || node == nil {
 		return
 	}
+	// Box, Row, Col and Grid share one host node, as Text and RichText do, so the tag follows the element.
+	node.tag = f.Name
 	switch f.Tag {
 	case tagPortal:
 		if props, ok := f.PendingProps.(PortalProps); ok && f.Flags&flagUpdate != 0 {
 			r.root.host.updatePortal(node, props)
 		}
 	case tagHostBox:
-		next, _ := f.PendingProps.(Props)
-		r.root.host.commitProps(node, prevMemoProps[Props](f), &next, r.currentTheme(), f.Flags, !inHidden, false)
+		r.root.host.commitProps(node, f.PendingProps.(*Props), r.currentTheme(), f.Flags, !inHidden, false)
 	case tagHostText:
-		next, _ := f.PendingProps.(hostTextPayload)
-		r.root.host.commitTextUpdate(node, prevMemoProps[hostTextPayload](f), &next, r.currentTheme(), f.Flags, !inHidden)
+		r.root.host.commitTextUpdate(node, f.PendingProps.(*hostTextPayload), r.currentTheme(), f.Flags, !inHidden)
 	case tagHostPixels:
-		next, _ := f.PendingProps.(hostPixelsPayload)
-		r.root.host.commitPixelsUpdate(node, prevMemoProps[hostPixelsPayload](f), &next, r.currentTheme(), f.Flags, !inHidden)
+		r.root.host.commitPixelsUpdate(node, f.PendingProps.(*hostPixelsPayload), r.currentTheme(), f.Flags, !inHidden)
 	}
 }
 
@@ -274,11 +267,8 @@ func (r *reconciler) reappearSubtreeEffects(f *fiber) {
 		if !ok || eff == nil || eff.create == nil || eff.state == nil || eff.kind == effectInsertion {
 			continue
 		}
-		eff.state.mu.Lock()
 		eff.state.cleaned = false
-		active := eff.state.active
-		eff.state.mu.Unlock()
-		if active || eff.queuedPass == r.passSeq {
+		if eff.state.active || eff.queuedPass == r.passSeq {
 			continue
 		}
 		r.stageEffect(eff)
@@ -309,12 +299,8 @@ func (r *reconciler) collectSubtreeCleanups(f *fiber, unmount bool) {
 			if !unmount && eff.kind == effectInsertion {
 				continue
 			}
-			eff.state.mu.Lock()
-			eff.state.active = false
-			eff.state.cleaned = true
 			destroy := eff.state.destroy
-			eff.state.destroy = nil
-			eff.state.mu.Unlock()
+			eff.state.destroy, eff.state.active, eff.state.cleaned = nil, false, true
 			if destroy != nil {
 				if eff.kind != effectPassive {
 					r.pendingLayoutDestroys = append(r.pendingLayoutDestroys, ownedCleanup{fn: destroy, owner: f})
@@ -375,43 +361,18 @@ func collectDirectHostChildren(f *fiber, out *[]*HostNode) {
 	}
 }
 
-func collectPortals(f *fiber, out *[]*HostNode) {
-	if f == nil {
-		return
-	}
+// walkStatic visits every fiber of the visible tree under f that carries flag, one of flagStaticMask.
+func walkStatic(f *fiber, flag fiberFlags, visit func(*fiber)) {
 	if f.Tag == tagOffscreen && f.Hidden {
 		return
 	}
-	if f.Tag == tagPortal {
-		if pn, ok := f.StateNode.(*HostNode); ok {
-			*out = append(*out, pn)
+	if f.Flags&flag != 0 {
+		visit(f)
+	}
+	if f.SubtreeFlags&flag != 0 {
+		for ch := f.Child; ch != nil; ch = ch.Sibling {
+			walkStatic(ch, flag, visit)
 		}
-	}
-	if f.SubtreeFlags&flagPortalStatic == 0 {
-		return
-	}
-	for ch := f.Child; ch != nil; ch = ch.Sibling {
-		collectPortals(ch, out)
-	}
-}
-
-func collectWindows(f *fiber, out *[]WindowProps) {
-	if f == nil {
-		return
-	}
-	if f.Tag == tagOffscreen && f.Hidden {
-		return
-	}
-	if f.Tag == tagWindow {
-		if wp, ok := f.PendingProps.(WindowProps); ok {
-			*out = append(*out, wp)
-		}
-	}
-	if f.SubtreeFlags&flagWindowStatic == 0 {
-		return
-	}
-	for ch := f.Child; ch != nil; ch = ch.Sibling {
-		collectWindows(ch, out)
 	}
 }
 
@@ -452,74 +413,51 @@ func (r *reconciler) runEffects(effs []*effect) {
 	}
 }
 
+// Once the tree unmounts, the state of every effect belongs to [reconciler.Unmount]. It can still be
+// running when an effect that called [Root.Unmount] returns, if a cleanup outlasted the grace period.
 func (r *reconciler) destroyEffect(eff *effect) {
-	if eff == nil || eff.state == nil {
+	if r.unmounting.Load() {
 		return
 	}
-	eff.state.mu.Lock()
-	prevDestroy := eff.state.destroy
-	eff.state.destroy = nil
-	eff.state.active = false
-	eff.state.mu.Unlock()
-
-	if prevDestroy != nil {
-		r.callGuarded(eff.fiber, prevDestroy)
-	}
+	destroy := eff.state.destroy
+	eff.state.destroy, eff.state.active = nil, false
+	r.callGuarded(eff.fiber, destroy)
 }
 
 func (r *reconciler) createEffect(eff *effect) {
-	if eff == nil || eff.state == nil {
+	if r.unmounting.Load() || eff.state.cleaned || eff.create == nil {
 		return
 	}
-	eff.state.mu.Lock()
-	wasCleaned := eff.state.cleaned
-	eff.state.mu.Unlock()
-	if wasCleaned || eff.create == nil {
-		return
-	}
+	var destroy Cleanup
+	create := func() bool { return r.callGuarded(eff.fiber, func() { destroy = eff.create() }) }
 	if eff.strictDoubleMount {
-		if d1, ok := r.callCreate(eff); ok && d1 != nil {
-			r.callGuarded(eff.fiber, d1)
-		}
 		eff.strictDoubleMount = false
-	}
-	newDestroy, ok := r.callCreate(eff)
-	if !ok {
-		return
-	}
-	eff.state.mu.Lock()
-	if eff.state.cleaned {
-		eff.state.mu.Unlock()
-		if newDestroy != nil {
-			r.callGuarded(eff.fiber, newDestroy)
+		if create() {
+			r.callGuarded(eff.fiber, destroy)
 		}
+	}
+	if !create() {
 		return
 	}
-	eff.state.destroy = newDestroy
-	eff.state.active = true
-	eff.state.mu.Unlock()
+	if r.unmounting.Load() || eff.state.cleaned {
+		r.callGuarded(eff.fiber, destroy)
+		return
+	}
+	eff.state.destroy, eff.state.active = destroy, true
 }
 
-func (r *reconciler) callCreate(eff *effect) (cl Cleanup, ok bool) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			cl, ok = nil, false
-			r.captureEffectError(eff.fiber, rec)
-		}
-	}()
-	return eff.create(), true
-}
-
-func (r *reconciler) callGuarded(owner *fiber, fn func()) {
-	if fn == nil {
-		return
-	}
+// callGuarded runs fn, which may be nil, for owner and reports whether it returned. A panic goes to
+// owner's nearest ErrorBoundary.
+func (r *reconciler) callGuarded(owner *fiber, fn func()) (ok bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.captureEffectError(owner, rec)
 		}
 	}()
-	fn()
+	if fn != nil {
+		fn()
+	}
+	return true
 }
 
 func (r *reconciler) captureEffectError(owner *fiber, rec any) {
@@ -527,14 +465,10 @@ func (r *reconciler) captureEffectError(owner *fiber, rec any) {
 		return
 	}
 	ee := effectError{owner: owner, err: recoveredError(rec), stack: string(debug.Stack())}
-	r.mu.Lock()
-	r.pendingErrors = append(r.pendingErrors, ee)
-	r.markRootUpdated(syncLane)
-	cb := r.onSchedule
-	r.mu.Unlock()
-	if cb != nil {
-		cb(syncLane)
-	}
+	r.schedule(syncLane, func() {
+		r.pendingErrors = append(r.pendingErrors, ee)
+		r.markRootUpdated(syncLane)
+	})
 }
 
 func findCommittedFiberByID(root *fiber, id uint64) *fiber {
@@ -558,11 +492,23 @@ func (r *reconciler) routeEffectError(e effectError) {
 			continue
 		}
 		committed := findCommittedFiberByID(r.root.current, cur.ID)
-		if committed == nil || committed.unmounted || committed.CapturedError != nil {
+		if committed == nil || committed.unmounted {
 			continue
 		}
-		r.captureBoundaryError(committed, e.err, e.stack, true)
-		markUpdateLaneFromFiberToRoot(committed, syncLane)
+		if committed.fallbackShown && !e.owner.unmounted {
+			// The error comes from the fallback itself, which an outer boundary must take.
+			continue
+		}
+		// A boundary that has already failed is replacing, or has replaced, the children this
+		// error comes from.
+		if committed.CapturedError == nil {
+			committed.CapturedError, committed.CapturedStack = e.err, e.stack
+			if alt := committed.Alternate; alt != nil {
+				alt.CapturedError, alt.CapturedStack = e.err, e.stack
+			}
+			markUpdateLaneFromFiberToRoot(committed, syncLane)
+		}
+		r.reportCaught(committed, e.err, e.stack)
 		return
 	}
 	if r.fatal == nil {
@@ -572,6 +518,15 @@ func (r *reconciler) routeEffectError(e effectError) {
 
 func (r *reconciler) Unmount() {
 	r.unmounting.Store(true)
+	r.asyncMu.Lock()
+	running := make([]*asyncAction, 0, len(r.asyncOwners))
+	for _, act := range r.asyncOwners {
+		running = append(running, act)
+	}
+	r.asyncMu.Unlock()
+	for _, act := range running {
+		r.atomically(func() { r.releaseHeld(act, noLanes) })
+	}
 	r.mu.Lock()
 	cur := r.root.current
 	r.mu.Unlock()
@@ -604,34 +559,25 @@ func sameHostMeta(a, b *Props) bool {
 }
 
 func diffHostProps(a, b *Props, themeChanged bool) fiberFlags {
-	if themeChanged || !sameHostMeta(a, b) || !a.Style.Equal(b.Style) {
+	if themeChanged || !sameHostMeta(a, b) || !sameStyle(&a.Style, &b.Style) || (a.OnLayout == nil && b.OnLayout != nil) {
 		return flagUpdate
 	}
-	if a.OnLayout == nil && b.OnLayout != nil {
-		return flagUpdate
-	}
-	if a.hasHandlers() || b.hasHandlers() || a.OnLayout != nil || b.OnLayout != nil {
-		return flagCallbacks
-	}
-	return flagNone
+	return flagCallbacks
 }
 
 func diffHostText(a, b *hostTextPayload, themeChanged bool) fiberFlags {
-	if a.text != b.text || !spansEqual(a.spans, b.spans) {
+	if a.text != b.text || !spansEqual(a.spans, b.spans) || !slices.Equal(a.levels, b.levels) ||
+		a.goesOn != b.goesOn || a.lead != b.lead {
 		return flagUpdate
 	}
 	return diffHostProps(&a.props, &b.props, themeChanged)
 }
 
 func diffHostPixels(a, b *hostPixelsPayload, themeChanged bool) fiberFlags {
-	flags := diffHostProps(&a.props, &b.props, themeChanged)
 	if a.mode != b.mode || (a.draw == nil) != (b.draw == nil) || !valuesEqual(a.data, b.data) {
 		return flagUpdate | flagRaster
 	}
-	if b.draw != nil {
-		flags |= flagCallbacks
-	}
-	return flags
+	return diffHostProps(&a.props, &b.props, themeChanged)
 }
 
 func hostPropsOnlyPositionChanged(a, b *Props) bool {
@@ -645,16 +591,16 @@ func hostPropsOnlyPositionChanged(a, b *Props) bool {
 	sa.Left, sb.Left = OptInt{}, OptInt{}
 	sa.TranslateX, sb.TranslateX = 0, 0
 	sa.TranslateY, sb.TranslateY = 0, 0
-	return sa.Equal(sb)
+	return sameStyle(&sa, &sb)
 }
 
 func hostPropsRef(v any) any {
 	switch p := v.(type) {
-	case Props:
+	case *Props:
 		return p.Ref
-	case hostTextPayload:
+	case *hostTextPayload:
 		return p.props.Ref
-	case hostPixelsPayload:
+	case *hostPixelsPayload:
 		return p.props.Ref
 	default:
 		return nil
@@ -723,11 +669,7 @@ func (r *reconciler) collectInsertionEffects(f *fiber) {
 		if eff.kind != effectInsertion {
 			continue
 		}
-		if eff.state != nil {
-			eff.state.mu.Lock()
-			eff.state.cleaned = false
-			eff.state.mu.Unlock()
-		}
+		eff.state.cleaned = false
 		r.insertionEffects = append(r.insertionEffects, eff)
 	}
 }

@@ -14,8 +14,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/rivo/uniseg"
 )
 
 // ButtonVariant selects one appearance for a [Button].
@@ -42,7 +40,7 @@ type ButtonProps struct {
 	Variant    ButtonVariant // Visual style preset (defaults to [ButtonDefault]).
 	Label      string        // Text label displayed inside the button.
 	Icon       string        // Leading text or glyph icon placed before Label.
-	VectorIcon IconName      // Built-in vector icon; renders a standalone icon button when Label, Icon, and children are empty.
+	VectorIcon IconName      // Built-in vector icon; without Label, Icon, and children the button is a small round chip around it.
 	Glass      bool          // Enables translucent frosted-glass surface material.
 	Tinted     bool          // Mixes the active accent color into the surface material.
 	Convex     bool          // Uses dome-lit convex surface relief.
@@ -62,17 +60,20 @@ type ButtonProps struct {
 	Disabled       bool   // Disables focus, pointer cursor, and activation.
 	Pulse          bool   // Animates an outward pulsing wave ring when animations are enabled.
 	Coalesce       bool   // Animates an inward coalescing wave ring when animations are enabled.
-	Compact        bool   // Renders a 1-row capsule instead of a 3-row button (always active for [ButtonText]).
+	Compact        bool   // Renders a 1-row capsule instead of a 3-row button (always active for [ButtonText]). A chip has one size.
 	ID             string // Focus and element identifier (auto-generated when empty).
 	AutoFocus      bool   // Requests focus automatically when mounted.
 	Style          Style  // Layout and visual style overrides.
 
 	OnClick  func()     // Called when the button is clicked or activated with Enter or Space.
 	OnChange func(bool) // Called with the next checked state when a Toggle button changes.
+
+	closes bool // Takes the close tokens of the theme while hovered or focused.
 }
 
-// Button renders an interactive Neo morphonic button (including circular/rounded
-// vector icon buttons when VectorIcon is set without a Label or children).
+// Button renders an interactive Neo morphonic button. It stays down as long as the mouse button or key
+// that presses it, where the terminal reports releases. With only a VectorIcon it is a chip,
+// round for [RadiusPill], which is the default.
 func Button(props ButtonProps, children ...Node) *Element {
 	return buttonComp(props, children...)
 }
@@ -113,14 +114,14 @@ func ButtonGroup(props ButtonGroupProps, children ...Node) *Element {
 		st.AlignSelf = AlignStart
 	}
 	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
+		st.Padding = XY(1, 0)
 	}
 	if props.Gap > 0 {
 		st.Gap = props.Gap
 	} else if st.Gap == 0 {
 		st.Gap = 1
 	}
-	st.NoShrink = true
+	st.FlexShrink = -1
 	return Surface(SurfaceProps{
 		ID:        props.ID,
 		Elevation: elev,
@@ -138,7 +139,7 @@ type InputProps struct {
 	Placeholder  string             // Muted hint text shown when the input is empty.
 	Prefix       string             // Fixed text displayed before the editable field.
 	Suffix       string             // Fixed text displayed after the editable field.
-	Password     bool               // Masks each grapheme cluster with MaskRune.
+	Password     bool               // Masks each grapheme cluster with MaskRune. Masked text cannot be copied or cut, and counts as one word.
 	EchoNone     bool               // Password mode with zero visible mask characters so length is not leaked.
 	MaskRune     rune               // Replacement rune used in Password mode (0 defaults to '•').
 	CharLimit    int                // Maximum grapheme cluster count (<= 0 means unlimited).
@@ -148,19 +149,23 @@ type InputProps struct {
 	Disabled     bool               // Disables focus, editing, and submission.
 	ReadOnly     bool               // Allows focus and cursor movement while blocking text edits.
 	Framed       bool               // Renders a 3-row carved morphonic frame instead of a 1-row capsule well.
+	Frameless    bool               // Renders a flat 1-row input without a morphonic surface border.
 	Role         ColorRole          // Semantic accent color role (overridden by [RoleDanger] on validation error).
 	Rounded      Radius             // Corner rounding preset ([RadiusAuto] defaults to [RadiusPill] when not Framed).
 	ID           string             // Focus and element identifier (auto-generated when empty).
 	AutoFocus    bool               // Requests focus automatically when mounted.
 	Style        Style              // Layout and visual style overrides.
 	OnChange     func(string)       // Called whenever the text value changes.
-	OnSubmit     func(string)       // Called with the current value when Enter is pressed.
+	OnSubmit     func(string)       // Called with the current value when Enter is pressed. Without it Enter goes to the elements around the input.
 	OnValidate   func(error)        // Called when validation runs or its error changes.
 	OnKeyDown    func(*KeyEvent)    // Called before built-in key handling; call PreventDefault or StopPropagation to skip it.
 	OnPaste      func(*PasteEvent)  // Called before built-in paste insertion; call PreventDefault or StopPropagation to skip it.
+
+	tabIndex int // As [Props.TabIndex].
 }
 
-// Input renders a grapheme-aware single-line Neo morphonic text input.
+// Input renders a grapheme-aware single-line Neo morphonic text input. Pasted text becomes one line: line
+// breaks at its start and end are dropped, and each one in between becomes a space.
 func Input(props InputProps) *Element {
 	return inputComp(props)
 }
@@ -183,31 +188,35 @@ type TextAreaHandle struct {
 
 // TextAreaProps configures a multi-line grapheme-aware Neo [TextArea].
 type TextAreaProps struct {
-	Value           *string                                  // When set, the parent owns the value.
-	DefaultValue    string                                   // Initial text value when Value is nil.
-	Placeholder     string                                   // Muted hint text shown on the first line when the editor is empty.
-	Rows            int                                      // Minimum visible text rows (<= 0 defaults to 3).
-	MinRows         int                                      // Minimum visible text rows when auto-growing with MaxRows (<= 0 defaults to max(1, Rows)).
-	MaxRows         int                                      // Maximum auto-grown visible text rows when Style.Height is auto (<= 0 disables auto-grow).
-	SubmitOnEnter   bool                                     // Submits on bare Enter and inserts newlines on Shift+Enter, Alt+Enter, Ctrl+Enter, and Ctrl+J.
-	ShowLineNumbers bool                                     // Renders a 1-based line-number gutter on the left.
-	SoftWrap        bool                                     // Visually wrap long lines at available width while preserving logical '\n' lines.
-	CharLimit       int                                      // Maximum total grapheme cluster count including newlines (<= 0 means unlimited).
-	MaxLines        int                                      // Maximum logical line count (<= 0 means unlimited).
-	ExternalEditor  bool                                     // Enable Ctrl+G (and Ctrl+X without selection) to edit in $VISUAL/$EDITOR.
-	Disabled        bool                                     // Disables focus, editing, selection, and submission.
-	ReadOnly        bool                                     // Allows focus, scrolling, and copying while blocking edits.
-	Role            ColorRole                                // Semantic accent color role for the editor surface.
-	ID              string                                   // Focus and element identifier (auto-generated when empty).
-	AutoFocus       bool                                     // Requests focus automatically when mounted.
-	Style           Style                                    // Layout and visual style overrides.
-	Highlights      func(line int, text string) []StyleRange // Optional byte-range highlights per logical line, painted beneath selection.
-	HandleRef       *Ref[*TextAreaHandle]                    // Populated with live imperative editing methods while mounted.
-	OnChange        func(string)                             // Called whenever the text content changes.
-	OnSubmit        func(string)                             // Called with the current text on submission (Ctrl+Enter or Alt+Enter by default, or Enter when SubmitOnEnter is true).
-	OnKeyDown       func(*KeyEvent)                          // Called before built-in key handling; call PreventDefault or StopPropagation to skip it.
-	OnPaste         func(*PasteEvent)                        // Called before built-in paste insertion; call PreventDefault or StopPropagation to skip it.
-	OnCaretChange   func(TextCaret)                          // Called whenever the caret logical or screen position changes.
+	Value               *string                                  // When set, the parent owns the value.
+	DefaultValue        string                                   // Initial text value when Value is nil.
+	Placeholder         string                                   // Muted hint text shown on the first line when the editor is empty.
+	Rows                int                                      // Minimum visible text rows (<= 0 defaults to 3).
+	MinRows             int                                      // Minimum visible text rows when auto-growing with MaxRows (<= 0 defaults to max(1, Rows)).
+	MaxRows             int                                      // Maximum auto-grown visible text rows when Style.Height is auto (<= 0 disables auto-grow).
+	SubmitOnEnter       bool                                     // Submits on bare Enter and inserts newlines on Shift+Enter, Alt+Enter, and Ctrl+Enter. Ctrl+J inserts one in any case.
+	ShowLineNumbers     bool                                     // Renders a 1-based line-number gutter on the left.
+	HighlightActiveLine bool                                     // Tints the caret's row while focused (enabled automatically when ShowLineNumbers is true).
+	Frameless           bool                                     // Renders a flat editor without a morphonic surface border, reserving zero perimeter rows.
+	SoftWrap            bool                                     // Visually wrap long lines at available width while preserving logical '\n' lines.
+	CharLimit           int                                      // Maximum total grapheme cluster count including newlines (<= 0 means unlimited).
+	MaxLines            int                                      // Maximum logical line count (<= 0 means unlimited).
+	ExternalEditor      bool                                     // Enable Ctrl+G (and Ctrl+X without selection) to edit in $VISUAL/$EDITOR. A line break the editor puts at the end of a text without one is dropped.
+	Disabled            bool                                     // Disables focus, editing, selection, and submission.
+	ReadOnly            bool                                     // Allows focus, scrolling, and copying while blocking edits.
+	Rounded             Radius                                   // Corner rounding preset for the framed editor surface.
+	Role                ColorRole                                // Semantic accent color role for the editor surface.
+	ID                  string                                   // Focus and element identifier (auto-generated when empty).
+	AutoFocus           bool                                     // Requests focus automatically when mounted.
+	Style               Style                                    // Layout and visual style overrides.
+	Highlights          func(line int, text string) []StyleRange // Optional byte-range highlights per logical line, painted beneath selection.
+	HandleRef           *Ref[*TextAreaHandle]                    // Populated with live imperative editing methods while mounted.
+	OnChange            func(string)                             // Called whenever the text content changes.
+	OnSubmit            func(string)                             // Called with the current text on submission (Ctrl+Enter or Alt+Enter by default, or Enter when SubmitOnEnter is true). Without it these keys go to the elements around the editor.
+	OnKeyDown           func(*KeyEvent)                          // Called before built-in key handling; call PreventDefault or StopPropagation to skip it.
+	OnPaste             func(*PasteEvent)                        // Called before built-in paste insertion; call PreventDefault or StopPropagation to skip it.
+	OnCaretChange       func(TextCaret)                          // Called whenever the caret logical or screen position changes.
+	OnEditorError       func(error)                              // Called when the external editor cannot be found or run, or ends with a failure, which leaves the text as it was, and when the terminal could not be restored after it.
 }
 
 // TextArea renders a multi-line grapheme-aware Neo morphonic editor.
@@ -262,7 +271,7 @@ type Choice[T comparable] struct {
 	Description string   // Optional secondary text rendered beside Label.
 	Group       string   // Optional section heading grouping related choices.
 	Badge       string   // Optional short trailing tag or status label.
-	Keywords    []string // Extra search terms matched during client-side filtering.
+	Keywords    []string // Extra search terms for the filter of a [Select] or [MultiSelect].
 }
 
 // OptionState describes the visual and interaction state of an option row in [Select] or [MultiSelect].
@@ -286,140 +295,107 @@ type RadioGroupProps[T comparable] struct {
 	OnChange     func(T)     // Called with the newly selected value.
 }
 
-// RadioGroup renders an interactive Neo morphonic radio group with arrow-key & click selection.
+// RadioGroup renders an interactive Neo morphonic radio group. The keys that move through a [Select]
+// or [MultiSelect] select here as they go, and a step past the last choice wraps around. With no choice
+// selected, a focused group marks the one that Space and Enter select.
 func RadioGroup[T comparable](props RadioGroupProps[T]) *Element {
 	return genericComponent("RadioGroup", props, func(c *Ctx, p RadioGroupProps[T]) Node {
 		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+		ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
 
 		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 
-		selectVal := func(v T) {
-			if p.Disabled {
-				return
+		var cw choiceWindow[T]
+		choose := func(row int) bool {
+			o, ok := cw.option(row)
+			if !ok || p.Disabled || o.Value == curVal {
+				return false
 			}
-			setCurVal(v)
+			setCurVal(o.Value)
+			return true
 		}
+		cw = useChoiceWindow(c, choiceWindowOpts[T]{
+			options:     p.Options,
+			wrap:        true,
+			follow:      func(o Choice[T]) bool { return o.Value == curVal },
+			computePage: func(count int) int { return count },
+			onSelect:    func(row int, _ bool) bool { return choose(row) },
+		})
 
-		move := func(delta int) {
-			if p.Disabled || len(p.Options) == 0 {
-				return
-			}
-			curIdx := -1
-			if delta < 0 {
-				curIdx = 0
-			}
-			for i, o := range p.Options {
-				if o.Value == curVal {
-					curIdx = i
-					break
-				}
-			}
-			for step := 1; step <= len(p.Options); step++ {
-				idx := ((curIdx+delta*step)%len(p.Options) + len(p.Options)) % len(p.Options)
-				if !p.Options[idx].Disabled {
-					selectVal(p.Options[idx].Value)
+		accent := th.accentOr(p.Role, th.Primary)
+		// A click leaves the ring off the choice it selects, but the keyboard's place among unselected ones always shows.
+		marked := func(s choiceRow) bool {
+			return s.current && (ctl.ring || ctl.focus.Focused && !s.selected)
+		}
+		view := choiceRowsView[T]{
+			theme:    &th,
+			style:    NewStyle().Row().H(Cells(1)).Align(AlignCenter).Clip(),
+			focused:  ctl.ring,
+			disabled: p.Disabled,
+			selected: func(o Choice[T]) bool { return o.Value == curVal },
+			commit: func(row int) {
+				ctl.focus.Focus()
+				choose(row)
+			},
+			ink: func(s *choiceRow) {
+				if s.disabled {
+					if s.selected {
+						s.attrs = AttrBold
+					}
 					return
 				}
-			}
-		}
-
-		hover, setHover := UseState(c, -1)
-		accent := th.accentOr(p.Role, th.Primary)
-		items := make([]Node, 0, len(p.Options))
-		labelWidth := 0
-		if p.Horizontal {
-			for _, o := range p.Options {
-				labelWidth = max(labelWidth, StringWidth(o.Label))
-			}
-		}
-		for i, o := range p.Options {
-			selected, disabled := o.Value == curVal, p.Disabled || o.Disabled
-			focused := selected && focus.Visible && !disabled
-			fg, bg := th.FGSecondary, th.BGInset
-			var attrs TextAttr
-			if hover == i && !disabled {
-				bg, fg = th.BGTinted, th.FG
-			}
-			if selected {
-				attrs = AttrBold
-				fg, bg = accent, Mix(th.BGSecondary, accent, .16)
-				if focused && p.Horizontal {
-					fg, bg = contrastInk(accent), accent
+				s.fg, s.bg, s.attrs = th.FGSecondary, NoColor, 0
+				switch {
+				case s.selected:
+					s.bg, s.attrs = Mix(th.BGSecondary, accent, .16), AttrBold
+					s.fg = readableInk(accent, s.bg)
+					if p.Horizontal && marked(*s) {
+						s.fg, s.bg = contrastInk(accent), accent
+						s.sideFG = s.fg
+					}
+				case marked(*s):
+					s.fg, s.bg, s.attrs = th.Primary, th.BGSecondaryHover, AttrUnderline
+				case s.hovered:
+					s.fg, s.bg = th.FG, th.BGTinted
 				}
-			}
-			if disabled {
-				fg, bg = th.FGDisabled, th.BGInset
-			}
-			label := Text(o.Label, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})
-			st := NewStyle().Row().H(1).Align(AlignCenter).Clip()
-			if !disabled {
-				st.MouseShape = MouseShapePointer
-			}
-			item := SurfaceProps{Style: st, Borderless: true,
-				OnMouseEnter: func(*MouseEvent) {
-					if !disabled {
-						setHover(i)
-					}
-				},
-				OnMouseLeave: func(*MouseEvent) { setHover(-1) },
-				OnClick: func(ev *MouseEvent) {
-					ev.StopPropagation()
-					if !disabled {
-						focus.Focus()
-						selectVal(o.Value)
-					}
-				},
-			}
-			var orb Node
-			if p.Horizontal {
-				item.Style = st.Grow(1).Basis(Cells(labelWidth+6)).Justify(JustifyCenter).PadXY(2, 0).BGColor(bg)
-				item.Rounded = RadiusPill
-			} else {
-				// The orb's raster is wider than one cell, so it takes the gap
-				// before the label as well.
-				item.Style = st
-				orb = graphic(radioGraphic{Checked: selected, Focused: focused, Disabled: disabled, Role: p.Role}, Props{Style: NewStyle().W(2).H(1).Fixed()})
-			}
-			items = append(items, Surface(item, orb, label).Key(strconv.Itoa(i)))
+				if !p.Horizontal {
+					s.bg = NoColor
+				}
+			},
 		}
 
 		st := p.Style
 		if p.Horizontal {
+			width := 0
+			for _, o := range p.Options {
+				width = max(width, choiceWidth(o))
+			}
+			view.style = view.style.Grow(1).Basis(Cells(width + 6)).Justify(JustifyCenter).Pad(XY(2, 0)).BGColor(th.BGInset).Surface()
+			view.style.SurfaceBorderless, view.style.SurfaceRadius = true, RadiusPill
 			st.FlexDirection = FlexRow
 			st.FlexWrap = Wrap
-			if st.Gap == 0 && st.ColGap == 0 {
-				st.ColGap = 1
+			if st.Gap == 0 && !st.ColGap.Set {
+				st.ColGap = Int(1)
 			}
 		} else {
+			// The orb's raster is wider than one cell, so it takes the gap before the label as well.
+			view.indicator = func(s choiceRow) Node {
+				return graphic(radioGraphic{Checked: s.selected, Focused: marked(s), Disabled: s.disabled, Role: p.Role}, Props{Style: NewStyle().W(Cells(2)).H(Cells(1)).Shrink(0)})
+			}
 			st.FlexDirection = FlexColumn
 			if st.Gap == 0 {
 				st.Gap = 1
 			}
 		}
-		st.NoShrink = true
+		st.FlexShrink = -1
 
-		return Box(Props{
-			ID:        focus.ID,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
-			Style:     st,
-			OnKeyDown: func(ev *KeyEvent) {
-				if ev.Mod != ModNone {
-					return
-				}
-				switch ev.Key {
-				case KeyUp, KeyLeft:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					move(-1)
-				case KeyDown, KeyRight:
-					ev.StopPropagation()
-					ev.PreventDefault()
-					move(+1)
-				}
-			},
-		}, items...)
+		ctl.props.Style = st
+		ctl.props.OnKeyDown = func(ev *KeyEvent) {
+			if !cw.navKey(ev, true) && pressesControl(ev) && choose(cw.selected) {
+				ev.consume()
+			}
+		}
+		return Box(ctl.props, cw.renderRows(view)...)
 	})
 }
 
@@ -455,7 +431,7 @@ type SelectProps[T comparable] struct {
 	Placeholder         string                            // Trigger text shown when no option matches the current value (defaults to "Select…").
 	Filterable          bool                              // Adds a fuzzy filter input at the top of the open menu.
 	FilterPlaceholder   string                            // Placeholder text for the filter input (defaults to "Filter…").
-	AllowCustom         bool                              // Shows a selectable custom entry row when the filter query does not match any option label exactly.
+	AllowCustom         bool                              // Shows a selectable custom entry row when the query of Filterable or FilterQuery, one of which it needs, is not exactly an option label.
 	OnCustom            func(string)                      // Called when the user confirms a custom freeform query while AllowCustom is true.
 	FilterQuery         *string                           // Controlled filter query owned by the parent.
 	OnFilterChange      func(string)                      // Called whenever the filter query changes.
@@ -468,29 +444,27 @@ type SelectProps[T comparable] struct {
 	ID                  string                            // Focus and element identifier (auto-generated when empty).
 	AutoFocus           bool                              // Requests focus automatically when mounted.
 	Style               Style                             // Layout and visual style overrides for the trigger.
-	OnChange            func(T)                           // Called with the selected value when an option is chosen.
+	OnChange            func(T)                           // Called with the selected value when another option is chosen.
 }
 
 // Select renders a tactile Neo dropdown trigger and floating [Portal] menu.
+//
+// A filter ranks the options as a [CommandPalette] does its commands, highlights the best one, and finds words in
+// the group, the description, and the keywords as well; white space around the query does not count. It opens with
+// any character that is typed, and Enter chooses. Escape clears the query first, with the highlight staying on its
+// option, and closes the menu then.
 func Select[T comparable](props SelectProps[T]) *Element {
 	return genericComponent("Select", props, func(c *Ctx, p SelectProps[T]) Node {
 		th := UseTheme(c)
+		words := UseWords(c)
 		win := UseWindowSize(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+		ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
 		measureRef, trigRect := UseMeasure(c)
 
 		open, setOpen := UseState(c, false)
-		hovered, setHovered := UseState(c, false)
 		allowEmptyMenu := p.Loading || p.AllowCustom || p.OnFilterChange != nil
-		filterEnabled := p.Filterable || p.FilterQuery != nil
 		fb := useFilterBar(c, filterBarOpts{
-			Enabled:     filterEnabled,
-			Interactive: p.Filterable,
-			ParentID:    focus.ID,
-			ParentFocus: focus.Focused,
-			FocusParent: focus.Focus,
-			Query:       p.FilterQuery,
-			OnChange:    p.OnFilterChange,
+			Parent: ctl.focus, Interactive: p.Filterable, Query: p.FilterQuery, OnChange: p.OnFilterChange,
 		})
 		if open && (!fb.hasFocus || p.Disabled || (len(p.Options) == 0 && !allowEmptyMenu)) {
 			open = false
@@ -498,48 +472,28 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			fb.close(p.FilterQuery == nil, false)
 		}
 		curVal, setCurVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-		spinTick := usePhase(c, open && p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
+		loading := useLoadingLine(c, &th, &words, open && p.Loading)
 
-		customQuery := customChoiceQuery(p.Options, fb.query, p.AllowCustom, p.Filterable, p.Disabled)
+		customQuery := customChoiceQuery(p.Options, fb.match, p.AllowCustom && !p.Disabled)
 		customLabel := ""
 		if customQuery != "" {
-			customLabel = "+ Use \"" + customQuery + "\""
+			customLabel = "+ " + words.UseTyped(customQuery)
 		}
 
 		activeLabel := p.Placeholder
 		if activeLabel == "" {
-			activeLabel = "Select…"
+			activeLabel = words.Select
 		}
-		hasMatch := false
-		matchIdx := 0
+		matchIdx := -1
 		maxOptW := 0
 		for i, o := range p.Options {
-			w := StringWidth(o.Label)
-			if o.Description != "" {
-				w += 1 + StringWidth(o.Description)
-			}
-			if o.Badge != "" {
-				w += 1 + StringWidth(o.Badge)
-			}
-			if w > maxOptW {
-				maxOptW = w
-			}
-			if o.Group != "" {
-				if gw := StringWidth(o.Group); gw > maxOptW {
-					maxOptW = gw
-				}
-			}
+			maxOptW = max(maxOptW, choiceWidth(o), StringWidth(o.Group))
 			if o.Value == curVal {
 				activeLabel = o.Label
-				hasMatch = true
 				matchIdx = i
 			}
 		}
-		if customLabel != "" {
-			if w := StringWidth(customLabel); w > maxOptW {
-				maxOptW = w
-			}
-		}
+		maxOptW = max(maxOptW, StringWidth(customLabel))
 
 		filterRows := 0
 		if p.Filterable {
@@ -548,12 +502,10 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		var menu Rect
 		cw := useChoiceWindow(c, choiceWindowOpts[T]{
 			options:             p.Options,
-			query:               fb.query,
-			filterable:          filterEnabled,
+			query:               fb.match,
 			disableClientFilter: p.DisableClientFilter,
 			customQuery:         customQuery,
-			active:              open,
-			revealOnClamp:       true,
+			hoverMoves:          true,
 			computePage: func(count int) int {
 				extraLoading := 0
 				if p.Loading && count > 0 {
@@ -577,80 +529,28 @@ func Select[T comparable](props SelectProps[T]) *Element {
 			setOpen(false)
 			fb.close(p.FilterQuery == nil, true)
 		}
-		show := func() {
-			if len(p.Options) == 0 && !allowEmptyMenu {
-				return
-			}
-			openFiltered := cw.filtered
-			openRows := cw.rows
-			if p.FilterQuery == nil && fb.query != "" {
-				fb.setQuery("")
-				openFiltered = filterChoices(p.Options, "", filterEnabled, p.DisableClientFilter)
-				openRows = buildChoiceRows(p.Options, openFiltered, "")
-			}
-			targetRow := 0
-			if hasMatch {
-				for idx, row := range openRows {
-					if row.kind == choiceRowOption && openFiltered[row.filteredAt].origIdx == matchIdx {
-						targetRow = idx
-						break
-					}
-				}
-			}
-			rowDisabled := func(i int) bool {
-				row := openRows[i]
-				switch row.kind {
-				case choiceRowGroup:
-					return true
-				case choiceRowCustom:
-					return false
-				default:
-					return p.Options[openFiltered[row.filteredAt].origIdx].Disabled
-				}
-			}
-			i := nearestEnabled(len(openRows), targetRow, 1, -1, rowDisabled)
-			if i < 0 {
-				if !allowEmptyMenu {
-					return
-				}
-				cw.setHiIdx(0)
-				cw.setTop(0)
-			} else {
-				nextTop := windowReveal(0, i, cw.page, len(openRows))
-				if cw.page > 1 && nextTop == i && i > 0 && openRows[i-1].kind == choiceRowGroup {
-					nextTop = i - 1
-				}
-				cw.setHiIdx(i)
-				cw.setTop(nextTop)
+		show := func() bool {
+			if !cw.openAt(matchIdx) && !allowEmptyMenu {
+				return false
 			}
 			setOpen(true)
 			if p.Filterable {
 				fb.open()
 			}
+			return true
 		}
 
-		commitRow := func(visIdx int) {
-			if visIdx < 0 || visIdx >= len(cw.rows) {
-				return
-			}
-			row := cw.rows[visIdx]
-			switch row.kind {
-			case choiceRowCustom:
-				q := customQuery
-				if q == "" {
-					return
+		commit := func(row int) {
+			if o, ok := cw.option(row); ok {
+				closeMenu()
+				if o.Value != curVal {
+					setCurVal(o.Value)
 				}
+			} else if cw.isCustom(row) {
 				closeMenu()
 				if p.OnCustom != nil {
-					p.OnCustom(q)
+					p.OnCustom(customQuery)
 				}
-			case choiceRowOption:
-				origIdx := cw.filtered[row.filteredAt].origIdx
-				if p.Options[origIdx].Disabled {
-					return
-				}
-				closeMenu()
-				setCurVal(p.Options[origIdx].Value)
 			}
 		}
 
@@ -668,14 +568,14 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		}
 		if st.Padding == (Edges{}) {
 			if compact {
-				st.Padding = PadXY(2, 0)
+				st.Padding = XY(2, 0)
 			} else {
-				st.Padding = PadXY(1, 0)
+				st.Padding = XY(1, 0)
 			}
 		}
 		if compact && !st.BG.IsSet() {
 			st.BG = Mix(th.BGInset, th.BGSecondary, .42)
-			if hovered && !p.Disabled {
+			if ctl.hovered {
 				st.BG = Mix(th.BGInset, th.BGSecondary, .72)
 			}
 		}
@@ -684,19 +584,19 @@ func Select[T comparable](props SelectProps[T]) *Element {
 		st.AlignItems = AlignCenter
 		st.Gap = 1
 		st.Overflow = OverflowHidden
+		if st.MinHeight.IsAuto() {
+			st.MinHeight = Cells(1) // The label stays, also in a column that is too short.
+		}
 
 		lblFG := th.FG
-		if !hasMatch {
+		if matchIdx < 0 {
 			lblFG = th.FGSecondary
-		}
-		if p.Disabled {
-			lblFG = th.FGDisabled
-		} else {
-			st.MouseShape = MouseShapePointer
 		}
 		arrowFG := th.accentOr(p.Role, th.Primary)
 		if p.Disabled {
-			arrowFG = th.FGDisabled
+			lblFG, arrowFG = th.disabledInk(), th.disabledInk()
+		} else {
+			st.MouseShape = MouseShapePointer
 		}
 		arrow := "▾"
 		if open {
@@ -705,156 +605,47 @@ func Select[T comparable](props SelectProps[T]) *Element {
 
 		var popup Node
 		if open && (len(p.Options) > 0 || allowEmptyMenu) {
-			end := min(cw.count, cw.top+cw.page)
-			optNodes := make([]Node, 0, filterRows+1+max(1, end-cw.top))
+			var filterBar Node
 			if p.Filterable {
 				ph := p.FilterPlaceholder
 				if ph == "" {
-					ph = "Filter…"
+					ph = words.Filter
 				}
-				optNodes = append(optNodes, fb.render(th, filterBarView{
-					Key:         "sel-filter",
-					Prefix:      "/",
+				filterBar = fb.render(th, filterBarView{
 					Placeholder: ph,
 					AlwaysShow:  true,
-					OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
-					OnSubmit:    func(string) { commitRow(cw.hiIdx) },
-					OnEscape: func() {
-						if fb.query != "" {
-							fb.setQuery("")
-							cw.reset()
-						} else {
-							closeMenu()
-						}
+					OnNavKey: func(ev *KeyEvent) {
+						cw.navKey(ev, false)
+						ev.consume()
 					},
-					OnTab: func(ev *KeyEvent) {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						closeMenu()
-					},
-				}))
-			}
-			if p.Loading {
-				optNodes = append(optNodes, Text(spinnerFrames[spinTick]+" Loading…", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).WPct(100).Truncate().Fixed()).Key("sel-loading"))
-			}
-			if cw.count == 0 {
-				if !p.Loading {
-					optNodes = append(optNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("sel-empty"))
-				}
-			} else {
-				for idx := cw.top; idx < end; idx++ {
-					row := cw.rows[idx]
-					rowIdx := idx
-					switch row.kind {
-					case choiceRowGroup:
-						optNodes = append(optNodes, Text(row.group, NewStyle().FGColor(th.FGSecondary).Bold().PadXY(1, 0).H(1).WPct(100).Truncate().Fixed()).Key(fmt.Sprintf("sel-grp-%d", idx)))
-					case choiceRowCustom:
-						isHi := idx == cw.hiIdx
-						fg := th.Primary
-						bg := NoColor
-						var attrs TextAttr
-						if isHi {
-							bg = th.FGHighlightBG
-							attrs |= AttrBold
-						}
-						optNodes = append(optNodes, Row(Props{
-							Style: Style{
-								Width:      Pct(100),
-								Height:     Cells(1),
-								Padding:    PadXY(1, 0),
-								BG:         bg,
-								AlignItems: AlignCenter,
-								Overflow:   OverflowHidden,
-								MouseShape: MouseShapePointer,
-								NoShrink:   true,
-							},
-							OnMouseEnter: func(*MouseEvent) {
-								cw.setHiIdx(rowIdx)
-							},
-							OnClick: func(ev *MouseEvent) {
-								ev.StopPropagation()
-								commitRow(rowIdx)
-							},
-						}, Text(customLabel, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate})).Key("sel-custom"))
-					case choiceRowOption:
-						fc := cw.filtered[row.filteredAt]
-						o := p.Options[fc.origIdx]
-						isHi := idx == cw.hiIdx
-						isSel := hasMatch && o.Value == curVal
-						fg := th.FG
-						bg := NoColor
-						var attrs TextAttr
-						if o.Disabled {
-							fg = th.disabledInk()
-							attrs |= AttrDim
-						} else if isHi {
-							fg = th.Primary
-							bg = th.FGHighlightBG
-							attrs |= AttrBold
-						} else if isSel {
-							attrs |= AttrBold
-						}
-						var rowChildren []Node
-						if p.RenderOption != nil {
-							rowChildren = []Node{p.RenderOption(o, OptionState{
-								Selected:    isSel,
-								Highlighted: isHi,
-								Disabled:    o.Disabled,
-							})}
-						} else {
-							prefix := "  "
-							if isSel {
-								prefix = "✓ "
-							}
-							rowChildren = choiceLabelParts(&th, prefix, o, fc.positions, fg, attrs, o.Disabled, isHi, false)
-						}
-						rowGap := 0
-						if len(rowChildren) > 1 {
-							rowGap = 1
-						}
-						optNodes = append(optNodes, Row(Props{
-							Style: Style{
-								Width:      Pct(100),
-								Height:     Cells(1),
-								Padding:    PadXY(1, 0),
-								Gap:        rowGap,
-								BG:         bg,
-								AlignItems: AlignCenter,
-								Overflow:   OverflowHidden,
-								NoShrink:   true,
-							},
-							OnMouseEnter: func(*MouseEvent) {
-								if !o.Disabled {
-									cw.setHiIdx(rowIdx)
-								}
-							},
-							OnClick: func(ev *MouseEvent) {
-								ev.StopPropagation()
-								commitRow(rowIdx)
-							},
-						}, rowChildren...).Key(fmt.Sprintf("sel-%d", fc.origIdx)))
-					}
-				}
+					OnSubmit: func(string) { commit(cw.selected) },
+					OnTab:    closeMenu, // Focus is on the trigger again, and the key moves it on from there.
+					OnEscape: fb.escape(closeMenu),
+				})
 			}
 
-			level := overlayLevel(c, zLayerSelect)
-			popup = PortalWith(PortalProps{
-				ZIndex:    level,
-				FocusTrap: p.Filterable && level > zLayerSelect,
-			},
+			rows := cw.renderRows(choiceRowsView[T]{
+				theme:    &th,
+				style:    choiceListRow,
+				focused:  true,
+				loading:  loading,
+				empty:    words.NoMatches,
+				custom:   customLabel,
+				selected: func(o Choice[T]) bool { return o.Value == curVal },
+				indicator: func(s choiceRow) Node {
+					mark := "  "
+					if s.selected {
+						mark = "✓ "
+					}
+					return Text(mark, Style{FG: s.fg, Attrs: s.attrs, TextWrap: WrapNone, FlexShrink: -1})
+				},
+				render: p.RenderOption,
+				commit: commit,
+			})
+			popup = Portal(PortalProps{ZIndex: overlayLevel(c, zLayerSelect, 0)},
 				Box(Props{
-					Style: NewStyle().WPct(100).HPct(100),
-					OnWheel: wheelRows(func(delta int) {
-						if cw.count == 0 {
-							return
-						}
-						i := max(0, min(cw.count-1, cw.hiIdx+delta))
-						dir := 1
-						if delta < 0 {
-							dir = -1
-						}
-						cw.reveal(cw.next(i, dir))
-					}),
+					Style:   NewStyle().W(Pct(100)).H(Pct(100)),
+					OnWheel: wheelRows(cw.moveBy),
 					OnClick: func(ev *MouseEvent) {
 						ev.StopPropagation()
 						closeMenu()
@@ -866,78 +657,71 @@ func Select[T comparable](props SelectProps[T]) *Element {
 						Rounded:   RadiusLG,
 						Style:     anchoredStyle(menu).Col().Clip(),
 						OnClick:   stopClick,
-					}, optNodes...),
+					}, filterBar, Fragment(rows...)),
 				),
 			)
 		}
 
+		ctl.props.Ref = measureRef
+		ctl.props.OnClick = func(ev *MouseEvent) {
+			if p.Disabled {
+				return
+			}
+			ev.StopPropagation()
+			ctl.focus.Focus()
+			if open {
+				closeMenu()
+			} else {
+				show()
+			}
+		}
+		ctl.props.OnKeyDown = func(ev *KeyEvent) {
+			if p.Disabled {
+				return
+			}
+			if !open {
+				query, typing := fb.typed(ev)
+				if typing || pressesControl(ev) || ev.Mod == ModNone && ev.Key == KeyDown {
+					ev.consume()
+					if show() && typing {
+						fb.openWith(query)
+					}
+				}
+				return
+			}
+			// An open menu keeps its keys from the view behind it, also those that move nothing.
+			if cw.navKey(ev, !p.Filterable) {
+				ev.consume()
+				return
+			}
+			switch {
+			case (ev.Key == KeyTab || ev.Key == KeyBackTab) && !ev.Mod.Has(ModAlt):
+				closeMenu()
+				return
+			case ev.Mod != ModNone:
+				return
+			case ev.Key == KeyEscape:
+				closeMenu()
+			case ev.Key == KeyEnter, ev.Key == KeySpace && !p.Filterable:
+				commit(cw.selected)
+			default:
+				return
+			}
+			ev.consume()
+		}
 		return Surface(SurfaceProps{
-			ID:        focus.ID,
-			Ref:       measureRef,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
+			host:      &ctl.props,
 			Elevation: -2,
 			Pressed:   open,
 			Active:    -2,
 			IsActive:  open,
-			Hovered:   hovered && !p.Disabled,
-			Focused:   focus.Visible && !p.Disabled,
+			Hovered:   ctl.hovered,
+			Focused:   ctl.ring,
 			Role:      p.Role,
 			Style:     st,
-			OnMouseEnter: func(*MouseEvent) {
-				setHovered(true)
-			},
-			OnMouseLeave: func(*MouseEvent) {
-				setHovered(false)
-			},
-			OnClick: func(ev *MouseEvent) {
-				if p.Disabled {
-					return
-				}
-				ev.StopPropagation()
-				focus.Focus()
-				if open {
-					closeMenu()
-				} else {
-					show()
-				}
-			},
-			OnKeyDown: func(ev *KeyEvent) {
-				if p.Disabled || ev.Mod.Has(ModAlt) {
-					return
-				}
-				if !open {
-					if ev.Mod == ModNone && (ev.Key == KeyEnter || ev.Key == KeySpace || ev.Key == KeyDown) {
-						ev.StopPropagation()
-						ev.PreventDefault()
-						show()
-					}
-					return
-				}
-				if cw.handleNavKey(ev, false) {
-					return
-				}
-				switch {
-				case ev.Key == KeyEscape && ev.Mod == ModNone:
-					closeMenu()
-				case ev.Key == KeyTab || ev.Key == KeyBackTab:
-					closeMenu()
-					if !p.Filterable {
-						return
-					}
-				case ev.Key == KeyEnter && ev.Mod == ModNone:
-					commitRow(cw.hiIdx)
-				case ev.Key == KeySpace && ev.Mod == ModNone && !p.Filterable:
-					commitRow(cw.hiIdx)
-				default:
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-			},
 		},
 			Text(activeLabel, Style{FG: lblFG, TextWrap: WrapTruncate, FlexGrow: 1}),
-			Text(arrow, NewStyle().FGColor(arrowFG).NoWrapText().Fixed()),
+			Text(arrow, NewStyle().FGColor(arrowFG).WrapMode(WrapNone).Shrink(0)),
 			popup,
 		)
 	})
@@ -952,7 +736,7 @@ type MultiSelectProps[T comparable] struct {
 	MinSelect           int                               // Minimum selections required before OnSubmit fires.
 	Height              int                               // Visible option rows (default min(8, max(1, len(Options)))).
 	Filterable          bool                              // Enables an inline fuzzy filter bar above the option list.
-	AllowCustom         bool                              // Shows a selectable custom entry row when the filter query does not match any option label exactly.
+	AllowCustom         bool                              // Shows a selectable custom entry row when the query of Filterable or FilterQuery, one of which it needs, is not exactly an option label.
 	OnCustom            func(string)                      // Called when the user confirms a custom freeform query while AllowCustom is true.
 	FilterQuery         *string                           // Controlled filter query owned by the parent.
 	OnFilterChange      func(string)                      // Called whenever the filter query changes.
@@ -969,42 +753,35 @@ type MultiSelectProps[T comparable] struct {
 }
 
 // MultiSelect renders a windowed multi-selection list reusing [Checkbox] indicators, fuzzy filtering,
-// keyboard navigation, mouse click/wheel scrolling, and selection limits.
+// keyboard navigation, mouse click/wheel scrolling, and selection limits. The filter finds and ranks options as
+// that of a [Select] does. It is a bar as in a [VirtualList], so Enter keeps the query and returns to the list, where
+// options are toggled, and Escape clears it and closes the bar at once.
 func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 	return genericComponent("MultiSelect", props, func(c *Ctx, p MultiSelectProps[T]) Node {
 		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+		words := UseWords(c)
+		ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, p.Disabled)
 		measureRef, bodyRect := UseMeasure(c)
 
 		selected, setSelected := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-		hover, setHover := UseState(c, -1)
 		filterActive := p.Filterable && !p.Disabled
-		filterEnabled := filterActive || (p.FilterQuery != nil && !p.Disabled)
 		fb := useFilterBar(c, filterBarOpts{
-			Enabled:     filterEnabled,
-			Interactive: filterActive,
-			ParentID:    focus.ID,
-			ParentFocus: focus.Focused,
-			FocusParent: focus.Focus,
-			Query:       p.FilterQuery,
-			OnChange:    p.OnFilterChange,
+			Parent: ctl.focus, Interactive: p.Filterable, Disabled: p.Disabled, Query: p.FilterQuery, OnChange: p.OnFilterChange,
 		})
-		spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
+		loading := useLoadingLine(c, &th, &words, p.Loading)
 
-		customQuery := customChoiceQuery(p.Options, fb.query, p.AllowCustom, p.Filterable, p.Disabled)
+		customQuery := customChoiceQuery(p.Options, fb.match, p.AllowCustom)
 		customLabel := ""
 		if customQuery != "" {
-			customLabel = "+ Use \"" + customQuery + "\""
+			customLabel = "+ " + words.UseTyped(customQuery)
 		}
 
 		cw := useChoiceWindow(c, choiceWindowOpts[T]{
 			options:             p.Options,
-			query:               fb.query,
-			filterable:          filterEnabled,
+			query:               fb.match,
 			disableClientFilter: p.DisableClientFilter,
 			customQuery:         customQuery,
-			active:              true,
-			revealOnClamp:       false,
+			height:              bodyRect.H,
 			computePage: func(count int) int {
 				if bodyRect.H > 0 {
 					return bodyRect.H
@@ -1017,13 +794,10 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 		})
 		visRows := p.Height
 		if visRows <= 0 {
-			visRows = min(8, max(1, cw.count))
+			visRows = min(8, max(1, len(cw.rows)))
 		}
 
 		toggleValue := func(v T) {
-			if p.Disabled {
-				return
-			}
 			if idx := slices.Index(selected, v); idx >= 0 {
 				nextSel := make([]T, 0, len(selected)-1)
 				nextSel = append(nextSel, selected[:idx]...)
@@ -1047,7 +821,7 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 			allSel := true
 			hasEnabled := false
 			for _, fc := range cw.filtered {
-				o := p.Options[fc.origIdx]
+				o := p.Options[fc.index]
 				if o.Disabled {
 					continue
 				}
@@ -1065,7 +839,7 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 				for _, v := range selected {
 					inFiltered := false
 					for _, fc := range cw.filtered {
-						o := p.Options[fc.origIdx]
+						o := p.Options[fc.index]
 						if !o.Disabled && o.Value == v {
 							inFiltered = true
 							break
@@ -1080,7 +854,7 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 			}
 			nextSel := slices.Clone(selected)
 			for _, fc := range cw.filtered {
-				o := p.Options[fc.origIdx]
+				o := p.Options[fc.index]
 				if !o.Disabled && !slices.Contains(nextSel, o.Value) {
 					nextSel = append(nextSel, o.Value)
 				}
@@ -1098,269 +872,139 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *Element {
 			p.OnSubmit(slices.Clone(selected))
 		}
 
-		commitCustom := func() {
-			if p.Disabled || customQuery == "" {
+		commit := func(row int) {
+			if p.Disabled {
 				return
 			}
-			q := customQuery
-			fb.close(p.FilterQuery == nil, true)
-			if p.OnCustom != nil {
-				p.OnCustom(q)
-			}
-		}
-
-		var filterBar Node
-		filterRows := 0
-		if filterActive {
-			filterRows = 1
-			countText := ""
-			countFG := th.FGSecondary
-			switch {
-			case p.Limit > 0:
-				countText = fmt.Sprintf("%d/%d", len(selected), p.Limit)
-			case p.MinSelect > 0 && len(selected) < p.MinSelect:
-				countText = fmt.Sprintf("%d/%d min", len(selected), p.MinSelect)
-				countFG = th.Warning
-			case len(selected) > 0:
-				countText = fmt.Sprintf("%d selected", len(selected))
-			}
-			var countNode Node
-			if countText != "" {
-				countNode = Text(countText, NewStyle().FGColor(countFG).NoWrapText().Fixed())
-			}
-			filterBar = fb.render(th, filterBarView{
-				Key:         "ms-filter",
-				Prefix:      "/",
-				Placeholder: "Filter…",
-				IdleHint:    "Type or / to filter…",
-				AlwaysShow:  true,
-				Trailing:    countNode,
-				OnNavKey:    func(ev *KeyEvent) { cw.handleNavKey(ev, false) },
-				OnSubmit: func(string) {
-					if cw.isCustom(cw.hiIdx) {
-						commitCustom()
-						return
-					}
-					fb.close(false, true)
-				},
-			})
-		}
-
-		var loadingBar Node
-		loadingRows := 0
-		if p.Loading && cw.count > 0 {
-			loadingRows = 1
-			loadingBar = Text(spinnerFrames[spinTick]+" Loading…", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).WPct(100).Truncate().Fixed()).Key("ms-loading")
-		}
-
-		end := min(cw.count, cw.top+cw.page)
-		rowNodes := make([]Node, 0, max(1, end-cw.top))
-		if cw.count == 0 {
-			if p.Loading {
-				rowNodes = append(rowNodes, Text(spinnerFrames[spinTick]+" Loading…", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).WPct(100).Truncate().Fixed()).Key("ms-loading"))
-			} else {
-				rowNodes = append(rowNodes, Text("No matches", NewStyle().FGColor(th.FGSecondary).PadXY(1, 0).H(1).Fixed()).Key("ms-empty"))
-			}
-		} else {
-			for idx := cw.top; idx < end; idx++ {
-				row := cw.rows[idx]
-				rowIdx := idx
-				switch row.kind {
-				case choiceRowGroup:
-					rowNodes = append(rowNodes, Text(row.group, NewStyle().FGColor(th.FGSecondary).Bold().PadXY(1, 0).H(1).WPct(100).Truncate().Fixed()).Key(fmt.Sprintf("ms-grp-%d", idx)))
-				case choiceRowCustom:
-					isHi := idx == cw.hiIdx
-					fg := th.Primary
-					bg := NoColor
-					var attrs TextAttr
-					if isHi && fb.hasFocus {
-						bg = th.FGHighlightBG
-						attrs |= AttrBold
-					} else if isHi {
-						bg = th.BGTinted
-					} else if idx == hover {
-						bg = th.BGSecondaryHover
-					}
-					rowNodes = append(rowNodes, Row(Props{
-						Style: Style{
-							Width:      Pct(100),
-							Height:     Cells(1),
-							Padding:    PadXY(1, 0),
-							Gap:        1,
-							BG:         bg,
-							AlignItems: AlignCenter,
-							Overflow:   OverflowHidden,
-							MouseShape: MouseShapePointer,
-							NoShrink:   true,
-						},
-						OnMouseEnter: func(*MouseEvent) {
-							setHover(rowIdx)
-						},
-						OnMouseLeave: func(*MouseEvent) {
-							setHover(-1)
-						},
-						OnClick: func(ev *MouseEvent) {
-							ev.StopPropagation()
-							focus.Focus()
-							cw.setHiIdx(rowIdx)
-							commitCustom()
-						},
-					}, Text(customLabel, Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate, FlexGrow: 1})).Key("ms-custom"))
-				case choiceRowOption:
-					fc := cw.filtered[row.filteredAt]
-					o := p.Options[fc.origIdx]
-					checked := slices.Contains(selected, o.Value)
-					isHi := idx == cw.hiIdx
-					rowDisabled := p.Disabled || o.Disabled
-					atLimit := !checked && p.Limit > 0 && len(selected) >= p.Limit
-
-					fg := th.FG
-					bg := NoColor
-					var attrs TextAttr
-					if rowDisabled {
-						fg = th.disabledInk()
-						attrs |= AttrDim
-					} else if isHi && fb.hasFocus {
-						fg = th.Primary
-						bg = th.FGHighlightBG
-						attrs |= AttrBold
-					} else if isHi {
-						bg = th.BGTinted
-					} else if idx == hover {
-						bg = th.BGSecondaryHover
-					} else if checked {
-						attrs |= AttrBold
-					}
-					if atLimit && !rowDisabled {
-						attrs |= AttrDim
-					}
-
-					var rowChildren []Node
-					if p.RenderOption != nil {
-						rowChildren = []Node{p.RenderOption(o, OptionState{
-							Selected:    checked,
-							Highlighted: isHi || idx == hover,
-							Disabled:    rowDisabled || atLimit,
-						})}
-					} else {
-						boxNode := graphic(checkboxGraphic{
-							Checked:  checked,
-							Focused:  isHi && focus.Visible && !rowDisabled,
-							Disabled: rowDisabled || atLimit,
-							Role:     p.Role,
-						}, Props{Style: NewStyle().W(3).H(1).Fixed()})
-						rowChildren = append([]Node{boxNode}, choiceLabelParts(&th, "", o, fc.positions, fg, attrs, rowDisabled || atLimit, isHi && fb.hasFocus, true)...)
-					}
-
-					cursor := MouseShapePointer
-					if rowDisabled || atLimit {
-						cursor = MouseShapeAuto
-					}
-					rowNodes = append(rowNodes, Row(Props{
-						Style: Style{
-							Width:      Pct(100),
-							Height:     Cells(1),
-							Padding:    PadXY(1, 0),
-							Gap:        1,
-							BG:         bg,
-							AlignItems: AlignCenter,
-							Overflow:   OverflowHidden,
-							MouseShape: cursor,
-							NoShrink:   true,
-						},
-						OnMouseEnter: func(*MouseEvent) {
-							if !rowDisabled {
-								setHover(rowIdx)
-							}
-						},
-						OnMouseLeave: func(*MouseEvent) {
-							setHover(-1)
-						},
-						OnClick: func(ev *MouseEvent) {
-							if rowDisabled {
-								return
-							}
-							ev.StopPropagation()
-							focus.Focus()
-							cw.setHiIdx(rowIdx)
-							toggleValue(o.Value)
-						},
-					}, rowChildren...).Key(fmt.Sprintf("ms-%d", fc.origIdx)))
+			ctl.focus.Focus()
+			if o, ok := cw.option(row); ok {
+				toggleValue(o.Value)
+			} else if cw.isCustom(row) {
+				fb.close(p.FilterQuery == nil, true)
+				if p.OnCustom != nil {
+					p.OnCustom(customQuery)
 				}
 			}
 		}
 
-		bar := useScrollbar(c, bodyRect.H, cw.page, cw.count, cw.top, func(nextTop int) {
-			cw.setTop(max(0, min(max(0, cw.count-cw.page), nextTop)))
+		// The bar above the list holds the filter and the count. Without a filter it is there when a minimum has to be met.
+		var bar Node
+		barRows := 0
+		if filterActive || p.MinSelect > 0 && !p.Disabled {
+			barRows = 1
+			countText := ""
+			countFG := th.FGSecondary
+			switch {
+			case len(selected) < p.MinSelect:
+				countText = words.AtLeast(len(selected), p.MinSelect)
+				countFG = th.Warning
+			case p.Limit > 0:
+				countText = fmt.Sprintf("%d/%d", len(selected), p.Limit)
+			case len(selected) > 0:
+				countText = words.Selected(len(selected))
+			}
+			countNode := filterCountNode(countFG, countText)
+			if !filterActive {
+				bar = Row(Props{Key: "ms-count", Style: NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Pad(XY(1, 0)).Justify(JustifyEnd)}, countNode)
+			} else {
+				bar = fb.render(th, filterBarView{
+					Placeholder: words.Filter,
+					IdleHint:    words.FilterHint,
+					AlwaysShow:  true,
+					Trailing:    countNode,
+					OnNavKey:    func(ev *KeyEvent) { cw.navKey(ev, false) },
+					OnSubmit: func(string) {
+						if cw.isCustom(cw.selected) {
+							commit(cw.selected)
+							return
+						}
+						fb.close(false, true)
+					},
+				})
+			}
+		}
+
+		rows := cw.renderRows(choiceRowsView[T]{
+			theme:    &th,
+			style:    choiceListRow,
+			focused:  fb.hasFocus,
+			disabled: p.Disabled,
+			full:     p.Limit > 0 && len(selected) >= p.Limit,
+			loading:  loading,
+			empty:    words.NoMatches,
+			custom:   customLabel,
+			selected: func(o Choice[T]) bool { return slices.Contains(selected, o.Value) },
+			indicator: func(s choiceRow) Node {
+				return graphic(checkboxGraphic{
+					Checked:  s.selected,
+					Focused:  s.current && ctl.ring && !s.disabled,
+					Disabled: s.disabled || s.limited,
+					Role:     p.Role,
+				}, Props{Style: NewStyle().W(Cells(3)).H(Cells(1)).Shrink(0).WithMargin(TRBL(0, 1, 0, 0))})
+			},
+			render: p.RenderOption,
+			commit: commit,
 		})
+		// The loading line stays in place above a list that scrolls.
+		var loadingBar Node
+		if p.Loading && len(cw.rows) > 0 {
+			loadingBar, rows = rows[0], rows[1:]
+			barRows++
+		}
 
 		st := p.Style
 		if st.Width.IsAuto() {
 			st.Width = Pct(100)
 		}
 		if st.Height.IsAuto() {
-			st.Height = Cells(visRows + filterRows + loadingRows + 2 + st.Padding.Vertical())
+			st.Height = Cells(visRows + barRows + 2 + st.Padding.Vertical())
 		}
 		st.FlexDirection = FlexColumn
 
+		ctl.props.OnKeyDown = func(ev *KeyEvent) {
+			if p.Disabled || fb.editing {
+				return
+			}
+			if cw.navKey(ev, !p.Filterable) {
+				return
+			}
+			query, typing := fb.typed(ev)
+			switch {
+			case ev.Key == KeySpace && ev.Mod == ModNone:
+				commit(cw.selected)
+			case ev.Key == KeyEnter && ev.Mod == ModNone:
+				if cw.isCustom(cw.selected) {
+					commit(cw.selected)
+				} else {
+					submit()
+				}
+			case ev.Matches("alt+a"):
+				toggleAll()
+			case fb.handleKey(ev):
+				return
+			case typing:
+				fb.openWith(query)
+			default:
+				return
+			}
+			ev.consume()
+		}
 		return Surface(SurfaceProps{
-			ID:        focus.ID,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
+			host:      &ctl.props,
 			Elevation: -2,
 			Role:      p.Role,
-			Focused:   fb.hasFocus && !p.Disabled,
+			Focused:   fb.hasFocus,
 			Style:     st,
-			OnKeyDown: func(ev *KeyEvent) {
-				if p.Disabled || fb.editing {
-					return
-				}
-				if cw.handleNavKey(ev, !p.Filterable) {
-					return
-				}
-				switch {
-				case ev.Key == KeySpace && ev.Mod == ModNone:
-					if cw.isCustom(cw.hiIdx) {
-						commitCustom()
-					} else if cw.hiIdx >= 0 && cw.hiIdx < len(cw.rows) && cw.rows[cw.hiIdx].kind == choiceRowOption {
-						o := p.Options[cw.filtered[cw.rows[cw.hiIdx].filteredAt].origIdx]
-						if !o.Disabled {
-							toggleValue(o.Value)
-						}
-					}
-				case ev.Key == KeyEnter && ev.Mod == ModNone:
-					if cw.isCustom(cw.hiIdx) {
-						commitCustom()
-					} else {
-						submit()
-					}
-				case ev.Matches("alt+a"):
-					toggleAll()
-				case p.Filterable && fb.handleKey(ev):
-					return
-				case p.Filterable && ev.Key == KeyBackspace && ev.Mod == ModNone && fb.query != "":
-					cl := splitGraphemes(fb.query)
-					fb.openWith(strings.Join(cl[:max(0, len(cl)-1)], ""))
-				case p.Filterable && ev.Key == KeyRune && ev.Mod&^ModShift == 0 && ev.Rune != 0 && !unicode.IsControl(ev.Rune):
-					fb.openWith(fb.query + string(ev.Rune))
-				default:
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-			},
 		},
-			filterBar,
+			bar,
 			loadingBar,
 			Row(Props{
-				Ref:   measureRef,
-				Style: NewStyle().WPct(100).Grow(1).Clip(),
-				OnWheel: wheelRows(func(delta int) {
-					cw.setTop(max(0, min(max(0, cw.count-cw.page), cw.top+delta)))
-				}),
+				Ref:     measureRef,
+				Style:   NewStyle().W(Pct(100)).Grow(1).Clip(),
+				OnWheel: cw.wheel,
 			},
-				Col(Props{Style: NewStyle().Grow(1).HPct(100).Clip()}, rowNodes...),
-				bar,
+				Col(Props{Style: NewStyle().Grow(1).H(Pct(100)).Clip()}, rows...),
+				cw.bar,
 			),
 		)
 	})
@@ -1411,192 +1055,171 @@ const (
 	buttonWaveTick  = buttonWaveCycle / buttonWaveSteps
 )
 
-func usePressFlash(c *Ctx, animated bool) (bool, func()) {
-	app := UseApp(c)
-	pressedFlash, setPressedFlash := UseState(c, false)
-	flashStop := UseRef(c, (Cleanup)(nil))
-	UseEffect(c, func() Cleanup {
-		return func() {
-			if flashStop.Current != nil {
-				flashStop.Current()
-			}
-		}
-	}, OnMount)
-	flash := func() {
-		if flashStop.Current != nil {
-			flashStop.Current()
-		}
-		setPressedFlash(true)
-		if clk := app.Clock(); clk != nil && animated {
-			flashStop.Current = clk.AfterFunc(120*time.Millisecond, func() {
-				setPressedFlash(false)
-			})
-		} else {
-			setPressedFlash(false)
-		}
-	}
-	return pressedFlash, flash
+// controlKind says when a control shows that it has the focus.
+type controlKind uint8
+
+const (
+	pushControl  controlKind = iota // Acts on a key or a click: shows the focus the keyboard gave it.
+	fieldControl                    // Takes what is typed: always shows where that goes.
+)
+
+// control is what every interactive component has in one render.
+type control struct {
+	focus   FocusHandle
+	ring    bool  // The control shows its focus.
+	hovered bool  // The pointer is on it and it is enabled.
+	props   Props // Focus and hover of the element that is the control.
 }
 
+func useControl(c *Ctx, kind controlKind, id string, autoFocus, disabled bool) control {
+	focus := UseFocus(c, FocusOpts{ID: id, AutoFocus: autoFocus, Disabled: disabled})
+	ctl := usePointerControl(c, disabled)
+	ctl.focus, ctl.ring = focus, focus.Visible || kind == fieldControl && focus.Focused
+	ctl.props.ID, ctl.props.Focusable, ctl.props.AutoFocus, ctl.props.TabIndex = focus.ID, !disabled, !disabled && autoFocus, 0
+	return ctl
+}
+
+// usePointerControl returns a control that the focus passes by.
+func usePointerControl(c *Ctx, disabled bool) control {
+	hovered, setHovered := UseState(c, false)
+	return control{hovered: hovered && !disabled, props: Props{
+		TabIndex:     -1,
+		OnMouseEnter: func(*MouseEvent) { setHovered(true) },
+		OnMouseLeave: func(*MouseEvent) { setHovered(false) },
+	}}
+}
+
+// pressesControl reports whether ev is one of the keys that do what a click does.
+func pressesControl(ev *KeyEvent) bool {
+	return (ev.Key == KeyEnter || ev.Key == KeySpace) && ev.Mod == ModNone
+}
+
+// onPress has a click, Enter, and Space call fn.
+func (ctl *control) onPress(fn func()) {
+	ctl.props.OnClick = func(ev *MouseEvent) {
+		ev.StopPropagation()
+		fn()
+	}
+	ctl.props.OnKeyDown = func(ev *KeyEvent) {
+		if pressesControl(ev) {
+			ev.consume()
+			fn()
+		}
+	}
+}
+
+// buttonFlash is the time a pressed button stays down at least.
+const buttonFlash = 120 * time.Millisecond
+
+// useHold returns whether a control is held down, and a func that has an input, which is down, hold it. The
+// hold ends with the press of that input, with the focus of the control, and when the control is inert. Until
+// then no other input takes it over.
+func useHold(c *Ctx, focused, inert bool) (bool, func(heldInput)) {
+	app := c.app()
+	by, setBy := UseState(c, hold{})
+	UseEffect(c, func() Cleanup {
+		if !focused || inert {
+			setBy(hold{})
+		}
+		return nil
+	}, focused, inert)
+	held := useRootValue(c, &app.heldSubs, func() bool { return app.holding(by) }) && !inert
+	return held, func(in heldInput) {
+		if !app.holding(by) && !inert {
+			setBy(app.hold(in))
+		}
+	}
+}
+
+// usePress has a press of ctl call fn, and returns whether it is down: as long as the mouse button or
+// the key is held, where the terminal reports the end of that, and for [buttonFlash] with animations.
+func usePress(c *Ctx, ctl *control, animated, inert bool, fn func()) bool {
+	app := c.app()
+	held, takeHold := useHold(c, ctl.focus.Focused, inert)
+	flash, setFlash := UseUpdater(c, uint64(0))
+	UseEffect(c, func() Cleanup {
+		if flash == 0 {
+			return nil
+		}
+		return app.Clock().AfterFunc(buttonFlash, func() { setFlash(func(uint64) uint64 { return 0 }) })
+	}, flash)
+
+	ctl.onPress(func() {
+		if inert {
+			return
+		}
+		if animated {
+			setFlash(incrementCounter)
+		}
+		fn()
+	})
+	press := ctl.props.OnKeyDown
+	ctl.props.OnKeyDown = func(ev *KeyEvent) {
+		if pressesControl(ev) && app.reportsRelease(ev.Key) {
+			takeHold(heldInput{ev.Key})
+		}
+		press(ev)
+	}
+	ctl.props.OnMouseDown = func(ev *MouseEvent) {
+		if ev.Button == MouseLeft {
+			takeHold(heldInput{})
+		}
+	}
+	return held || flash > 0
+}
+
+// unfocusableButtonProps configures a button that is part of the control with focus.
 type unfocusableButtonProps struct {
-	props   ButtonProps
-	focused bool
+	props ButtonProps
+	focus FocusHandle
+	ring  bool
 }
 
 var buttonComp = Component(func(c *Ctx, p ButtonProps) Node {
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-	return renderButton(c, p, focus.ID, focus.Visible, !p.Disabled)
+	return renderButton(c, p, useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled))
 })
 
-var unfocusableButtonComp = Component(func(c *Ctx, cfg unfocusableButtonProps) Node {
-	return renderButton(c, cfg.props, "", cfg.focused, false)
+var unfocusableButtonComp = Component(func(c *Ctx, p unfocusableButtonProps) Node {
+	ctl := usePointerControl(c, p.props.Disabled)
+	ctl.focus, ctl.ring, ctl.props.ID = p.focus, p.ring, p.props.ID
+	return renderButton(c, p.props, ctl)
 })
 
-func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable bool) Node {
+func renderButton(c *Ctx, p ButtonProps, ctl control) Node {
 	th := UseTheme(c)
-	hovered, setHovered := UseState(c, false)
-	mouseDown, setMouseDown := UseState(c, false)
-	pressedFlash, triggerFlash := usePressFlash(c, th.Animations)
-	checkedState, setCheckedState := useControlValue(c, p.Checked, p.DefaultChecked, p.OnChange)
-
-	vectorOnly := p.VectorIcon != IconNone && p.Icon == "" && p.Label == "" && len(c.Children()) == 0 && !p.Loading && !p.Toggle
-	wantWave := !vectorOnly && (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
-	waveStep := usePhase(c, wantWave, buttonWaveTick, buttonWaveSteps)
-	spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
-
-	trigger := func() {
-		if p.Disabled || p.Loading {
-			return
-		}
-		triggerFlash()
+	inert := p.Disabled || p.Loading
+	checked, toggle := useToggle(c, p.Checked, p.DefaultChecked, inert, p.OnChange)
+	down := usePress(c, &ctl, th.Animations, inert, func() {
 		if p.Toggle {
-			setCheckedState(!checkedState)
+			toggle()
 		}
 		if p.OnClick != nil {
 			p.OnClick()
 		}
-	}
-
-	tabIndex := 0
-	if !focusable {
-		tabIndex = -1
-	}
-
-	if vectorOnly {
-		st := p.Style
-		if st.Width.IsAuto() {
-			if p.Variant == ButtonText {
-				st.Width = Cells(2)
-			} else {
-				st.Width = Cells(3)
-			}
-		}
-		if st.Height.IsAuto() {
-			if p.Variant == ButtonText {
-				st.Height = Cells(1)
-			} else {
-				st.Height = Cells(2)
-			}
-		}
-		st.NoShrink = true
-		if !p.Disabled {
-			st.MouseShape = MouseShapePointer
-		}
-		rad := p.Rounded
-		if rad == RadiusAuto {
-			rad = RadiusPill
-		}
-		role := p.Role
-		if p.Variant == ButtonSolid && role == RoleDefault {
-			role = RolePrimary
-		}
-		customBG := st.BG
-		hostStyle := st
-		hostStyle.BG = NoColor
-		return graphic(iconButtonGraphic{
-			Icon:       p.VectorIcon,
-			Variant:    p.Variant,
-			Rounded:    rad,
-			Role:       role,
-			HoverRole:  p.HoverRole,
-			Borderless: p.Borderless || p.Variant == ButtonText,
-			Shadow:     p.Shadow,
-			Disabled:   p.Disabled,
-			Hovered:    hovered && !p.Disabled,
-			Focused:    focusVisible && !p.Disabled,
-			Pressed:    !p.Disabled && (mouseDown || pressedFlash),
-			CustomFG:   st.FG,
-			CustomBG:   customBG,
-		}, Props{
-			ID:        focusID,
-			Focusable: focusable,
-			AutoFocus: focusable && p.AutoFocus,
-			TabIndex:  tabIndex,
-			Style:     hostStyle,
-			OnMouseEnter: func(*MouseEvent) {
-				if !p.Disabled {
-					setHovered(true)
-				}
-			},
-			OnMouseLeave: func(*MouseEvent) {
-				setHovered(false)
-				setMouseDown(false)
-			},
-			OnMouseDown: func(ev *MouseEvent) {
-				if ev.Button == MouseLeft && !p.Disabled {
-					ev.StopPropagation()
-					setMouseDown(true)
-				}
-			},
-			OnMouseUp: func(ev *MouseEvent) {
-				if ev.Button == MouseLeft {
-					setMouseDown(false)
-				}
-			},
-			OnClick: func(ev *MouseEvent) {
-				ev.StopPropagation()
-				trigger()
-			},
-			OnKeyDown: func(ev *KeyEvent) {
-				if (ev.Key == KeyEnter || ev.Key == KeySpace) && ev.Mod == ModNone {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					trigger()
-				}
-			},
-		})
-	}
+	})
+	wantWave := (p.Pulse || p.Coalesce) && !p.Disabled && th.Animations
+	waveStep := usePhase(c, wantWave, buttonWaveTick, buttonWaveSteps)
+	spinTick := usePhase(c, p.Loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
 
 	variant := p.Variant
 	solid := variant == ButtonSolid
-	filled := variant == ButtonFilled
 	baseElev, hoverDelta, activeElev := p.Elevation, p.Hover, p.Active
 	borderless := p.Borderless || variant == ButtonText
-	switch variant {
-	case ButtonText, ButtonFlat:
-		baseElev = 0
-	case ButtonRaised:
-		if baseElev == 0 {
-			baseElev = 2
+	// A lone icon is drawn as a chip, which has the relief that the props ask for and none of its own.
+	lone := p.VectorIcon != IconNone && p.Icon == "" && p.Label == "" && len(c.Children()) == 0 && !p.Loading && !p.Toggle
+	if !lone {
+		if variant != ButtonText && variant != ButtonFlat {
+			baseElev = cmp.Or(baseElev, 2)
 		}
-		if hoverDelta == 0 {
-			hoverDelta = 1
+		if variant == ButtonRaised {
+			hoverDelta, activeElev = cmp.Or(hoverDelta, 1), cmp.Or(activeElev, -1)
 		}
-		if activeElev == 0 {
-			activeElev = -1
-		}
-	default:
-		if baseElev == 0 {
-			baseElev = 2
-		}
-	}
-	if activeElev == 0 {
-		activeElev = -2
+		activeElev = cmp.Or(activeElev, -2)
 	}
 
-	isToggled := p.Toggle && checkedState
-	isPressed := !p.Disabled && (pressedFlash || isToggled)
-	lifted := !p.Disabled && (hovered || focusVisible)
+	isToggled := p.Toggle && checked
+	isPressed := !p.Disabled && (down || isToggled)
+	lifted := ctl.hovered || ctl.ring
 
 	if isToggled && baseElev >= 0 {
 		baseElev = -2
@@ -1604,32 +1227,99 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 	}
 
 	st := p.Style
-	if !p.Disabled && !p.Loading {
+	if !inert {
 		st.MouseShape = MouseShapePointer
-	}
-	if variant == ButtonText && st.AlignSelf == AlignAuto {
-		st.AlignSelf = AlignCenter
 	}
 	if solid && p.Role == RoleDefault {
 		p.Role = RolePrimary
 	}
+	wave := 0.0
+	if wantWave {
+		wave = float64(waveStep+1) / float64(buttonWaveSteps)
+	}
+	var chip *iconChip
+	var parts []Node
+	if lone {
+		if st.Width.IsAuto() {
+			st.Width = Cells(3)
+			if variant == ButtonText {
+				st.Width = Cells(2)
+			}
+		}
+		if st.Height.IsAuto() {
+			st.Height = Cells(2)
+			if variant == ButtonText {
+				st.Height = Cells(1)
+			}
+		}
+		st.FlexShrink = -1
+		p.Rounded = cmp.Or(p.Rounded, RadiusPill)
+		chip = &iconChip{Icon: p.VectorIcon, Variant: variant, HoverRole: p.HoverRole, Hovered: ctl.hovered, Disabled: p.Disabled}
+	} else {
+		if p.Loading {
+			p.Icon = spinnerFrames[spinTick]
+		}
+		st, parts = buttonFace(c, &th, p, st, &ctl, isPressed, isToggled)
+	}
+
+	return Surface(SurfaceProps{
+		chip:         chip,
+		host:         &ctl.props,
+		Elevation:    baseElev,
+		Hover:        hoverDelta,
+		Active:       activeElev,
+		Pressed:      isPressed,
+		Convex:       p.Convex,
+		Glass:        p.Glass,
+		Filled:       solid,
+		Opaque:       variant == ButtonFilled,
+		Tinted:       p.Tinted,
+		Borderless:   borderless,
+		Shadow:       p.Shadow,
+		Rounded:      p.Rounded,
+		Role:         p.Role,
+		Hovered:      lifted,
+		Focused:      ctl.ring,
+		IsActive:     isPressed,
+		Wave:         wave,
+		WaveCoalesce: p.Coalesce,
+		Style:        st,
+	}, parts...)
+}
+
+// buttonFace adds the colors, size, and layout of a button to st and returns them with its icon and label.
+func buttonFace(c *Ctx, th *Theme, p ButtonProps, st Style, ctl *control, pressed, toggled bool) (Style, []Node) {
+	variant, icon := p.Variant, p.Icon
+	solid, filled := variant == ButtonSolid, variant == ButtonFilled
+	borderless := p.Borderless || variant == ButtonText
+	lifted := ctl.hovered || ctl.ring
+
+	if variant == ButtonText && st.AlignSelf == AlignAuto {
+		st.AlignSelf = AlignCenter
+	}
 	if variant == ButtonText && !st.BG.IsSet() {
 		accent := th.accentOr(p.Role, th.Primary)
-		if isPressed {
+		if pressed {
 			st.BG = Mix(th.BGSecondary, accent, .22)
-		} else if (hovered || focusVisible) && !p.Disabled {
+		} else if lifted {
 			st.BG = Mix(th.BGSecondary, accent, .12)
 		}
 	}
+	roleFG := NoColor
 	if p.Disabled {
-		st.FG = th.FGDisabled.BlendOver(th.BGSecondary)
+		st.FG = th.disabledInk()
 		if !borderless {
 			st.BG = th.BGSecondary
 		}
-	} else if p.HoverRole != RoleDefault && (lifted || isPressed) {
-		st.FG = th.RoleColor(p.HoverRole)
-	} else if variant == ButtonText && focusVisible && !isPressed {
-		st.FG = th.accentOr(p.Role, th.FGHighlight)
+	} else if p.closes && lifted && !pressed {
+		st.FG, st.BG = th.CloseFocused, th.CloseBGFocused
+		if ctl.hovered {
+			st.FG, st.BG = th.CloseHover, th.CloseBGHover
+		}
+	} else if p.HoverRole != RoleDefault && (lifted || pressed) {
+		roleFG = th.RoleColor(p.HoverRole)
+	} else if variant == ButtonText && ctl.ring && !pressed {
+		roleFG = th.accentOr(p.Role, th.FGHighlight)
 	}
 	// Text and custom children inherit the same contrast and interaction
 	// colors from Surface. Keep the control silhouette visible inside a card.
@@ -1645,7 +1335,7 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 			}
 		} else {
 			accent := th.RoleColor(p.Role)
-			if p.Role == RoleDefault && (lifted || isPressed) {
+			if p.Role == RoleDefault && (lifted || pressed) {
 				accent = th.Primary
 			}
 			amount := .09
@@ -1658,24 +1348,42 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 			if lifted {
 				amount += .065
 			}
-			if isPressed {
+			if pressed {
 				amount += .09
 			}
-			st.BG = Mix(th.BGSecondary, accent, amount)
+			base := th.BGSecondary
+			if Use(c, surfaceDepthContext) < 0 && th.Mode == ModeLight {
+				// A recessed surface in light mode is the gray this fill would be, so the control takes a lighter one and
+				// keeps its outline.
+				base = Mix(th.BG, NeoWhite, .7)
+			}
+			st.BG = Mix(base, accent, amount)
 		}
 	}
+	if roleFG.IsSet() {
+		ground := th.BG
+		if solid {
+			ground = th.accentOr(p.Role, th.Primary)
+		}
+		st.FG = readableInk(roleFG, st.BG.BlendOver(ground))
+	}
 	var attrs TextAttr
-	if solid || isToggled || focusVisible {
+	if solid || toggled || ctl.ring {
 		attrs = AttrBold
 	}
 
-	icon := p.Icon
-	if p.Loading {
-		icon = spinnerFrames[spinTick]
+	compact := p.Compact || variant == ButtonText || th.Density == DensityCompact
+	if st.Height.IsAuto() {
+		if compact {
+			st.Height = Cells(1)
+		} else {
+			st.Height = Cells(3)
+		}
 	}
+
 	var parts []Node
 	if icon != "" {
-		parts = append(parts, Text(icon, Style{Attrs: attrs, TextWrap: WrapNone, NoShrink: true}))
+		parts = append(parts, Text(icon, Style{Attrs: attrs, TextWrap: WrapNone, FlexShrink: -1}))
 	} else if p.VectorIcon != IconNone {
 		iconColor := st.FG
 		if !iconColor.IsSet() && solid {
@@ -1686,7 +1394,7 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 			Color: iconColor,
 			Role:  p.Role,
 			Bold:  attrs&AttrBold != 0,
-		}, Props{Style: NewStyle().W(2).H(1).Fixed()}))
+		}, Props{Style: NewStyle().W(Cells(2)).H(Cells(1)).Shrink(0)}))
 	}
 	if p.Label != "" {
 		parts = append(parts, Text(p.Label, Style{Attrs: attrs, TextWrap: WrapTruncate}))
@@ -1698,13 +1406,8 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 	st.AlignItems = AlignCenter
 	st.Gap = 1
 	st.Overflow = OverflowHidden
-	compact := p.Compact || variant == ButtonText || th.Density == DensityCompact
-	if st.Height.IsAuto() {
-		if compact {
-			st.Height = Cells(1)
-		} else {
-			st.Height = Cells(3)
-		}
+	if st.MinHeight.IsAuto() {
+		st.MinHeight = Cells(1) // The label stays, also in a column that is too short.
 	}
 	if st.Padding == (Edges{}) {
 		// The painted edge already contributes one column on each side; single-glyph
@@ -1717,331 +1420,9 @@ func renderButton(c *Ctx, p ButtonProps, focusID string, focusVisible, focusable
 		} else if !compact && st.FlexGrow == 0 {
 			pad = max(pad, th.Density.padding()-1)
 		}
-		st.Padding = PadXY(pad, 0)
+		st.Padding = XY(pad, 0)
 	}
-
-	wave := 0.0
-	if wantWave {
-		wave = float64(waveStep+1) / float64(buttonWaveSteps)
-	}
-
-	return Surface(SurfaceProps{
-		ID:           focusID,
-		Focusable:    focusable,
-		AutoFocus:    focusable && p.AutoFocus,
-		TabIndex:     tabIndex,
-		Elevation:    baseElev,
-		Hover:        hoverDelta,
-		Active:       activeElev,
-		Pressed:      isPressed,
-		Convex:       p.Convex,
-		Glass:        p.Glass,
-		Filled:       solid,
-		Opaque:       filled && !solid,
-		Tinted:       p.Tinted,
-		Borderless:   borderless,
-		Shadow:       p.Shadow,
-		Rounded:      p.Rounded,
-		Role:         p.Role,
-		Hovered:      lifted,
-		Focused:      focusVisible && !p.Disabled,
-		IsActive:     isPressed,
-		Wave:         wave,
-		WaveCoalesce: p.Coalesce,
-		Style:        st,
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			trigger()
-		},
-		OnMouseEnter: func(*MouseEvent) {
-			if !p.Disabled {
-				setHovered(true)
-			}
-		},
-		OnMouseLeave: func(*MouseEvent) {
-			setHovered(false)
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if (ev.Key == KeyEnter || ev.Key == KeySpace) && ev.Mod == ModNone {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				trigger()
-			}
-		},
-	}, parts...)
-}
-
-func splitGraphemes(s string) []string {
-	if s == "" {
-		return nil
-	}
-	if w, ok := narrowWidth(s); ok && w == len(s) {
-		out := make([]string, w)
-		for i := range out {
-			out[i] = s[i : i+1]
-		}
-		return out
-	}
-	out := make([]string, 0, min(len(s), 4096))
-	g := uniseg.NewGraphemes(s)
-	for g.Next() {
-		out = append(out, g.Str())
-	}
-	return out
-}
-
-func clusterCellWidth(cluster string, col int) int {
-	if cluster == "\t" {
-		return textTabWidth - col%textTabWidth
-	}
-	return max(1, StringWidth(cluster))
-}
-
-// Scan backwards only as far as the visible prefix, leaving one cell for the cursor.
-func cursorWindow(line []string, cursor, width int) (start, x int) {
-	if width <= 1 || cursor <= 0 {
-		return cursor, 0
-	}
-	start = cursor
-	hasTab := false
-	for start > 0 {
-		g := line[start-1]
-		if g == "\t" {
-			hasTab = true
-			break
-		}
-		w := max(1, StringWidth(g))
-		if x+w >= width {
-			break
-		}
-		start--
-		x += w
-	}
-	if !hasTab {
-		return start, x
-	}
-	// Tab widths depend on column offset from the visible window's left edge.
-	lo := max(0, cursor-width)
-	hi := cursor
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if lineCells(line[mid:cursor], cursor-mid) < width {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	return lo, lineCells(line[lo:cursor], cursor-lo)
-}
-
-// graphemesFitting also maps a mouse cell offset to a grapheme boundary.
-func graphemesFitting(line []string, width int) int {
-	col := 0
-	for i, g := range line {
-		cw := clusterCellWidth(g, col)
-		if col+cw > width {
-			return i
-		}
-		col += cw
-	}
-	return len(line)
-}
-
-// hasControlByte reports whether s may hold a control character: a C0 byte,
-// DEL, a raw 8-bit C1 byte (0x80-0x9f), or the UTF-8 lead byte shared by C1 controls.
-func hasControlByte(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xc2 {
-			return true
-		}
-	}
-	return false
-}
-
-func sanitizePaste(s string, multiline bool) string {
-	if !hasControlByte(s) {
-		return s
-	}
-	if multiline {
-		s = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s)
-	} else {
-		s = strings.ReplaceAll(s, "\r\n", "\n")
-	}
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n':
-			if multiline {
-				return r
-			}
-			return ' '
-		case r == '\r' || r == '\t':
-			return ' '
-		case unicode.IsControl(r):
-			return -1
-		}
-		return r
-	}, s)
-}
-
-func spliceGraphemes(s []string, from, to int, ins ...string) []string {
-	next := make([]string, 0, len(s)-(to-from)+len(ins))
-	next = append(next, s[:from]...)
-	next = append(next, ins...)
-	next = append(next, s[to:]...)
-	return next
-}
-
-func isPrintableKey(ev *KeyEvent) bool {
-	return (ev.Key == KeySpace || (ev.Key == KeyRune && ev.Rune != 0 && !unicode.IsControl(ev.Rune))) && ev.Mod&^ModShift == 0
-}
-
-func printableRune(ev *KeyEvent) rune {
-	if ev.Key == KeySpace && ev.Rune == 0 {
-		return ' '
-	}
-	return ev.Rune
-}
-
-// graphemeCursor maps a byte offset in s to a cursor index. An edit can merge
-// with the clusters around it, so the cursor goes behind the cluster holding
-// the offset.
-func graphemeCursor(s string, off int) int {
-	if off <= 0 {
-		return 0
-	}
-	// One byte per cluster: the offset is the index.
-	if w, ok := narrowWidth(s); ok && w == len(s) {
-		return min(off, len(s))
-	}
-	n, pos, state := 0, 0, -1
-	for rest := s; rest != "" && pos < off; n++ {
-		var cluster string
-		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
-		pos += len(cluster)
-	}
-	return n
-}
-
-// lineCells is the width in cells of the first n clusters of line.
-func lineCells(line []string, n int) int {
-	w := 0
-	for _, g := range line[:n] {
-		w += clusterCellWidth(g, w)
-	}
-	return w
-}
-
-func expandSegmentTabsMapped(seg []string) (expanded string, byteMap []int) {
-	rawLen := 0
-	for _, g := range seg {
-		rawLen += len(g)
-	}
-	byteMap = make([]int, rawLen+1)
-	var sb strings.Builder
-	sb.Grow(rawLen + 8)
-	col := 0
-	rawPos := 0
-	for _, g := range seg {
-		if g == "\t" {
-			byteMap[rawPos] = sb.Len()
-			cw := clusterCellWidth(g, col)
-			for range cw {
-				sb.WriteByte(' ')
-			}
-			col += cw
-			rawPos++
-		} else {
-			startExp := sb.Len()
-			sb.WriteString(g)
-			for k := range len(g) {
-				byteMap[rawPos+k] = startExp + k
-			}
-			col += clusterCellWidth(g, col)
-			rawPos += len(g)
-		}
-	}
-	byteMap[rawPos] = sb.Len()
-	return sb.String(), byteMap
-}
-
-// graphemeByteOffset returns the UTF-8 byte offset of the nth grapheme cluster in clusters.
-func graphemeByteOffset(clusters []string, n int) int {
-	off := 0
-	for _, g := range clusters[:n] {
-		off += len(g)
-	}
-	return off
-}
-
-func textAreaByteOffset(val string, lines [][]string, row, col int) int {
-	row = clampInt(row, 0, len(lines)-1)
-	col = clampInt(col, 0, len(lines[row]))
-	if !strings.ContainsRune(val, '\r') {
-		off := 0
-		for r := range row {
-			for _, g := range lines[r] {
-				off += len(g)
-			}
-			off++
-		}
-		return off + graphemeByteOffset(lines[row], col)
-	}
-	i := 0
-	for r := 0; r < row && i < len(val); r++ {
-		for i < len(val) && val[i] != '\n' && val[i] != '\r' {
-			i++
-		}
-		if i < len(val) {
-			if val[i] == '\r' && i+1 < len(val) && val[i+1] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
-		}
-	}
-	return min(len(val), i+graphemeByteOffset(lines[row], col))
-}
-
-func byteOffsetToTextPos(val string, lines [][]string, byteOffset int) (row, col int) {
-	if byteOffset <= 0 {
-		return 0, 0
-	}
-	if byteOffset >= len(val) {
-		last := len(lines) - 1
-		return last, len(lines[last])
-	}
-	if !strings.ContainsRune(val, '\r') {
-		rem := byteOffset
-		for r, line := range lines {
-			lineBytes := graphemeByteOffset(line, len(line))
-			if rem <= lineBytes || r == len(lines)-1 {
-				return r, graphemeCursor(strings.Join(line, ""), rem)
-			}
-			rem -= lineBytes + 1
-		}
-		last := len(lines) - 1
-		return last, len(lines[last])
-	}
-	i := 0
-	for r := range lines {
-		lineEnd := i
-		for lineEnd < len(val) && val[lineEnd] != '\n' && val[lineEnd] != '\r' {
-			lineEnd++
-		}
-		if byteOffset <= lineEnd || r == len(lines)-1 {
-			return r, graphemeCursor(val[i:lineEnd], byteOffset-i)
-		}
-		nextStart := lineEnd + 1
-		if val[lineEnd] == '\r' && lineEnd+1 < len(val) && val[lineEnd+1] == '\n' {
-			nextStart = lineEnd + 2
-		}
-		if byteOffset < nextStart {
-			return r, len(lines[r])
-		}
-		i = nextStart
-	}
-	last := len(lines) - 1
-	return last, len(lines[last])
+	return st, parts
 }
 
 type inputSuggestion struct {
@@ -2073,337 +1454,41 @@ func matchPrefixSuffix(prefix, candidate string) (string, bool) {
 	return string(cr[len(pr):]), true
 }
 
-const textAreaUndoLimit = 128
-
-type textPos struct {
-	row, col int
-}
-
-func textPosLess(a, b textPos) bool {
-	return a.row < b.row || (a.row == b.row && a.col < b.col)
-}
-
-type textAreaSnapshot struct {
-	val      string
-	row, col int
-}
-
-type textAreaHistOp uint8
-
-const (
-	histOpNone textAreaHistOp = iota
-	histOpEdit
-	histOpUndo
-	histOpRedo
-)
-
-type textAreaPendingHist struct {
-	op   textAreaHistOp
-	base textAreaSnapshot
-	want string
-}
-
-type textAreaHistory struct {
-	undo    []textAreaSnapshot
-	redo    []textAreaSnapshot
-	pending textAreaPendingHist
-}
-
-func pushBoundedSnapshot(s []textAreaSnapshot, snap textAreaSnapshot) []textAreaSnapshot {
-	if len(s) >= textAreaUndoLimit {
-		copy(s, s[1:])
-		s[len(s)-1] = snap
-		return s
+// fieldFrame draws a text field: a sunken surface, or only the box of it when frameless.
+func fieldFrame(frameless bool, p SurfaceProps, children ...Node) *Element {
+	if frameless {
+		p.host.Style = p.Style
+		return Box(*p.host, children...)
 	}
-	return append(s, snap)
-}
-
-func (h *textAreaHistory) pushUndo(snap textAreaSnapshot) {
-	h.undo = pushBoundedSnapshot(h.undo, snap)
-	h.redo = h.redo[:0]
-}
-
-func (h *textAreaHistory) peekUndo() (textAreaSnapshot, bool) {
-	if len(h.undo) == 0 {
-		return textAreaSnapshot{}, false
-	}
-	return h.undo[len(h.undo)-1], true
-}
-
-func (h *textAreaHistory) peekRedo() (textAreaSnapshot, bool) {
-	if len(h.redo) == 0 {
-		return textAreaSnapshot{}, false
-	}
-	return h.redo[len(h.redo)-1], true
-}
-
-func (h *textAreaHistory) popUndo(cur textAreaSnapshot) (textAreaSnapshot, bool) {
-	if len(h.undo) == 0 {
-		return textAreaSnapshot{}, false
-	}
-	snap := h.undo[len(h.undo)-1]
-	h.undo = h.undo[:len(h.undo)-1]
-	h.redo = pushBoundedSnapshot(h.redo, cur)
-	return snap, true
-}
-
-func (h *textAreaHistory) popRedo(cur textAreaSnapshot) (textAreaSnapshot, bool) {
-	if len(h.redo) == 0 {
-		return textAreaSnapshot{}, false
-	}
-	snap := h.redo[len(h.redo)-1]
-	h.redo = h.redo[:len(h.redo)-1]
-	h.undo = pushBoundedSnapshot(h.undo, cur)
-	return snap, true
-}
-
-// resolvePending commits a pending controlled history transition once the parent commits
-// a changed Value, keeping pending intact across intermediate renders where Value == base.
-func (h *textAreaHistory) resolvePending(val string) {
-	p := h.pending
-	if p.op == histOpNone || val == p.base.val {
-		return
-	}
-	h.pending = textAreaPendingHist{}
-	switch p.op {
-	case histOpEdit:
-		h.pushUndo(p.base)
-	case histOpUndo:
-		if val == p.want {
-			_, _ = h.popUndo(p.base)
-		} else {
-			h.pushUndo(p.base)
-		}
-	case histOpRedo:
-		if val == p.want {
-			_, _ = h.popRedo(p.base)
-		} else {
-			h.pushUndo(p.base)
-		}
-	}
-}
-
-func mergeTextLines(lines [][]string, row int) [][]string {
-	merged := append(append([]string(nil), lines[row]...), lines[row+1]...)
-	next := make([][]string, 0, len(lines)-1)
-	next = append(next, lines[:row]...)
-	next = append(next, merged)
-	next = append(next, lines[row+2:]...)
-	return next
-}
-
-func splitTextAreaLines(val string) [][]string {
-	if strings.ContainsRune(val, '\r') {
-		val = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(val)
-	}
-	raw := strings.Split(val, "\n")
-	lines := make([][]string, len(raw))
-	for i, line := range raw {
-		lines[i] = splitGraphemes(line)
-	}
-	return lines
-}
-
-func textAreaGraphemeCount(lines [][]string) int {
-	n := max(0, len(lines)-1)
-	for _, line := range lines {
-		n += len(line)
-	}
-	return n
-}
-
-func clampTextAreaValue(s string, charLimit, maxLines int) string {
-	if maxLines > 0 {
-		raw := strings.Split(s, "\n")
-		if len(raw) > maxLines {
-			s = strings.Join(raw[:maxLines], "\n")
-		}
-	}
-	if charLimit > 0 {
-		cl := splitGraphemes(s)
-		if len(cl) > charLimit {
-			s = strings.Join(cl[:charLimit], "")
-		}
-	}
-	return s
-}
-
-func selectedRangeText(lines [][]string, start, end textPos) string {
-	if start.row == end.row {
-		return strings.Join(lines[start.row][start.col:end.col], "")
-	}
-	parts := make([]string, 0, end.row-start.row+1)
-	parts = append(parts, strings.Join(lines[start.row][start.col:], ""))
-	for r := start.row + 1; r < end.row; r++ {
-		parts = append(parts, strings.Join(lines[r], ""))
-	}
-	parts = append(parts, strings.Join(lines[end.row][:end.col], ""))
-	return strings.Join(parts, "\n")
-}
-
-func selectionGraphemeCount(lines [][]string, start, end textPos) int {
-	if start.row == end.row {
-		return max(0, end.col-start.col)
-	}
-	n := len(lines[start.row]) - start.col + 1 // remainder of start line + '\n'
-	for r := start.row + 1; r < end.row; r++ {
-		n += len(lines[r]) + 1
-	}
-	n += end.col
-	return n
-}
-
-func deleteSelectedRange(lines [][]string, start, end textPos) ([][]string, int, int) {
-	merged := make([]string, 0, start.col+len(lines[end.row])-end.col)
-	merged = append(merged, lines[start.row][:start.col]...)
-	merged = append(merged, lines[end.row][end.col:]...)
-	next := make([][]string, 0, len(lines)-(end.row-start.row))
-	next = append(next, lines[:start.row]...)
-	next = append(next, merged)
-	next = append(next, lines[end.row+1:]...)
-	return next, start.row, start.col
-}
-
-type textVisualLine struct {
-	row        int
-	start, end int
-	first      bool
-}
-
-func buildVisualLines(lines [][]string, availW int) []textVisualLine {
-	if availW < 1 {
-		availW = 1
-	}
-	out := make([]textVisualLine, 0, len(lines))
-	for r, line := range lines {
-		if len(line) == 0 {
-			out = append(out, textVisualLine{row: r, start: 0, end: 0, first: true})
-			continue
-		}
-		start := 0
-		first := true
-		for start < len(line) {
-			w := 0
-			end := start
-			lastSpaceEnd := -1
-			seenNonSpace := false
-			for end < len(line) {
-				cw := clusterCellWidth(line[end], w)
-				if end > start && w+cw > availW {
-					break
-				}
-				w += cw
-				isSp := classifyWordCluster(line[end]) == wordSpace
-				end++
-				if isSp {
-					if seenNonSpace {
-						lastSpaceEnd = end
-					}
-				} else {
-					seenNonSpace = true
-				}
-			}
-			if end < len(line) && classifyWordCluster(line[end]) != wordSpace && lastSpaceEnd > start {
-				end = lastSpaceEnd
-			}
-			out = append(out, textVisualLine{row: r, start: start, end: end, first: first})
-			start = end
-			first = false
-		}
-	}
-	return out
-}
-
-func logicalToVisual(vlines []textVisualLine, lines [][]string, row, col int) (vIdx, vx int) {
-	for i, vl := range vlines {
-		if vl.row != row {
-			continue
-		}
-		isLast := i+1 == len(vlines) || vlines[i+1].row != row
-		if col < vl.end || (isLast && col <= vl.end) {
-			return i, lineCells(lines[row][vl.start:], col-vl.start)
-		}
-	}
-	if len(vlines) == 0 {
-		return 0, 0
-	}
-	last := vlines[len(vlines)-1]
-	return len(vlines) - 1, lineCells(lines[last.row][last.start:], last.end-last.start)
-}
-
-// textAreaCaret is the cursor (and optional selection anchor) of a [TextArea],
-// with the position an edit started from in the same way as [inputCaret].
-type textAreaCaret struct {
-	row, col, prevRow, prevCol int
-	hasSel                     bool
-	anchorRow, anchorCol       int
-	base, want                 string
-}
-
-// inputCaret is a cursor index. An edit also keeps the index it started from,
-// which stays in force while a controlling parent keeps the previous value.
-type inputCaret struct {
-	idx, prev  int
-	base, want string
+	p.Elevation = -2
+	return Surface(p, children...)
 }
 
 var inputComp = Component(func(c *Ctx, p InputProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-	hovered, setHovered := UseState(c, false)
-	measureRef, fieldRect := UseMeasure(c)
-
-	internalVal, setInternalVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-	clusters := UseMemo(c, func() []string { return splitGraphemes(internalVal) }, internalVal)
-	caret, setCaret := UseState(c, inputCaret{idx: len(clusters), prev: len(clusters), base: internalVal, want: internalVal})
-	committedVal := UseRef(c, internalVal)
+	mask := ""
+	if !p.EchoNone {
+		mask = string(cmp.Or(p.MaskRune, '•'))
+	}
+	ed := useEditor(c, editorOpts{
+		id:         p.ID,
+		autoFocus:  p.AutoFocus,
+		disabled:   p.Disabled,
+		value:      p.Value,
+		initial:    p.DefaultValue,
+		onChange:   p.OnChange,
+		limits:     textLimits{maxChars: p.CharLimit, single: true, masked: p.Password || p.EchoNone, fixed: p.ReadOnly},
+		mask:       mask,
+		rowsWanted: func(int) int { return 1 },
+	})
+	val, clusters := ed.text.val, ed.text.lines[0]
 	sugCycle, setSugCycle := UseState(c, inputSugCycle{})
 	everValidated := UseRef(c, false)
-
-	isRejection := caret.base != caret.want && internalVal == caret.base && committedVal.Current == caret.base
-	cursorIdx := caret.idx
-	switch {
-	case isRejection:
-		cursorIdx = caret.prev
-	case p.Value != nil && caret.base == caret.want && internalVal != caret.want:
-		cursorIdx = len(clusters)
-	}
-	if cursorIdx > len(clusters) {
-		cursorIdx = len(clusters)
-	}
-	if cursorIdx < 0 {
-		cursorIdx = 0
-	}
-
-	UseLayoutEffect(c, func() Cleanup {
-		committedVal.Current = internalVal
-		if p.Value != nil && (caret.base != internalVal || caret.want != internalVal) {
-			setCaret(inputCaret{idx: cursorIdx, prev: cursorIdx, base: internalVal, want: internalVal})
-		}
-		return nil
-	}, internalVal, p.Value != nil, caret.base, caret.want)
-	setCursorIdx := func(i int) {
-		setCaret(inputCaret{idx: i, prev: i, base: internalVal, want: internalVal})
-	}
-	// Place the cursor at byte offset off of the proposed value.
-	propose := func(next string, off int) {
-		setCaret(inputCaret{idx: graphemeCursor(next, off), prev: cursorIdx, base: internalVal, want: next})
-		setInternalVal(next)
-	}
-
-	commitValue := func(nextClusters []string, nextCursor int) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		nextCursor = max(0, min(len(nextClusters), nextCursor))
-		head := strings.Join(nextClusters[:nextCursor], "")
-		propose(head+strings.Join(nextClusters[nextCursor:], ""), len(head))
-	}
 
 	// Validation: Error overrides Validate; notify parent via OnValidate when changed.
 	var valErr error
 	if p.Validate != nil {
-		valErr = p.Validate(internalVal)
+		valErr = p.Validate(val)
 	}
 	errMsg := p.Error
 	if errMsg == "" && valErr != nil {
@@ -2429,14 +1514,14 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			onValidate(reportErr)
 		}
 		return nil
-	}, internalVal, errMsg, hasValidator)
+	}, val, errMsg, hasValidator)
 
 	// Inline autocomplete suggestions (disabled in read-only, password, echo-none, mid-line cursor, or at CharLimit).
 	var sugMatches []inputSuggestion
-	if len(p.Suggestions) > 0 && internalVal != "" && !p.Disabled && !p.ReadOnly && !p.Password && !p.EchoNone &&
-		cursorIdx == len(clusters) && (p.CharLimit <= 0 || len(clusters) < p.CharLimit) {
+	if len(p.Suggestions) > 0 && val != "" && !p.Disabled && !p.ReadOnly && !p.Password && !p.EchoNone &&
+		ed.text.caret.col == len(clusters) && ed.text.anchor == ed.text.caret && (p.CharLimit <= 0 || len(clusters) < p.CharLimit) {
 		for _, cand := range p.Suggestions {
-			if suffix, ok := matchPrefixSuffix(internalVal, cand); ok {
+			if suffix, ok := matchPrefixSuffix(val, cand); ok {
 				if p.CharLimit > 0 {
 					rem := p.CharLimit - len(clusters)
 					sufCl := splitGraphemes(suffix)
@@ -2451,100 +1536,43 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		}
 	}
 	sugIdx := 0
-	if len(sugMatches) > 0 && sugCycle.val == internalVal {
+	if len(sugMatches) > 0 && sugCycle.val == val {
 		sugIdx = ((sugCycle.idx % len(sugMatches)) + len(sugMatches)) % len(sugMatches)
 	}
-	var activeSug inputSuggestion
-	var activeSugClusters []string
-	var activeSugTarget string
-	if len(sugMatches) > 0 && focus.Focused {
+	var ghost, sugTarget string
+	if len(sugMatches) > 0 && ed.focus.Focused {
 		cand := sugMatches[sugIdx]
 		sugCl := splitGraphemes(cand.full)
 		if p.CharLimit > 0 && len(sugCl) > p.CharLimit {
 			sugCl = sugCl[:p.CharLimit]
 		}
-		target := strings.Join(sugCl, "")
-		if cand.suffix != "" && target != internalVal {
-			activeSug = cand
-			activeSugClusters = sugCl
-			activeSugTarget = target
+		if target := strings.Join(sugCl, ""); target != val {
+			ghost, sugTarget = cand.suffix, target
 		}
 	}
 
-	mask := p.MaskRune
-	if mask == 0 {
-		mask = '•'
-	}
-	displayClusters := clusters
-	displayCursor := cursorIdx
-	if p.EchoNone {
-		displayClusters = nil
-		displayCursor = 0
-	} else if p.Password && len(clusters) > 0 {
-		mStr := string(mask)
-		displayClusters = make([]string, len(clusters))
-		for i := range displayClusters {
-			displayClusters[i] = mStr
-		}
-	}
-
-	availW := max(1, fieldRect.W)
-	curScroll, cursorCellX := cursorWindow(displayClusters, displayCursor, availW)
-	visible := displayClusters[curScroll:]
 	fg := th.FG
-	shown := strings.Join(visible[:graphemesFitting(visible, availW)], "")
-	if len(clusters) == 0 && p.Placeholder != "" {
-		shown = Truncate(p.Placeholder, availW, "…")
-		fg = th.FGSecondary
-	}
 	if p.Disabled {
 		fg = th.disabledInk()
 	}
-
-	var hwCursor Cursor
-	if focus.Focused && !p.Disabled {
-		hwCursor = Cursor{
-			Active: true,
-			X:      min(max(0, availW-1), cursorCellX),
-			Y:      0,
-			Shape:  CursorBar,
-			Blink:  true,
-			Color:  th.Primary,
+	row := &ed.rows[0]
+	// The tint is one that also shows on the background of a focused field.
+	spans := ed.rowSpans(row, Style{FG: fg}, Style{FG: th.FGHighlight, BG: th.Primary.Alpha(.32)}, nil)
+	if val == "" && p.Placeholder != "" {
+		if !p.Disabled {
+			fg = th.FGSecondary
+		}
+		spans = []Span{S(Truncate(p.Placeholder, ed.width, "…"), Style{FG: fg})}
+	}
+	if room := ed.width - ed.caretX; ghost != "" && room > 0 {
+		line := [][]string{splitGraphemes(ghost)}
+		ghostRow := &textRows(line, 0)[0]
+		spans = append(spans, ghostRow.spans(line[0], 0, room, NewStyle().FGColor(th.FGSecondary).Dim(), nil)...)
+		if ghostRow.bidi != nil {
+			row = ghostRow
 		}
 	}
-
-	var textContent Node
-	if activeSug.suffix != "" {
-		remW := availW - StringWidth(shown)
-		if remW > 0 {
-			ghostCl := splitGraphemes(activeSug.suffix)
-			ghostShown := strings.Join(ghostCl[:graphemesFitting(ghostCl, remW)], "")
-			if ghostShown != "" {
-				textContent = RichText(Props{Style: NewStyle().NoWrapText()},
-					S(shown, NewStyle().FGColor(fg)),
-					S(ghostShown, NewStyle().FGColor(th.FGSecondary).Dim()),
-				)
-			}
-		}
-	}
-	if textContent == nil {
-		textContent = Text(shown, Style{FG: fg, TextWrap: WrapNone})
-	}
-
-	textCell := Box(Props{
-		Ref:    measureRef,
-		Cursor: hwCursor,
-		Style:  NewStyle().Grow(1).H(1).Clip(),
-		OnClick: func(ev *MouseEvent) {
-			if p.Disabled {
-				return
-			}
-			focus.Focus()
-			if !p.EchoNone {
-				setCursorIdx(curScroll + graphemesFitting(visible, ev.LocalX))
-			}
-		},
-	}, textContent)
+	textCell := Box(ed.viewport(&th, NewStyle().Grow(1).H(Cells(1)).Clip()), row.element(Style{TextWrap: WrapNone}, spans))
 
 	var children []Node
 	if p.Prefix != "" {
@@ -2552,11 +1580,15 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		if p.Disabled {
 			preFG = th.disabledInk()
 		}
-		children = append(children, Text(p.Prefix, NewStyle().FGColor(preFG).NoWrapText().Fixed()))
+		children = append(children, Text(p.Prefix, NewStyle().FGColor(preFG).WrapMode(WrapNone).Shrink(0)))
 	}
 	children = append(children, textCell)
 	if p.Suffix != "" {
-		children = append(children, Text(p.Suffix, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()))
+		sufFG := th.FGSecondary
+		if p.Disabled {
+			sufFG = th.disabledInk()
+		}
+		children = append(children, Text(p.Suffix, NewStyle().FGColor(sufFG).WrapMode(WrapNone).Shrink(0)))
 	}
 
 	role := p.Role
@@ -2576,22 +1608,22 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 			surfH = Cells(1)
 		}
 	}
-	if st.Padding == (Edges{}) {
+	if st.Padding == (Edges{}) && !p.Frameless {
 		if !p.Framed && p.Prefix != "" {
-			st.Padding = PadXY(2, 0)
+			st.Padding = XY(2, 0)
 		} else {
-			st.Padding = PadXY(1, 0)
+			st.Padding = XY(1, 0)
 		}
 	}
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
 	st.MouseShape = MouseShapeText
-	if !st.BG.IsSet() && !p.Framed {
+	if !st.BG.IsSet() && !p.Framed && !p.Frameless {
 		st.BG = th.BGInset
-		if focus.Focused && !p.Disabled {
+		if ed.ring {
 			st.BG = th.FGHighlightBG
-		} else if hovered && !p.Disabled {
+		} else if ed.hovered {
 			st.BG = Mix(th.BGInset, th.BGSecondary, .45)
 		}
 		if errMsg != "" && !p.Disabled {
@@ -2599,217 +1631,49 @@ var inputComp = Component(func(c *Ctx, p InputProps) Node {
 		}
 	}
 
-	outerSt := Style{
-		Width:         st.Width,
-		MinWidth:      st.MinWidth,
-		MaxWidth:      st.MaxWidth,
-		MinHeight:     st.MinHeight,
-		MaxHeight:     st.MaxHeight,
-		FlexGrow:      st.FlexGrow,
-		FlexShrink:    st.FlexShrink,
-		FlexBasis:     st.FlexBasis,
-		NoShrink:      st.NoShrink,
-		AlignSelf:     st.AlignSelf,
-		GridColumn:    st.GridColumn,
-		GridRow:       st.GridRow,
-		ColSpan:       st.ColSpan,
-		RowSpan:       st.RowSpan,
-		JustifySelf:   st.JustifySelf,
-		Margin:        st.Margin,
-		Position:      st.Position,
-		Top:           st.Top,
-		Right:         st.Right,
-		Bottom:        st.Bottom,
-		Left:          st.Left,
-		ZIndex:        st.ZIndex,
-		TranslateX:    st.TranslateX,
-		TranslateY:    st.TranslateY,
-		FlexDirection: FlexColumn,
-	}
-	st.Width = Pct(100)
-	st.Height = surfH
-	st.MinWidth, st.MaxWidth = Auto(), Auto()
-	st.MinHeight, st.MaxHeight = Auto(), Auto()
-	st.FlexGrow, st.FlexShrink = 0, 0
-	st.FlexBasis = Dimension{}
-	st.NoShrink = true
-	st.AlignSelf = AlignAuto
-	st.GridColumn, st.GridRow = 0, 0
-	st.ColSpan, st.RowSpan = 0, 0
-	st.JustifySelf = AlignAuto
-	st.Margin = Edges{}
-	st.Position = PositionRelative
-	st.Top, st.Right, st.Bottom, st.Left = OptInt{}, OptInt{}, OptInt{}, OptInt{}
-	st.ZIndex = 0
-	st.TranslateX, st.TranslateY = 0, 0
+	outerSt, st := st.splitOuter()
+	outerSt.FlexDirection = FlexColumn
+	st.Width, st.Height, st.FlexShrink = Pct(100), surfH, -1
 
 	rad := p.Rounded
 	if rad == RadiusAuto && !p.Framed {
 		rad = RadiusPill
 	}
 
-	acceptSuggestion := func() {
-		if activeSugTarget == "" || p.Disabled || p.ReadOnly {
-			return
+	ed.props.TabIndex = p.tabIndex
+	ed.props.OnPaste = ed.paste(p.OnPaste)
+	ed.props.OnKeyDown = ed.keyDown(p.OnKeyDown, func(ev *KeyEvent) bool {
+		cycle := func(by int) {
+			setSugCycle(inputSugCycle{val: val, idx: (sugIdx + by + len(sugMatches)) % len(sugMatches)})
 		}
-		commitValue(activeSugClusters, len(activeSugClusters))
-	}
+		switch {
+		case ev.Key == KeyEnter && ev.Mod == ModNone && p.OnSubmit != nil:
+			p.OnSubmit(ed.model.snapshot().live.val)
+		case ev.Matches("ctrl+n") && len(sugMatches) > 0:
+			cycle(1)
+		case ev.Matches("ctrl+p") && len(sugMatches) > 0:
+			cycle(-1)
+		case (ev.Key == KeyTab || ev.Key == KeyRight) && ev.Mod == ModNone && sugTarget != "":
+			ed.act(func(e *textEdit) { e.replace(0, len(e.val), sugTarget, false) })
+		default:
+			return false
+		}
+		return true
+	})
 
-	surf := Surface(SurfaceProps{
-		ID:         focus.ID,
-		Focusable:  !p.Disabled,
-		AutoFocus:  !p.Disabled && p.AutoFocus,
-		Elevation:  -2,
+	surf := fieldFrame(p.Frameless, SurfaceProps{
+		host:       &ed.props,
 		Borderless: !p.Framed,
 		Rounded:    rad,
 		Role:       role,
-		Hovered:    hovered && !p.Disabled,
-		Focused:    focus.Focused && !p.Disabled,
+		Hovered:    ed.hovered,
+		Focused:    ed.ring,
 		Style:      st,
-		OnMouseEnter: func(*MouseEvent) {
-			setHovered(true)
-		},
-		OnMouseLeave: func(*MouseEvent) {
-			setHovered(false)
-		},
-		OnPaste: func(ev *PasteEvent) {
-			if p.Disabled || p.ReadOnly {
-				return
-			}
-			if p.OnPaste != nil {
-				p.OnPaste(ev)
-				if ev.DefaultPrevented() || ev.PropagationStopped() {
-					return
-				}
-			}
-			ev.StopPropagation()
-			// A single-line value holds no line breaks, tabs or other controls.
-			clean := sanitizePaste(ev.Text, false)
-			if clean == "" {
-				return
-			}
-			if p.CharLimit > 0 {
-				rem := p.CharLimit - len(clusters)
-				if rem <= 0 {
-					return
-				}
-				ins := splitGraphemes(clean)
-				if len(ins) > rem {
-					clean = strings.Join(ins[:rem], "")
-				}
-			}
-			head := strings.Join(clusters[:cursorIdx], "") + clean
-			propose(head+strings.Join(clusters[cursorIdx:], ""), len(head))
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if p.Disabled {
-				return
-			}
-			if p.OnKeyDown != nil {
-				p.OnKeyDown(ev)
-				if ev.DefaultPrevented() || ev.PropagationStopped() {
-					return
-				}
-			}
-			switch {
-			case ev.Key == KeyEnter && ev.Mod == ModNone:
-				if p.OnSubmit != nil {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					p.OnSubmit(internalVal)
-				}
-			case ev.Matches("ctrl+left") || ev.Matches("alt+b"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(prevWordBoundary(clusters, cursorIdx))
-			case ev.Matches("ctrl+right") || ev.Matches("alt+f"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(nextWordBoundary(clusters, cursorIdx))
-			case ev.Matches("ctrl+w") || ev.Matches("alt+backspace"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				i := prevWordBoundary(clusters, cursorIdx)
-				if i < cursorIdx {
-					commitValue(spliceGraphemes(clusters, i, cursorIdx), i)
-				}
-			case ev.Matches("alt+d"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				i := nextWordBoundary(clusters, cursorIdx)
-				if i > cursorIdx {
-					commitValue(spliceGraphemes(clusters, cursorIdx, i), cursorIdx)
-				}
-			case ev.Matches("ctrl+n") && len(sugMatches) > 0:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setSugCycle(inputSugCycle{val: internalVal, idx: (sugIdx + 1) % len(sugMatches)})
-			case ev.Matches("ctrl+p") && len(sugMatches) > 0:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setSugCycle(inputSugCycle{val: internalVal, idx: (sugIdx - 1 + len(sugMatches)) % len(sugMatches)})
-			case ev.Key == KeyTab && ev.Mod == ModNone && activeSugTarget != "":
-				ev.StopPropagation()
-				ev.PreventDefault()
-				acceptSuggestion()
-			case ev.Key == KeyRight && ev.Mod == ModNone && activeSugTarget != "":
-				ev.StopPropagation()
-				ev.PreventDefault()
-				acceptSuggestion()
-			case (ev.Key == KeyLeft && ev.Mod == ModNone) || ev.Matches("ctrl+b"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(max(0, cursorIdx-1))
-			case (ev.Key == KeyRight && ev.Mod == ModNone) || ev.Matches("ctrl+f"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(min(len(clusters), cursorIdx+1))
-			case (ev.Key == KeyHome && ev.Mod == ModNone) || ev.Matches("ctrl+a"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(0)
-			case (ev.Key == KeyEnd && ev.Mod == ModNone) || ev.Matches("ctrl+e"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				setCursorIdx(len(clusters))
-			case ev.Key == KeyBackspace && ev.Mod == ModNone:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if cursorIdx > 0 {
-					commitValue(spliceGraphemes(clusters, cursorIdx-1, cursorIdx), cursorIdx-1)
-				}
-			case (ev.Key == KeyDelete && ev.Mod == ModNone) || ev.Matches("ctrl+d"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if cursorIdx < len(clusters) {
-					commitValue(spliceGraphemes(clusters, cursorIdx, cursorIdx+1), cursorIdx)
-				}
-			case ev.Matches("ctrl+u"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if cursorIdx > 0 {
-					commitValue(clusters[cursorIdx:], 0)
-				}
-			case ev.Matches("ctrl+k"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if cursorIdx < len(clusters) {
-					commitValue(clusters[:cursorIdx], cursorIdx)
-				}
-			case isPrintableKey(ev):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if p.CharLimit > 0 && len(clusters) >= p.CharLimit {
-					return
-				}
-				commitValue(spliceGraphemes(clusters, cursorIdx, cursorIdx, string(printableRune(ev))), cursorIdx+1)
-			}
-		},
 	}, children...).Key("input-surf")
 
 	var errNode Node
 	if errMsg != "" {
-		errNode = Text(errMsg, NewStyle().FGColor(th.Error).H(1).Fixed().Truncate().PadXY(1, 0)).Key("input-err")
+		errNode = Text(errMsg, NewStyle().FGColor(th.Error).H(Cells(1)).Shrink(0).WrapMode(WrapTruncate).Pad(XY(1, 0))).Key("input-err")
 	}
 	return Col(Props{Style: outerSt}, surf, errNode)
 })
@@ -2840,109 +1704,41 @@ func resolveEditorCmd(path string) (*exec.Cmd, error) {
 	return nil, errors.New("matrix: no external editor found (set $VISUAL or $EDITOR)")
 }
 
-type textAreaLiveOps struct {
-	insert       func(text string)
-	replaceRange func(startByte, endByte int, text string)
-	setCaret     func(byteOffset int)
-	caret        func() TextCaret
+// editExternally has the user edit val in their editor and returns the result, or val with an error if
+// there is none.
+func editExternally(app AppHandle, val string) (string, error) {
+	f, err := os.CreateTemp("", "matrix-edit-*.txt")
+	if err != nil {
+		return val, err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.WriteString(val)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return val, err
+	}
+	cmd, err := resolveEditorCmd(f.Name())
+	if err != nil {
+		return val, err
+	}
+	err = app.Exec(cmd)
+	// An editor that did its part can still be followed by a failure to take the terminal back.
+	if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+		return val, err
+	}
+	data, readErr := os.ReadFile(f.Name())
+	if readErr != nil {
+		return val, errors.Join(err, readErr)
+	}
+	edited := string(data)
+	if !strings.HasSuffix(unixBreaks(val), "\n") {
+		edited = strings.TrimSuffix(strings.TrimSuffix(edited, "\n"), "\r")
+	}
+	return edited, err
 }
 
 var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 	th := UseTheme(c)
 	app := UseApp(c)
-	clipboard := UseClipboard(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-	measureRef, vpRect := UseMeasure(c)
-
-	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-	lines := UseMemo(c, func() [][]string { return splitTextAreaLines(val) }, val)
-
-	caret, setCaret := UseState(c, textAreaCaret{row: len(lines) - 1, col: len(lines[len(lines)-1])})
-	hist := useOnce(c, func() *textAreaHistory { return &textAreaHistory{} })
-	UseEffect(c, func() Cleanup {
-		if p.Value != nil {
-			hist.resolvePending(val)
-		} else {
-			hist.pending = textAreaPendingHist{}
-		}
-		return nil
-	}, p.Value != nil, val)
-	dragging := UseRef(c, false)
-	dragAnchor := UseRef(c, textPos{})
-	liveOps := UseRef(c, textAreaLiveOps{})
-	handle := useOnce(c, func() *TextAreaHandle {
-		return &TextAreaHandle{
-			Insert: func(text string) {
-				if fn := liveOps.Current.insert; fn != nil {
-					fn(text)
-				}
-			},
-			ReplaceRange: func(startByte, endByte int, text string) {
-				if fn := liveOps.Current.replaceRange; fn != nil {
-					fn(startByte, endByte, text)
-				}
-			},
-			SetCaret: func(byteOffset int) {
-				if fn := liveOps.Current.setCaret; fn != nil {
-					fn(byteOffset)
-				}
-			},
-			Caret: func() TextCaret {
-				if fn := liveOps.Current.caret; fn != nil {
-					return fn()
-				}
-				return TextCaret{}
-			},
-		}
-	})
-
-	curRow, curCol := caret.row, caret.col
-	hasSel := caret.hasSel
-	anchorRow, anchorCol := caret.anchorRow, caret.anchorCol
-	if caret.base != caret.want && val == caret.base {
-		curRow, curCol = caret.prevRow, caret.prevCol
-		hasSel = false
-	}
-	topRow, setTopRow := UseState(c, 0)
-	manual, setManual := UseState(c, false)
-
-	curRow = max(0, min(len(lines)-1, curRow))
-	curCol = max(0, min(len(lines[curRow]), curCol))
-	anchorRow = max(0, min(len(lines)-1, anchorRow))
-	anchorCol = max(0, min(len(lines[anchorRow]), anchorCol))
-	hasSel = hasSel && (curRow != anchorRow || curCol != anchorCol)
-
-	selStart, selEnd := textPos{anchorRow, anchorCol}, textPos{curRow, curCol}
-	if textPosLess(selEnd, selStart) {
-		selStart, selEnd = selEnd, selStart
-	}
-
-	moveCaret := func(r, col int) {
-		if manual {
-			setManual(false)
-		}
-		setCaret(textAreaCaret{row: r, col: col})
-	}
-	moveOrExtend := func(r, col int, extend bool) {
-		if manual {
-			setManual(false)
-		}
-		if !extend {
-			setCaret(textAreaCaret{row: r, col: col})
-			return
-		}
-		aRow, aCol := curRow, curCol
-		if hasSel {
-			aRow, aCol = anchorRow, anchorCol
-		}
-		setCaret(textAreaCaret{
-			row:       r,
-			col:       col,
-			hasSel:    r != aRow || col != aCol,
-			anchorRow: aRow,
-			anchorCol: aCol,
-		})
-	}
 
 	// Keep the intrinsic height independent from the last constrained
 	// viewport, so shrinking a form cannot permanently collapse its editor.
@@ -2958,94 +1754,23 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 			minRows = max(1, p.Rows)
 		}
 		maxRows = p.MaxRows
-		if minRows > maxRows {
-			minRows = maxRows
-		}
+		minRows = min(minRows, maxRows)
 	}
+	rowsWanted := func(n int) int { return clamp(n, minRows, maxRows) }
 
-	gutterW := 0
-	if p.ShowLineNumbers {
-		gutterW = len(strconv.Itoa(len(lines))) + 2
-		if vpRect.W <= gutterW {
-			gutterW = 0
-		}
-	}
-	availW := max(1, vpRect.W-gutterW)
-
-	vlines := UseMemo(c, func() []textVisualLine {
-		if !p.SoftWrap {
-			return nil
-		}
-		return buildVisualLines(lines, availW)
-	}, p.SoftWrap, lines, availW)
-
-	var curVisRow, curVisX int
-	var left, cursorX, leftCells int
-	var totalDisplayRows, curDisplayRow, curDisplayX int
-	if p.SoftWrap {
-		curVisRow, curVisX = logicalToVisual(vlines, lines, curRow, curCol)
-		totalDisplayRows = len(vlines)
-		curDisplayRow = curVisRow
-		curDisplayX = curVisX
-	} else {
-		left, cursorX = cursorWindow(lines[curRow], curCol, availW)
-		leftCells = lineCells(lines[curRow], left)
-		totalDisplayRows = len(lines)
-		curDisplayRow = curRow
-		curDisplayX = cursorX
-	}
-
-	desiredRows := rows
-	if autoGrow {
-		displayForGrow := totalDisplayRows
-		if p.SoftWrap && vpRect.W <= 0 {
-			displayForGrow = len(lines)
-		}
-		desiredRows = clampInt(displayForGrow, minRows, maxRows)
-	}
-	visRows := desiredRows
-	if vpRect.H > 0 {
-		visRows = vpRect.H
-	}
-
-	scrolled := func(r int) int {
-		if r == curRow {
-			return left
-		}
-		return graphemesFitting(lines[r], leftCells)
-	}
-	visibleLine := func(r int) []string {
-		return lines[r][scrolled(r):]
-	}
-
-	clampedTop := max(0, min(totalDisplayRows-visRows, topRow))
-	if clampedTop != topRow {
-		topRow = clampedTop
-		setTopRow(clampedTop)
-	}
-	if !manual {
-		if y := windowReveal(topRow, curDisplayRow, visRows, totalDisplayRows); y != topRow {
-			topRow = y
-			setTopRow(y)
-		}
-	}
-
-	var caretScreenRect Rect
-	if !vpRect.Empty() && curDisplayRow >= topRow && curDisplayRow < topRow+visRows {
-		caretDisplayX := min(max(0, availW-1), curDisplayX)
-		caretScreenRect = Rect{
-			X: vpRect.X + min(max(0, vpRect.W-1), gutterW+caretDisplayX),
-			Y: vpRect.Y + (curDisplayRow - topRow),
-			W: 1,
-			H: 1,
-		}
-	}
-	curTextCaret := TextCaret{
-		Row:        curRow,
-		Col:        curCol,
-		ByteOffset: textAreaByteOffset(val, lines, curRow, curCol),
-		ScreenRect: caretScreenRect,
-	}
+	ed := useEditor(c, editorOpts{
+		id:         p.ID,
+		autoFocus:  p.AutoFocus,
+		disabled:   p.Disabled,
+		value:      p.Value,
+		initial:    p.DefaultValue,
+		onChange:   p.OnChange,
+		limits:     textLimits{maxChars: p.CharLimit, maxLines: p.MaxLines, fixed: p.ReadOnly},
+		wrap:       p.SoftWrap,
+		numbered:   p.ShowLineNumbers,
+		rowsWanted: rowsWanted,
+	})
+	val := ed.text.val
 
 	onCaretChange := UseEffectEvent(c, func(tc TextCaret) {
 		if p.OnCaretChange != nil {
@@ -3053,839 +1778,191 @@ var textAreaComp = Component(func(c *Ctx, p TextAreaProps) Node {
 		}
 	})
 	hasCaretCb := p.OnCaretChange != nil
+	caret := ed.caret()
 	UseLayoutEffect(c, func() Cleanup {
 		if hasCaretCb {
-			onCaretChange(curTextCaret)
+			onCaretChange(caret)
 		}
 		return nil
-	}, hasCaretCb, curTextCaret)
+	}, hasCaretCb, caret)
 
-	applySnapshot := func(snap textAreaSnapshot) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		if manual {
-			setManual(false)
-		}
-		setCaret(textAreaCaret{
-			row: snap.row, col: snap.col,
-			prevRow: curRow, prevCol: curCol,
-			base: val, want: snap.val,
-		})
-		setVal(snap.val)
-	}
-
-	recordEdit := func(base textAreaSnapshot, nextVal string) {
-		if nextVal == base.val {
-			return
-		}
-		if p.Value == nil {
-			hist.pushUndo(base)
-		} else {
-			hist.pending = textAreaPendingHist{op: histOpEdit, base: base, want: nextVal}
-		}
-	}
-
-	commitLines := func(next [][]string, r, col int) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		if manual {
-			setManual(false)
-		}
-		strs := make([]string, len(next))
-		for i, cl := range next {
-			strs[i] = strings.Join(cl, "")
-		}
-		r = max(0, min(len(next)-1, r))
-		col = max(0, min(len(next[r]), col))
-		col = graphemeCursor(strs[r], len(strings.Join(next[r][:col], "")))
-		joined := strings.Join(strs, "\n")
-		recordEdit(textAreaSnapshot{val: val, row: curRow, col: curCol}, joined)
-		setCaret(textAreaCaret{row: r, col: col, prevRow: curRow, prevCol: curCol, base: val, want: joined})
-		setVal(joined)
-	}
-
-	insertAt := func(baseLines [][]string, baseRow, baseCol int, text string, deletedRange, moveIfNoOp bool) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		if strings.ContainsRune(text, '\r') {
-			text = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
-		}
-		if text == "" {
-			if deletedRange {
-				commitLines(baseLines, baseRow, baseCol)
-			} else if moveIfNoOp {
-				moveCaret(baseRow, baseCol)
-			}
-			return
-		}
-		parts := strings.Split(text, "\n")
-		if p.MaxLines > 0 {
-			maxNew := max(0, p.MaxLines-len(baseLines))
-			if len(parts)-1 > maxNew {
-				parts = parts[:maxNew+1]
-			}
-		}
-		partGr := make([][]string, len(parts))
-		for i, line := range parts {
-			partGr[i] = splitGraphemes(line)
-		}
-		if p.CharLimit > 0 {
-			rem := p.CharLimit - textAreaGraphemeCount(baseLines)
-			if rem <= 0 {
-				if deletedRange {
-					commitLines(baseLines, baseRow, baseCol)
-				} else if moveIfNoOp {
-					moveCaret(baseRow, baseCol)
+	handle := TextAreaHandle{
+		Insert: UseEffectEvent(c, func(text string) {
+			ed.act(func(e *textEdit) { e.insert(text, false) })
+		}),
+		ReplaceRange: UseEffectEvent(c, func(from, to int, text string) {
+			ed.act(func(e *textEdit) {
+				from := clamp(from, 0, len(e.val))
+				to := clamp(to, from, len(e.val))
+				for from < len(e.val) && !utf8.RuneStart(e.val[from]) {
+					from--
 				}
-				return
-			}
-			trimmed := make([][]string, 0, len(partGr))
-			for i, cl := range partGr {
-				if i > 0 {
-					if rem <= 0 {
-						break
-					}
-					rem-- // account for '\n'
+				for to < len(e.val) && !utf8.RuneStart(e.val[to]) {
+					to++
 				}
-				if len(cl) > rem {
-					trimmed = append(trimmed, cl[:rem])
-					break
-				}
-				trimmed = append(trimmed, cl)
-				rem -= len(cl)
-			}
-			partGr = trimmed
-			if len(partGr) == 0 {
-				if deletedRange {
-					commitLines(baseLines, baseRow, baseCol)
-				} else if moveIfNoOp {
-					moveCaret(baseRow, baseCol)
-				}
-				return
-			}
-		}
-		if len(partGr) == 1 && len(partGr[0]) == 0 && !deletedRange {
-			if moveIfNoOp {
-				moveCaret(baseRow, baseCol)
-			}
-			return
-		}
-		before := append([]string(nil), baseLines[baseRow][:baseCol]...)
-		after := append([]string(nil), baseLines[baseRow][baseCol:]...)
-		next := make([][]string, 0, len(baseLines)+len(partGr)-1)
-		next = append(next, baseLines[:baseRow]...)
-		if len(partGr) == 1 {
-			ins := partGr[0]
-			merged := append(before, ins...)
-			merged = append(merged, after...)
-			next = append(next, merged)
-			next = append(next, baseLines[baseRow+1:]...)
-			commitLines(next, baseRow, len(before)+len(ins))
-			return
-		}
-		first := append(before, partGr[0]...)
-		next = append(next, first)
-		next = append(next, partGr[1:len(partGr)-1]...)
-		lastIns := partGr[len(partGr)-1]
-		last := append(append([]string(nil), lastIns...), after...)
-		next = append(next, last)
-		next = append(next, baseLines[baseRow+1:]...)
-		commitLines(next, baseRow+len(partGr)-1, len(lastIns))
+				e.replace(from, to, text, false)
+			})
+		}),
+		SetCaret: UseEffectEvent(c, func(byteOffset int) {
+			ed.act(func(e *textEdit) { e.place(e.pos(byteOffset), false) })
+		}),
+		Caret: UseEffectEvent(c, ed.liveCaret),
 	}
+	UseImperativeHandle(c, p.HandleRef, func() *TextAreaHandle { return &handle }, OnMount)
 
-	insertNewline := func() {
-		baseLines := lines
-		baseRow, baseCol := curRow, curCol
-		if hasSel {
-			baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
-		}
-		if p.MaxLines > 0 && len(baseLines) >= p.MaxLines {
-			return
-		}
-		if p.CharLimit > 0 && textAreaGraphemeCount(baseLines)+1 > p.CharLimit {
-			return
-		}
-		before := append([]string(nil), baseLines[baseRow][:baseCol]...)
-		after := append([]string(nil), baseLines[baseRow][baseCol:]...)
-		next := make([][]string, 0, len(baseLines)+1)
-		next = append(next, baseLines[:baseRow]...)
-		next = append(next, before, after)
-		next = append(next, baseLines[baseRow+1:]...)
-		commitLines(next, baseRow+1, 0)
+	base, selected := Style{FG: th.FG}, NewStyle().FGColor(th.FGHighlight).BGColor(th.FGHighlightBG)
+	placeholderFG := th.FGSecondary
+	if p.Disabled {
+		base.FG, placeholderFG = th.disabledInk(), th.disabledInk()
 	}
-
-	handleInsert := func(text string) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		baseLines := lines
-		baseRow, baseCol := curRow, curCol
-		if hasSel {
-			baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
-		}
-		insertAt(baseLines, baseRow, baseCol, text, hasSel, false)
-	}
-
-	handleReplaceRange := func(startByte, endByte int, text string) {
-		if p.Disabled || p.ReadOnly {
-			return
-		}
-		s := clampInt(startByte, 0, len(val))
-		e := clampInt(endByte, s, len(val))
-		for s > 0 && s < len(val) && !utf8.RuneStart(val[s]) {
-			s--
-		}
-		for e > 0 && e < len(val) && !utf8.RuneStart(val[e]) {
-			e++
-		}
-		sRow, sCol := byteOffsetToTextPos(val, lines, s)
-		eRow, eCol := byteOffsetToTextPos(val, lines, e)
-		baseLines := lines
-		baseRow, baseCol := sRow, sCol
-		deleted := sRow != eRow || sCol != eCol
-		if deleted {
-			baseLines, baseRow, baseCol = deleteSelectedRange(lines, textPos{sRow, sCol}, textPos{eRow, eCol})
-		}
-		insertAt(baseLines, baseRow, baseCol, text, deleted, true)
-	}
-
-	handleSetCaret := func(byteOffset int) {
-		if p.Disabled {
-			return
-		}
-		r, col := byteOffsetToTextPos(val, lines, byteOffset)
-		moveCaret(r, col)
-	}
-
-	UseLayoutEffect(c, func() Cleanup {
-		liveOps.Current = textAreaLiveOps{
-			insert:       handleInsert,
-			replaceRange: handleReplaceRange,
-			setCaret:     handleSetCaret,
-			caret:        func() TextCaret { return curTextCaret },
-		}
-		return nil
-	})
-	UseLayoutEffect(c, func() Cleanup {
-		return func() {
-			liveOps.Current = textAreaLiveOps{}
-		}
-	}, OnMount)
-	UseLayoutEffect(c, func() Cleanup {
-		if p.HandleRef == nil {
-			return nil
-		}
-		ref := p.HandleRef
-		ref.Current = handle
-		return func() {
-			if ref.Current == handle {
-				ref.Current = nil
-			}
-		}
-	}, p.HandleRef)
-
-	launchEditor := func() {
-		if p.Disabled || p.ReadOnly || !p.ExternalEditor {
-			return
-		}
-		f, err := os.CreateTemp("", "matrix-edit-*.txt")
-		if err != nil {
-			return
-		}
-		tmpPath := f.Name()
-		defer func() { _ = os.Remove(tmpPath) }()
-		if _, err := f.WriteString(val); err != nil {
-			_ = f.Close()
-			return
-		}
-		if err := f.Close(); err != nil {
-			return
-		}
-		cmd, err := resolveEditorCmd(tmpPath)
-		if err != nil {
-			return
-		}
-		if err := app.Exec(cmd); err != nil {
-			return
-		}
-		data, readErr := os.ReadFile(tmpPath)
-		if readErr != nil {
-			return
-		}
-		edited := clampTextAreaValue(sanitizePaste(string(data), true), p.CharLimit, p.MaxLines)
-		if edited == val {
-			return
-		}
-		recordEdit(textAreaSnapshot{val: val, row: curRow, col: curCol}, edited)
-		edLines := splitTextAreaLines(edited)
-		endRow := len(edLines) - 1
-		endCol := len(edLines[endRow])
-		if manual {
-			setManual(false)
-		}
-		setCaret(textAreaCaret{row: endRow, col: endCol, prevRow: curRow, prevCol: curCol, base: val, want: edited})
-		setVal(edited)
-	}
-
-	hitPos := func(localX, localY int) textPos {
-		x := max(0, localX-gutterW)
-		if p.SoftWrap {
-			visIdx := clampInt(topRow+max(0, localY), 0, len(vlines)-1)
-			vl := vlines[visIdx]
-			seg := lines[vl.row][vl.start:vl.end]
-			rel := graphemesFitting(seg, x)
-			isLast := visIdx+1 == len(vlines) || vlines[visIdx+1].row != vl.row
-			if !isLast && rel >= len(seg) && len(seg) > 0 {
-				rel = len(seg) - 1
-			}
-			return textPos{row: vl.row, col: vl.start + rel}
-		}
-		r := max(0, min(len(lines)-1, topRow+max(0, localY)))
-		col := graphemesFitting(visibleLine(r), x) + scrolled(r)
-		return textPos{row: r, col: col}
-	}
-
-	cachedHiRow := -1
-	var cachedHiRanges []StyleRange
-	getLineHighlights := func(logRow int) []StyleRange {
-		if p.Highlights == nil || val == "" {
-			return nil
-		}
-		if logRow == cachedHiRow {
-			return cachedHiRanges
-		}
-		cachedHiRow = logRow
-		cachedHiRanges = p.Highlights(logRow, strings.Join(lines[logRow], ""))
-		return cachedHiRanges
-	}
-
-	buildRowNode := func(key string, logRow, segStart, segEnd int, showLineNum bool) Node {
-		seg := lines[logRow][segStart:segEnd]
-		lineStr := strings.Join(seg, "")
-		fg, numFG := th.FG, th.FGSecondary
-		style := NewStyle().WPct(100).H(1).Fixed().NoWrapText()
-		if logRow == curRow && focus.Focused && !p.Disabled {
+	hiRow := -1
+	var highlights []StyleRange
+	bottom := min(len(ed.rows), ed.top+ed.height)
+	rowNodes := make([]Node, 0, bottom-ed.top)
+	for i := ed.top; i < bottom; i++ {
+		t := &ed.rows[i]
+		numFG := placeholderFG
+		style := NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).WrapMode(WrapNone)
+		if t.row == ed.text.caret.row && ed.ring {
 			numFG = th.Primary
-			style.BG = th.Primary.Alpha(.08)
-		}
-		if val == "" && logRow == 0 && segStart == 0 {
-			lineStr, fg = Truncate(p.Placeholder, availW, "…"), th.FGSecondary
-		}
-		if p.Disabled {
-			fg = th.FGDisabled
-		}
-
-		// Project logical line highlights onto this visual segment, beneath any selection.
-		var segRanges []StyleRange
-		if lineRanges := getLineHighlights(logRow); len(lineRanges) > 0 && len(seg) > 0 {
-			segByteStart := graphemeByteOffset(lines[logRow], segStart)
-			segByteEnd := segByteStart + len(lineStr)
-			for _, r := range lineRanges {
-				if r.Start >= r.End || r.End <= segByteStart || r.Start >= segByteEnd {
-					continue
-				}
-				segRanges = append(segRanges, StyleRange{
-					Start: max(0, r.Start-segByteStart),
-					End:   min(len(lineStr), r.End-segByteStart),
-					Style: r.Style,
-				})
+			if p.ShowLineNumbers || p.HighlightActiveLine {
+				style.BG = th.Primary.Alpha(.08)
 			}
 		}
-
-		hasSegSel := false
-		var selLo, selHi int
-		emptySelLine := false
-		selSt := NewStyle().FGColor(th.FGHighlight).BGColor(th.FGHighlightBG)
-		if hasSel && val != "" && logRow >= selStart.row && logRow <= selEnd.row {
-			sCol := 0
-			if logRow == selStart.row {
-				sCol = selStart.col
+		var spans []Span
+		if ed.gutter > 0 {
+			number := ""
+			if t.start == 0 {
+				number = strconv.Itoa(t.row + 1)
 			}
-			eCol := len(lines[logRow])
-			if logRow == selEnd.row {
-				eCol = selEnd.col
-			}
-			lo := max(segStart, sCol)
-			hi := min(segEnd, eCol)
-			if lo < hi {
-				hasSegSel = true
-				selLo, selHi = lo-segStart, hi-segStart
-			} else if len(seg) == 0 && logRow < selEnd.row {
-				emptySelLine = true
-			}
+			spans = append(spans, S(fmt.Sprintf("%*s  ", ed.gutter-2, number), Style{FG: numFG}))
 		}
-
-		var textSpans []Span
-		if emptySelLine {
-			textSpans = []Span{S(" ", selSt)}
-		} else if len(segRanges) > 0 || hasSegSel {
-			renderText := lineStr
-			ranges := segRanges
-			if strings.IndexByte(lineStr, '\t') >= 0 {
-				var byteMap []int
-				renderText, byteMap = expandSegmentTabsMapped(seg)
-				for i := range ranges {
-					ranges[i].Start = byteMap[ranges[i].Start]
-					ranges[i].End = byteMap[ranges[i].End]
-				}
-				if hasSegSel {
-					bStart := byteMap[graphemeByteOffset(seg, selLo)]
-					bEnd := byteMap[graphemeByteOffset(seg, selHi)]
-					ranges = append(ranges, StyleRange{Start: bStart, End: bEnd, Style: selSt})
-				}
-			} else if hasSegSel {
-				bStart := graphemeByteOffset(seg, selLo)
-				bEnd := graphemeByteOffset(seg, selHi)
-				ranges = append(ranges, StyleRange{Start: bStart, End: bEnd, Style: selSt})
-			}
-			textSpans = StyleRanges(renderText, NewStyle().FGColor(fg), ranges...)
-		}
-
-		if len(textSpans) == 0 && strings.IndexByte(lineStr, '\t') >= 0 {
-			if val != "" && len(seg) > 0 {
-				lineStr, _ = expandSegmentTabsMapped(seg)
-			} else {
-				lineStr = ExpandTabs(lineStr, textTabWidth)
-			}
-		}
-
-		var row *Element
-		if gutterW > 0 {
-			gutterStr := strings.Repeat(" ", gutterW)
-			if showLineNum {
-				gutterStr = fmt.Sprintf("%*d  ", gutterW-2, logRow+1)
-			}
-			if len(textSpans) > 0 {
-				spans := make([]Span, 0, 1+len(textSpans))
-				spans = append(spans, S(gutterStr, NewStyle().FGColor(numFG)))
-				spans = append(spans, textSpans...)
-				row = RichText(Props{Style: style}, spans...)
-			} else {
-				row = RichText(Props{Style: style},
-					S(gutterStr, NewStyle().FGColor(numFG)),
-					S(lineStr, NewStyle().FGColor(fg)))
-			}
-		} else if len(textSpans) > 0 {
-			row = RichText(Props{Style: style}, textSpans...)
+		if val == "" {
+			spans = append(spans, S(Truncate(ExpandTabs(p.Placeholder, textTabWidth), ed.width, "…"), Style{FG: placeholderFG}))
 		} else {
-			row = Text(lineStr, style.FGColor(fg))
+			if p.Highlights != nil && t.row != hiRow {
+				hiRow, highlights = t.row, p.Highlights(t.row, strings.Join(ed.text.lines[t.row], ""))
+			}
+			spans = append(spans, ed.rowSpans(t, base, selected, highlights)...)
 		}
-		return row.Key(key)
+		rowNodes = append(rowNodes, t.element(style, spans).Key(strconv.Itoa(i)))
 	}
 
-	rowNodes := make([]Node, 0, min(visRows, totalDisplayRows))
-	if p.SoftWrap {
-		for vi := topRow; vi < min(len(vlines), topRow+visRows); vi++ {
-			vl := vlines[vi]
-			rowNodes = append(rowNodes, buildRowNode(strconv.Itoa(vi), vl.row, vl.start, vl.end, vl.first))
-		}
-	} else {
-		for r := topRow; r < min(len(lines), topRow+visRows); r++ {
-			sc := scrolled(r)
-			vis := lines[r][sc:]
-			fit := graphemesFitting(vis, availW)
-			rowNodes = append(rowNodes, buildRowNode(strconv.Itoa(r), r, sc, sc+fit, true))
-		}
+	chrome := 2
+	if p.Frameless {
+		chrome = 0
 	}
-
-	var hwCursor Cursor
-	if focus.Focused && !p.Disabled && curDisplayRow >= topRow && curDisplayRow < topRow+visRows {
-		cx := gutterW + min(availW-1, curDisplayX)
-		hwCursor = Cursor{
-			Active: true,
-			X:      min(max(0, vpRect.W-1), cx),
-			Y:      curDisplayRow - topRow,
-			Shape:  CursorBar,
-			Blink:  true,
-			Color:  th.Primary,
-		}
-	}
-
 	st := p.Style
 	if st.Width.IsAuto() {
 		st.Width = Pct(100)
 	}
-	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(1, 0)
+	if !p.Frameless && st.Padding == (Edges{}) {
+		st.Padding = XY(1, 0)
 	}
 	if st.Height.IsAuto() {
-		targetH := Cells(desiredRows + 2 + st.Padding.Vertical())
-		if autoGrow {
-			if st.FlexGrow > 0 || !st.FlexBasis.IsAuto() {
-				if st.MinHeight.IsAuto() {
-					st.MinHeight = Cells(minRows + 2 + st.Padding.Vertical())
-				}
-				if st.MaxHeight.IsAuto() {
-					st.MaxHeight = Cells(maxRows + 2 + st.Padding.Vertical())
-				}
-			} else {
-				st.Height = targetH
+		targetH := Cells(rowsWanted(len(ed.rows)) + chrome + st.Padding.Vertical())
+		if st.FlexGrow > 0 || !st.FlexBasis.IsAuto() {
+			if st.MinHeight.IsAuto() {
+				st.MinHeight = targetH
+			}
+			if autoGrow && st.MaxHeight.IsAuto() {
+				st.MaxHeight = Cells(maxRows + chrome + st.Padding.Vertical())
 			}
 		} else {
-			if st.FlexGrow > 0 || !st.FlexBasis.IsAuto() {
-				if st.MinHeight.IsAuto() {
-					st.MinHeight = targetH
-				}
-			} else {
-				st.Height = targetH
-			}
+			st.Height = targetH
 		}
 	}
 	st.MouseShape = MouseShapeText
 
-	return Surface(SurfaceProps{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: !p.Disabled && p.AutoFocus,
-		Elevation: -2,
-		Role:      p.Role,
-		Focused:   focus.Focused && !p.Disabled,
-		Style:     st,
-		OnPaste: func(ev *PasteEvent) {
-			if p.Disabled || p.ReadOnly {
-				return
+	ed.props.OnPaste = ed.paste(p.OnPaste)
+	ed.props.OnKeyDown = ed.keyDown(p.OnKeyDown, func(ev *KeyEvent) bool {
+		enter := ev.Key == KeyEnter
+		chord := enter && ev.Mod&(ModCtrl|ModAlt) != 0
+		submit, newline := chord, enter && ev.Mod&^ModShift == 0 || ev.Matches("ctrl+j")
+		if p.SubmitOnEnter {
+			submit = enter && ev.Mod == ModNone
+			newline = chord || newline && !submit
+		}
+		live := ed.model.snapshot().live
+		switch {
+		case submit && p.OnSubmit != nil:
+			p.OnSubmit(live.val)
+		case newline:
+			ed.act(func(e *textEdit) { e.insert("\n", true) })
+		case p.ExternalEditor && !p.ReadOnly && (ev.Matches("ctrl+g") || ev.Matches("ctrl+x") && live.caret == live.anchor):
+			edited, err := editExternally(app, live.val)
+			if unixBreaks(edited) != unixBreaks(live.val) {
+				ed.act(func(e *textEdit) { e.replace(0, len(e.val), edited, false) })
 			}
-			if p.OnPaste != nil {
-				p.OnPaste(ev)
-				if ev.DefaultPrevented() || ev.PropagationStopped() {
-					return
-				}
+			if err != nil && p.OnEditorError != nil {
+				p.OnEditorError(err)
 			}
-			ev.StopPropagation()
-			// Line breaks split lines; a tab becomes a space and other controls are dropped.
-			clean := sanitizePaste(ev.Text, true)
-			if clean == "" {
-				return
-			}
-			baseLines := lines
-			baseRow, baseCol := curRow, curCol
-			if hasSel {
-				baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
-			}
-			insertAt(baseLines, baseRow, baseCol, clean, hasSel, false)
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if p.Disabled {
-				return
-			}
-			if p.OnKeyDown != nil {
-				p.OnKeyDown(ev)
-				if ev.DefaultPrevented() || ev.PropagationStopped() {
-					return
-				}
-			}
-			extend := ev.Mod.Has(ModShift)
-			switch {
-			case p.SubmitOnEnter && ev.Key == KeyEnter && ev.Mod == ModNone:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if p.OnSubmit != nil {
-					p.OnSubmit(val)
-				}
-			case p.SubmitOnEnter && ((ev.Key == KeyEnter && (ev.Mod.Has(ModShift) || ev.Mod.Has(ModAlt) || ev.Mod.Has(ModCtrl))) || ev.Matches("ctrl+j")):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				insertNewline()
-			case !p.SubmitOnEnter && ev.Key == KeyEnter && (ev.Mod.Has(ModCtrl) || ev.Mod.Has(ModAlt)):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if p.OnSubmit != nil {
-					p.OnSubmit(val)
-				}
-			case ev.Matches("ctrl+shift+z") || ev.Matches("ctrl+y"):
-				if p.ReadOnly {
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-				cur := textAreaSnapshot{val: val, row: curRow, col: curCol}
-				if p.Value == nil {
-					if snap, ok := hist.popRedo(cur); ok {
-						applySnapshot(snap)
-					}
-				} else if snap, ok := hist.peekRedo(); ok {
-					hist.pending = textAreaPendingHist{op: histOpRedo, base: cur, want: snap.val}
-					applySnapshot(snap)
-				}
-			case ev.Matches("ctrl+z"):
-				if p.ReadOnly {
-					return
-				}
-				ev.StopPropagation()
-				ev.PreventDefault()
-				cur := textAreaSnapshot{val: val, row: curRow, col: curCol}
-				if p.Value == nil {
-					if snap, ok := hist.popUndo(cur); ok {
-						applySnapshot(snap)
-					}
-				} else if snap, ok := hist.peekUndo(); ok {
-					hist.pending = textAreaPendingHist{op: histOpUndo, base: cur, want: snap.val}
-					applySnapshot(snap)
-				}
-			case ev.Matches("alt+a"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				lastR := len(lines) - 1
-				lastC := len(lines[lastR])
-				setCaret(textAreaCaret{
-					row:       lastR,
-					col:       lastC,
-					hasSel:    lastR > 0 || lastC > 0,
-					anchorRow: 0,
-					anchorCol: 0,
-				})
-			case ev.Matches("ctrl+c"):
-				if hasSel {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					clipboard.Copy(selectedRangeText(lines, selStart, selEnd))
-				}
-			case ev.Matches("ctrl+x"):
-				if hasSel {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					clipboard.Copy(selectedRangeText(lines, selStart, selEnd))
-					if !p.ReadOnly {
-						next, r, col := deleteSelectedRange(lines, selStart, selEnd)
-						commitLines(next, r, col)
-					}
-				} else if p.ExternalEditor && !p.ReadOnly {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					launchEditor()
-				}
-			case ev.Matches("ctrl+g"):
-				if p.ExternalEditor && !p.ReadOnly {
-					ev.StopPropagation()
-					ev.PreventDefault()
-					launchEditor()
-				}
-			case ev.Matches("ctrl+left") || ev.Matches("ctrl+shift+left") || ev.Matches("alt+b"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if curCol > 0 {
-					moveOrExtend(curRow, prevWordBoundary(lines[curRow], curCol), extend)
-				} else if curRow > 0 {
-					nr := curRow - 1
-					moveOrExtend(nr, prevWordBoundary(lines[nr], len(lines[nr])), extend)
-				}
-			case ev.Matches("ctrl+right") || ev.Matches("ctrl+shift+right") || ev.Matches("alt+f"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if curCol < len(lines[curRow]) {
-					moveOrExtend(curRow, nextWordBoundary(lines[curRow], curCol), extend)
-				} else if curRow < len(lines)-1 {
-					nr := curRow + 1
-					moveOrExtend(nr, nextWordBoundary(lines[nr], 0), extend)
-				}
-			case ev.Matches("ctrl+w") || ev.Matches("alt+backspace"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if hasSel {
-					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
-					commitLines(next, r, col)
-				} else if curCol > 0 {
-					i := prevWordBoundary(lines[curRow], curCol)
-					next := append([][]string(nil), lines...)
-					next[curRow] = spliceGraphemes(lines[curRow], i, curCol)
-					commitLines(next, curRow, i)
-				} else if curRow > 0 {
-					commitLines(mergeTextLines(lines, curRow-1), curRow-1, len(lines[curRow-1]))
-				}
-			case ev.Matches("alt+d"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if hasSel {
-					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
-					commitLines(next, r, col)
-				} else if curCol < len(lines[curRow]) {
-					i := nextWordBoundary(lines[curRow], curCol)
-					next := append([][]string(nil), lines...)
-					next[curRow] = spliceGraphemes(lines[curRow], curCol, i)
-					commitLines(next, curRow, curCol)
-				} else if curRow < len(lines)-1 {
-					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
-				}
-			case ev.Matches("ctrl+k"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if curCol < len(lines[curRow]) {
-					next := append([][]string(nil), lines...)
-					next[curRow] = append([]string(nil), lines[curRow][:curCol]...)
-					commitLines(next, curRow, curCol)
-				} else if curRow < len(lines)-1 {
-					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
-				}
-			case ev.Matches("ctrl+u"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if curCol > 0 {
-					next := append([][]string(nil), lines...)
-					next[curRow] = append([]string(nil), lines[curRow][curCol:]...)
-					commitLines(next, curRow, 0)
-				}
-			case !p.SubmitOnEnter && ev.Key == KeyEnter && (ev.Mod == ModNone || ev.Mod == ModShift):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				insertNewline()
-			case (ev.Key == KeyUp || ev.Key == KeyDown) && ev.Mod&^ModShift == 0:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				delta := 1
-				if ev.Key == KeyUp {
-					delta = -1
-				}
-				if p.SoftWrap {
-					tIdx := curVisRow + delta
-					if tIdx >= 0 && tIdx < len(vlines) {
-						tv := vlines[tIdx]
-						seg := lines[tv.row][tv.start:tv.end]
-						rel := graphemesFitting(seg, curVisX)
-						isLast := tIdx+1 == len(vlines) || vlines[tIdx+1].row != tv.row
-						if !isLast && rel >= len(seg) && len(seg) > 0 {
-							rel = len(seg) - 1
-						}
-						moveOrExtend(tv.row, tv.start+rel, extend)
-					} else if !extend && hasSel {
-						moveCaret(curRow, curCol)
-					}
-				} else if nr := curRow + delta; nr >= 0 && nr < len(lines) {
-					moveOrExtend(nr, graphemesFitting(lines[nr], lineCells(lines[curRow], curCol)), extend)
-				} else if !extend && hasSel {
-					moveCaret(curRow, curCol)
-				}
-			case ev.Key == KeyLeft && ev.Mod&^ModShift == 0:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if !extend && hasSel {
-					moveCaret(selStart.row, selStart.col)
-				} else if curCol > 0 {
-					moveOrExtend(curRow, curCol-1, extend)
-				} else if curRow > 0 {
-					moveOrExtend(curRow-1, len(lines[curRow-1]), extend)
-				}
-			case ev.Key == KeyRight && ev.Mod&^ModShift == 0:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if !extend && hasSel {
-					moveCaret(selEnd.row, selEnd.col)
-				} else if curCol < len(lines[curRow]) {
-					moveOrExtend(curRow, curCol+1, extend)
-				} else if curRow < len(lines)-1 {
-					moveOrExtend(curRow+1, 0, extend)
-				}
-			case (ev.Key == KeyHome && ev.Mod&^ModShift == 0) || ev.Matches("ctrl+a"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				moveOrExtend(curRow, 0, extend)
-			case (ev.Key == KeyEnd && ev.Mod&^ModShift == 0) || ev.Matches("ctrl+e"):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				moveOrExtend(curRow, len(lines[curRow]), extend)
-			case ev.Key == KeyBackspace && ev.Mod == ModNone:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if hasSel {
-					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
-					commitLines(next, r, col)
-				} else if curCol > 0 {
-					next := append([][]string(nil), lines...)
-					next[curRow] = spliceGraphemes(lines[curRow], curCol-1, curCol)
-					commitLines(next, curRow, curCol-1)
-				} else if curRow > 0 {
-					commitLines(mergeTextLines(lines, curRow-1), curRow-1, len(lines[curRow-1]))
-				}
-			case ev.Key == KeyDelete && ev.Mod == ModNone:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if hasSel {
-					next, r, col := deleteSelectedRange(lines, selStart, selEnd)
-					commitLines(next, r, col)
-				} else if curCol < len(lines[curRow]) {
-					next := append([][]string(nil), lines...)
-					next[curRow] = spliceGraphemes(lines[curRow], curCol, curCol+1)
-					commitLines(next, curRow, curCol)
-				} else if curRow < len(lines)-1 {
-					commitLines(mergeTextLines(lines, curRow), curRow, curCol)
-				}
-			case isPrintableKey(ev):
-				ev.StopPropagation()
-				ev.PreventDefault()
-				if p.CharLimit > 0 {
-					selN := 0
-					if hasSel {
-						selN = selectionGraphemeCount(lines, selStart, selEnd)
-					}
-					if textAreaGraphemeCount(lines)-selN+1 > p.CharLimit {
-						return
-					}
-				}
-				baseLines := lines
-				baseRow, baseCol := curRow, curCol
-				if hasSel {
-					baseLines, baseRow, baseCol = deleteSelectedRange(lines, selStart, selEnd)
-				}
-				next := append([][]string(nil), baseLines...)
-				next[baseRow] = spliceGraphemes(baseLines[baseRow], baseCol, baseCol, string(printableRune(ev)))
-				commitLines(next, baseRow, baseCol+1)
-			}
-		},
-	}, Col(Props{
-		Ref:    measureRef,
-		Cursor: hwCursor,
-		Style:  NewStyle().WPct(100).Grow(1).Clip(),
-		OnWheel: wheelRows(func(delta int) {
-			setManual(true)
-			setTopRow(max(0, min(totalDisplayRows-visRows, topRow+delta)))
-		}),
-		OnMouseDown: func(ev *MouseEvent) {
-			if ev.Button != MouseLeft || p.Disabled {
-				return
-			}
-			ev.StopPropagation()
-			focus.Focus()
-			pos := hitPos(ev.LocalX, ev.LocalY)
-			dragging.Current = true
-			if ev.Mod.Has(ModShift) {
-				anchor := textPos{row: curRow, col: curCol}
-				if hasSel {
-					anchor = textPos{row: anchorRow, col: anchorCol}
-				}
-				dragAnchor.Current = anchor
-				moveOrExtend(pos.row, pos.col, true)
-			} else {
-				dragAnchor.Current = pos
-				moveCaret(pos.row, pos.col)
-			}
-		},
-		OnMouseMove: func(ev *MouseEvent) {
-			if ev.Action != MouseDrag || !dragging.Current || p.Disabled {
-				return
-			}
-			ev.StopPropagation()
-			pos := hitPos(ev.LocalX, ev.LocalY)
-			anchor := dragAnchor.Current
-			if manual {
-				setManual(false)
-			}
-			setCaret(textAreaCaret{
-				row:       pos.row,
-				col:       pos.col,
-				hasSel:    pos != anchor,
-				anchorRow: anchor.row,
-				anchorCol: anchor.col,
-			})
-		},
-		OnMouseUp: func(ev *MouseEvent) {
-			if ev.Button == MouseLeft {
-				dragging.Current = false
-			}
-		},
-	}, rowNodes...))
+		default:
+			return false
+		}
+		return true
+	})
+	view := ed.viewport(&th, NewStyle().W(Pct(100)).Grow(1).Clip())
+	view.OnWheel = wheelRows(ed.scroll)
+	return fieldFrame(p.Frameless, SurfaceProps{
+		host:    &ed.props,
+		Rounded: p.Rounded,
+		Role:    p.Role,
+		Focused: ed.ring,
+		Style:   st,
+	}, Col(view, rowNodes...))
 })
+
+// controlRaster is the drawing of a sunken indicator in pixels: a switch, a checkbox, or a radio button.
+type controlRaster struct {
+	morphLighting
+	canvas, body, lit, dark, border rgbF
+
+	cx, cy, half float64                      // Center and half the height.
+	shape        func(fx, fy float64) float64 // Signed distance from its outline.
+}
+
+// newControlRaster centers an indicator of sidePx, relative to that of a checkbox, in fb.
+func newControlRaster(fb *Framebuffer, th *Theme, sidePx float64, ml morphLighting) controlRaster {
+	h := float64(fb.Height) * 0.5
+	return controlRaster{
+		morphLighting: ml,
+		canvas:        okRGB(th.BG),
+		body:          okRGB(ml.bodyOK),
+		lit:           okRGB(ml.lightPeak),
+		dark:          okRGB(ml.darkPeak),
+		border:        okRGB(th.Border.BlendOver(th.BG)),
+		cx:            float64(fb.Width) * 0.5,
+		cy:            h,
+		half:          max(3.0, h*sidePx*controlScale),
+	}
+}
+
+// well returns body with the shadow and the light that fall into it over the edge. soft and off are parts of half.
+func (cr *controlRaster) well(fx, fy float64, body rgbF, soft, off, wd, wl float64) rgbF {
+	offX, offY := cr.lx*cr.half*off, cr.ly*cr.half*off
+	return insetWell(cr.shape(fx+offX, fy+offY), cr.shape(fx-offX, fy-offY), max(1.0, cr.half*soft), body, cr.dark, cr.lit, wd, wl)
+}
+
+// paint fills the shape with what inside returns for a pixel at dist from the outline.
+func (cr *controlRaster) paint(fb *Framebuffer, inside func(fx, fy, dist float64) rgbF) {
+	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
+		out := cr.canvas
+		dist := cr.shape(fx, fy)
+		if cov := clamp01(0.5 - dist); cov > 0 {
+			out = mixRGB(out, inside(fx, fy, dist), cov)
+		}
+		return out[0], out[1], out[2]
+	})
+}
+
+// controlFocus is the color that shows focus on a control, which is filled with the accent of role if on is true.
+func controlFocus(th *Theme, role ColorRole, on bool) Color {
+	if on && (role == RoleDefault || role == RolePrimary) {
+		return th.FGHighlight
+	}
+	return th.Primary
+}
 
 type switchGraphic struct {
 	Checked  bool
@@ -3897,81 +1974,52 @@ type switchGraphic struct {
 }
 
 func (d switchGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
-	accentOK := th.accentOr(d.Role, th.Primary)
 	material := th.BG
 	if d.Tinted {
 		material = Mix(th.BG, th.RoleColor(d.Role), 0.02)
 	}
-	ml := controlWell(material, 0.25, -2, d.Depth, switchDefaultDepth, th, th.Light)
-	railOK := ml.bodyOK
+	cr := newControlRaster(fb, th, switchRailPx, controlWell(material, 0.25, -2, d.Depth, switchDefaultDepth, th, th.Light))
+	railOK, knobOK := cr.bodyOK, NeoWhite
 	if d.Checked {
-		railOK = accentOK
+		railOK = th.accentOr(d.Role, th.Primary)
 	}
-	knobOK := NeoWhite
 	if d.Disabled {
-		railOK = material
+		railOK, knobOK = material, th.disabledInk()
 		if d.Checked {
 			railOK = Mix(th.BG, th.FG, 0.10)
 		}
-		knobOK = th.disabledInk()
 	}
+	rail, knob, focusRing := okRGB(railOK), okRGB(knobOK), okRGB(controlFocus(th, d.Role, d.Checked))
 
-	canvas := okRGB(th.BG)
-	rail := okRGB(railOK)
-	lit := okRGB(ml.lightPeak)
-	dark := okRGB(ml.darkPeak)
-	knob := okRGB(knobOK)
-	focusRing := okRGB(th.Primary)
-	if d.Checked && (d.Role == RoleDefault || d.Role == RolePrimary) {
-		focusRing = okRGB(th.FGHighlight)
-	}
-	border := okRGB(th.Border.BlendOver(th.BG))
-
-	physW := float64(fb.Width)
-	physH := float64(fb.Height)
-	cx, cy := physW*0.5, physH*0.5
-	hy := max(3.0, physH*0.5*switchRailPx*controlScale)
-	hx := min(physW*0.5-0.5, hy*switchRailAspc)
-	rad := hy
-	sigma := max(1.0, hy*0.36)
-	offX := ml.lx * max(0.8, hy*0.24)
-	offY := ml.ly * max(0.8, hy*0.24)
+	hy := cr.half
+	hx := min(cr.cx-0.5, hy*switchRailAspc)
+	cr.shape = func(fx, fy float64) float64 { return sdRoundedBox(fx, fy, cr.cx, cr.cy, hx, hy, hy) }
 	knobR := max(2.0, hy*switchKnobPx/switchRailPx)
-	knobCX := (cx - hx) + hy
+	knobCX := (cr.cx - hx) + hy
 	if d.Checked {
-		knobCX = (cx + hx) - hy
+		knobCX = (cr.cx + hx) - hy
 	}
 
-	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
-		dist := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
-		cov := clamp01(0.5 - dist)
-		if cov <= 0 {
-			return canvas[0], canvas[1], canvas[2]
-		}
-		var in rgbF
+	cr.paint(fb, func(fx, fy, dist float64) rgbF {
+		in := rail
 		if d.Disabled {
-			in = rail
-			if dist > -1.0 {
-				in = mixRGB(in, border, clamp01(dist+1.0))
-			}
+			in = mixRGB(in, cr.border, clamp01(dist+1.0))
 		} else {
-			in = insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, rad), sigma, rail, dark, lit, 0.70, 0.64)
-			if d.Focused && dist > -1.6 {
-				in = mixRGB(in, focusRing, clamp01(1.0-(-dist)/1.6)*0.88)
+			in = cr.well(fx, fy, rail, 0.36, 0.24, 0.70, 0.64)
+			if d.Focused {
+				in = mixRGB(in, focusRing, clamp01(1.0+dist/1.6)*0.88)
 			}
-			dShd := math.Hypot(fx-(knobCX-ml.lx*1.2), fy-(cy-ml.ly*1.2)) - knobR
-			in = mixRGB(in, dark, gaussianShadowWeight(dShd, max(1.0, knobR*0.40))*0.60)
+			dShd := math.Hypot(fx-(knobCX-cr.lx*1.2), fy-(cr.cy-cr.ly*1.2)) - knobR
+			in = mixRGB(in, cr.dark, gaussianShadowWeight(dShd, max(1.0, knobR*0.40))*0.60)
 		}
-		dk := math.Hypot(fx-knobCX, fy-cy) - knobR
-		if kc := clamp01(0.5 - dk); kc > 0 {
+		if kc := clamp01(0.5 - (math.Hypot(fx-knobCX, fy-cr.cy) - knobR)); kc > 0 {
 			kcol := knob
 			if !d.Disabled {
-				kcol = raisedKnob((fx-knobCX)/max(1, knobR), (fy-cy)/max(1, knobR), ml, knob, dark, lit)
+				kcol = raisedKnob((fx-knobCX)/knobR, (fy-cr.cy)/knobR, cr.morphLighting, knob, cr.dark, cr.lit)
 			}
 			in = mixRGB(in, kcol, kc)
 		}
-		out := mixRGB(canvas, in, cov)
-		return out[0], out[1], out[2]
+		return in
 	})
 }
 
@@ -3990,12 +2038,15 @@ func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	if d.Checked {
 		rail = accent
+		if d.Focused {
+			rail = Mix(accent, controlFocus(th, d.Role, true), .35)
+		}
 	}
 	if d.Disabled {
 		rail = Mix(rail, th.BGSecondary, .62)
 	}
 
-	if buf.Caps.RoundedCaps && r.W >= 4 {
+	if buf.Caps.RoundedCaps && th.RenderMode != RenderText && r.W >= 4 {
 		knob := 1
 		if d.Checked {
 			knob = r.W - 2
@@ -4017,6 +2068,10 @@ func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		knobFG := accent
 		if th.Mode == ModeDark {
 			knobFG = Mix(accent, NeoWhite, .35)
+		}
+		if d.Focused {
+			track = Mix(accent, controlFocus(th, d.Role, true), .35)
+			knobFG = th.FGHighlight
 		}
 		if d.Disabled {
 			track = th.disabledInk()
@@ -4042,6 +2097,7 @@ func (d switchGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 }
 
+// useToggle returns whether a toggle is on and what switches it over, unless it is disabled.
 func useToggle(c *Ctx, value *bool, initial, disabled bool, onChange func(bool)) (bool, func()) {
 	checked, set := useControlValue(c, value, initial, onChange)
 	return checked, func() {
@@ -4051,60 +2107,42 @@ func useToggle(c *Ctx, value *bool, initial, disabled bool, onChange func(bool))
 	}
 }
 
-func toggleRow(th *Theme, focus FocusHandle, autoFocus, disabled bool, st Style, label string, indicator Node, toggle func()) Node {
+// toggleRow draws a toggle: its indicator and its label.
+func toggleRow(th *Theme, ctl control, disabled bool, st Style, label string, indicator Node) Node {
 	var lblNode Node
 	if label != "" {
-		lblFG := th.FG
-		var attrs TextAttr
-		if focus.Visible && !disabled {
-			lblFG = th.Primary
-			attrs |= AttrBold
+		lblSt := Style{FG: th.FG, TextWrap: WrapNone, FlexShrink: -1}
+		if ctl.ring {
+			lblSt.FG, lblSt.Attrs = th.Primary, AttrBold
 		}
 		if disabled {
-			lblFG = th.disabledInk()
-			attrs |= AttrDim
+			lblSt.FG, lblSt.Attrs = th.disabledInk(), AttrDim
 		}
-		lblNode = Text(label, Style{FG: lblFG, Attrs: attrs, TextWrap: WrapNone, NoShrink: true})
+		lblNode = Text(label, lblSt)
 	}
 
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
-	st.NoShrink = true
+	st.FlexShrink = -1
 	if !disabled {
 		st.MouseShape = MouseShapePointer
 	}
-
-	return Row(Props{
-		ID:        focus.ID,
-		Focusable: !disabled,
-		AutoFocus: !disabled && autoFocus,
-		Style:     st,
-		OnClick: func(ev *MouseEvent) {
-			ev.StopPropagation()
-			toggle()
-		},
-		OnKeyDown: func(ev *KeyEvent) {
-			if (ev.Key == KeySpace || ev.Key == KeyEnter) && ev.Mod == ModNone {
-				ev.StopPropagation()
-				ev.PreventDefault()
-				toggle()
-			}
-		},
-	}, indicator, lblNode)
+	ctl.props.Style = st
+	return Box(ctl.props, indicator, lblNode)
 }
 
 var switchComp = Component(func(c *Ctx, p SwitchProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-
+	ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
 	checked, toggle := useToggle(c, p.Checked, p.DefaultChecked, p.Disabled, p.OnChange)
+	ctl.onPress(toggle)
 
 	depth := controlDepth(p.Elevation, switchDefaultDepth)
-	pillNode := graphic(switchGraphic{Checked: checked, Focused: focus.Visible && !p.Disabled, Disabled: p.Disabled,
-		Tinted: p.Tinted, Depth: depth, Role: p.Role}, Props{Style: NewStyle().W(4).H(1).Fixed()})
+	pillNode := graphic(switchGraphic{Checked: checked, Focused: ctl.ring, Disabled: p.Disabled,
+		Tinted: p.Tinted, Depth: depth, Role: p.Role}, Props{Style: NewStyle().W(Cells(4)).H(Cells(1)).Shrink(0)})
 
-	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, pillNode, toggle)
+	return toggleRow(&th, ctl, p.Disabled, p.Style, p.Label, pillNode)
 })
 
 type checkboxGraphic struct {
@@ -4116,71 +2154,42 @@ type checkboxGraphic struct {
 }
 
 func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
-	accentOK := th.accentOr(d.Role, th.Primary)
-	if d.Disabled {
-		accentOK = th.disabledInk()
-	}
-	ml := resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
-	tileOK := ml.bodyOK
+	cr := newControlRaster(fb, th, checkboxSidePx, resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light))
 	selected := d.Checked || d.Indeterminate
+	tile, markOK := cr.body, th.disabledInk()
 	if d.Disabled {
-		tileOK = th.BG
+		tile = cr.canvas
 	} else if selected {
-		tileOK = accentOK
-		accentOK = contrastInk(tileOK)
+		tileOK := th.accentOr(d.Role, th.Primary)
+		tile, markOK = okRGB(tileOK), contrastInk(tileOK)
 	}
+	mark, focusRing := okRGB(markOK), okRGB(controlFocus(th, d.Role, selected))
 
-	canvas := okRGB(th.BG)
-	tile := okRGB(tileOK)
-	lit := okRGB(ml.lightPeak)
-	dark := okRGB(ml.darkPeak)
-	acc := okRGB(accentOK)
-	prim := okRGB(th.Primary)
-	border := okRGB(th.Border.BlendOver(th.BG))
-
-	physW := float64(fb.Width)
-	physH := float64(fb.Height)
-	cx, cy := physW*0.5, physH*0.5
-	h := max(3.0, physH*0.5*checkboxSidePx*controlScale)
+	cx, cy, h := cr.cx, cr.cy, cr.half
 	rad := h * checkboxRadiusPx / (checkboxSidePx / 2)
-	sigma := max(1.0, h*0.28)
-	offX := ml.lx * h * 0.22
-	offY := ml.ly * h * 0.22
+	cr.shape = func(fx, fy float64) float64 { return sdRoundedBox(fx, fy, cx, cy, h, h, rad) }
 	u := h * checkboxUnit
-	checkHW := max(0.8, u)
-	barHW := max(0.7, u*0.625)
 
-	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
-		dist := sdRoundedBox(fx, fy, cx, cy, h, h, rad)
-		cov := clamp01(0.5 - dist)
-		if cov <= 0 {
-			return canvas[0], canvas[1], canvas[2]
-		}
+	cr.paint(fb, func(fx, fy, dist float64) rgbF {
 		in := tile
 		if !selected && !d.Disabled {
-			in = insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, h, h, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, h, h, rad), sigma, tile, dark, lit, .48, .42)
+			in = cr.well(fx, fy, tile, 0.28, 0.22, 0.48, 0.42)
 		}
 		if d.Focused {
-			ring := prim
-			if selected && (d.Role == RoleDefault || d.Role == RolePrimary) {
-				ring = okRGB(th.FGHighlight)
-			}
-			in = mixRGB(in, ring, clamp01(dist+2))
+			in = mixRGB(in, focusRing, clamp01(dist+2))
 		} else if !selected {
-			in = mixRGB(in, border, clamp01(dist+1.5))
+			in = mixRGB(in, cr.border, clamp01(dist+1.5))
 		}
 		switch {
 		case d.Indeterminate:
-			dm := sdSegment(fx, fy, cx-5*u, cy, cx+5*u, cy) - barHW
-			in = mixRGB(in, acc, clamp01(0.5-dm))
+			dm := sdSegment(fx, fy, cx-5*u, cy, cx+5*u, cy) - max(0.7, u*0.625)
+			in = mixRGB(in, mark, clamp01(0.5-dm))
 		case d.Checked:
 			d1 := sdSegment(fx, fy, cx-4*u, cy-0.25*u, cx-1*u, cy+2.5*u)
 			d2 := sdSegment(fx, fy, cx-1*u, cy+2.5*u, cx+4*u, cy-2.5*u)
-			dc := min(d1, d2) - checkHW
-			in = mixRGB(in, acc, clamp01(0.5-dc))
+			in = mixRGB(in, mark, clamp01(0.5-(min(d1, d2)-max(0.8, u))))
 		}
-		out := mixRGB(canvas, in, cov)
-		return out[0], out[1], out[2]
+		return in
 	})
 }
 
@@ -4216,6 +2225,12 @@ func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		tile = Mix(tile, th.ShadowLight, .18)
 	}
 	attrs := AttrBold
+	if th.RenderMode == RenderText && r.W >= 3 {
+		buf.setCell(r.X, r.Y, Cell{Rune: ' ', Width: 1, FG: ink, BG: tile})
+		buf.setCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
+		buf.setCell(r.X+2, r.Y, Cell{Rune: ' ', Width: 1, FG: ink, BG: tile})
+		return
+	}
 	if buf.Caps.RoundedCaps && r.W >= 3 {
 		buf.setCell(r.X, r.Y, Cell{Rune: '\uE0B6', Width: 1, FG: tile})
 		buf.setCell(r.X+1, r.Y, Cell{Rune: glyph, Width: 1, FG: ink, BG: tile, Attrs: attrs})
@@ -4229,14 +2244,14 @@ func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 
 var checkboxComp = Component(func(c *Ctx, p CheckboxProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-
+	ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
 	checked, toggle := useToggle(c, p.Checked, p.DefaultChecked, p.Disabled, p.OnChange)
+	ctl.onPress(toggle)
 
-	boxNode := graphic(checkboxGraphic{Checked: checked, Indeterminate: p.Indeterminate, Focused: focus.Visible && !p.Disabled,
-		Disabled: p.Disabled, Role: p.Role}, Props{Style: NewStyle().W(3).H(1).Fixed()})
+	boxNode := graphic(checkboxGraphic{Checked: checked, Indeterminate: p.Indeterminate, Focused: ctl.ring,
+		Disabled: p.Disabled, Role: p.Role}, Props{Style: NewStyle().W(Cells(3)).H(Cells(1)).Shrink(0)})
 
-	return toggleRow(&th, focus, p.AutoFocus, p.Disabled, p.Style, p.Label, boxNode, toggle)
+	return toggleRow(&th, ctl, p.Disabled, p.Style, p.Label, boxNode)
 })
 
 type radioGraphic struct {
@@ -4247,60 +2262,35 @@ type radioGraphic struct {
 }
 
 func (d radioGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities) {
-	accentOK := th.accentOr(d.Role, th.Primary)
+	cr := newControlRaster(fb, th, radioSidePx, resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light))
+	accent := th.accentOr(d.Role, th.Primary)
 	if d.Disabled {
-		accentOK = th.disabledInk()
+		accent = th.disabledInk()
 	}
-	ml := resolveMorphLighting(-2, Mix(th.BG, th.ShadowDark, 0.25), th, th.Light)
-	canvas := okRGB(th.BG)
-	well := okRGB(ml.bodyOK)
-	lit := okRGB(ml.lightPeak)
-	dark := okRGB(ml.darkPeak)
-	acc := okRGB(accentOK)
-	accLit := okRGB(accentOK.DeltaL(0.12))
-	prim := okRGB(th.Primary)
-	border := okRGB(th.Border.BlendOver(th.BG))
+	orb, orbLit := okRGB(accent), okRGB(accent.DeltaL(0.12))
+	edge := cr.border
+	if d.Focused {
+		edge = okRGB(th.Primary)
+	} else if d.Checked {
+		edge = orb
+	}
+	cr.shape = func(fx, fy float64) float64 { return math.Hypot(fx-cr.cx, fy-cr.cy) - cr.half }
+	orbR := cr.half * radioDotFrac
 
-	physW := float64(fb.Width)
-	physH := float64(fb.Height)
-	cx, cy := physW*0.5, physH*0.5
-	outerR := max(3.0, physH*0.5*radioSidePx*controlScale)
-	orbR := outerR * radioDotFrac
-	sigma := max(1.0, outerR*0.35)
-	offX := ml.lx * outerR * 0.25
-	offY := ml.ly * outerR * 0.25
-
-	shadeFramebuffer(fb, func(fx, fy float64) (float64, float64, float64) {
-		dOuter := math.Hypot(fx-cx, fy-cy) - outerR
-		cov := clamp01(0.5 - dOuter)
-		if cov <= 0 {
-			return canvas[0], canvas[1], canvas[2]
-		}
+	cr.paint(fb, func(fx, fy, dist float64) rgbF {
 		var in rgbF
 		if d.Disabled {
-			in = canvas
-			if dOuter > -1.0 {
-				in = mixRGB(in, border, clamp01(dOuter+1.0))
-			}
+			in = mixRGB(cr.canvas, cr.border, clamp01(dist+1.0))
 		} else {
-			in = insetWell(math.Hypot(fx-(cx-offX), fy-(cy-offY))-outerR, math.Hypot(fx-(cx+offX), fy-(cy+offY))-outerR, sigma, well, dark, lit, 0.78, 0.74)
-			edge := border
-			if d.Checked {
-				edge = acc
-			}
-			if d.Focused {
-				edge = prim
-			}
-			in = mixRGB(in, edge, clamp01(dOuter+1.8))
+			in = mixRGB(cr.well(fx, fy, cr.body, 0.35, 0.25, 0.78, 0.74), edge, clamp01(dist+1.8))
 		}
 		if d.Checked {
-			if oc := clamp01(0.5 - (math.Hypot(fx-cx, fy-cy) - orbR)); oc > 0 {
-				spec := lightSpec((fx-cx)/max(1, orbR), (fy-cy)/max(1, orbR), ml)
-				in = mixRGB(in, mixRGB(acc, accLit, spec*0.5), oc)
+			if oc := clamp01(0.5 - (dist + cr.half - orbR)); oc > 0 {
+				spec := lightSpec((fx-cr.cx)/orbR, (fy-cr.cy)/orbR, cr.morphLighting)
+				in = mixRGB(in, mixRGB(orb, orbLit, spec*0.5), oc)
 			}
 		}
-		out := mixRGB(canvas, in, cov)
-		return out[0], out[1], out[2]
+		return in
 	})
 }
 
@@ -4316,7 +2306,7 @@ func (d radioGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		fg = th.Primary
 	}
 	if d.Disabled {
-		fg = th.FGDisabled
+		fg = th.disabledInk()
 	}
 	buf.setCell(r.X, r.Y, Cell{Rune: ch, Width: 1, FG: fg, Attrs: attrs})
 }
@@ -4481,19 +2471,8 @@ func (d sliderGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 
 var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
-	hovered, setHovered := UseState(c, false)
-	dragging, setDragging := UseState(c, false)
-	draggingRef := UseRef(c, false)
-	UseEffect(c, func() Cleanup {
-		if p.Disabled {
-			draggingRef.Current = false
-			if dragging {
-				setDragging(false)
-			}
-		}
-		return nil
-	}, p.Disabled)
+	ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
+	dragging, grab := useHold(c, ctl.focus.Focused, p.Disabled)
 
 	// Keep every value inside the bounds given. Only an unset range defaults.
 	minV, maxV := p.Min, p.Max
@@ -4511,8 +2490,8 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		step = 1
 	}
 
-	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
-	val = min(maxV, max(minV, val))
+	current, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
+	val := min(maxV, max(minV, current))
 	ratio := 0.0
 	if maxV > minV {
 		ratio = clamp01((val - minV) / (maxV - minV))
@@ -4530,8 +2509,9 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 				next = math.Round(next*math.Pow10(d)) / math.Pow10(d)
 			}
 		}
-		next = min(maxV, max(minV, next))
-		setVal(next)
+		if next = min(maxV, max(minV, next)); next != current {
+			setVal(next)
+		}
 	}
 
 	scrubAt := func(ev *MouseEvent) {
@@ -4541,50 +2521,37 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		commitVal(minV + r*(maxV-minV))
 	}
 
-	accent := th.accentOr(p.Role, th.Primary)
+	accent, ink := th.accentOr(p.Role, th.Primary), roleInk(c, &th, p.Role)
 	if p.Disabled {
-		accent = th.disabledInk()
+		accent, ink = th.disabledInk(), th.disabledInk()
 	}
 	depth := controlDepth(p.Elevation, rangeDefaultDepth)
 
-	trackStyle := NewStyle().Grow(1).H(1)
+	trackStyle := NewStyle().Grow(1).H(Cells(1))
 	if !p.Style.Height.IsAuto() {
-		trackStyle = NewStyle().Grow(1).HPct(100)
+		trackStyle = NewStyle().Grow(1).H(Pct(100))
 	}
 	trackBox := graphic(sliderGraphic{
 		Ratio:   ratio,
-		Hovered: hovered && !p.Disabled,
-		Focused: focus.Visible && !p.Disabled,
-		Active:  dragging && !p.Disabled,
+		Hovered: ctl.hovered,
+		Focused: ctl.ring,
+		Active:  dragging,
 		Depth:   depth,
 		Ticks:   p.Ticks,
 		Accent:  accent,
 	}, Props{
-		Style: trackStyle,
-		OnMouseEnter: func(*MouseEvent) {
-			if !p.Disabled {
-				setHovered(true)
-			}
-		},
-		OnMouseLeave: func(*MouseEvent) {
-			setHovered(false)
-		},
+		Style:        trackStyle,
+		OnMouseEnter: ctl.props.OnMouseEnter,
+		OnMouseLeave: ctl.props.OnMouseLeave,
 		OnMouseDown: func(ev *MouseEvent) {
 			if ev.Button == MouseLeft && !p.Disabled {
 				ev.StopPropagation()
-				draggingRef.Current = true
-				setDragging(true)
+				grab(heldInput{})
 				scrubAt(ev)
 			}
 		},
-		OnMouseUp: func(ev *MouseEvent) {
-			if ev.Button == MouseLeft || ev.Button == MouseNone {
-				draggingRef.Current = false
-				setDragging(false)
-			}
-		},
 		OnMouseMove: func(ev *MouseEvent) {
-			if ev.Action == MouseDrag && ev.Button == MouseLeft && draggingRef.Current && !p.Disabled {
+			if ev.Action == MouseDrag && ev.Button == MouseLeft && dragging {
 				ev.StopPropagation()
 				scrubAt(ev)
 			}
@@ -4598,20 +2565,25 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 		if p.Disabled {
 			lblFG = th.disabledInk()
 			lblAttrs |= AttrDim
-		} else if focus.Visible {
-			lblFG = accent
+		} else if ctl.ring {
+			lblFG = ink
 			lblAttrs |= AttrBold
 		}
 		beforeNode = Text(p.Label, Style{FG: lblFG, Attrs: lblAttrs, TextWrap: WrapTruncate})
 	}
 	if p.ShowValue {
-		format := func(x float64) string { return fmt.Sprintf("%g", math.Round(x*100)/100) }
+		// Write the value with the decimals its step has, so 0.003 does not read "0" nor a million "1e+06".
+		dec := stepDecimals(step, minV)
+		if dec < 0 {
+			dec = max(2, -int(math.Floor(math.Log10(step))))
+		}
+		format := func(x float64) string { return strconv.FormatFloat(x, 'f', dec, 64) }
 		valStr := format(val)
 		width := max(len(valStr), len(format(minV)), len(format(maxV)))
 		if step != math.Trunc(step) && width < 4 {
 			width = 4
 		}
-		afterNode = Text(valStr, NewStyle().W(width).AlignText(TextRight).FGColor(accent).Bold().NoWrapText().Fixed())
+		afterNode = Text(valStr, NewStyle().W(Cells(width)).AlignText(TextRight).FGColor(ink).Bold().WrapMode(WrapNone).Shrink(0))
 	}
 
 	st := p.Style
@@ -4621,48 +2593,39 @@ var sliderComp = Component(func(c *Ctx, p SliderProps) Node {
 	st.FlexDirection = FlexRow
 	st.AlignItems = AlignCenter
 	st.Gap = 1
-	st.NoShrink = true
+	st.FlexShrink = -1
 	if !p.Disabled {
 		st.MouseShape = MouseShapePointer
 	}
 
-	return Row(Props{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: !p.Disabled && p.AutoFocus,
-		Style:     st,
-		OnKeyDown: func(ev *KeyEvent) {
-			if ev.Mod != ModNone {
-				return
-			}
-			switch ev.Key {
-			case KeyLeft, KeyDown:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(minV + (math.Ceil((val-minV)/step-1e-9)-1)*step)
-			case KeyRight, KeyUp:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(minV + (math.Floor((val-minV)/step+1e-9)+1)*step)
-			case KeyHome:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(minV)
-			case KeyEnd:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(maxV)
-			case KeyPageDown:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(val - step*4)
-			case KeyPageUp:
-				ev.StopPropagation()
-				ev.PreventDefault()
-				commitVal(val + step*4)
-			}
-		},
-	}, beforeNode, trackBox, afterNode)
+	// Only the track answers the pointer.
+	ctl.props.OnMouseEnter, ctl.props.OnMouseLeave = nil, nil
+	ctl.props.Style = st
+	ctl.props.OnKeyDown = func(ev *KeyEvent) {
+		if ev.Mod != ModNone {
+			return
+		}
+		next := val
+		switch ev.Key {
+		case KeyLeft, KeyDown:
+			next = minV + (math.Ceil((val-minV)/step-1e-9)-1)*step
+		case KeyRight, KeyUp:
+			next = minV + (math.Floor((val-minV)/step+1e-9)+1)*step
+		case KeyHome:
+			next = minV
+		case KeyEnd:
+			next = maxV
+		case KeyPageDown:
+			next -= step * 4
+		case KeyPageUp:
+			next += step * 4
+		default:
+			return
+		}
+		ev.consume()
+		commitVal(next)
+	}
+	return Box(ctl.props, beforeNode, trackBox, afterNode)
 })
 
 // stepDecimals is the number of decimal places the values are written with,
@@ -4695,80 +2658,19 @@ type choiceDisplayRow struct {
 	group      string
 }
 
-// filteredChoice maps a filtered option row back to its index in Options.
-type filteredChoice struct {
-	origIdx   int
-	score     int
-	positions []int
-}
-
-func filterChoices[T comparable](options []Choice[T], query string, filterable, disableClientFilter bool) []filteredChoice {
-	out := make([]filteredChoice, 0, len(options))
-	q := ""
-	if filterable && !disableClientFilter {
-		q = strings.TrimSpace(query)
-	}
-	for i, o := range options {
-		if q == "" {
-			out = append(out, filteredChoice{origIdx: i})
-			continue
-		}
-		if sc, pos, ok := FuzzyMatch(q, o.Label); ok {
-			out = append(out, filteredChoice{origIdx: i, score: sc + 1000, positions: pos})
-			continue
-		}
-		best := -1
-		if o.Description != "" {
-			if sc, _, ok := FuzzyMatch(q, o.Description); ok && sc > best {
-				best = sc
-			}
-		}
-		if o.Group != "" {
-			if sc, _, ok := FuzzyMatch(q, o.Group); ok && sc > best {
-				best = sc
-			}
-		}
-		for _, kw := range o.Keywords {
-			if kw == "" {
-				continue
-			}
-			if sc, _, ok := FuzzyMatch(q, kw); ok && sc > best {
-				best = sc
-			}
-		}
-		if best >= 0 {
-			out = append(out, filteredChoice{origIdx: i, score: best})
-		}
-	}
-	if q != "" {
-		slices.SortStableFunc(out, func(a, b filteredChoice) int {
-			return cmp.Compare(b.score, a.score)
-		})
-	}
-	return out
-}
-
-func customChoiceQuery[T comparable](options []Choice[T], query string, allowCustom, filterable, disabled bool) string {
-	if !allowCustom || !filterable || disabled {
+// customChoiceQuery returns query if it can be chosen as it is: if that is allowed and no option has it as a label.
+func customChoiceQuery[T comparable](options []Choice[T], query string, allowed bool) string {
+	if !allowed || slices.ContainsFunc(options, func(o Choice[T]) bool { return StripANSI(o.Label) == query }) {
 		return ""
 	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return ""
-	}
-	for _, o := range options {
-		if o.Label == q {
-			return ""
-		}
-	}
-	return q
+	return query
 }
 
-func buildChoiceRows[T comparable](options []Choice[T], filtered []filteredChoice, customQuery string) []choiceDisplayRow {
+func buildChoiceRows[T comparable](options []Choice[T], filtered []rankedMatch, customQuery string) []choiceDisplayRow {
 	rows := make([]choiceDisplayRow, 0, len(filtered)+1)
 	lastGroup := ""
 	for i, fc := range filtered {
-		g := options[fc.origIdx].Group
+		g := options[fc.index].Group
 		if g != "" && g != lastGroup {
 			rows = append(rows, choiceDisplayRow{kind: choiceRowGroup, group: g})
 			lastGroup = g
@@ -4783,97 +2685,244 @@ func buildChoiceRows[T comparable](options []Choice[T], filtered []filteredChoic
 	return rows
 }
 
-func choiceLabelParts[T comparable](th *Theme, prefix string, o Choice[T], positions []int, fg Color, attrs TextAttr, disabled, highlighted, growLabel bool) []Node {
-	if o.Description == "" && o.Badge == "" {
-		return []Node{highlightedChoiceLabel(th, prefix, o.Label, positions, fg, attrs, growLabel)}
-	}
-	labelGrow := o.Description == "" && o.Badge != ""
-	nodes := make([]Node, 0, 3)
-	nodes = append(nodes, highlightedChoiceLabel(th, prefix, o.Label, positions, fg, attrs, labelGrow))
-	if o.Description != "" {
-		descFG := th.FGSecondary
-		var descAttrs TextAttr
-		if disabled {
-			descFG = th.disabledInk()
-			descAttrs |= AttrDim
-		} else if !highlighted {
-			descAttrs |= AttrDim
+// choiceWidth is the number of cells the label, description, and badge of o take side by side.
+func choiceWidth[T comparable](o Choice[T]) int {
+	w := StringWidth(o.Label)
+	for _, side := range []string{o.Description, o.Badge} {
+		if side != "" {
+			w += 1 + StringWidth(side)
 		}
-		nodes = append(nodes, Text(o.Description, Style{FG: descFG, Attrs: descAttrs, TextWrap: WrapTruncate, FlexGrow: 1}))
 	}
-	if o.Badge != "" {
-		badgeFG := th.FGSecondary
-		var badgeAttrs TextAttr
-		if disabled {
-			badgeFG = th.disabledInk()
-			badgeAttrs |= AttrDim
-		} else if highlighted {
-			badgeFG = th.Primary
-			badgeAttrs |= AttrBold
+	return w
+}
+
+// useLoadingLine returns the text of an option list's loading line with its spinner, or "" when nothing loads.
+func useLoadingLine(c *Ctx, th *Theme, words *Words, loading bool) string {
+	tick := usePhase(c, loading && th.Animations, 80*time.Millisecond, len(spinnerFrames))
+	if !loading {
+		return ""
+	}
+	return spinnerFrames[tick] + " " + words.Loading
+}
+
+// choiceListRow is the box of a row in a [Select] or [MultiSelect].
+var choiceListRow = Style{
+	Width:      Pct(100),
+	Height:     Cells(1),
+	Padding:    XY(1, 0),
+	AlignItems: AlignCenter,
+	Overflow:   OverflowHidden,
+	FlexShrink: -1,
+}
+
+// choiceRow is the state of a choice's row and the ink that state gives it.
+type choiceRow struct {
+	selected bool
+	current  bool // The keyboard acts on this row.
+	hovered  bool
+	disabled bool
+	limited  bool // Cannot be selected before another choice is not.
+
+	fg, bg Color
+	attrs  TextAttr
+	sideFG Color // Ink of the description and the badge, where the theme's does not suit bg.
+}
+
+// choiceRowsView says how [choiceWindow.renderRows] draws the rows of one component.
+type choiceRowsView[T comparable] struct {
+	theme     *Theme
+	style     Style  // Box of every row. Centered rows keep their parts together.
+	focused   bool   // The keyboard is on the list.
+	disabled  bool   // Every choice is disabled.
+	full      bool   // Only selected choices can be toggled.
+	loading   string // Line above the rows, if any.
+	empty     string // Line in place of the rows when there are none and none are loading.
+	custom    string // Label of the row that offers the query itself.
+	selected  func(Choice[T]) bool
+	indicator func(choiceRow) Node // Drawn before the label.
+	ink       func(*choiceRow)     // Changes the ink of a list row.
+	render    func(Choice[T], OptionState) Node
+	commit    func(row int) // Called for a click, with the highlight on row.
+}
+
+// renderRows draws the rows in the window: group headings, choices, and the row for a custom entry.
+func (cw *choiceWindow[T]) renderRows(v choiceRowsView[T]) []Node {
+	th := v.theme
+	line := func(key, text string, attrs TextAttr) Node {
+		return Text(text, Style{FG: th.FGSecondary, Attrs: attrs, Padding: v.style.Padding, Width: Pct(100), Height: Cells(1), TextWrap: WrapTruncate, FlexShrink: -1}).Key(key)
+	}
+	nodes := make([]Node, 0, 1+cw.end-cw.top)
+	if v.loading != "" {
+		nodes = append(nodes, line("loading", v.loading, 0))
+	} else if len(cw.rows) == 0 && v.empty != "" {
+		nodes = append(nodes, line("empty", v.empty, 0))
+	}
+	for i := cw.top; i < cw.end; i++ {
+		row := cw.rows[i]
+		if row.kind == choiceRowGroup {
+			nodes = append(nodes, line("group-"+strconv.Itoa(i), row.group, AttrBold))
+			continue
 		}
-		nodes = append(nodes, Text(o.Badge, Style{FG: badgeFG, Attrs: badgeAttrs, TextWrap: WrapNone, NoShrink: true}))
+		key, o := "custom", Choice[T]{Label: v.custom}
+		s := choiceRow{current: i == cw.selected, hovered: i == cw.hover, fg: th.Primary}
+		var positions []int
+		if row.kind == choiceRowOption {
+			fc := cw.filtered[row.filteredAt]
+			key, o, positions = "option-"+strconv.Itoa(fc.index), cw.options[fc.index], fc.positions
+			s.selected, s.fg = v.selected(o), th.FG
+			s.disabled = v.disabled || o.Disabled
+			s.limited = v.full && !s.selected
+		}
+		lit := s.current && v.focused
+		switch {
+		case s.disabled:
+			s.fg, s.attrs = th.disabledInk(), AttrDim
+		case lit:
+			s.fg, s.bg, s.attrs = th.Primary, th.FGHighlightBG, AttrBold
+		case s.current:
+			s.bg = th.BGTinted
+		case s.hovered:
+			s.bg = th.BGSecondaryHover
+		case s.selected:
+			s.attrs = AttrBold
+		}
+		if s.limited {
+			s.attrs |= AttrDim
+		}
+		if v.ink != nil {
+			v.ink(&s)
+		}
+
+		var parts []Node
+		if row.kind == choiceRowOption && v.render != nil {
+			parts = []Node{v.render(o, OptionState{Selected: s.selected, Highlighted: s.current || s.hovered, Disabled: s.disabled || s.limited})}
+		} else {
+			if row.kind == choiceRowOption && v.indicator != nil {
+				parts = append(parts, v.indicator(s))
+			}
+			parts = append(parts, choiceLabelParts(th, o, positions, s, lit, v.style.JustifyContent != JustifyCenter)...)
+		}
+		st := v.style
+		if s.bg.IsSet() {
+			st.BG = s.bg
+		}
+		if !s.disabled && !s.limited {
+			st.MouseShape = MouseShapePointer
+		}
+		nodes = append(nodes, Row(Props{
+			Key:   key,
+			Style: st,
+			OnMouseEnter: func(*MouseEvent) {
+				if !s.disabled {
+					cw.setHover(i)
+				}
+			},
+			OnMouseLeave: func(*MouseEvent) { cw.setHover(-1) },
+			OnClick: func(ev *MouseEvent) {
+				ev.StopPropagation()
+				if !s.disabled {
+					cw.point(i)
+					v.commit(i)
+				}
+			},
+		}, parts...))
 	}
 	return nodes
 }
 
-func highlightedChoiceLabel(th *Theme, prefix, label string, positions []int, fg Color, attrs TextAttr, grow bool) Node {
+// choiceLabelParts draws the label, description, and badge of o. With grow they fill the row, which
+// puts the badge at its end.
+func choiceLabelParts[T comparable](th *Theme, o Choice[T], positions []int, s choiceRow, lit, grow bool) []Node {
+	label := Style{FG: s.fg, Attrs: s.attrs, TextWrap: WrapTruncate}
+	side := Style{FG: th.FGSecondary, Margin: TRBL(0, 0, 0, 1)}
+	if s.disabled || s.limited {
+		lit = false
+		side.FG, side.Attrs = th.disabledInk(), AttrDim
+	}
+	description, badge := side, side
+	if grow && o.Description != "" {
+		description.FlexGrow = 1
+	} else if grow {
+		label.FlexGrow = 1
+	}
+	if lit {
+		badge.FG, badge.Attrs = th.Primary, AttrBold
+	} else {
+		description.Attrs = AttrDim
+	}
+	if s.sideFG.IsSet() {
+		description.FG, badge.FG = s.sideFG, s.sideFG
+	}
+
+	// The label says which choice this is, so it keeps its width and the description beside it gives way first.
+	if o.Description != "" {
+		label.MinWidth = Cells(min(StringWidth(o.Label), choiceLabelKept))
+	}
+	nodes := make([]Node, 0, 3)
 	if len(positions) == 0 {
-		st := Style{FG: fg, Attrs: attrs, TextWrap: WrapTruncate}
-		if grow {
-			st.FlexGrow = 1
-		}
-		return Text(prefix+label, st)
+		nodes = append(nodes, Text(o.Label, label))
+	} else {
+		plain := Style{FG: s.fg, Attrs: s.attrs}
+		match := Style{FG: th.Primary, Attrs: s.attrs | AttrBold | AttrUnderline}
+		label.FG, label.Attrs = NoColor, 0
+		nodes = append(nodes, RichText(Props{Style: label}, styleRuneIndices(StripANSI(o.Label), positions, match, plain)...))
 	}
-	baseSt := Style{FG: fg, Attrs: attrs}
-	matchSt := Style{FG: th.Primary, Attrs: attrs | AttrBold | AttrUnderline}
-	spans := styleRuneIndices(label, positions, matchSt, baseSt)
-	if prefix != "" {
-		spans = append([]Span{S(prefix, baseSt)}, spans...)
+	if o.Description != "" {
+		description.TextWrap = WrapTruncate
+		nodes = append(nodes, Text(o.Description, description))
 	}
-	st := NewStyle().Truncate()
-	if grow {
-		st = st.Grow(1)
+	if o.Badge != "" {
+		badge.TextWrap, badge.FlexShrink = WrapNone, -1
+		nodes = append(nodes, Text(o.Badge, badge))
 	}
-	return RichText(Props{Style: st}, spans...)
+	return nodes
 }
+
+// choiceLabelKept is the width a choice's label keeps beside a description, in cells.
+const choiceLabelKept = 32
 
 type choiceWindowOpts[T comparable] struct {
 	options             []Choice[T]
-	query               string
-	filterable          bool
+	query               string // Without white space around it.
 	disableClientFilter bool
 	customQuery         string
-	active              bool
+	hoverMoves          bool                 // The pointer moves the highlight.
+	wrap                bool                 // A step past the last choice leads to the first, and back.
+	follow              func(Choice[T]) bool // Keeps the highlight on a choice it holds for, when there is one.
 	computePage         func(count int) int
-	revealOnClamp       bool
+	height              int                            // Measured rows of a list with a scrollbar.
+	onSelect            func(row int, moved bool) bool // As in [rowWindowOpts].
 }
 
 type choiceWindow[T comparable] struct {
-	filtered     []filteredChoice
-	rows         []choiceDisplayRow
-	count        int
-	page         int
-	hiIdx        int
-	top          int
-	setHiIdx     func(int)
-	setTop       func(int)
-	next         func(i, delta int) int
-	reveal       func(i int)
-	reset        func()
-	isCustom     func(i int) bool
-	handleNavKey func(ev *KeyEvent, allowVimJK bool) bool
+	*rowWindow // The selected row is the highlighted one.
+	options    []Choice[T]
+	filtered   []rankedMatch
+	rows       []choiceDisplayRow
+	hover      int // The row under the pointer, or -1.
+	setHover   func(row int)
+	openAt     func(origIdx int) bool
+	option     func(row int) (Choice[T], bool)
+	isCustom   func(row int) bool
+	navKey     func(ev *KeyEvent, letters bool) bool
 }
 
-// useChoiceWindow shares fuzzy filtering, group headers, custom entry rows, disabled-item skipping,
-// highlight clamping, scroll windowing, and keyboard navigation between [Select] and [MultiSelect].
+// useChoiceWindow adds fuzzy filtering, group headings, the custom entry row, and skipping of disabled
+// choices to [useRowWindow] for [RadioGroup], [Select], and [MultiSelect].
 func useChoiceWindow[T comparable](c *Ctx, opts choiceWindowOpts[T]) choiceWindow[T] {
-	hiIdx, setHiIdx := UseState(c, 0)
-	top, setTop := UseState(c, 0)
-	prevQuery := UseRef(c, opts.query)
+	hover, setHover := UseState(c, -1)
+	pos := UseRef(c, startPos(false, 0, opts.query))
 
-	filtered := UseMemo(c, func() []filteredChoice {
-		return filterChoices(opts.options, opts.query, opts.filterable, opts.disableClientFilter)
-	}, opts.options, opts.query, opts.filterable, opts.disableClientFilter)
+	query := opts.query
+	if opts.disableClientFilter {
+		query = ""
+	}
+	filtered := UseMemo(c, func() []rankedMatch {
+		return rankMatches(len(opts.options), query, func(i int) rankedText {
+			o := &opts.options[i]
+			return rankedText{o.Label, o.Group, o.Description, o.Keywords}
+		})
+	}, opts.options, query)
 	rows := UseMemo(c, func() []choiceDisplayRow {
 		return buildChoiceRows(opts.options, filtered, opts.customQuery)
 	}, opts.options, filtered, opts.customQuery)
@@ -4881,125 +2930,111 @@ func useChoiceWindow[T comparable](c *Ctx, opts choiceWindowOpts[T]) choiceWindo
 	count := len(rows)
 	page := max(1, opts.computePage(count))
 
-	if opts.filterable && opts.query != prevQuery.Current {
-		prevQuery.Current = opts.query
-		hiIdx, top = 0, 0
-		setHiIdx(0)
-		setTop(0)
+	// option returns the choice in a row, if the row has one that can be chosen.
+	option := func(row int) (o Choice[T], ok bool) {
+		if row < 0 || row >= count || rows[row].kind != choiceRowOption {
+			return o, false
+		}
+		o = opts.options[filtered[rows[row].filteredAt].index]
+		return o, !o.Disabled
 	}
-
-	disabled := func(i int) bool {
-		row := rows[i]
-		switch row.kind {
-		case choiceRowGroup:
-			return true
-		case choiceRowCustom:
-			return false
-		default:
-			return opts.options[filtered[row.filteredAt].origIdx].Disabled
+	isCustom := func(row int) bool { return row >= 0 && row < count && rows[row].kind == choiceRowCustom }
+	disabled := func(row int) bool {
+		_, ok := option(row)
+		return !ok && !isCustom(row)
+	}
+	// reveal scrolls from top to show the heading above a row as well, where there is room for both.
+	reveal := func(top, row int) int {
+		if page > 1 && top == row && row > 0 && rows[row-1].kind == choiceRowGroup {
+			top--
+		}
+		return top
+	}
+	var followed *int
+	if opts.follow != nil {
+		holds := func(row choiceDisplayRow) bool {
+			return row.kind == choiceRowOption && opts.follow(opts.options[filtered[row.filteredAt].index])
+		}
+		if at := pos.Current.selected; at < 0 || at >= count || !holds(rows[at]) {
+			if i := slices.IndexFunc(rows, holds); i >= 0 {
+				followed = &filtered[rows[i].filteredAt].index
+			}
 		}
 	}
-	if opts.active {
-		if count == 0 {
-			hiIdx, top = 0, 0
-		} else {
-			hiIdx = max(0, min(hiIdx, count-1))
-			if disabled(hiIdx) {
-				hiIdx = nearestEnabled(count, hiIdx, 1, hiIdx, disabled)
-			}
-			if opts.revealOnClamp {
-				top = windowReveal(top, hiIdx, page, count)
-				if page > 1 && top == hiIdx && hiIdx > 0 && rows[hiIdx-1].kind == choiceRowGroup {
-					top = hiIdx - 1
+	rowOf := func(origIdx int) int {
+		return slices.IndexFunc(rows, func(row choiceDisplayRow) bool {
+			return row.kind == choiceRowOption && filtered[row.filteredAt].index == origIdx
+		})
+	}
+	w := choiceWindow[T]{
+		rowWindow: useRowWindow(c, rowWindowOpts{
+			scrollerOpts: scrollerOpts{pos: pos, at: pos.Current, total: count, page: page, height: opts.height},
+			key:          opts.query, ranked: true,
+			item: func(row int) int {
+				if rows[row].kind != choiceRowOption {
+					return -1
 				}
-			} else {
-				top = max(0, min(max(0, count-page), top))
+				return filtered[rows[row].filteredAt].index
+			},
+			row: func(origIdx int) int {
+				if opts.disableClientFilter {
+					return -1 // Other options come with another query.
+				}
+				return rowOf(origIdx)
+			},
+			selected: followed, accepts: true, wrap: opts.wrap,
+			disabled: disabled, reveal: reveal, onSelect: opts.onSelect,
+		}),
+		options: opts.options, filtered: filtered, rows: rows,
+		hover: hover, setHover: setHover,
+		option: option, isCustom: isCustom,
+	}
+	if opts.hoverMoves {
+		w.setHover = func(row int) {
+			if row >= 0 {
+				w.point(row)
 			}
 		}
 	}
-
-	next := func(i, delta int) int {
-		if count == 0 {
-			return 0
+	// openAt highlights a choice given by its index in the options, or the next enabled row. It reports
+	// whether there is any.
+	w.openAt = func(origIdx int) bool {
+		row := nearestEnabled(count, max(0, rowOf(origIdx)), 1, -1, disabled)
+		if row >= 0 {
+			w.set(startPos(false, row, opts.query))
+			w.move(row)
 		}
-		return enabledItem(count, i, delta, hiIdx, disabled)
+		return row >= 0
 	}
-	reveal := func(i int) {
-		if count == 0 {
-			setHiIdx(0)
-			setTop(0)
-			return
-		}
-		nextTop := windowReveal(top, i, page, count)
-		if page > 1 && nextTop == i && i > 0 && rows[i-1].kind == choiceRowGroup {
-			nextTop = i - 1
-		}
-		setHiIdx(i)
-		setTop(nextTop)
-	}
-	reset := func() {
-		setHiIdx(0)
-		setTop(0)
-	}
-	isCustom := func(i int) bool {
-		return i >= 0 && i < len(rows) && rows[i].kind == choiceRowCustom
-	}
-	handleNavKey := func(ev *KeyEvent, allowVimJK bool) bool {
-		if ev.Mod.Has(ModAlt) {
-			return false
-		}
+	w.navKey = func(ev *KeyEvent, letters bool) bool {
+		delta := navKey(ev, count, page, letters)
 		switch {
-		case (ev.Key == KeyUp && ev.Mod == ModNone) || (allowVimJK && ev.Matches("k")):
-			reveal(next(hiIdx-1, -1))
-		case (ev.Key == KeyDown && ev.Mod == ModNone) || (allowVimJK && ev.Matches("j")):
-			reveal(next(hiIdx+1, 1))
-		case ev.Key == KeyHome && ev.Mod == ModNone:
-			reveal(next(0, 1))
-		case ev.Key == KeyEnd && ev.Mod == ModNone:
-			reveal(next(count-1, -1))
-		case ev.Key == KeyPageUp && ev.Mod == ModNone:
-			reveal(next(max(0, hiIdx-page), -1))
-		case ev.Key == KeyPageDown && ev.Mod == ModNone:
-			reveal(next(min(count-1, hiIdx+page), 1))
-		default:
-			return false
+		case ev.Mod != ModNone:
+		case ev.Key == KeyLeft:
+			delta = -1
+		case ev.Key == KeyRight:
+			delta = 1
 		}
-		ev.StopPropagation()
-		ev.PreventDefault()
-		return true
+		return w.nav(ev, delta)
 	}
-
-	return choiceWindow[T]{
-		filtered:     filtered,
-		rows:         rows,
-		count:        count,
-		page:         page,
-		hiIdx:        hiIdx,
-		top:          top,
-		setHiIdx:     setHiIdx,
-		setTop:       setTop,
-		next:         next,
-		reveal:       reveal,
-		reset:        reset,
-		isCustom:     isCustom,
-		handleNavKey: handleNavKey,
-	}
+	return w
 }
 
 var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 	th := UseTheme(c)
-	services := c.services()
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus, Disabled: p.Disabled})
+	words := UseWords(c)
+	app := c.app()
+	ctl := useControl(c, pushControl, p.ID, p.AutoFocus, p.Disabled)
 
 	val, setVal := useControlValue(c, p.Value, p.DefaultValue, p.OnChange)
 
 	affirm := p.Affirmative
 	if affirm == "" {
-		affirm = "Yes"
+		affirm = words.Yes
 	}
 	neg := p.Negative
 	if neg == "" {
-		neg = "No"
+		neg = words.No
 	}
 
 	choose := func(next bool, submit bool) {
@@ -5039,20 +3074,18 @@ var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 				Rounded:  RadiusPill,
 				Role:     role,
 				Disabled: p.Disabled,
-				Style:    NewStyle().PadXY(2, 0).Fixed(),
+				Style:    NewStyle().Pad(XY(2, 0)).Shrink(0),
 				OnClick: func() {
-					focus.Focus()
+					ctl.focus.Focus()
 					choose(target, true)
 				},
 			},
-			focused: active && focus.Visible && !p.Disabled,
+			focus: ctl.focus,
+			ring:  active && ctl.ring,
 		})
 	}
 
-	yesBtn := choiceBtn(affirm, true, yesRole)
-	noBtn := choiceBtn(neg, false, noRole)
-
-	onKeyDown := func(ev *KeyEvent) {
+	ctl.props.OnKeyDown = func(ev *KeyEvent) {
 		if p.Disabled || ev.Mod.Has(ModAlt) {
 			return
 		}
@@ -5064,81 +3097,62 @@ var confirmComp = Component(func(c *Ctx, p ConfirmProps) Node {
 		case (ev.Key == KeyLeft || ev.Key == KeyRight) && ev.Mod == ModNone || ev.Matches("h") || ev.Matches("l"):
 			choose(!val, false)
 		case ev.Key == KeyTab && ev.Mod == ModNone:
-			if services != nil && services.hasOtherFocusable(focus.ID) {
+			if app.hasOtherFocusable(ctl.focus.ID) {
 				return
 			}
 			choose(!val, false)
-		case (ev.Key == KeyEnter || ev.Key == KeySpace) && ev.Mod == ModNone:
+		case pressesControl(ev):
 			choose(val, true)
 		default:
 			return
 		}
-		ev.StopPropagation()
-		ev.PreventDefault()
+		ev.consume()
 	}
 
-	titleFG := th.FG
+	title, desc := Style{FG: th.FG, Attrs: AttrBold}, Style{FG: th.FGSecondary}
 	if p.Disabled {
-		titleFG = th.disabledInk()
+		title.FG, desc.FG = th.disabledInk(), th.disabledInk()
 	}
-
+	st, gap, buttonGap := p.Style, 1, 2
 	if p.Inline {
-		st := p.Style
-		st.FlexDirection = FlexRow
-		st.AlignItems = AlignCenter
-		if st.Gap == 0 {
-			st.Gap = 2
+		title.TextWrap, title.FlexShrink, desc.TextWrap = WrapNone, -1, WrapTruncate
+		st.FlexDirection, st.AlignItems, st.FlexShrink = FlexRow, AlignCenter, -1
+		gap, buttonGap = 2, 1
+	} else {
+		desc.MinHeight = Cells(0)
+		st.FlexDirection = FlexColumn
+		if st.Padding == (Edges{}) {
+			st.Padding = XY(2, 1)
 		}
-		st.NoShrink = true
-		var parts []Node
-		if p.Title != "" {
-			parts = append(parts, Text(p.Title, Style{FG: titleFG, Attrs: AttrBold, TextWrap: WrapNone, NoShrink: true}))
-		}
-		if p.Description != "" {
-			parts = append(parts, Text(p.Description, Style{FG: th.FGSecondary, TextWrap: WrapTruncate}))
-		}
-		parts = append(parts, Row(Props{Style: NewStyle().GapAll(1).Align(AlignCenter).Fixed()}, yesBtn, noBtn))
-		return Row(Props{
-			ID:        focus.ID,
-			Focusable: !p.Disabled,
-			AutoFocus: !p.Disabled && p.AutoFocus,
-			Style:     st,
-			OnKeyDown: onKeyDown,
-		}, parts...)
-	}
-
-	st := p.Style
-	st.FlexDirection = FlexColumn
-	if st.Padding == (Edges{}) {
-		st.Padding = PadXY(2, 1)
 	}
 	if st.Gap == 0 {
-		st.Gap = 1
+		st.Gap = gap
 	}
-	st.NoShrink = true
 
-	var body []Node
+	var parts []Node
 	if p.Title != "" {
-		body = append(body, Text(p.Title, Style{FG: titleFG, Attrs: AttrBold}))
+		parts = append(parts, Text(p.Title, title))
 	}
 	if p.Description != "" {
-		descFG := th.FGSecondary
-		if p.Disabled {
-			descFG = th.disabledInk()
+		var node Node = Text(p.Description, desc)
+		if !p.Inline {
+			// A long description gives way before the title and the buttons do.
+			node = Col(Props{Style: NewStyle().Clip()}, node)
 		}
-		body = append(body, Text(p.Description, Style{FG: descFG}))
+		parts = append(parts, node)
 	}
-	body = append(body, Row(Props{Style: NewStyle().GapAll(2).Align(AlignCenter).Fixed()}, yesBtn, noBtn))
-
+	parts = append(parts, Row(Props{Style: NewStyle().GapAll(buttonGap).Align(AlignCenter).Shrink(0)},
+		choiceBtn(affirm, true, yesRole), choiceBtn(neg, false, noRole)))
+	if p.Inline {
+		ctl.props.Style = st
+		return Box(ctl.props, parts...)
+	}
 	return Surface(SurfaceProps{
-		ID:        focus.ID,
-		Focusable: !p.Disabled,
-		AutoFocus: !p.Disabled && p.AutoFocus,
+		host:      &ctl.props,
 		Elevation: 1,
 		Rounded:   RadiusLG,
 		Role:      p.Role,
-		Focused:   focus.Visible && !p.Disabled,
+		Focused:   ctl.ring,
 		Style:     st,
-		OnKeyDown: onKeyDown,
-	}, body...)
+	}, parts...)
 })

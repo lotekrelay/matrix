@@ -12,20 +12,22 @@ import (
 // scroll metrics, and truncation state (obtained via [Props.Ref] or synthetic event Target fields).
 // All UI mutations flow through VDOM state updates; HostNode exposes no mutation methods.
 type HostNode struct {
-	id               uint64
-	kind             nodeKind
-	tag              string
-	style            Style
-	theme            Theme
-	text             string
-	spans            []Span
-	spanWidth        int
-	singleLineSpans  bool
-	scrollX          int
-	scrollY          int
-	controlledScroll bool
-	handlers         eventHandlers
-	cursor           Cursor
+	id              uint64
+	kind            nodeKind
+	tag             string
+	style           Style
+	theme           *Theme // Shared by the nodes of one theme, never nil.
+	text            string
+	spans           []Span
+	spanWidth       int
+	singleLineSpans bool
+	levels          []uint8
+	goesOn          bool
+	lead            string
+	scrollX         int
+	scrollY         int
+	props           *Props // The committed element's props, never nil.
+	inert           bool   // The [Portal] is there to be seen only.
 
 	// Declarative Pixels[D] state.
 
@@ -39,14 +41,8 @@ type HostNode struct {
 	pixelsBG     Color
 	pixelsDirty  bool
 
-	focusID       string
-	focusable     bool
-	focusTabIndex int
-	focusTrap     bool
-
 	parent   *HostNode
 	children []*HostNode
-	tree     *hostTree
 
 	rect        Rect
 	contentRect Rect
@@ -55,7 +51,6 @@ type HostNode struct {
 	contentH    int
 	truncated   bool
 
-	onLayout   func(Rect)
 	obsMu      sync.Mutex
 	layoutObs  subList[func(Rect)]
 	hasSentRec bool
@@ -82,7 +77,8 @@ type HostNode struct {
 	minWordChars bool
 	minWordKnown bool
 
-	layerBuf             *Buffer
+	layer                *layerCache // What painting this node as a layer did.
+	layerBuf             *Buffer     // The rest is the picture of a root under its overlays.
 	layerW               int
 	layerH               int
 	layerBaseBG, layerFG Color
@@ -106,7 +102,7 @@ func (n *HostNode) ID() string {
 	if n == nil {
 		return ""
 	}
-	return n.focusID
+	return n.props.ID
 }
 
 // Tag returns the host element tag ("Box", "Row", "Col", "Grid", "Text", "RichText", "Pixels", "Viewport", "Portal").
@@ -183,53 +179,19 @@ const (
 	kindPixels
 )
 
-type eventHandlers struct {
-	OnClick            func(*MouseEvent)
-	OnClickCapture     func(*MouseEvent)
-	OnMouseDown        func(*MouseEvent)
-	OnMouseDownCapture func(*MouseEvent)
-	OnMouseUp          func(*MouseEvent)
-	OnMouseUpCapture   func(*MouseEvent)
-	OnMouseMove        func(*MouseEvent)
-	OnMouseMoveCapture func(*MouseEvent)
-	OnMouseEnter       func(*MouseEvent)
-	OnMouseLeave       func(*MouseEvent)
-	OnWheel            func(*MouseEvent)
-	OnWheelCapture     func(*MouseEvent)
-	OnKeyDown          func(*KeyEvent)
-	OnKeyDownCapture   func(*KeyEvent)
-	OnKeyUp            func(*KeyEvent)
-	OnKeyUpCapture     func(*KeyEvent)
-	OnFocus            func(*FocusEvent)
-	OnFocusCapture     func(*FocusEvent)
-	OnBlur             func(*FocusEvent)
-	OnBlurCapture      func(*FocusEvent)
-	OnPaste            func(*PasteEvent)
-	OnPasteCapture     func(*PasteEvent)
-	OnScroll           func(ScrollOffset)
-}
-
 func (n *HostNode) observeLayout(fn func(Rect)) Cleanup {
 	if n == nil || fn == nil {
 		return func() {}
 	}
-	n.obsMu.Lock()
-	id := n.layoutObs.add(fn)
-	cur := n.rect
-	ready := !n.dirty && (!cur.Empty() || n.hasSentRec)
-	n.obsMu.Unlock()
-	if ready {
-		fn(cur)
+	unsub := subscribeLocked(&n.obsMu, &n.layoutObs, fn)
+	if !n.dirty && (!n.rect.Empty() || n.hasSentRec) {
+		fn(n.rect)
 	}
-	return func() {
-		n.obsMu.Lock()
-		n.layoutObs.remove(id)
-		n.obsMu.Unlock()
-	}
+	return unsub
 }
 
 func (n *HostNode) hasLayoutListeners() bool {
-	if n.onLayout != nil {
+	if n.props.OnLayout != nil {
 		return true
 	}
 	n.obsMu.Lock()
@@ -240,12 +202,12 @@ func (n *HostNode) hasLayoutListeners() bool {
 
 func (n *HostNode) fireLayoutObservers() {
 	r := n.rect
-	if n.onLayout != nil {
-		n.onLayout(r)
+	if n.props.OnLayout != nil {
+		n.props.OnLayout(r)
 	}
-	n.obsMu.Lock()
 	n.hasSentRec = true
-	fns := n.layoutObs.clone()
+	n.obsMu.Lock()
+	fns := n.layoutObs.snapshot(nil)
 	n.obsMu.Unlock()
 	for _, fn := range fns {
 		fn(r)
@@ -261,13 +223,23 @@ type measureCacheState struct {
 	measureCache    [measureCacheSize]measureEntry
 	measureSpill    []measureEntry
 	measureSpillGen uint64
+	collapse        collapseState
 }
+
+// collapseState is what is known of [HostNode.canCollapse].
+type collapseState uint8
+
+const (
+	collapseUnknown collapseState = iota
+	collapseNever
+	collapsePossible
+)
 
 type measureEntry struct {
 	lo, hi   int32
 	maxH     int32
 	w, h     int32
-	exactW   bool
+	mode     measureMode
 	dependsH bool
 }
 
@@ -282,6 +254,19 @@ func (n *HostNode) displayText() string {
 		n.tabExpanded = ExpandTabs(n.text, textTabWidth)
 	}
 	return n.tabExpanded
+}
+
+// textLines returns the lines of a text node wrapped to its width, however many of them there is room for.
+func (n *HostNode) textLines() []textLine {
+	spans := n.spans
+	if len(spans) == 0 {
+		spans = []Span{{Text: n.text}}
+	}
+	lines := wrapSpans(spans, n.style.Direction, n.contentRect.W, n.style.TextWrap, true)
+	if len(n.levels) > 0 && len(lines) == 1 {
+		lines[0].setLevels(n.levels)
+	}
+	return lines
 }
 
 // An unwrapped row can be measured and painted directly from its spans.
@@ -311,12 +296,15 @@ func (p *hostTextPayload) unwrappedSpanWidth() (int, bool) {
 	return width, true
 }
 
+var noProps Props
+
 func newHostNode(kind nodeKind, tag string) *HostNode {
 	return &HostNode{
 		id:           nextNodeID.Add(1),
 		kind:         kind,
 		tag:          tag,
-		theme:        DefaultDarkTheme(),
+		theme:        &defaultDarkThemeVal,
+		props:        &noProps,
 		dirty:        true,
 		paintDirty:   true,
 		paintPending: true,
@@ -466,61 +454,43 @@ func newHostTree() *hostTree {
 	h := &hostTree{}
 	root := newHostNode(kindBox, "Viewport")
 	root.style.FlexDirection = FlexColumn
-	root.tree = h
 	h.Root = root
 	return h
 }
 
-func applyCommonProps(n *HostNode, prev *Props, p *Props, th Theme) {
-	n.style = p.Style
-	n.theme = th
-	n.controlledScroll = p.Scroll != nil
+func applyCommonProps(n *HostNode, p *Props, th *Theme) {
+	n.props, n.style, n.theme = p, p.Style, th
 	if p.Scroll != nil {
 		n.scrollX, n.scrollY = p.Scroll.X, p.Scroll.Y
-	} else if prev == nil {
-		n.scrollX, n.scrollY = p.DefaultScroll.X, p.DefaultScroll.Y
-	}
-	n.handlers = p.eventHandlers()
-	n.cursor = p.Cursor
-	n.focusID = p.ID
-	n.focusable = p.Focusable
-	n.focusTabIndex = p.TabIndex
-	n.focusTrap = p.FocusTrap
-	n.onLayout = p.OnLayout
-	if p.AutoFocus && p.ID != "" && (prev == nil || !prev.AutoFocus) && n.tree != nil {
-		n.tree.autoFocusPending = append(n.tree.autoFocusPending, p.ID)
 	}
 }
 
 func applyPortalProps(n *HostNode, p PortalProps) {
 	n.style.ZIndex = p.ZIndex
 	n.style.PointerEvents = PointerNone
-	n.focusTrap = p.FocusTrap
+	n.props, n.inert = &Props{FocusTrap: p.FocusTrap}, p.inert
 }
 
-func (h *hostTree) initNode(kind nodeKind, tag string, props *Props, th Theme) *HostNode {
+func (h *hostTree) initNode(kind nodeKind, tag string, props *Props, th *Theme) *HostNode {
 	n := newHostNode(kind, tag)
-	n.tree = h
-	applyCommonProps(n, nil, props, th)
-	if n.focusable || n.focusID != "" {
-		h.focusTargetsChanged = true
-	}
+	n.scrollX, n.scrollY = props.DefaultScroll.X, props.DefaultScroll.Y
+	applyCommonProps(n, props, th)
 	return n
 }
 
-func (h *hostTree) createBox(tag string, props Props, th Theme) *HostNode {
-	return h.initNode(kindBox, tag, &props, th)
+func (h *hostTree) createBox(tag string, props *Props, th *Theme) *HostNode {
+	return h.initNode(kindBox, tag, props, th)
 }
 
-func (h *hostTree) createText(tag string, payload hostTextPayload, th Theme) *HostNode {
+func (h *hostTree) createText(tag string, payload *hostTextPayload, th *Theme) *HostNode {
 	n := h.initNode(kindText, tag, &payload.props, th)
-	n.text = payload.text
-	n.spans = payload.spans
+	n.text = StripANSI(payload.text)
+	n.spans, n.levels, n.goesOn, n.lead = payload.spans, payload.levels, payload.goesOn, payload.lead
 	n.spanWidth, n.singleLineSpans = payload.unwrappedSpanWidth()
 	return n
 }
 
-func (h *hostTree) createPixels(tag string, payload hostPixelsPayload, th Theme) *HostNode {
+func (h *hostTree) createPixels(tag string, payload *hostPixelsPayload, th *Theme) *HostNode {
 	n := h.initNode(kindPixels, tag, &payload.props, th)
 	n.pixelsMode = payload.mode
 	n.pixelsData = payload.data
@@ -543,34 +513,41 @@ func (h *hostTree) takeFocusTargetsChanged() bool {
 }
 
 func (h *hostTree) takeAutoFocusIDs() []string {
-	if len(h.autoFocusPending) == 0 {
-		return nil
-	}
 	out := slices.Clone(h.autoFocusPending)
 	h.autoFocusPending = h.autoFocusPending[:0]
 	return out
 }
 
-func (h *hostTree) commitProps(n *HostNode, prev, next *Props, th Theme, flags fiberFlags, notify, contentResized bool) {
+// requestAutoFocus has the element with the committed props p claim the focus.
+func (h *hostTree) requestAutoFocus(p *Props) {
+	if p.ID != "" {
+		h.autoFocusPending = append(h.autoFocusPending, p.ID)
+		h.focusTargetsChanged = true
+	}
+}
+
+// commitProps makes next the props of n, whose node still holds those of the last commit.
+func (h *hostTree) commitProps(n *HostNode, next *Props, th *Theme, flags fiberFlags, notify, contentResized bool) {
+	prev := n.props
 	if flags&flagUpdate == 0 {
-		if flags&flagCallbacks != 0 {
-			n.handlers = next.eventHandlers()
-			n.onLayout = next.OnLayout
-			if next.OnLayout != nil && notify {
-				h.layoutNotify = append(h.layoutNotify, n)
-			}
+		n.props = next
+		if next.OnLayout != nil && notify {
+			h.layoutNotify = append(h.layoutNotify, n)
 		}
 		return
 	}
-	h.focusTargetsChanged = h.focusTargetsChanged || n.focusID != next.ID || n.focusable != next.Focusable ||
-		n.focusTrap != next.FocusTrap || n.focusTabIndex != next.TabIndex
-	layout := contentResized || prev == nil || !sameScroll(prev.Scroll, next.Scroll) || !sameStyleGeometry(&n.style, &next.Style) ||
+	h.focusTargetsChanged = h.focusTargetsChanged || prev.ID != next.ID || prev.Focusable != next.Focusable ||
+		prev.FocusTrap != next.FocusTrap || prev.TabIndex != next.TabIndex
+	if next.AutoFocus && !prev.AutoFocus {
+		h.requestAutoFocus(next)
+	}
+	layout := contentResized || !sameScroll(prev.Scroll, next.Scroll) || !sameStyleGeometry(&n.style, &next.Style) ||
 		n.style.borderInsets() != next.Style.borderInsets() || n.style.Shadow != next.Style.Shadow ||
 		n.style.SurfaceShadow != next.Style.SurfaceShadow ||
 		n.style.Layer != next.Style.Layer || n.style.Morph != next.Style.Morph
-	move := layout && prev != nil && n.theme == th && n.style.Layer && next.Style.Layer &&
+	move := layout && sameTheme(n.theme, th) && n.style.Layer && next.Style.Layer &&
 		n.kind == kindBox && hostPropsOnlyPositionChanged(prev, next)
-	applyCommonProps(n, prev, next, th)
+	applyCommonProps(n, next, th)
 	switch {
 	case move:
 		n.markLayoutOnlyDirty()
@@ -578,30 +555,31 @@ func (h *hostTree) commitProps(n *HostNode, prev, next *Props, th Theme, flags f
 		n.markDirty()
 	default:
 		n.invalidatePaint()
-		if notify && n.onLayout != nil {
+		if notify && next.OnLayout != nil {
 			h.layoutNotify = append(h.layoutNotify, n)
 		}
 	}
 }
 
-func (h *hostTree) commitTextUpdate(n *HostNode, prev, next *hostTextPayload, th Theme, flags fiberFlags, notify bool) {
-	var before *Props
-	if prev != nil {
-		before = &prev.props
+func (h *hostTree) commitTextUpdate(n *HostNode, next *hostTextPayload, th *Theme, flags fiberFlags, notify bool) {
+	if flags&flagUpdate == 0 {
+		h.commitProps(n, &next.props, th, flags, notify, false)
+		return
 	}
-	resized := n.text != next.text || len(n.spans) != len(next.spans)
+	text := StripANSI(next.text)
+	resized := n.text != text || len(n.spans) != len(next.spans)
 	// Replacing a single-line label with one of the same cell width
 	// preserves all its measurements, including cached shrink constraints.
 	if resized && len(n.spans) == 0 && len(next.spans) == 0 && (n.style.TextWrap == WrapNone || n.style.TextWrap == WrapTruncate) {
 		if old, ok := narrowWidth(n.text); ok {
-			width, simple := narrowWidth(next.text)
+			width, simple := narrowWidth(text)
 			resized = !simple || width != old
 		}
 	}
 	width, singleLine := next.unwrappedSpanWidth()
 	if singleLine && n.singleLineSpans {
 		resized = width != n.spanWidth
-	} else if !resized && flags&flagUpdate != 0 {
+	} else if !resized {
 		for i, span := range next.spans {
 			if span.Text != n.spans[i].Text {
 				resized = true
@@ -609,19 +587,15 @@ func (h *hostTree) commitTextUpdate(n *HostNode, prev, next *hostTextPayload, th
 			}
 		}
 	}
-	n.text, n.spans = next.text, next.spans
+	n.text, n.spans, n.levels, n.goesOn, n.lead = text, next.spans, next.levels, next.goesOn, next.lead
 	n.spanWidth, n.singleLineSpans = width, singleLine
-	h.commitProps(n, before, &next.props, th, flags, notify, resized)
+	h.commitProps(n, &next.props, th, flags, notify, resized)
 }
 
-func (h *hostTree) commitPixelsUpdate(n *HostNode, prev, next *hostPixelsPayload, th Theme, flags fiberFlags, notify bool) {
-	var before *Props
-	if prev != nil {
-		before = &prev.props
-	}
+func (h *hostTree) commitPixelsUpdate(n *HostNode, next *hostPixelsPayload, th *Theme, flags fiberFlags, notify bool) {
 	n.pixelsDraw, n.pixelsMode, n.pixelsData, n.pixelsStatic = next.draw, next.mode, next.data, next.static
-	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0 || (next.draw == nil && n.theme != th)
-	h.commitProps(n, before, &next.props, th, flags, notify, false)
+	n.pixelsDirty = n.pixelsDirty || flags&flagRaster != 0 || (next.draw == nil && !sameTheme(n.theme, th))
+	h.commitProps(n, &next.props, th, flags, notify, false)
 }
 
 func (h *hostTree) resetAfterCommit() {
@@ -636,13 +610,12 @@ func (h *hostTree) resetAfterCommit() {
 
 func (h *hostTree) createPortal(props PortalProps) *HostNode {
 	n := newHostNode(kindBox, "Portal")
-	n.tree = h
 	applyPortalProps(n, props)
 	return n
 }
 
 func (h *hostTree) updatePortal(node *HostNode, props PortalProps) {
-	if node.focusTrap != props.FocusTrap {
+	if node.props.FocusTrap != props.FocusTrap || node.inert != props.inert {
 		h.focusTargetsChanged = true
 	}
 	applyPortalProps(node, props)

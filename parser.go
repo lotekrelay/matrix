@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -19,17 +20,19 @@ type inputParser struct {
 
 	// pasteAt is when the open bracketed paste last received bytes.
 	pasteAt time.Time
+	// crAt is when a \r at the end of what was read so far came, which a \n belongs to if it comes next.
+	crAt  time.Time
+	piped bool // The input is a file or a pipe.
 	// resume holds an escape prefix the escape timeout just delivered as a key, and resumeLen
 	// how many bytes at the start of buf are that prefix put back in front of the next chunk,
 	// so a terminal reply split right after it is still read as the reply.
 	resume    []byte
 	resumeLen int
 
-	// expectCursorPos reports whether an on-demand DSR cursor position query (CSI 6 n) is in flight,
-	// disambiguating top-row CPR replies (CSI 1 ; 2..16 R) from modified xterm F3 keystrokes.
-	// When cursorPosInFlight is also provided, it bounds the number of top-row CPR replies consumed
-	// within a single read chunk so a subsequent modified F3 keystroke in the same chunk still decodes.
-	expectCursorPos   func() bool
+	// cursorPosInFlight reports how many on-demand DSR cursor position queries (CSI 6 n) await a
+	// reply, disambiguating top-row CPR replies (CSI 1 ; 2..16 R) from modified xterm F3
+	// keystrokes. It bounds the number of top-row CPR replies consumed within a single read chunk
+	// so a subsequent modified F3 keystroke in the same chunk still decodes.
 	cursorPosInFlight func() int
 }
 
@@ -101,6 +104,22 @@ const (
 	pasteStallChunk   = 64
 )
 
+// crlfWindow is how soon a \n that is read on its own follows the \r of the same line end. A person
+// takes longer from Enter to Ctrl+J.
+const crlfWindow = 15 * time.Millisecond
+
+// endLine is called with the last byte of a key, read at the given time. If that is a \r, a \n right
+// behind it is part of the same Enter.
+func (p *inputParser) endLine(last byte, at time.Time) {
+	switch {
+	case last != '\r':
+	case len(p.buf) == 0:
+		p.crAt = at
+	case p.buf[0] == '\n':
+		p.buf = p.buf[1:]
+	}
+}
+
 func (p *inputParser) applyEscapeEvent(events []Event, ev Event) []Event {
 	switch ev := ev.(type) {
 	case nil:
@@ -134,16 +153,23 @@ func decodeSingleKey(b []byte, mod ModMask) (Event, int, bool) {
 	return KeyEvent{Key: KeyRune, Rune: r, Mod: mod}, sz, false
 }
 
-func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
+// feed returns the events in data, which was read at the given time, and in what was left over before
+// it. flushEsc has an escape prefix that nothing follows count as a key.
+func (p *inputParser) feed(data []byte, at time.Time, flushEsc bool) []Event {
 	var events []Event
+	if len(data) > 0 && !p.crAt.IsZero() {
+		if data[0] == '\n' && (p.piped || at.Sub(p.crAt) <= crlfWindow) {
+			data = data[1:]
+		}
+		p.crAt = time.Time{}
+	}
 	if len(data) > 0 {
 		if len(p.resume) > 0 && len(p.buf) == 0 {
 			p.buf = append(p.buf, p.resume...)
 			p.resumeLen = len(p.resume)
 		}
 		p.resume = nil
-		now := time.Now()
-		stalled := p.inPaste && len(data) <= pasteStallChunk && now.Sub(p.pasteAt) >= pasteStallTimeout
+		stalled := p.inPaste && len(data) <= pasteStallChunk && at.Sub(p.pasteAt) >= pasteStallTimeout
 		keep := len(p.buf)
 		p.buf = append(p.buf, data...)
 		if stalled && !bytes.Contains(p.buf, seqPasteEnd) {
@@ -152,7 +178,7 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 			events = p.emitPaste(events, true)
 			p.inPaste = false
 		}
-		p.pasteAt = now
+		p.pasteAt = at
 	}
 	var flushed []byte
 	if flushEsc && p.resumeLen == 0 && !p.inPaste && p.discard == discardNone && splitReplyPrefix(p.buf) {
@@ -161,10 +187,7 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 
 	emittedCursorPos := 0
 	wantCursorPos := func() bool {
-		if p.cursorPosInFlight != nil {
-			return p.cursorPosInFlight() > emittedCursorPos
-		}
-		return p.expectCursorPos != nil && p.expectCursorPos()
+		return p.cursorPosInFlight != nil && p.cursorPosInFlight() > emittedCursorPos
 	}
 
 	for len(p.buf) > 0 {
@@ -238,7 +261,9 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 				break
 			}
 			if consumed > 0 {
+				last := p.buf[consumed-1]
 				p.buf = p.buf[consumed:]
+				p.endLine(last, at)
 				if _, ok := ev.(cursorPositionEvent); ok {
 					emittedCursorPos++
 				}
@@ -249,13 +274,11 @@ func (p *inputParser) feed(data []byte, flushEsc bool) []Event {
 
 		ev, sz, needMore := decodeSingleKey(p.buf, ModNone)
 		if needMore {
-			if len(p.buf) < 4 {
-				break
-			}
-			p.buf = p.buf[1:]
-			continue
+			break
 		}
+		last := p.buf[sz-1]
 		p.buf = p.buf[sz:]
+		p.endLine(last, at)
 		events = append(events, ev)
 	}
 
@@ -582,17 +605,8 @@ func parseAPCPayload(payload string) Event {
 		return nil
 	}
 	body := payload[1:]
-	var meta, msg string
-	if idx := strings.IndexByte(body, ';'); idx >= 0 {
-		meta = body[:idx]
-		msg = body[idx+1:]
-	} else {
-		meta = body
-	}
-	ev := kittyGraphicsEvent{
-		Message: msg,
-		OK:      msg == "OK",
-	}
+	meta, msg, _ := strings.Cut(body, ";")
+	ev := kittyGraphicsEvent{OK: msg == "OK"}
 	for _, kv := range strings.Split(meta, ",") {
 		if strings.HasPrefix(kv, "i=") {
 			ev.ID, _ = strconv.Atoi(kv[2:])
@@ -661,11 +675,10 @@ func parseCSI(b []byte, flush, expectCursorPos bool) (Event, int, bool) {
 				return parseCellSize(params[2:]), consumed, false
 			}
 			if final == 'u' && strings.HasPrefix(params, "?") {
-				flags, err := strconv.Atoi(params[1:])
-				if err != nil {
+				if _, err := strconv.Atoi(params[1:]); err != nil {
 					return nil, consumed, false
 				}
-				return kittyKeyboardEvent{Flags: flags}, consumed, false
+				return kittyKeyboardEvent{}, consumed, false
 			}
 			if final == 'u' {
 				return parseKittyKey(params), consumed, false
@@ -676,6 +689,11 @@ func parseCSI(b []byte, flush, expectCursorPos bool) (Event, int, bool) {
 						return ev, consumed, false
 					}
 				}
+			}
+			if params != "" && strings.IndexByte("<=>?", params[0]) >= 0 {
+				// A private-parameter reply nothing above claimed (a late DA2 or graphics
+				// report meant for the program that ran before) is not a keystroke.
+				return nil, consumed, false
 			}
 			return parseCSIKey(params, final), consumed, false
 		}
@@ -700,8 +718,10 @@ func parseControlByte(b byte) KeyEvent {
 	switch b {
 	case 0x00:
 		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: ModCtrl}
-	case '\r', '\n':
+	case '\r':
 		return KeyEvent{Key: KeyEnter}
+	case '\n':
+		return KeyEvent{Key: KeyRune, Rune: 'j', Mod: ModCtrl, lineFeed: true}
 	case '\t':
 		return KeyEvent{Key: KeyTab}
 	case 0x7f, 0x08:
@@ -740,47 +760,40 @@ func parseSS3(b []byte, flush bool) (Event, int, bool) {
 	return ss3Key(b[i], decodeXtermMods(mod)), i + 1, false
 }
 
-func ss3Key(ch byte, mod ModMask) KeyEvent {
-	switch ch {
-	case 'A':
-		return KeyEvent{Key: KeyUp, Mod: mod}
-	case 'B':
-		return KeyEvent{Key: KeyDown, Mod: mod}
-	case 'C':
-		return KeyEvent{Key: KeyRight, Mod: mod}
-	case 'D':
-		return KeyEvent{Key: KeyLeft, Mod: mod}
-	case 'H':
-		return KeyEvent{Key: KeyHome, Mod: mod}
-	case 'F':
-		return KeyEvent{Key: KeyEnd, Mod: mod}
-	case 'P':
-		return KeyEvent{Key: KeyF1, Mod: mod}
-	case 'Q':
-		return KeyEvent{Key: KeyF2, Mod: mod}
-	case 'R':
-		return KeyEvent{Key: KeyF3, Mod: mod}
-	case 'S':
-		return KeyEvent{Key: KeyF4, Mod: mod}
-	case 'a':
-		return KeyEvent{Key: KeyUp, Mod: mod | ModCtrl}
-	case 'b':
-		return KeyEvent{Key: KeyDown, Mod: mod | ModCtrl}
-	case 'c':
-		return KeyEvent{Key: KeyRight, Mod: mod | ModCtrl}
-	case 'd':
-		return KeyEvent{Key: KeyLeft, Mod: mod | ModCtrl}
-	case 'M':
-		return KeyEvent{Key: KeyEnter, Mod: mod}
-	case 'I':
-		return KeyEvent{Key: KeyTab, Mod: mod}
-	case 'X':
-		return KeyEvent{Key: KeyRune, Rune: '=', Mod: mod}
+// finalKeys are the keys named by the final byte of an SS3 or a CSI sequence. E is the middle key of the
+// keypad, which has no [Key] of its own.
+var finalKeys = map[byte]Key{
+	'A': KeyUp, 'B': KeyDown, 'C': KeyRight, 'D': KeyLeft, 'H': KeyHome, 'F': KeyEnd,
+	'P': KeyF1, 'Q': KeyF2, 'R': KeyF3, 'S': KeyF4, 'E': KeyUnknown,
+}
+
+// finalKey decodes a final byte. rxvt sends a modified arrow in lowercase, where lower is the
+// modifier it stands for. ok is false for a byte that names no key.
+func finalKey(ch byte, mod, lower ModMask) (ev KeyEvent, ok bool) {
+	if ch >= 'a' && ch <= 'd' {
+		ch -= 'a' - 'A'
+		mod |= lower
 	}
-	if ch >= 'j' && ch <= 'y' {
+	key, ok := finalKeys[ch]
+	return KeyEvent{Key: key, Mod: mod}, ok
+}
+
+// ss3Key decodes the final byte of an SS3 sequence, to nil if it names no key.
+func ss3Key(ch byte, mod ModMask) Event {
+	switch {
+	case ch == 'M':
+		return KeyEvent{Key: KeyEnter, Mod: mod}
+	case ch == 'I':
+		return KeyEvent{Key: KeyTab, Mod: mod}
+	case ch == 'X':
+		return KeyEvent{Key: KeyRune, Rune: '=', Mod: mod}
+	case ch >= 'j' && ch <= 'y':
 		return KeyEvent{Key: KeyRune, Rune: rune("*+,-./0123456789"[ch-'j']), Mod: mod}
 	}
-	return KeyEvent{Key: KeyUnknown, Mod: mod}
+	if ev, ok := finalKey(ch, mod, ModCtrl); ok {
+		return ev
+	}
+	return nil
 }
 
 func decodeXtermMods(modParam int) ModMask {
@@ -804,64 +817,50 @@ func decodeXtermMods(modParam int) ModMask {
 	return m
 }
 
-func parseCSIKey(params string, final byte) Event {
-	var p1, p2, p3 int
-	repeat, release := false, false
-	nParams := 0
-	if params != "" {
-		parts := strings.Split(params, ";")
-		nParams = len(parts)
-		p1, _ = strconv.Atoi(strings.Split(parts[0], ":")[0])
-		if len(parts) > 1 {
-			sub := strings.Split(parts[1], ":")
-			p2, _ = strconv.Atoi(sub[0])
-			if len(sub) > 1 {
-				evType, _ := strconv.Atoi(sub[1])
-				repeat = evType == 2
-				release = evType == 3
-			}
-		}
-		if len(parts) > 2 {
-			p3, _ = strconv.Atoi(strings.Split(parts[2], ":")[0])
-		}
+// csiInt reads a numeric parameter, which may be left out to mean 0.
+func csiInt(s string) (int, bool) {
+	if s == "" {
+		return 0, true
 	}
-	mod := decodeXtermMods(p2)
+	v, err := strconv.Atoi(s)
+	return v, err == nil
+}
 
-	ev := KeyEvent{Key: KeyUnknown, Mod: mod}
-	switch final {
-	case 'A':
-		ev = KeyEvent{Key: KeyUp, Mod: mod}
-	case 'B':
-		ev = KeyEvent{Key: KeyDown, Mod: mod}
-	case 'C':
-		ev = KeyEvent{Key: KeyRight, Mod: mod}
-	case 'D':
-		ev = KeyEvent{Key: KeyLeft, Mod: mod}
-	case 'H':
-		ev = KeyEvent{Key: KeyHome, Mod: mod}
-	case 'F':
-		ev = KeyEvent{Key: KeyEnd, Mod: mod}
-	case 'Z':
-		ev = KeyEvent{Key: KeyBackTab, Mod: mod | ModShift}
-	case 'P':
-		ev = KeyEvent{Key: KeyF1, Mod: mod}
-	case 'Q':
-		ev = KeyEvent{Key: KeyF2, Mod: mod}
-	case 'R':
-		if p1 > 1 {
+// parseKeyMods reads the "modifiers:event type" parameter of a key.
+func parseKeyMods(s string) (mod ModMask, repeat, release, ok bool) {
+	mods, event, _ := strings.Cut(s, ":")
+	event, _, _ = strings.Cut(event, ":")
+	m, ok1 := csiInt(mods)
+	ev, ok2 := csiInt(event)
+	return decodeXtermMods(m), ev == 2, ev == 3, ok1 && ok2
+}
+
+// parseCSIKey decodes the key a CSI sequence reports, or nil when it is not one of a key.
+func parseCSIKey(params string, final byte) Event {
+	parts := strings.Split(params, ";")
+	var nums [3]int
+	for i, part := range parts[:min(len(parts), len(nums))] {
+		first, _, _ := strings.Cut(part, ":")
+		v, ok := csiInt(first)
+		if !ok {
 			return nil
 		}
-		ev = KeyEvent{Key: KeyF3, Mod: mod}
-	case 'S':
-		ev = KeyEvent{Key: KeyF4, Mod: mod}
-	case 'a':
-		ev = KeyEvent{Key: KeyUp, Mod: mod | ModShift}
-	case 'b':
-		ev = KeyEvent{Key: KeyDown, Mod: mod | ModShift}
-	case 'c':
-		ev = KeyEvent{Key: KeyRight, Mod: mod | ModShift}
-	case 'd':
-		ev = KeyEvent{Key: KeyLeft, Mod: mod | ModShift}
+		nums[i] = v
+	}
+	var mod ModMask
+	repeat, release := false, false
+	if len(parts) > 1 {
+		var ok bool
+		if mod, repeat, release, ok = parseKeyMods(parts[1]); !ok {
+			return nil
+		}
+	}
+
+	var ev KeyEvent
+	known := true
+	switch final {
+	case 'Z':
+		ev = KeyEvent{Key: KeyBackTab, Mod: mod | ModShift}
 	case '~', '^', '$', '@':
 		switch final {
 		case '^':
@@ -871,21 +870,22 @@ func parseCSIKey(params string, final byte) Event {
 		case '@':
 			mod |= ModCtrl | ModShift
 		}
-		ev.Mod = mod
-		if p1 == 27 && nParams == 3 && final == '~' {
-			ke := kittyKeyEvent(p3, mod, repeat)
-			if k, ok := ke.(KeyEvent); ok {
-				ev = k
-				break
-			}
-			return ke
+		if nums[0] == 27 && len(parts) == 3 && final == '~' {
+			ev = kittyKeyEvent(nums[2], mod)
+		} else {
+			ev.Mod = mod
+			ev.Key, known = tildeKeys[nums[0]]
 		}
-		if k, ok := tildeKeys[p1]; ok {
-			ev = KeyEvent{Key: k, Mod: mod}
+	default:
+		if final == 'R' && nums[0] > 1 {
+			return nil
 		}
+		ev, known = finalKey(final, mod, ModShift)
 	}
-	ev.Repeat = repeat
-	ev.Release = release
+	if !known {
+		return nil
+	}
+	ev.Repeat, ev.Release = repeat, release
 	return ev
 }
 
@@ -896,6 +896,7 @@ var tildeKeys = map[int]Key{
 	19: KeyF8, 20: KeyF9, 21: KeyF10, 23: KeyF11, 24: KeyF12,
 	25: KeyF13, 26: KeyF14, 28: KeyF15, 29: KeyF16,
 	31: KeyF17, 32: KeyF18, 33: KeyF19, 34: KeyF20,
+	kittyKPBegin: KeyUnknown,
 }
 
 func parseKittyRuneSub(s string) rune {
@@ -911,56 +912,38 @@ func parseKittyRuneSub(s string) rune {
 
 func parseKittyKey(params string) Event {
 	parts := strings.Split(params, ";")
-	if len(parts) == 0 {
-		return nil
-	}
 	cpSub := strings.Split(parts[0], ":")
 	// A code too large for an int stays the largest int, which is no character either.
 	cp, err := strconv.Atoi(cpSub[0])
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return nil
 	}
-	var shiftedRune, baseRune rune
-	if len(cpSub) >= 2 {
-		shiftedRune = parseKittyRuneSub(cpSub[1])
-	}
-	if len(cpSub) >= 3 {
-		baseRune = parseKittyRuneSub(cpSub[2])
-	}
-
 	var mod ModMask
 	repeat, release := false, false
-	if len(parts) >= 2 && parts[1] != "" {
-		sub := strings.Split(parts[1], ":")
-		modVal, _ := strconv.Atoi(sub[0])
-		mod = decodeXtermMods(modVal)
-		if len(sub) >= 2 {
-			evType, _ := strconv.Atoi(sub[1])
-			repeat = evType == 2
-			release = evType == 3
+	if len(parts) >= 2 {
+		var ok bool
+		if mod, repeat, release, ok = parseKeyMods(parts[1]); !ok {
+			return nil
 		}
 	}
-
-	var assocText string
-	if len(parts) >= 3 && parts[2] != "" {
+	ke := kittyKeyEvent(cp, mod)
+	ke.Repeat, ke.Release = repeat, release
+	if len(cpSub) >= 2 {
+		ke.ShiftedRune = parseKittyRuneSub(cpSub[1])
+	}
+	if len(cpSub) >= 3 {
+		ke.BaseRune = parseKittyRuneSub(cpSub[2])
+	}
+	if len(parts) >= 3 {
 		var sb strings.Builder
 		for _, tok := range strings.Split(parts[2], ":") {
-			if r := parseKittyRuneSub(tok); r != 0 {
+			if r := parseKittyRuneSub(tok); !unicode.IsControl(r) {
 				sb.WriteRune(r)
 			}
 		}
-		assocText = sb.String()
+		ke.Text = sb.String()
 	}
-
-	ev := kittyKeyEvent(cp, mod, repeat)
-	if ke, ok := ev.(KeyEvent); ok {
-		ke.ShiftedRune = shiftedRune
-		ke.BaseRune = baseRune
-		ke.Text = assocText
-		ke.Release = release
-		return ke
-	}
-	return ev
+	return ke
 }
 
 const (
@@ -998,8 +981,8 @@ var kittyKeypadKeys = [...]KeyEvent{
 	{Key: KeyInsert}, {Key: KeyDelete}, {Key: KeyUnknown},
 }
 
-func kittyKeyEvent(cp int, mod ModMask, repeat bool) Event {
-	ke := KeyEvent{Mod: mod, Repeat: repeat}
+func kittyKeyEvent(cp int, mod ModMask) KeyEvent {
+	ke := KeyEvent{Mod: mod}
 	switch {
 	case cp < 0 || cp > utf8.MaxRune:
 		ke.Key = KeyUnknown

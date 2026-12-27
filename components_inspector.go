@@ -24,15 +24,16 @@ type InspectorProps struct {
 func Inspector(props InspectorProps) *Element { return inspectorComp(props) }
 
 var inspectorComp = Component(func(c *Ctx, p InspectorProps) Node {
+	words := UseWords(c)
+	if p.Label == "" {
+		p.Label = words.Root
+	}
 	roots := UseMemo(c, func() []TreeNode {
 		if p.MaxDepth <= 0 {
 			p.MaxDepth = 8
 		}
 		if p.MaxItems <= 0 {
 			p.MaxItems = 4096
-		}
-		if p.Label == "" {
-			p.Label = "root"
 		}
 		return []TreeNode{inspectValue(reflect.ValueOf(p.Value), p.Label, "$", p.MaxDepth, &p.MaxItems)}
 	}, p.Value, p.Label, p.MaxDepth, p.MaxItems)

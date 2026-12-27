@@ -29,8 +29,8 @@ func depsEqual(a, b []any) bool {
 	return true
 }
 
-// plainEqual handles fast scalar and plain-struct equality shared by valuesEqual and identicalState.
-// It returns (equal, handled).
+// plainEqual compares two values unless both have one type that is not a plain immutable value. It
+// returns (equal, handled).
 func plainEqual(a, b any) (bool, bool) {
 	switch av := a.(type) {
 	case nil:
@@ -66,8 +66,15 @@ func plainEqual(a, b any) (bool, bool) {
 		bv, ok := b.(Color)
 		return ok && av == bv, true
 	}
-	if b == nil {
+	t := reflect.TypeOf(a)
+	if t != reflect.TypeOf(b) {
 		return false, true
+	}
+	switch plainKindOf(t) {
+	case plainExact:
+		return a == b, true
+	case plainWithFloats:
+		return sameBits(a, b, t.Size()) || reflectEqual(reflect.ValueOf(a), reflect.ValueOf(b), 0), true
 	}
 	return false, false
 }
@@ -76,16 +83,13 @@ func plainEqual(a, b any) (bool, bool) {
 // Scalars compare by value (floats bit-for-bit except NaN == NaN), pointers and channels by identity,
 // functions by closure identity, and structs, arrays, slices, maps, and interfaces element-by-element.
 func valuesEqual(a, b any) bool {
-	if eq, ok := plainEqual(a, b); ok {
-		return eq
-	}
 	switch av := a.(type) {
 	case Style:
 		bv, ok := b.(Style)
-		return ok && av.Equal(bv)
+		return ok && sameStyle(&av, &bv)
 	case Span:
 		bv, ok := b.(Span)
-		return ok && av.Text == bv.Text && av.Style.Equal(bv.Style)
+		return ok && av.Text == bv.Text && sameStyle(&av.Style, &bv.Style)
 	case []Span:
 		bv, ok := b.([]Span)
 		return ok && (av == nil) == (bv == nil) && spansEqual(av, bv)
@@ -93,27 +97,17 @@ func valuesEqual(a, b any) bool {
 		bv, ok := b.([]Node)
 		return ok && (av == nil) == (bv == nil) && nodesEqual(av, bv)
 	}
+	if eq, ok := plainEqual(a, b); ok {
+		return eq
+	}
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	t := va.Type()
-	if t != vb.Type() {
-		return false
-	}
-	switch plainKindOf(t) {
-	case plainExact:
-		return a == b
-	case plainWithFloats:
-		if sameBits(a, b, t.Size()) {
-			return true
-		}
-		return reflectEqual(va, vb, 0)
-	}
 	switch va.Kind() {
 	case reflect.Func:
 		return funcIdentity(a) == funcIdentity(b)
 	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
 		return va.Pointer() == vb.Pointer()
 	case reflect.Struct, reflect.Array:
-		if needsAddressableCompare(t) {
+		if t := va.Type(); needsAddressableCompare(t) {
 			pa, pb := reflect.New(t).Elem(), reflect.New(t).Elem()
 			pa.Set(va)
 			pb.Set(vb)
@@ -261,26 +255,17 @@ func needsAddressableCompare(t reflect.Type) bool {
 	return res
 }
 
+// immutable is a pointer to what nothing writes to once it is the state of a component.
+type immutable interface{ immutable() }
+
 // identicalState reports whether a state update left the state provably untouched (allowing the
-// dispatch to skip scheduling a render). Only plain immutable values qualify.
+// dispatch to skip scheduling a render). Only plain immutable values and pointers to an immutable qualify.
 func identicalState(a, b any) bool {
-	if eq, ok := plainEqual(a, b); ok {
-		return eq
-	}
-	t := reflect.TypeOf(a)
-	if t != reflect.TypeOf(b) {
-		return false
-	}
-	switch plainKindOf(t) {
-	case plainExact:
+	if _, ok := a.(immutable); ok {
 		return a == b
-	case plainWithFloats:
-		if sameBits(a, b, t.Size()) {
-			return true
-		}
-		return reflectEqual(reflect.ValueOf(a), reflect.ValueOf(b), 0)
 	}
-	return false
+	eq, _ := plainEqual(a, b)
+	return eq
 }
 
 func spansEqual(a, b []Span) bool {
@@ -288,7 +273,7 @@ func spansEqual(a, b []Span) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].Text != b[i].Text || !a[i].Style.Equal(b[i].Style) {
+		if a[i].Text != b[i].Text || !sameStyle(&a[i].Style, &b[i].Style) {
 			return false
 		}
 	}

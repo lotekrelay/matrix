@@ -15,25 +15,8 @@ const (
 
 func (d *diffRenderer) appendScrolls(buf []byte) ([]byte, int) {
 	dirty := d.Back.dirtyRows
-	// DEC scroll regions span whole lines. Fence off placements on either
-	// side of the diff, including images being removed in this frame.
-	if len(d.Front.images)+len(d.Back.images) > 0 {
-		if cap(d.scrollBlocked) < len(dirty) {
-			d.scrollBlocked = make([]bool, len(dirty))
-		}
-		d.scrollBlocked = d.scrollBlocked[:len(dirty)]
-		clear(d.scrollBlocked)
-		for _, screen := range []*Buffer{d.Front, d.Back} {
-			for _, img := range screen.images {
-				for y := max(0, img.rect.Y); y < min(len(dirty), img.rect.Y+img.rect.H); y++ {
-					d.scrollBlocked[y] = true
-				}
-			}
-		}
-	} else {
-		d.scrollBlocked = d.scrollBlocked[:0]
-	}
-	eligible := func(y int) bool { return dirty[y] && (len(d.scrollBlocked) == 0 || !d.scrollBlocked[y]) }
+	// DEC scroll regions span whole lines, so rows with graphics cannot be in one.
+	eligible := func(y int) bool { return dirty[y] && (len(d.gfxSpans) == 0 || len(d.gfxSpans[y]) == 0) }
 	moved := 0
 	for y := 0; y < len(dirty); {
 		if !eligible(y) {
@@ -212,12 +195,23 @@ func (d *diffRenderer) appendScrollBand(buf []byte, top, bottom int) ([]byte, in
 	return buf, last - first + 1
 }
 
+// appendCSI appends a control sequence with the parameters a and b, each left out if it is 0.
 func appendCSI(buf []byte, a, b int, final byte) []byte {
 	buf = append(buf, 0x1b, '[')
-	buf = strconv.AppendInt(buf, int64(a), 10)
+	if a != 0 {
+		buf = strconv.AppendInt(buf, int64(a), 10)
+	}
 	if b != 0 {
 		buf = append(buf, ';')
 		buf = strconv.AppendInt(buf, int64(b), 10)
 	}
 	return append(buf, final)
+}
+
+// omitOne leaves out a parameter of 1, which is what a sequence that moves or erases defaults to.
+func omitOne(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return n
 }

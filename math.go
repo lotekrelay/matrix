@@ -1,6 +1,9 @@
 package matrix
 
-import "math"
+import (
+	"cmp"
+	"math"
+)
 
 const (
 	fnv32Offset uint32 = 2166136261
@@ -16,8 +19,9 @@ func absInt(v int) int {
 	return v
 }
 
-func clampInt(v, lo, hi int) int {
-	return min(hi, max(lo, v))
+// clamp keeps v between lo and hi; lo wins if it is the greater.
+func clamp[T cmp.Ordered](v, lo, hi T) T {
+	return max(lo, min(hi, v))
 }
 
 func clampByte(v float64) uint8 {
@@ -40,13 +44,6 @@ func clamp01(v float64) float64 {
 	return v
 }
 
-func clampF(v, lo, hi float64) float64 {
-	if hi < lo {
-		hi = lo
-	}
-	return min(hi, max(lo, v))
-}
-
 func lerpF(a, b, t float64) float64 {
 	if t <= 0 {
 		return a
@@ -61,11 +58,19 @@ func fnv32Step(h, v uint32) uint32 {
 	return (h ^ v) * fnv32Prime
 }
 
+func fnv64Step(h uint64, v uint8) uint64 {
+	return (h ^ uint64(v)) * fnv64Prime
+}
+
 func fnv64Mix(h, v uint64) uint64 {
 	for range 8 {
-		h ^= v & 0xFF
-		h *= fnv64Prime
+		h = fnv64Step(h, uint8(v))
 		v >>= 8
 	}
 	return h
+}
+
+func fnv64Rect(h uint64, r pixelRect) uint64 {
+	h = fnv64Mix(h, uint64(uint32(r.X))<<32|uint64(uint32(r.Y)))
+	return fnv64Mix(h, uint64(uint32(r.W))<<32|uint64(uint32(r.H)))
 }

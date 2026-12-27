@@ -3,6 +3,7 @@ package matrix
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -89,7 +90,7 @@ var diffHunkHeaderComp = Component(func(c *Ctx, p diffHunkHeaderProps) Node {
 		}
 	}
 
-	rowStyle := NewStyle().WPct(100).Align(AlignCenter).BGColor(bg).GapAll(1)
+	rowStyle := NewStyle().W(Pct(100)).Align(AlignCenter).BGColor(bg).GapAll(1)
 	if p.Collapsible {
 		rowStyle = rowStyle.CursorShape(MouseShapePointer)
 	}
@@ -138,11 +139,12 @@ var diffHunkHeaderComp = Component(func(c *Ctx, p diffHunkHeaderProps) Node {
 	if p.Collapsed && p.Summary != "" {
 		spans = append(spans, Span{Text: "  " + p.Summary, Style: NewStyle().FGColor(th.FGSecondary).Dim()})
 	}
-	return Row(props, RichText(Props{Style: NewStyle().WPct(100).NoWrapText().BGColor(bg)}, spans...))
+	return Row(props, RichText(Props{Style: NewStyle().W(Pct(100)).WrapMode(WrapNone).BGColor(bg)}, spans...))
 })
 
 var diffViewComp = Memo(func(c *Ctx, p DiffViewProps) Node {
 	th := resolveMarkdownTheme(UseTheme(c))
+	words := UseWords(c)
 	measureRef, bounds := UseMeasure(c)
 	winSize := UseWindowSize(c)
 
@@ -211,11 +213,11 @@ var diffViewComp = Memo(func(c *Ctx, p DiffViewProps) Node {
 	}
 
 	if len(prepared) == 0 {
-		children = append(children, Text("No changes", NewStyle().FGColor(th.FGSecondary).Italic().NoWrapText()).Key("empty"))
+		children = append(children, Text(words.NoChanges, NewStyle().FGColor(th.FGSecondary).Italic().WrapMode(WrapNone)).Key("empty"))
 	} else {
 		for hIdx, hunk := range prepared {
 			isCollapsed := p.Collapsible && folded[hIdx]
-			summary := fmt.Sprintf("(+%d -%d, %d lines)", hunk.added, hunk.deleted, len(hunk.lines))
+			summary := "(" + words.Hunk(hunk.added, hunk.deleted, len(hunk.lines)) + ")"
 			hdrID := ""
 			if p.Collapsible {
 				if p.ID != "" {
@@ -245,12 +247,12 @@ var diffViewComp = Memo(func(c *Ctx, p DiffViewProps) Node {
 			}
 			children = append(children, Col(Props{
 				Key:   "hunk-body-" + strconv.Itoa(hIdx),
-				Style: NewStyle().WPct(100),
+				Style: NewStyle().W(Pct(100)),
 			}, bodyNodes...))
 		}
 	}
 
-	st := NewStyle().WPct(100).Col().PadXY(1, 0).Clip().Merge(p.Style)
+	st := NewStyle().W(Pct(100)).Col().Pad(XY(1, 0)).Clip().Merge(p.Style)
 	if p.Style.Border != BorderNone {
 		if !st.BG.IsSet() {
 			st.BG = th.BGInset
@@ -315,14 +317,14 @@ func renderDiffFileHeader(fileName string, added, deleted int, th Theme, border 
 
 	var right Node
 	if len(statSpans) > 0 {
-		right = RichText(Props{Style: NewStyle().NoWrapText().Fixed()}, statSpans...)
+		right = RichText(Props{Style: NewStyle().WrapMode(WrapNone).Shrink(0)}, statSpans...)
 	}
 	return Row(Props{
 		Key: "file-hdr",
-		Style: NewStyle().WPct(100).Justify(JustifySpaceBetween).Align(AlignCenter).GapAll(1).
+		Style: NewStyle().W(Pct(100)).Justify(JustifySpaceBetween).Align(AlignCenter).GapAll(1).
 			WithBorder(BorderSingle, BorderBottom).WithBorderColor(border),
 	},
-		Text(fileName, NewStyle().FGColor(th.FGHighlight).Bold().Truncate().Grow(1)),
+		Text(fileName, NewStyle().FGColor(th.FGHighlight).Bold().WrapMode(WrapTruncate).Grow(1)),
 		right,
 	)
 }
@@ -360,12 +362,9 @@ type diffLine struct {
 }
 
 type diffHunk struct {
-	oldStart int
 	oldCount int
-	newStart int
 	newCount int
 	header   string
-	section  string
 	lines    []diffLine
 	added    int
 	deleted  int
@@ -413,6 +412,10 @@ func prepareDiffHunks(hunks []diffHunk, lang string, wordDiff bool, th Theme) []
 	out := make([]preparedDiffHunk, len(hunks))
 
 	for hi, h := range hunks {
+		h.lines = slices.Clone(h.lines)
+		for i := range h.lines {
+			h.lines[i].text = StripANSI(h.lines[i].text)
+		}
 		var oldSrc, newSrc []string
 		oldIdxMap := make([]int, len(h.lines))
 		newIdxMap := make([]int, len(h.lines))
@@ -609,7 +612,7 @@ func renderUnifiedHunk(hunk preparedDiffHunk, showGutter bool, oldW, newW int, c
 		spans = append(spans, Span{Text: sign, Style: sst})
 		spans = append(spans, ln.spans...)
 
-		lineSt := NewStyle().WPct(100).NoWrapText()
+		lineSt := NewStyle().W(Pct(100)).WrapMode(WrapNone)
 		if rowBG.IsSet() {
 			lineSt = lineSt.BGColor(rowBG)
 		}
@@ -620,11 +623,11 @@ func renderUnifiedHunk(hunk preparedDiffHunk, showGutter bool, oldW, newW int, c
 
 func renderSplitHunk(hunk preparedDiffHunk, showGutter bool, oldW, newW int, colors diffPalette) []Node {
 	nodes := make([]Node, len(hunk.split))
-	div := Text("│", NewStyle().FGColor(colors.border).Fixed().NoWrapText())
+	div := Text("│", NewStyle().FGColor(colors.border).Shrink(0).WrapMode(WrapNone))
 
 	renderSide := func(present bool, ln preparedDiffLine, numW int, isRight bool) Node {
 		if !present {
-			fillerSt := NewStyle().Grow(1).Basis(Cells(0)).Clip().NoWrapText().BGColor(colors.emptyBG)
+			fillerSt := NewStyle().Grow(1).Basis(Cells(0)).Clip().WrapMode(WrapNone).BGColor(colors.emptyBG)
 			return RichText(Props{Style: fillerSt}, Span{Text: " ", Style: NewStyle().BGColor(colors.emptyBG)})
 		}
 		var paneBG Color
@@ -664,7 +667,7 @@ func renderSplitHunk(hunk preparedDiffHunk, showGutter bool, oldW, newW int, col
 		spans = append(spans, Span{Text: sign, Style: sst})
 		spans = append(spans, ln.spans...)
 
-		paneSt := NewStyle().Grow(1).Basis(Cells(0)).Clip().NoWrapText()
+		paneSt := NewStyle().Grow(1).Basis(Cells(0)).Clip().WrapMode(WrapNone)
 		if paneBG.IsSet() {
 			paneSt = paneSt.BGColor(paneBG)
 		}
@@ -676,7 +679,7 @@ func renderSplitHunk(hunk preparedDiffHunk, showGutter bool, oldW, newW int, col
 		rightNode := renderSide(sr.hasRight, sr.right, newW, true)
 		nodes[i] = Row(Props{
 			Key:   strconv.Itoa(i),
-			Style: NewStyle().WPct(100),
+			Style: NewStyle().W(Pct(100)),
 		}, leftNode, div, rightNode)
 	}
 	return nodes
@@ -713,16 +716,9 @@ func parseUnifiedDiff(patch string) parsedDiff {
 
 	for _, line := range lines {
 		if strings.HasPrefix(line, "@@ ") {
-			if os, oc, ns, nc, sec, ok := parseHunkHeader(line); ok {
+			if os, oc, ns, nc, ok := parseHunkHeader(line); ok {
 				flushHunk()
-				cur = &diffHunk{
-					oldStart: os,
-					oldCount: oc,
-					newStart: ns,
-					newCount: nc,
-					header:   line,
-					section:  sec,
-				}
+				cur = &diffHunk{oldCount: oc, newCount: nc, header: line}
 				oldCur = max(1, os)
 				newCur = max(1, ns)
 				oldSeen = 0
@@ -732,27 +728,22 @@ func parseUnifiedDiff(patch string) parsedDiff {
 		}
 
 		if !inOpenHunk() {
-			if strings.HasPrefix(line, "diff --git ") {
+			// Between hunks only file headers count: the commit message of a git log -p entry or
+			// the signature of a mailed patch is not part of any hunk.
+			switch {
+			case strings.HasPrefix(line, "diff --git "):
 				flushHunk()
-				continue
-			}
-			if strings.HasPrefix(line, "--- ") {
+			case strings.HasPrefix(line, "--- "):
 				flushHunk()
 				if p := parseDiffPath(line[4:]); p != "" {
 					oldFile = p
 				}
-				continue
-			}
-			if strings.HasPrefix(line, "+++ ") {
+			case strings.HasPrefix(line, "+++ "):
 				flushHunk()
 				if p := parseDiffPath(line[4:]); p != "" {
 					newFile = p
 				}
-				continue
 			}
-		}
-
-		if cur == nil {
 			continue
 		}
 
@@ -834,26 +825,19 @@ func parseDiffPath(raw string) string {
 	return s
 }
 
-func parseHunkHeader(line string) (oldStart, oldCount, newStart, newCount int, section string, ok bool) {
-	if !strings.HasPrefix(line, "@@ ") {
-		return 0, 0, 0, 0, "", false
-	}
-	rest := line[3:]
+func parseHunkHeader(line string) (oldStart, oldCount, newStart, newCount int, ok bool) {
+	rest, found := strings.CutPrefix(line, "@@ ")
 	end := strings.Index(rest, " @@")
-	if end < 0 {
-		return 0, 0, 0, 0, "", false
+	if !found || end < 0 {
+		return 0, 0, 0, 0, false
 	}
 	ranges := strings.Fields(rest[:end])
 	if len(ranges) != 2 {
-		return 0, 0, 0, 0, "", false
+		return 0, 0, 0, 0, false
 	}
 	os, oc, ok1 := parseHunkRange(ranges[0], '-')
 	ns, nc, ok2 := parseHunkRange(ranges[1], '+')
-	if !ok1 || !ok2 {
-		return 0, 0, 0, 0, "", false
-	}
-	sec := strings.TrimSpace(rest[end+3:])
-	return os, oc, ns, nc, sec, true
+	return os, oc, ns, nc, ok1 && ok2
 }
 
 func parseHunkRange(tok string, prefix byte) (start, count int, ok bool) {
@@ -1028,9 +1012,7 @@ func groupDiffHunks(lines []diffLine, ctx int) parsedDiff {
 
 		header := fmt.Sprintf("@@ -%s +%s @@", formatHunkRange(oldStart, oldCount), formatHunkRange(newStart, newCount))
 		out.hunks = append(out.hunks, diffHunk{
-			oldStart: oldStart,
 			oldCount: oldCount,
-			newStart: newStart,
 			newCount: newCount,
 			header:   header,
 			lines:    slice,

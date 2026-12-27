@@ -8,35 +8,36 @@ import (
 	"time"
 )
 
-// ObjectFit controls how an [ImageView] scales and crops its [Framebuffer] inside its container.
+// ObjectFit controls how an [Image] scales and crops its [Framebuffer] inside its container.
 type ObjectFit uint8
 
-// ObjectFit constants select scaling and cropping modes for [ImageView].
+// ObjectFit constants select scaling and cropping modes for [Image].
 const (
 	FitContain ObjectFit = iota // Scale to fit inside the container while preserving aspect ratio (default).
 	FitFill                     // Stretch to fill the container without preserving aspect ratio.
 	FitCover                    // Center-crop and scale to fill the container without distortion.
 )
 
-// ImageViewProps configures an aspect-ratio-aware [ImageView] surface.
-type ImageViewProps struct {
+// ImageProps configures an [Image].
+type ImageProps struct {
 	Framebuffer *Framebuffer // Source RGBA pixel buffer to display.
 	Mode        GraphicsMode // Graphics protocol override; zero uses automatic protocol selection.
 	Fit         ObjectFit    // Scaling and cropping strategy ([FitContain], [FitFill], or [FitCover]).
 	Style       Style        // Container layout and appearance overrides.
 }
 
-// ImageView renders a [*Framebuffer] inside a sized container according to [ImageViewProps.Fit].
-func ImageView(props ImageViewProps) *Element { return imageViewComp(props) }
+// Image renders a [*Framebuffer] inside a sized container according to [ImageProps.Fit],
+// through the graphics protocol the terminal supports or the one [ImageProps.Mode] forces.
+func Image(props ImageProps) *Element { return imageComp(props) }
 
 // AspectFitCells computes terminal cell dimensions (w, h) within [1..maxW] x [1..maxH] that
-// preserve fb's true pixel aspect ratio using the cell pixel geometry in caps (defaulting to
-// 8x16 pixels per cell when unspecified). It returns (0, 0) when fb is empty or bounds are non-positive.
+// preserve fb's true pixel aspect ratio using the cell pixel geometry in caps (a cell twice as
+// tall as wide when unspecified). It returns (0, 0) when fb is empty or bounds are non-positive.
 func AspectFitCells(fb *Framebuffer, maxW, maxH int, caps Capabilities) (w, h int) {
 	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || maxW <= 0 || maxH <= 0 {
 		return 0, 0
 	}
-	cellW, cellH := cellPixelSize(caps)
+	cellW, cellH := cellPixels(caps)
 	imgW, imgH := float64(fb.Width), float64(fb.Height)
 	boxPxW, boxPxH := float64(maxW*cellW), float64(maxH*cellH)
 	scale := min(boxPxW/imgW, boxPxH/imgH)
@@ -76,22 +77,11 @@ type PlotProps struct {
 // and Left, Right, Home, and End move the cursor when focused.
 func Plot(props PlotProps) *Element { return plotComp(props) }
 
-func cellPixelSize(caps Capabilities) (int, int) {
-	cw, ch := caps.CellWidthPx, caps.CellHeightPx
-	if cw <= 0 {
-		cw = 8
-	}
-	if ch <= 0 {
-		ch = 16
-	}
-	return cw, ch
-}
-
 func cropFramebufferForCover(fb *Framebuffer, cellsW, cellsH int, caps Capabilities) *Framebuffer {
 	if fb == nil || fb.Width <= 0 || fb.Height <= 0 || cellsW <= 0 || cellsH <= 0 {
 		return fb
 	}
-	cellW, cellH := cellPixelSize(caps)
+	cellW, cellH := cellPixels(caps)
 	targetRatio := float64(cellsW*cellW) / float64(cellsH*cellH)
 	srcRatio := float64(fb.Width) / float64(fb.Height)
 
@@ -109,13 +99,13 @@ func cropFramebufferForCover(fb *Framebuffer, cellsW, cellsH int, caps Capabilit
 	return fb.SubImage(cropX, cropY, cropW, cropH)
 }
 
-var imageViewComp = Component(func(c *Ctx, p ImageViewProps) Node {
+var imageComp = Component(func(c *Ctx, p ImageProps) Node {
 	app := UseApp(c)
 	caps := app.Capabilities()
 	ref, bounds := UseMeasure(c)
-	style := fillStyle(p.Style)
+	style := boundStyle(fillStyle(p.Style))
 	inner := bounds.Inset(style.Padding).Inset(style.borderInsetsAt(bounds.W, bounds.H))
-	cellW, cellH := cellPixelSize(caps)
+	cellW, cellH := cellPixels(caps)
 
 	var fbHash uint64
 	if p.Framebuffer != nil {
@@ -130,11 +120,11 @@ var imageViewComp = Component(func(c *Ctx, p ImageViewProps) Node {
 
 	switch p.Fit {
 	case FitFill:
-		return Image(p.Framebuffer, p.Mode, Props{Ref: ref, Style: style})
+		return stretchedImage(p.Framebuffer, p.Mode, Props{Ref: ref, Style: style})
 	case FitCover:
 		var child Node
 		if coverFB != nil && inner.W > 0 && inner.H > 0 {
-			child = Image(coverFB, p.Mode, Props{Style: NewStyle().WPct(100).HPct(100)})
+			child = stretchedImage(coverFB, p.Mode, Props{Style: NewStyle().W(Pct(100)).H(Pct(100))})
 		}
 		return Box(Props{Ref: ref, Style: style}, child)
 	default: // FitContain
@@ -142,7 +132,7 @@ var imageViewComp = Component(func(c *Ctx, p ImageViewProps) Node {
 		if p.Framebuffer != nil && inner.W > 0 && inner.H > 0 {
 			w, h := AspectFitCells(p.Framebuffer, inner.W, inner.H, caps)
 			if w > 0 && h > 0 {
-				child = Image(p.Framebuffer, p.Mode, Props{Style: NewStyle().W(w).H(h)})
+				child = stretchedImage(p.Framebuffer, p.Mode, Props{Style: NewStyle().W(Cells(w)).H(Cells(h))})
 			}
 		}
 		boxStyle := style
@@ -166,7 +156,7 @@ var shaderComp = Component(func(c *Ctx, p ShaderProps) Node {
 		tick = 0
 	}
 	data := shaderFrame{p.Sample, time.Duration(tick) * p.Interval}
-	return PixelsMode(p.Mode, data, Props{Style: fillStyle(p.Style)}, func(f *Framebuffer, d shaderFrame) {
+	return Pixels(p.Mode, data, Props{Style: fillStyle(p.Style)}, func(f *Framebuffer, d shaderFrame) {
 		if d.Sample == nil {
 			return
 		}
@@ -355,11 +345,11 @@ func (a plotAxis) inset(height int) int {
 
 func (a plotAxis) scale(ink Color) Node {
 	labels := make([]Node, len(a.labels))
-	st := NewStyle().Absolute().RightOffset(1).H(1).FGColor(ink).NoWrapText()
+	st := NewStyle().Absolute().RightOffset(1).H(Cells(1)).FGColor(ink).WrapMode(WrapNone)
 	for i, label := range a.labels {
 		labels[i] = Text(label, st.TopOffset(a.row(i)))
 	}
-	return Box(Props{Style: NewStyle().W(a.width).HPct(100).Fixed().Clip()}, labels...)
+	return Box(Props{Style: NewStyle().W(Cells(a.width)).H(Pct(100)).Shrink(0).Clip()}, labels...)
 }
 
 func (s *plotSeries) axis(w, h int) plotAxis {
@@ -405,6 +395,7 @@ type plotHover struct {
 
 var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 	th := UseTheme(c)
+	words := UseWords(c)
 	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
 	index, change := useControlValue(c, p.Index, p.DefaultIndex, p.OnChange)
 	last := len(p.Values) - 1
@@ -485,7 +476,8 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 		ev.StopPropagation()
 		ev.PreventDefault()
 	}
-	fg, bg := p.Color, p.Style.BG
+	defaults := Use(c, defaultColorsContext)
+	fg, bg, fill := p.Color.drawnAs(defaults.fg), p.Style.BG.drawnAs(defaults.bg), p.Fill.drawnAs(defaults.bg)
 	if !fg.IsSet() {
 		fg = th.Primary
 	}
@@ -499,12 +491,20 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 	if hover >= 0 && hover <= last {
 		cursorIndex = hover
 	}
-	data := plotData{series, fg, bg, p.Fill, axis}
+	data := plotData{series, fg, bg, fill, axis}
 	props := Props{
 		Ref: ref, Style: style, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus,
 		OnKeyDown: keys, OnClick: selectAt,
-		OnMouseDown: func(ev *MouseEvent) { dragInChart.Current = inChart(ev) },
-		OnMouseUp:   func(*MouseEvent) { dragInChart.Current = false },
+		OnMouseDown: func(ev *MouseEvent) {
+			if ev.Button == MouseLeft {
+				dragInChart.Current = inChart(ev)
+			}
+		},
+		OnMouseUp: func(ev *MouseEvent) {
+			if ev.releasesLeft() {
+				dragInChart.Current = false
+			}
+		},
 		OnMouseMove: func(ev *MouseEvent) {
 			if ev.Action == MouseDrag {
 				selectAt(ev)
@@ -516,33 +516,33 @@ var plotComp = Component(func(c *Ctx, p PlotProps) Node {
 		},
 		OnMouseLeave: func(*MouseEvent) { preview(-1) },
 	}
-	layer := Props{Style: NewStyle().WPct(100).HPct(100)}
+	layer := Props{Style: NewStyle().W(Pct(100)).H(Pct(100))}
 	var chart Node
 	if p.Mode == GraphicsAuto {
 		chart = graphic(data, layer)
 	} else {
-		chart = PixelsMode(p.Mode, data, layer, drawPlot)
+		chart = Pixels(p.Mode, data, layer, drawPlot)
 	}
 	// Keep the cursor separate so native terminals can reuse the chart image.
-	cursor := series.cursor(cursorIndex, inner.W-margin, inner.H, axis.inset(inner.H*4), fg, th.BGInset, th.Warning)
+	cursor := series.cursor(cursorIndex, inner.W-margin, inner.H, axis.inset(inner.H*4), fg, th.BGInset, th.Warning, words.Gap)
 	return Box(props, axis.scale(th.FGSecondary),
-		Box(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).HPct(100).Clip()}, chart, cursor))
+		Box(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).H(Pct(100)).Clip()}, chart, cursor))
 })
 
-func (s *plotSeries) cursor(index, w, h, inset int, ink, bg, warn Color) Node {
+func (s *plotSeries) cursor(index, w, h, inset int, ink, bg, warn Color, gap string) Node {
 	if index < 0 || w <= 0 || h <= 0 {
 		return nil
 	}
 	px, py, ok := s.position(index, w*2, h*4-2*inset)
 	x, y := int(math.Round(px))/2, (int(math.Round(py))+inset)/4
-	st := NewStyle().Absolute().IgnorePointer().H(1).NoWrapText()
-	guide := Text(strings.Repeat("│", h), st.LeftOffset(x).W(1).HPct(100).WrapMode(WrapChar).FGColor(ink.Alpha(.58)))
+	st := NewStyle().Absolute().IgnorePointer().H(Cells(1)).WrapMode(WrapNone)
+	guide := Text(strings.Repeat("│", h), st.LeftOffset(x).W(Cells(1)).H(Pct(100)).WrapMode(WrapChar).FGColor(ink.Alpha(.58)))
 	if !ok {
-		label := "Gap"
-		if w < 3 {
+		label := gap
+		if w < StringWidth(label) {
 			label = "?"
 		}
-		left := min(w-len(label), max(0, x-len(label)/2))
+		left := min(w-StringWidth(label), max(0, x-StringWidth(label)/2))
 		return Fragment(guide, Text(label, st.LeftOffset(left).TopOffset(h/2).FGColor(warn).BGColor(bg)))
 	}
 	point := Text("●", st.LeftOffset(x).TopOffset(y).FGColor(ink).BGColor(bg))
@@ -732,7 +732,7 @@ func (d plotData) paintCells(buf *Buffer, r Rect, th *Theme) {
 			if d.Fill.IsSet() && coverage > 0 {
 				bg = shade
 				if coverage < 8 {
-					bg = shade.Alpha(shade.FloatAlpha() * float64(coverage) / 8)
+					bg = shade.Alpha(shade.floatAlpha() * float64(coverage) / 8)
 				}
 			}
 			if mask != 0 {
@@ -748,7 +748,7 @@ func (d plotData) paintCells(buf *Buffer, r Rect, th *Theme) {
 }
 
 func (d plotData) shade(y, height int) Color {
-	return d.Fill.Alpha(d.Fill.FloatAlpha() * (1 - .68*float64(y)/float64(height)))
+	return d.Fill.Alpha(d.Fill.floatAlpha() * (1 - .68*float64(y)/float64(height)))
 }
 
 func drawPlot(f *Framebuffer, d plotData) {
@@ -759,8 +759,7 @@ func drawPlot(f *Framebuffer, d plotData) {
 		area = make([][4]uint8, f.Height)
 		for y := range area {
 			c := d.shade(y, f.Height).BlendOver(d.BG)
-			r, g, b := c.ResolveRGB()
-			area[y] = [4]uint8{r, g, b, c.A}
+			area[y] = [4]uint8{c.R, c.G, c.B, c.A}
 		}
 	}
 	fill := func(x, top int) {

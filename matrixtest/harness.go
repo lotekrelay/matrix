@@ -100,7 +100,7 @@ func Render(tb TB, el matrix.Node, opts ...Option) *Harness {
 		clk = NewClock(time.Time{})
 	}
 	allOpts := make([]matrix.Option, 0, 3+len(cfg.rootOpts))
-	allOpts = append(allOpts, matrix.WithTerminal(term), matrix.WithClock(clk), matrix.WithoutProbe())
+	allOpts = append(allOpts, matrix.WithTerminal(term), matrix.WithClock(clk), matrix.WithProbeTimeout(-1))
 	allOpts = append(allOpts, cfg.rootOpts...)
 
 	root, err := matrix.CreateRoot(allOpts...)
@@ -162,11 +162,11 @@ func (h *Harness) Dispatch(ev matrix.Event) {
 	h.root.Dispatch(ev)
 }
 
-// Type dispatches a key-down event for each rune in text. Newlines dispatch
-// [matrix.KeyEnter], tabs dispatch [matrix.KeyTab], and spaces dispatch
+// Type dispatches a key-down event for each rune in text. Newlines, "\r\n" among
+// them, dispatch [matrix.KeyEnter], tabs dispatch [matrix.KeyTab], and spaces dispatch
 // [matrix.KeySpace].
 func (h *Harness) Type(text string) {
-	for _, r := range text {
+	for _, r := range strings.ReplaceAll(text, "\r\n", "\n") {
 		switch r {
 		case '\n', '\r':
 			h.Dispatch(matrix.KeyEvent{Key: matrix.KeyEnter})
@@ -216,6 +216,7 @@ func (h *Harness) ReleaseKey(k matrix.Key, mods ...matrix.ModMask) {
 }
 
 // Click dispatches a left-button mouse press and release at cell coordinate (x, y).
+// Another click there without an [Harness.Advance] in between makes it a double click.
 func (h *Harness) Click(x, y int) {
 	h.Dispatch(matrix.MouseEvent{X: x, Y: y, Button: matrix.MouseLeft, Action: matrix.MousePress})
 	h.Dispatch(matrix.MouseEvent{X: x, Y: y, Button: matrix.MouseLeft, Action: matrix.MouseRelease})
@@ -413,7 +414,7 @@ func Run(tb TB, el matrix.Node, opts ...Option) *Live {
 		allOpts = append(allOpts, matrix.WithClock(cfg.clock))
 	}
 	if !cfg.probe {
-		allOpts = append(allOpts, matrix.WithoutProbe())
+		allOpts = append(allOpts, matrix.WithProbeTimeout(-1))
 	}
 	allOpts = append(allOpts, cfg.rootOpts...)
 
@@ -486,7 +487,7 @@ func (l *Live) WaitText(substr string) {
 }
 
 // Wait blocks until the event loop returns on its own (the application quit,
-// Ctrl+C was pressed twice, or input ended) and returns the error from
+// Ctrl+C was pressed, or input ended) and returns the error from
 // [matrix.Root.Run].
 func (l *Live) Wait(timeout time.Duration) error {
 	l.tb.Helper()
@@ -516,12 +517,15 @@ func (s *Stage) stageHeight() int {
 func (s *Stage) element() matrix.Node {
 	child := s.Element
 	if child == nil && s.Framebuffer != nil {
-		child = matrix.Image(s.Framebuffer, s.Mode, matrix.Props{
-			Style: matrix.NewStyle().WPct(100).H(s.stageHeight()),
+		child = matrix.Image(matrix.ImageProps{
+			Framebuffer: s.Framebuffer,
+			Mode:        s.Mode,
+			Fit:         matrix.FitFill,
+			Style:       matrix.NewStyle().W(matrix.Pct(100)).H(matrix.Cells(s.stageHeight())),
 		})
 	}
 	return matrix.Box(matrix.Props{
-		Style:  matrix.NewStyle().WPct(100).H(s.stageHeight()),
+		Style:  matrix.NewStyle().W(matrix.Pct(100)).H(matrix.Cells(s.stageHeight())),
 		Cursor: s.Cursor,
 	}, child)
 }

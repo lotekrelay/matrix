@@ -24,6 +24,7 @@ type fiberRoot struct {
 type contextEntry struct {
 	id    uint64
 	value any
+	theme *Theme // What currentTheme found below this entry, or nil.
 }
 
 type scheduledUpdate struct {
@@ -60,10 +61,9 @@ type reconciler struct {
 	mu sync.Mutex
 
 	root        *fiberRoot
-	Services    runtimeServices
+	app         *Root
 	onSchedule  func(laneMask)
 	shouldYield func() bool
-	strictMode  bool
 
 	pendingSchedules []scheduledUpdate
 	scheduleSpare    []scheduledUpdate
@@ -82,6 +82,7 @@ type reconciler struct {
 	passAborted    bool
 
 	updateSeq     atomic.Uint64
+	drainedSeq    uint64 // The last update whose schedule the loop is sure to have drained.
 	passStartSeq  uint64
 	laneCommitSeq [numLanes]uint64
 	updateScratch []stateUpdate
@@ -93,6 +94,7 @@ type reconciler struct {
 	scopeCount atomic.Int32
 
 	contextStack []contextEntry
+	themes       sharedThemes
 
 	pendingLayoutDestroys []ownedCleanup
 	pendingLayoutEffects  []*effect
@@ -102,6 +104,7 @@ type reconciler struct {
 	stagedPassives        []*effect
 	insertionEffects      []*effect
 	refAttach             []*fiber
+	caughtBoundaries      []*fiber // Error boundaries whose capture this commit makes final.
 	suspenseLists         []*fiber
 	attachedRefs          map[*HostNode]attachedRef
 
@@ -114,11 +117,12 @@ type reconciler struct {
 	unmounting atomic.Bool
 	committing bool
 
+	groupMu     sync.Mutex // Held while a group of updates that must commit together is enqueued.
 	asyncMu     sync.Mutex
 	asyncOwners map[uint64]*asyncAction
 }
 
-func newReconciler(host *hostTree, services runtimeServices) *reconciler {
+func newReconciler(host *hostTree, app *Root) *reconciler {
 	hostRoot := newFiber(tagHostRoot, nil, "")
 	hostRoot.Name = "HostRoot"
 	root := &fiberRoot{
@@ -128,8 +132,8 @@ func newReconciler(host *hostTree, services runtimeServices) *reconciler {
 	hostRoot.StateNode = root
 
 	r := &reconciler{
-		root:     root,
-		Services: services,
+		root: root,
+		app:  app,
 	}
 	r.renderCtx.reconciler = r
 	return r
@@ -147,33 +151,30 @@ func (r *reconciler) SetShouldYield(fn func() bool) {
 	r.mu.Unlock()
 }
 
-func (r *reconciler) SetStrictMode(on bool) {
+// schedule applies change to the root's pending work under the lock, then wakes the loop for lanes.
+func (r *reconciler) schedule(lanes laneMask, change func()) {
 	r.mu.Lock()
-	r.strictMode = on
-	r.mu.Unlock()
-}
-
-func (r *reconciler) enqueueSchedule(u scheduledUpdate) {
-	r.mu.Lock()
-	r.pendingSchedules = append(r.pendingSchedules, u)
-	r.markRootUpdated(u.lane)
+	change()
 	cb := r.onSchedule
 	r.mu.Unlock()
 	if cb != nil {
-		cb(u.lane)
+		cb(lanes)
 	}
+}
+
+func (r *reconciler) scheduleUpdate(u scheduledUpdate) {
+	r.schedule(u.lane, func() {
+		r.pendingSchedules = append(r.pendingSchedules, u)
+		r.markRootUpdated(u.lane)
+	})
 }
 
 func (r *reconciler) Render(el Node) {
-	r.mu.Lock()
-	r.root.rootElement = el
-	r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{lane: syncLane})
-	r.markRootUpdated(syncLane)
-	cb := r.onSchedule
-	r.mu.Unlock()
-	if cb != nil {
-		cb(syncLane)
-	}
+	r.schedule(syncLane, func() {
+		r.root.rootElement = el
+		r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{lane: syncLane})
+		r.markRootUpdated(syncLane)
+	})
 }
 
 func (r *reconciler) RunWithUrgentLane(fn func()) {
@@ -199,28 +200,121 @@ func (r *reconciler) StartTransition(fn func()) {
 // Optimistic updates made while it runs settle when it ends, not when every
 // other action in the root has ended.
 type asyncAction struct {
-	settled bool
-	onEnd   map[any]func()
+	settled  bool
+	onEnd    map[any]func()
+	held     []heldUpdate
+	stopHold Cleanup // Cancels the timer that bounds the wait of held.
+	releases uint64
 }
+
+// heldUpdate is a state update an action made while it had optimistic updates showing.
+type heldUpdate struct {
+	queue  *updateQueue
+	action func(prev any) any
+	lane   laneMask
+}
+
+// actionHold is how long an update waits for the action that made it to end, so that it commits
+// together with the removal of the optimistic updates it confirms.
+const actionHold = 100 * time.Millisecond
 
 func (r *reconciler) beginAsyncTransition() *asyncAction {
 	return &asyncAction{}
 }
 
-func (r *reconciler) endAsyncTransition(act *asyncAction) {
+// endAsyncTransition ends act as one transition: the updates it still holds, those publish makes and
+// the removal of its optimistic updates land in a single commit.
+func (r *reconciler) endAsyncTransition(act *asyncAction, publish func()) {
+	r.StartTransition(func() {
+		r.atomically(func() {
+			r.releaseHeld(act, transitionLane)
+			publish()
+			r.asyncMu.Lock()
+			act.settled = true
+			fns := act.onEnd
+			act.onEnd = nil
+			r.asyncMu.Unlock()
+			for _, fn := range fns {
+				fn()
+			}
+		})
+	})
+}
+
+// atomically runs fn, whose updates on one lane no render pass can see in part. fn must not run
+// user code, which could wait for the render loop.
+func (r *reconciler) atomically(fn func()) {
+	r.groupMu.Lock()
+	defer r.groupMu.Unlock()
+	fn()
+}
+
+// holdForAction keeps u back when the calling goroutine runs an action with optimistic updates
+// showing, until the action ends, makes an urgent update, or has gone on for actionHold on the
+// runtime's [Clock], or the tree unmounts.
+func (r *reconciler) holdForAction(u heldUpdate) bool {
+	act := r.currentAsyncAction()
+	if act == nil {
+		return false
+	}
 	r.asyncMu.Lock()
-	act.settled = true
-	fns := act.onEnd
-	act.onEnd = nil
+	hold := u.lane != syncLane && len(act.onEnd) > 0 && !r.unmounting.Load()
+	if hold {
+		act.held = append(act.held, u)
+	}
+	first, turn := hold && len(act.held) == 1, act.releases
 	r.asyncMu.Unlock()
-	for _, fn := range fns {
-		fn()
+	if !hold {
+		r.atomically(func() { r.releaseHeld(act, noLanes) })
+	}
+	if !first {
+		return hold
+	}
+	stop := r.app.Clock().AfterFunc(actionHold, func() {
+		r.atomically(func() {
+			r.asyncMu.Lock()
+			due := act.releases == turn
+			r.asyncMu.Unlock()
+			if due {
+				r.releaseHeld(act, noLanes)
+			}
+		})
+	})
+	r.asyncMu.Lock()
+	waiting := act.releases == turn
+	if waiting {
+		act.stopHold = stop
+	}
+	r.asyncMu.Unlock()
+	if !waiting {
+		stop()
+	}
+	return true
+}
+
+// releaseHeld ends the wait of the updates act holds and enqueues them, on lane or, without one, on
+// the lane each asked for.
+func (r *reconciler) releaseHeld(act *asyncAction, lane laneMask) {
+	r.asyncMu.Lock()
+	held, stop := act.held, act.stopHold
+	act.held, act.stopHold = nil, nil
+	act.releases++
+	r.asyncMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	for _, u := range held {
+		if lane != noLanes {
+			u.lane = lane
+		}
+		u.queue.enqueue(u.action, u.lane, false)
 	}
 }
 
 // runAsyncAction runs fn on the calling worker goroutine as act, routing a
-// panic to owner's nearest ErrorBoundary like an effect panic.
-func (r *reconciler) runAsyncAction(act *asyncAction, owner *fiber, fn func()) {
+// panic to owner's nearest ErrorBoundary like an effect panic. It reports whether
+// fn returned.
+func (r *reconciler) runAsyncAction(act *asyncAction, owner *fiber, fn func()) bool {
 	gid := currentGoroutineID()
 	r.asyncMu.Lock()
 	if r.asyncOwners == nil {
@@ -233,7 +327,7 @@ func (r *reconciler) runAsyncAction(act *asyncAction, owner *fiber, fn func()) {
 		delete(r.asyncOwners, gid)
 		r.asyncMu.Unlock()
 	}()
-	r.callGuarded(owner, fn)
+	return r.callGuarded(owner, fn)
 }
 
 // currentAsyncAction reports the async action running on this goroutine.
@@ -329,14 +423,6 @@ func (r *reconciler) RequestUpdateLane() laneMask {
 	return defaultLane
 }
 
-func (r *reconciler) ScheduleUpdateOnFiber(f *fiber, lane laneMask) {
-	r.schedule(f, lane, false)
-}
-
-func (r *reconciler) schedule(f *fiber, lane laneMask, force bool) {
-	r.enqueueSchedule(scheduledUpdate{fiber: f, lane: lane, force: force})
-}
-
 func (r *reconciler) markRootUpdated(lane laneMask) {
 	r.root.pendingLanes = mergeLanes(r.root.pendingLanes, lane)
 	r.pendingMirror.Store(uint32(r.root.pendingLanes))
@@ -344,17 +430,14 @@ func (r *reconciler) markRootUpdated(lane laneMask) {
 }
 
 func (r *reconciler) resumeLanes(lanes laneMask) {
-	r.mu.Lock()
-	r.root.suspendedLanes = removeLanes(r.root.suspendedLanes, lanes)
-	cb := r.onSchedule
-	r.mu.Unlock()
-	if cb != nil {
-		cb(lanes)
-	}
+	r.schedule(lanes, func() { r.root.suspendedLanes = removeLanes(r.root.suspendedLanes, lanes) })
 }
 
 func (r *reconciler) drainScheduledUpdates() {
+	r.groupMu.Lock()
 	r.mu.Lock()
+	r.drainedSeq = r.updateSeq.Load()
+	r.groupMu.Unlock()
 	if len(r.pendingSchedules) == 0 && len(r.pendingErrors) == 0 {
 		r.mu.Unlock()
 		return
@@ -368,6 +451,11 @@ func (r *reconciler) drainScheduledUpdates() {
 	for _, s := range batch {
 		if s.fiber == nil {
 			r.root.current.Lanes = mergeLanes(r.root.current.Lanes, s.lane)
+			continue
+		}
+		if s.fiber.unmounted {
+			// A timer, a resolved resource or a boundary reset reached a component that has
+			// left the tree. Marking its former parents would leave work nothing can finish.
 			continue
 		}
 		if s.force {
@@ -407,11 +495,14 @@ func markUpdateLaneFromFiberToRoot(f *fiber, lane laneMask) {
 	}
 }
 
-func (r *reconciler) HasPendingWork() bool {
+// runnableLanes reports the pending lanes that are not waiting for a suspended render.
+func (r *reconciler) runnableLanes() laneMask {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return removeLanes(r.root.pendingLanes, r.root.suspendedLanes) != noLanes
+	return removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
 }
+
+func (r *reconciler) HasPendingWork() bool { return r.runnableLanes() != noLanes }
 
 func (r *reconciler) HasPendingUrgentWork() bool {
 	return isUrgent(laneMask(r.pendingMirror.Load()))
@@ -420,10 +511,7 @@ func (r *reconciler) HasPendingUrgentWork() bool {
 // HasForegroundWork reports whether updates are waiting that a frame should not leave to
 // the background: input, and the default updates of timers and animation.
 func (r *reconciler) HasForegroundWork() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	pending := removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
-	return includesSomeLane(pending, urgentLanes|defaultLane)
+	return includesSomeLane(r.runnableLanes(), urgentLanes|defaultLane)
 }
 
 func (r *reconciler) HasYieldedWork() bool {
@@ -431,33 +519,37 @@ func (r *reconciler) HasYieldedWork() bool {
 }
 
 func (r *reconciler) HasOnlyBackgroundWork() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	pending := removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
+	pending := r.runnableLanes()
 	return pending != noLanes && !includesSomeLane(pending, urgentLanes|defaultLane)
 }
 
-func (r *reconciler) now() time.Time {
-	if r.Services != nil {
-		if clk := r.Services.Clock(); clk != nil {
-			return clk.Now()
-		}
+func (r *reconciler) now() time.Time { return r.app.Clock().Now() }
+
+// currentTheme returns the theme at the current place in the tree, which is shared and not to be changed.
+func (r *reconciler) currentTheme() *Theme {
+	top := len(r.contextStack) - 1
+	if top >= 0 && r.contextStack[top].theme != nil {
+		return r.contextStack[top].theme
 	}
-	return time.Now()
+	th := r.contextTheme()
+	if d, ok := r.readContext(defaultColorsContext.id); ok {
+		th.drawnWith(d.(defaultColors))
+	}
+	shared := r.themes.share(&th)
+	if top >= 0 {
+		r.contextStack[top].theme = shared
+	}
+	return shared
 }
 
-func (r *reconciler) currentTheme() Theme {
-	if val, ok := r.readContext(ThemeContext.id); ok {
-		if th, ok2 := val.(Theme); ok2 && th.initialized {
-			return th
-		}
+// contextTheme returns the theme at the current place in the tree as it was provided, with the tokens
+// that are [DefaultColor].
+func (r *reconciler) contextTheme() Theme {
+	val, _ := r.readContext(ThemeContext.id)
+	if th, ok := val.(Theme); ok && th.initialized {
+		return th
 	}
-	if r.Services != nil {
-		if th := r.Services.Theme(); th.initialized {
-			return th
-		}
-	}
-	return DefaultDarkTheme()
+	return r.app.Theme()
 }
 
 func (r *reconciler) markStarvedLanesAsExpired(lanes laneMask, now time.Time) {
@@ -480,16 +572,11 @@ func (r *reconciler) markStarvedLanesAsExpired(lanes laneMask, now time.Time) {
 	}
 }
 
-func (r *reconciler) finishPerformWork(committed bool) (bool, bool) {
-	r.mu.Lock()
-	more := removeLanes(r.root.pendingLanes, r.root.suspendedLanes) != noLanes
-	r.mu.Unlock()
-	return committed, more
-}
-
-func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
-	if r.committing {
-		return false, true
+// PerformWork renders the most urgent pending work and reports whether it committed. A render without
+// urgent work yields once timeSlice has passed or input is waiting; the next call resumes it.
+func (r *reconciler) PerformWork(timeSlice time.Duration) bool {
+	if r.committing || r.unmounting.Load() {
+		return false
 	}
 	// The previous commit's passive effects always finish before the next render.
 	r.FlushPassiveEffects()
@@ -503,12 +590,11 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 		panic(fmt.Sprintf("matrix: uncaught error in effect of component %s: %v\n%s", name, fatal.err, fatal.stack))
 	}
 
-	r.mu.Lock()
-	pending := removeLanes(r.root.pendingLanes, r.root.suspendedLanes)
+	pending := r.runnableLanes()
 	if pending == noLanes {
-		r.mu.Unlock()
-		return false, false
+		return false
 	}
+	r.mu.Lock()
 	r.markStarvedLanesAsExpired(pending, r.now())
 
 	expired := r.root.expiredLanes & pending
@@ -557,10 +643,10 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 
 	if r.passAborted {
 		r.discardPass()
-		return r.finishPerformWork(false)
+		return false
 	}
 	if r.wip != nil {
-		return r.finishPerformWork(false)
+		return false
 	}
 
 	finishedWork := r.wipRoot
@@ -568,7 +654,7 @@ func (r *reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 	r.wipRenderLanes = noLanes
 
 	r.commitRoot(finishedWork, nextLane)
-	return r.finishPerformWork(true)
+	return true
 }
 
 func (r *reconciler) discardPass() {
@@ -588,15 +674,10 @@ func (r *reconciler) prepareFreshStack(lanes laneMask) {
 	r.truncatePassQueues(0)
 	r.passSeq++
 	r.passAborted = false
-	r.passStartSeq = r.updateSeq.Load()
+	r.passStartSeq = r.drainedSeq
 	r.wipRenderLanes = lanes
 	r.subtreeLanes = lanes
 	r.wipRoot = createWorkInProgress(r.root.current, nil)
-	if r.strictMode {
-		r.wipRoot.Mode |= modeStrict
-	} else {
-		r.wipRoot.Mode &^= modeStrict
-	}
 	r.wip = r.wipRoot
 }
 
@@ -640,8 +721,7 @@ func (r *reconciler) performUnitOfWork(unit *fiber) {
 }
 
 func subscribeFiberToThemeContext(wip *fiber) {
-	id := ThemeContext.id
-	wip.contextMask |= contextBit(id)
+	wip.contextMask |= contextBit(ThemeContext.id) | contextBit(defaultColorsContext.id)
 	if len(wip.ContextDeps) == 0 {
 		wip.ContextDeps = themeContextDepsSlice
 	}
@@ -685,11 +765,7 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask) *fiber
 			propsSame = propsSame && nodesEqual(current.PendingChild, wip.PendingChild)
 		}
 		if propsSame && !hasWork {
-			if wip.Tag == tagContextProvider {
-				if p, ok := wip.PendingProps.(contextProviderProps); ok {
-					r.contextStack = append(r.contextStack, contextEntry{id: p.ContextID, value: p.Value})
-				}
-			}
+			r.pushProvider(wip)
 			return r.bailoutOnAlreadyFinishedWork(current, wip, renderLanes)
 		}
 	}
@@ -719,13 +795,11 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask) *fiber
 
 	case tagContextProvider:
 		wip.mustRender = false
-		if p, ok := wip.PendingProps.(contextProviderProps); ok {
-			r.contextStack = append(r.contextStack, contextEntry{id: p.ContextID, value: p.Value})
-			if current != nil {
-				prevP, _ := current.MemoizedProps.(contextProviderProps)
-				if !valuesEqual(prevP.Value, p.Value) {
-					propagateContextChange(wip, p.ContextID, renderLanes)
-				}
+		if r.pushProvider(wip) && current != nil {
+			p := wip.PendingProps.(contextProviderProps)
+			prevP, _ := current.MemoizedProps.(contextProviderProps)
+			if !valuesEqual(prevP.Value, p.Value) {
+				propagateContextChange(wip, p.ContextID, renderLanes)
 			}
 		}
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
@@ -733,12 +807,19 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask) *fiber
 
 	case tagErrorBoundary:
 		wip.mustRender = false
-		props, _ := wip.PendingProps.(errorBoundaryProps)
+		props, _ := wip.PendingProps.(ErrorBoundaryProps)
+		wip.fallbackShown = wip.CapturedError != nil
+		kids := childOf(current)
+		if current != nil && current.fallbackShown != wip.fallbackShown {
+			// The fallback and the children never share a fiber, so neither inherits the other's state.
+			deleteRemainingChildren(wip, kids)
+			kids = nil
+		}
 		if wip.CapturedError != nil {
 			var fallbackNode Node
 			if props.Fallback != nil {
 				reset := func() {
-					r.enqueueSchedule(scheduledUpdate{fiber: wip, lane: r.RequestUpdateLane(), resetBoundary: true})
+					r.scheduleUpdate(scheduledUpdate{fiber: wip, lane: r.RequestUpdateLane(), resetBoundary: true})
 				}
 				stack, err := catchRenderPanic(func() {
 					fallbackNode = props.Fallback(wip.CapturedError, wip.CapturedStack, reset)
@@ -747,10 +828,10 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask) *fiber
 					return r.throwToBoundary(wip, err, stack)
 				}
 			}
-			wip.Child = r.reconcileOnlyChild(wip, childOf(current), fallbackNode, renderLanes)
+			wip.Child = r.reconcileOnlyChild(wip, kids, fallbackNode, renderLanes)
 			return wip.Child
 		}
-		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+		wip.Child = reconcileChildFibers(wip, kids, wip.PendingChild, renderLanes)
 		return wip.Child
 
 	case tagSuspense:
@@ -860,21 +941,30 @@ func recoveredError(rec any) error {
 	return fmt.Errorf("%v", rec)
 }
 
+// pushProvider puts the value f provides on the context stack and reports whether f is a provider.
+func (r *reconciler) pushProvider(f *fiber) bool {
+	p, ok := f.PendingProps.(contextProviderProps)
+	if ok {
+		entry := contextEntry{id: p.ContextID, value: p.Value}
+		if n := len(r.contextStack); n > 0 && p.ContextID != ThemeContext.id && p.ContextID != defaultColorsContext.id {
+			entry.theme = r.contextStack[n-1].theme
+		}
+		r.contextStack = append(r.contextStack, entry)
+	}
+	return ok
+}
+
 func (r *reconciler) popContext() {
 	if len(r.contextStack) > 0 {
 		r.contextStack = r.contextStack[:len(r.contextStack)-1]
 	}
 }
 
-func (r *reconciler) captureBoundaryError(eb *fiber, err error, stack string, mirrorAlt bool) {
-	eb.CapturedError = err
-	eb.CapturedStack = stack
-	if mirrorAlt && eb.Alternate != nil {
-		eb.Alternate.CapturedError = err
-		eb.Alternate.CapturedStack = stack
-	}
-	if props, ok := eb.PendingProps.(errorBoundaryProps); ok && props.OnError != nil {
-		r.callGuarded(eb, func() { props.OnError(err, stack) })
+// reportCaught passes a panic that eb caught to its OnError. A panic in OnError itself belongs to
+// the next boundary up.
+func (r *reconciler) reportCaught(eb *fiber, err error, stack string) {
+	if props, ok := eb.PendingProps.(ErrorBoundaryProps); ok && props.OnError != nil {
+		r.callGuarded(eb.Return, func() { props.OnError(err, stack) })
 	}
 }
 
@@ -992,7 +1082,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 func (r *reconciler) throwToBoundary(wip *fiber, err error, stack string) *fiber {
 	if eb := r.findBoundary(wip, tagErrorBoundary); eb != nil {
 		r.unwindTo(wip, eb)
-		r.captureBoundaryError(eb, err, stack, false)
+		eb.CapturedError, eb.CapturedStack = err, stack
 		r.wip = eb
 		return eb
 	}
@@ -1023,7 +1113,7 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 		r.mu.Unlock()
 		r.passAborted = true
 		if sig.subscribe != nil {
-			sig.subscribe(suspenseWaiter{rec: r, kind: waitTransition, lanes: lanes}, func() { r.resumeLanes(lanes) })
+			sig.subscribe(suspenseWaiter{rec: r, lanes: lanes}, func() { r.resumeLanes(lanes) })
 		}
 		return nil
 	}
@@ -1033,8 +1123,8 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 		sb.Suspended = true
 		if sig.subscribe != nil {
 			target := sb
-			sig.subscribe(suspenseWaiter{rec: r, kind: waitBoundary, fiber: sb.ID}, func() {
-				r.ScheduleUpdateOnFiber(target, defaultLane)
+			sig.subscribe(suspenseWaiter{rec: r, fiber: sb.ID}, func() {
+				r.scheduleUpdate(scheduledUpdate{fiber: target, lane: defaultLane})
 			})
 		}
 		r.wip = sb
@@ -1060,11 +1150,15 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 	}
 	if sig.subscribe != nil {
 		target := wip
-		sig.subscribe(suspenseWaiter{rec: r, kind: waitComponent, fiber: wip.ID}, func() {
-			r.schedule(target, defaultLane, true)
+		sig.subscribe(suspenseWaiter{rec: r, fiber: wip.ID}, func() {
+			r.scheduleUpdate(scheduledUpdate{fiber: target, lane: defaultLane, force: true})
 		})
 	}
-	return nil
+	if current == nil {
+		return nil
+	}
+	// The component keeps its last output while it waits, and updates below it still render.
+	return r.bailoutOnAlreadyFinishedWork(current, wip, r.subtreeLanes)
 }
 
 func (r *reconciler) bailoutOnAlreadyFinishedWork(current, wip *fiber, renderLanes laneMask) *fiber {
@@ -1117,31 +1211,28 @@ func (r *reconciler) completeUnitOfWork(unit *fiber) {
 func completeHostNode[P any](
 	r *reconciler, current, wip *fiber,
 	diffFn func(prev, next *P, themeChanged bool) fiberFlags,
-	createFn func(tag string, next P, th Theme) *HostNode,
-	refOf func(*P) any,
-	appendKids bool,
+	createFn func(tag string, next *P, th *Theme) *HostNode,
 ) {
 	th := r.currentTheme()
-	next, _ := wip.PendingProps.(P)
-	if current != nil && wip.StateNode != nil {
-		node, _ := wip.StateNode.(*HostNode)
-		themeChanged := node != nil && node.theme != th
-		if !wip.ClonedWithoutUpdate || themeChanged {
-			prev, _ := current.MemoizedProps.(P)
-			wip.Flags |= diffFn(&prev, &next, themeChanged)
-			if !valuesEqual(refOf(&prev), refOf(&next)) {
-				wip.Flags |= flagRef
-			}
+	next := wip.PendingProps.(*P)
+	if current == nil || wip.StateNode == nil {
+		node := createFn(wip.Name, next, th)
+		wip.StateNode = node
+		if hostPropsRef(next) != nil {
+			wip.Flags |= flagRef
 		}
+		if node.props.AutoFocus {
+			wip.Flags |= flagAutoFocus
+		}
+		appendInitialHostChildren(node, wip)
 		return
 	}
-	node := createFn(wip.Name, next, th)
-	wip.StateNode = node
-	if refOf(&next) != nil {
-		wip.Flags |= flagRef
-	}
-	if appendKids {
-		appendInitialHostChildren(node, wip)
+	themeChanged := !sameTheme(wip.StateNode.(*HostNode).theme, th)
+	if !wip.ClonedWithoutUpdate || themeChanged {
+		wip.Flags |= diffFn(current.MemoizedProps.(*P), next, themeChanged)
+		if !valuesEqual(hostPropsRef(current.MemoizedProps), hostPropsRef(next)) {
+			wip.Flags |= flagRef
+		}
 	}
 }
 
@@ -1156,13 +1247,13 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 		r.popSubtreeLanes(wip)
 
 	case tagHostBox:
-		completeHostNode(r, current, wip, diffHostProps, r.root.host.createBox, func(p *Props) any { return p.Ref }, true)
+		completeHostNode(r, current, wip, diffHostProps, r.root.host.createBox)
 
 	case tagHostText:
-		completeHostNode(r, current, wip, diffHostText, r.root.host.createText, func(p *hostTextPayload) any { return p.props.Ref }, false)
+		completeHostNode(r, current, wip, diffHostText, r.root.host.createText)
 
 	case tagHostPixels:
-		completeHostNode(r, current, wip, diffHostPixels, r.root.host.createPixels, func(p *hostPixelsPayload) any { return p.props.Ref }, false)
+		completeHostNode(r, current, wip, diffHostPixels, r.root.host.createPixels)
 
 	case tagPortal:
 		props, _ := wip.PendingProps.(PortalProps)
@@ -1186,7 +1277,9 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 	var subtreeCtxMask uint64
 	if didBailout {
 		subtreeFlags = current.SubtreeFlags & flagStaticMask
-		childLanes = wip.ChildLanes
+		if wip.Child != nil {
+			childLanes = wip.ChildLanes
+		}
 		subtreeCtxMask = current.subtreeContextMask
 	} else {
 		for ch := wip.Child; ch != nil; ch = ch.Sibling {
@@ -1326,7 +1419,9 @@ func (r *reconciler) arrangeSuspenseList(list *fiber) {
 	}
 	collect(list.Child)
 	natural := func(b *fiber) bool { return b.Suspended && !b.forceFallback }
-	for i, b := range boundaries {
+	// Releasing a boundary changes what the others see, so every gate is settled first.
+	gates := make([]bool, len(boundaries))
+	for i := range boundaries {
 		gated := false
 		switch order {
 		case RevealForwards:
@@ -1342,6 +1437,10 @@ func (r *reconciler) arrangeSuspenseList(list *fiber) {
 				gated = gated || (j != i && natural(o))
 			}
 		}
+		gates[i] = gated
+	}
+	for i, b := range boundaries {
+		gated := gates[i]
 		if gated == b.forceFallback || (gated && b.Suspended) {
 			continue
 		}
@@ -1349,6 +1448,6 @@ func (r *reconciler) arrangeSuspenseList(list *fiber) {
 		if b.Alternate != nil {
 			b.Alternate.forceFallback = gated
 		}
-		r.schedule(b, syncLane, true)
+		r.scheduleUpdate(scheduledUpdate{fiber: b, lane: syncLane, force: true})
 	}
 }

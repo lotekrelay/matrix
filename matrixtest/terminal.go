@@ -10,8 +10,7 @@ import (
 )
 
 // Terminal is an in-memory [matrix.Terminal] backend implementing
-// [matrix.CapabilityProvider], [matrix.CapabilityApplier], [matrix.AltScreenController],
-// and [matrix.ClipboardReader] for deterministic headless tests and benchmarks.
+// [matrix.CapabilityNegotiator], [matrix.ModeSetter] and [matrix.ClipboardReader] for deterministic headless tests and benchmarks.
 // Its methods are safe for concurrent use.
 type Terminal struct {
 	mu        sync.Mutex
@@ -84,10 +83,10 @@ func (m *Terminal) RawMode() bool {
 	return m.rawMode
 }
 
-// SetAltScreen toggles alternate screen mode tracking on the simulated terminal.
-func (m *Terminal) SetAltScreen(enabled bool) {
+// SetModes records the terminal modes the runtime asked for, satisfying [matrix.ModeSetter].
+func (m *Terminal) SetModes(modes matrix.TerminalModes) {
 	m.mu.Lock()
-	m.altScreen = enabled
+	m.altScreen = modes.AltScreen
 	m.mu.Unlock()
 }
 
@@ -243,7 +242,7 @@ func (m *Terminal) SetCapabilities(caps matrix.Capabilities) {
 	m.mu.Unlock()
 }
 
-// ApplyCapabilities satisfies [matrix.CapabilityApplier].
+// ApplyCapabilities replaces the simulated capabilities, satisfying [matrix.CapabilityNegotiator].
 func (m *Terminal) ApplyCapabilities(caps matrix.Capabilities) {
 	m.SetCapabilities(caps)
 }

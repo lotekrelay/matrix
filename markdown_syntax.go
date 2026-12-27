@@ -33,9 +33,10 @@ func DetectLanguage(filename string) string {
 // per line using perceptual colors derived from th. Both Dark and Light OKLCH
 // themes are supported automatically, and a zero-value [Theme] falls back
 // to [DefaultDarkTheme]. Unrecognized languages return plain theme-colored spans.
+// Escape sequences are left out of the spans, as [RichText] leaves them out.
 func Highlight(code, lang string, th Theme) [][]Span {
 	pal := newSyntaxPalette(th)
-	norm := normalizeNewlines(code)
+	norm := stripLines(normalizeNewlines(code))
 	lines := strings.Split(norm, "\n")
 	canon := normalizeLanguage(lang)
 

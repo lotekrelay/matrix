@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Event is a terminal input event accepted by [Root.Dispatch] ([KeyEvent], [MouseEvent],
@@ -24,6 +25,16 @@ const (
 	PhaseCapture
 	PhaseTarget
 	PhaseBubble
+)
+
+// KeyPhase picks which key events that reach the root a [UseKey] subscriber receives.
+type KeyPhase uint8
+
+// KeyPhase constants enumerate the phases of [UseKey].
+const (
+	KeyPhaseBubble  KeyPhase = iota // Presses the focused element let through.
+	KeyPhaseCapture                 // Presses before the focused element handles them, so an application-wide shortcut can take a key a text field would edit with.
+	KeyPhaseRelease                 // Releases the focused element let through.
 )
 
 // ModMask is a bitmask of active keyboard or mouse modifier keys.
@@ -93,20 +104,47 @@ const (
 // KeyEvent represents a keyboard press, repeat, or release event with capture/bubble propagation
 // and Kitty keyboard protocol alternate/base key metadata.
 type KeyEvent struct {
-	Key           Key        // Logical keyboard key.
-	Rune          rune       // Decoded Unicode character for [KeyRune] events.
-	ShiftedRune   rune       // Shifted character reported by the Kitty keyboard protocol, if any.
-	BaseRune      rune       // Unshifted base-layout character reported by the Kitty keyboard protocol, if any.
-	Text          string     // Associated UTF-8 text reported by the Kitty keyboard protocol, if any.
-	Mod           ModMask    // Active keyboard modifier keys.
-	Repeat        bool       // Whether the event is an auto-repeat press.
-	Release       bool       // Whether the event reports a key release.
-	Target        *HostNode  // Deepest node receiving the event.
-	CurrentTarget *HostNode  // Node whose handler is currently executing.
-	Phase         EventPhase // Current capture, target, or bubble propagation phase.
-	TimeStamp     time.Time  // Time the event was dispatched.
+	Key         Key     // Logical keyboard key.
+	Rune        rune    // Decoded Unicode character for [KeyRune] events.
+	ShiftedRune rune    // Shifted character reported by the Kitty keyboard protocol, if any.
+	BaseRune    rune    // Unshifted base-layout character reported by the Kitty keyboard protocol, if any.
+	Text        string  // Associated UTF-8 text reported by the Kitty keyboard protocol, if any.
+	Mod         ModMask // Active keyboard modifier keys.
+	Repeat      bool    // Whether the event is an auto-repeat press.
+	Release     bool    // Whether the event reports a key release.
 
-	eventPropagation
+	lineFeed bool // Read as a \n byte: Ctrl+J, or the end of a line in text that was not typed.
+
+	Propagation
+}
+
+// typed returns the text that the key enters in a text field, or "" if it enters none.
+func (k *KeyEvent) typed() string {
+	if k.Key != KeyRune && k.Key != KeySpace && k.Key != KeyUnknown {
+		return ""
+	}
+	plain := k.Mod&^ModShift == 0
+	if k.Text != "" {
+		// Option and AltGr reach further characters of a key. The Alt of a shortcut leaves its text as it is.
+		composed := k.Mod&(ModAlt|ModSuper) == ModAlt && !strings.EqualFold(k.Text, string(k.Rune)) && k.Text != string(k.ShiftedRune)
+		if plain || composed {
+			return k.Text
+		}
+		return ""
+	}
+	switch {
+	case !plain:
+	case k.Key == KeySpace:
+		return " "
+	case k.Key != KeyRune || k.Rune == 0 || unicode.IsControl(k.Rune):
+	case !k.Mod.Has(ModShift):
+		return string(k.Rune)
+	case k.ShiftedRune != 0:
+		return string(k.ShiftedRune)
+	default:
+		return string(unicode.ToUpper(k.Rune))
+	}
+	return ""
 }
 
 // String formats the key event in canonical shortcut notation (e.g. "ctrl+k", "shift+tab", "f12").
@@ -122,6 +160,9 @@ func (k KeyEvent) String() string {
 		parts = append(parts, "super")
 	}
 
+	if t := []rune(k.typed()); k.Key == KeyRune && k.Mod&^ModShift == 0 && len(t) == 1 {
+		k.Rune = t[0]
+	}
 	isUpperASCII := k.Key == KeyRune && k.Rune >= 'A' && k.Rune <= 'Z'
 	if k.Key != KeyBackTab {
 		if isUpperASCII {
@@ -199,7 +240,7 @@ func (k KeyEvent) Matches(pattern string) bool {
 	}
 	if k.BaseRune != 0 && k.BaseRune != k.Rune {
 		alt := k
-		alt.Rune = k.BaseRune
+		alt.Rune, alt.ShiftedRune, alt.Text = k.BaseRune, 0, ""
 		if strings.EqualFold(alt.String(), canon) {
 			return true
 		}
@@ -243,34 +284,23 @@ type MouseEvent struct {
 	Button         MouseButton // Physical mouse button involved in the gesture.
 	Action         MouseAction // Pointer action (press, release, move, drag, or wheel).
 	Mod            ModMask     // Active keyboard modifier keys.
-	Target         *HostNode   // Deepest hit-tested node.
-	CurrentTarget  *HostNode   // Node whose handler is currently executing.
-	Phase          EventPhase  // Current capture, target, or bubble propagation phase.
-	TimeStamp      time.Time   // Time the event was dispatched.
+	Clicks         int         // How many times in a row Button was pressed on the same cell: 2 for a double click. The runtime sets it on presses and on the drags, release and click that follow.
 
-	eventPropagation
+	Propagation
 }
 
 // FocusEvent reports keyboard focus moving onto ([Props.OnFocus]) or off ([Props.OnBlur]) a node.
 type FocusEvent struct {
-	Target        *HostNode  // Node gaining or losing focus.
-	CurrentTarget *HostNode  // Node whose handler is currently executing.
-	RelatedTarget *HostNode  // Node focus moved from or moved to.
-	Phase         EventPhase // Current capture, target, or bubble propagation phase.
-	TimeStamp     time.Time  // Time the event was dispatched.
+	RelatedTarget *HostNode // Node focus moved from or moved to.
 
-	eventPropagation
+	Propagation
 }
 
 // PasteEvent carries text delivered via terminal bracketed paste mode (including dropped file paths).
 type PasteEvent struct {
-	Text          string     // Pasted text payload.
-	Target        *HostNode  // Focused node receiving the paste.
-	CurrentTarget *HostNode  // Node whose handler is currently executing.
-	Phase         EventPhase // Current capture, target, or bubble propagation phase.
-	TimeStamp     time.Time  // Time the event was dispatched.
+	Text string // Pasted text payload.
 
-	eventPropagation
+	Propagation
 }
 
 // ResizeEvent is emitted whenever the terminal viewport dimensions change (or after SIGCONT resume).
@@ -285,9 +315,10 @@ type DroppedPath struct {
 	IsDir bool   // True when Path refers to a directory.
 }
 
-// ParseDroppedEntries extracts existing file and directory paths from pasted drag-and-drop text
-// (handling shell-quoted tokens, file:// URIs, and leading ~ home directory expansion).
-func ParseDroppedEntries(text string) []DroppedPath {
+// ParseDroppedPaths extracts the existing files and directories named in pasted text, which is
+// how a terminal delivers files dragged and dropped onto it (handling shell-quoted tokens,
+// file:// URIs, and leading ~ home directory expansion).
+func ParseDroppedPaths(text string) []DroppedPath {
 	var out []DroppedPath
 	for _, word := range splitShellWords(text) {
 		if u, err := url.Parse(word); err == nil && u.Scheme == "file" {
@@ -308,36 +339,59 @@ func ParseDroppedEntries(text string) []DroppedPath {
 	return out
 }
 
-// ParseDroppedPaths extracts existing regular file paths from pasted text delivered when files
-// are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs, and
-// leading ~ home directory expansion).
-func ParseDroppedPaths(text string) []string {
-	entries := ParseDroppedEntries(text)
-	var out []string
-	for _, entry := range entries {
-		if !entry.IsDir {
-			out = append(out, entry.Path)
-		}
-	}
-	return out
-}
+// releasesLeft reports whether a release ends a press of the left button. A terminal without
+// SGR mouse reporting does not say which button was released, so that counts too.
+func (e MouseEvent) releasesLeft() bool { return e.Button == MouseLeft || e.Button == MouseNone }
 
-type eventPropagation struct {
+// Propagation is the part every event shares: which node it is for and where its walk through the
+// tree is. The runtime fills it in.
+type Propagation struct {
+	Target        *HostNode  // Deepest node receiving the event: the node hit, focused, or gaining or losing focus.
+	CurrentTarget *HostNode  // Node whose handler is currently executing.
+	Phase         EventPhase // Current capture, target, or bubble propagation phase.
+	TimeStamp     time.Time  // Time the event was dispatched.
+
 	stopped   bool
 	prevented bool
 }
 
+func (p *Propagation) propagation() *Propagation { return p }
+
 // StopPropagation stops the event from reaching any further node or subscriber.
-func (e *eventPropagation) StopPropagation() { e.stopped = true }
+func (p *Propagation) StopPropagation() { p.stopped = true }
 
 // PropagationStopped reports whether StopPropagation has been called.
-func (e *eventPropagation) PropagationStopped() bool { return e.stopped }
+func (p *Propagation) PropagationStopped() bool { return p.stopped }
 
-// PreventDefault cancels the runtime's default action for the event.
-func (e *eventPropagation) PreventDefault() { e.prevented = true }
+// PreventDefault cancels what the runtime does with the event after its handlers: a mouse press
+// focuses the element it hits, the wheel scrolls, and keys move the focus, scroll, suspend or
+// interrupt.
+func (p *Propagation) PreventDefault() { p.prevented = true }
+
+// consume keeps the event from everything after the handler that acted on it.
+func (p *Propagation) consume() { p.stopped, p.prevented = true, true }
 
 // DefaultPrevented reports whether PreventDefault has been called.
-func (e *eventPropagation) DefaultPrevented() bool { return e.prevented }
+func (p *Propagation) DefaultPrevented() bool { return p.prevented }
+
+// wheel returns which way a wheel event scrolls sideways, -1 or 1, or by how many rows it scrolls. With
+// Shift the wheel goes sideways.
+func (e *MouseEvent) wheel() (dirX, rows int) {
+	switch e.Action {
+	case MouseWheelUp:
+		rows = -wheelStep
+	case MouseWheelDown:
+		rows = wheelStep
+	case MouseWheelLeft:
+		dirX = -1
+	case MouseWheelRight:
+		dirX = 1
+	}
+	if rows != 0 && e.Mod.Has(ModShift) {
+		return rows / wheelStep, 0
+	}
+	return dirX, rows
+}
 
 func (k KeyEvent) isInputEvent()  {}
 func (MouseEvent) isInputEvent()  {}

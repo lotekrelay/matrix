@@ -2,48 +2,30 @@ package matrix
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
-
-// ScrollAlign selects how [ViewportHandle.ScrollToIndex] positions the target item within the viewport.
-type ScrollAlign uint8
-
-// ScrollAlign constants configure [ViewportHandle.ScrollToIndex].
-const (
-	ScrollAlignAuto   ScrollAlign = iota // Minimal scroll to bring the item into view.
-	ScrollAlignStart                     // Align the item's top edge with the top of the viewport.
-	ScrollAlignCenter                    // Center the item vertically within the viewport.
-	ScrollAlignEnd                       // Align the item's bottom edge with the bottom of the viewport.
-)
-
-// ViewportHandle exposes imperative scroll controls on a mounted [VirtualViewport].
-type ViewportHandle struct {
-	ScrollToIndex func(index int, align ScrollAlign) // Scrolls to bring item index into view.
-	ScrollToEnd   func()                             // Scrolls to the bottom and re-engages FollowEnd when enabled.
-	AtBottom      func() bool                        // Reports whether the viewport is currently at the bottom.
-}
 
 // VirtualViewportProps configures a [VirtualViewport] over immutable items measured in terminal rows.
 type VirtualViewportProps[T any] struct {
-	Items          []T                         // Immutable slice of items to render.
-	ItemKey        func(T) string              // Stable identity key enabling scroll anchoring across updates.
-	ItemHeight     func(T) int                 // Row height per item in terminal cells (defaults to 1).
-	EstimateHeight func(item T, width int) int // Initial row height estimate per item for measured dynamic-height rows.
-	FollowEnd      bool                        // Stays pinned to the bottom as items append or grow until the user scrolls up.
-	Overscan       int                         // Extra items rendered above and below the visible window.
-	Group          func(T) string              // Optional sticky heading label for the first visible item.
-	RenderItem     func(T, int) Node           // Renders the item at index; defaults to formatted text when nil.
-	ID             string                      // Focus identifier for the viewport.
-	AutoFocus      bool                        // Focus the viewport when mounted.
-	Style          Style                       // Container layout and appearance overrides.
-	OnScroll       func(first, offset int)     // Invoked on scroll with the first visible item index and row offset within it.
-	OnRangeChange  func(start, end int)        // Invoked when the rendered item index range [start, end) changes.
-	OnAtBottom     func(bool)                  // Invoked when the viewport enters or leaves the bottommost scroll offset.
-	HandleRef      *Ref[*ViewportHandle]       // Populated with imperative scroll controls while mounted.
+	Items            []T                         // Immutable slice of items to render.
+	ItemKey          func(T) string              // Stable identity key enabling scroll anchoring across updates.
+	ItemHeight       func(T) int                 // Row height per item in terminal cells (defaults to 1).
+	EstimateHeight   func(item T, width int) int // Initial row height estimate per item for measured dynamic-height rows.
+	FollowEnd        bool                        // Stays pinned to the bottom as items append or grow until the user scrolls up.
+	Overscan         int                         // Extra items rendered above and below the visible window.
+	Group            func(T) string              // Optional sticky heading label for the first visible item.
+	RenderItem       func(T, int) Node           // Renders the item at index; defaults to formatted text when nil.
+	ID               string                      // Focus identifier for the viewport.
+	AutoFocus        bool                        // Focus the viewport when mounted.
+	Style            Style                       // Container layout and appearance overrides.
+	OnScroll         func(first, offset int)     // Invoked with the first visible item index and row offset within it whenever scrolling, by the user, the handle, or FollowEnd, changes them.
+	OnRangeChange    func(start, end int)        // Invoked when the rendered item index range [start, end) changes.
+	OnAtBottomChange func(bool)                  // Invoked when the viewport enters or leaves the bottommost scroll offset.
+	HandleRef        *Ref[*ScrollHandle]         // Populated with imperative scroll controls while mounted.
 }
 
 // VirtualViewport renders variable-height rows. Indexing costs O(n) when
@@ -51,19 +33,18 @@ type VirtualViewportProps[T any] struct {
 func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 	return genericComponent("VirtualViewport", props, func(c *Ctx, p VirtualViewportProps[T]) Node {
 		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+		ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, false)
 		ref, r := UseMeasure(c)
 		bodyRef, bodyRect := UseMeasure(c)
 		measureCache := useOnce(c, func() *measuredHeights { return &measuredHeights{heights: make(map[string]int)} })
 		measureRev, bumpMeasure := UseUpdater(c, uint64(0))
-		_, bumpPos := UseUpdater(c, uint64(0))
 		itemsRevRef := UseRef(c, uint64(0))
 		itemsRev := UseMemo(c, func() uint64 {
 			itemsRevRef.Current++
 			return itemsRevRef.Current
 		}, p.Items)
 
-		boxStyle := fillStyle(p.Style)
+		boxStyle := boundStyle(fillStyle(p.Style))
 		innerRect := r
 		if !r.Empty() {
 			innerRect = r.Inset(boxStyle.borderInsetsAt(r.W, r.H)).Inset(boxStyle.Padding)
@@ -75,16 +56,7 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			if !r.Empty() && innerRect.W > 0 {
 				innerW = innerRect.W
 			} else {
-				winW := 80
-				if svc := c.services(); svc != nil {
-					if w := svc.WindowSize().W; w > 0 {
-						winW = w
-					}
-				}
-				if w, ok := boxStyle.Width.Resolve(winW); ok && w > 0 {
-					winW = w
-				}
-				innerW = max(1, winW-boxStyle.borderInsets().Horizontal()-boxStyle.Padding.Horizontal())
+				innerW = max(1, unmeasuredWidth(c, boxStyle.Width)-boxStyle.borderInsets().Horizontal()-boxStyle.Padding.Horizontal())
 			}
 		}
 		indexW := 0
@@ -95,54 +67,68 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			return indexRows(p, innerW, measureCache, itemsRev)
 		}, p.Items, p.ItemKey, p.ItemHeight, p.EstimateHeight, indexW, measureRev)
 
-		anchorRef := UseRef(c, viewportAnchor{following: p.FollowEnd, followSet: p.FollowEnd})
+		pos := UseRef(c, startPos(p.FollowEnd, 0, ""))
+		shownRef := UseRef(c, shownRows{})
+		scrolledRef := UseRef(c, [2]int{})
 		pendingScrollRef := UseRef(c, (*pendingIndexScroll)(nil))
 		measureDirtyRef := UseRef(c, false)
 		lastRangeRef := UseRef(c, viewportItemRange{})
-		atBottomRef := UseRef(c, atBottomState{})
-		actionsRef := UseRef(c, viewportActions{})
 
-		page := max(1, innerH)
+		page, height := viewRows(r, innerH, 1, 1)
 		grouped := p.Group != nil && page > 1 && len(p.Items) > 0
 		if grouped {
-			page--
+			page, height = page-1, height-1
 		}
-		total := ix.offsets[len(p.Items)]
-		maxTop := max(0, total-page)
-		clamp := func(n int) int { return max(0, min(n, maxTop)) }
-
-		curAnchor := anchorRef.Current
-		following := curAnchor.following
-		if p.FollowEnd != curAnchor.followSet {
-			following = p.FollowEnd
-		}
-		var top int
-		if p.FollowEnd && following {
-			top = maxTop
-		} else {
-			top = clamp(curAnchor.resolve(ix))
-		}
-		if pending := pendingScrollRef.Current; pending != nil && len(p.Items) > 0 && (curAnchor.index != ix || curAnchor.page != page) {
-			idx := -1
-			if p.ItemKey != nil {
-				if j, ok := ix.byKey[pending.key]; ok {
-					idx = j
+		view := useScroller(c, scrollerOpts{
+			pos: pos, at: pos.Current,
+			total: ix.offsets[len(p.Items)], page: page, height: height, follow: p.FollowEnd,
+			resolve: func(at *scrollPos) {
+				was := shownRef.Current
+				if !at.following {
+					at.top = was.index.moved(at.top, ix)
 				}
-			} else if pending.itemsRev == itemsRev && pending.index >= 0 && pending.index < len(p.Items) {
-				idx = pending.index
-			}
-			if idx >= 0 {
-				top, _, _ = alignItemTop(ix, idx, pending.align, top, page, maxTop)
-				following = p.FollowEnd && top >= maxTop
-			}
-		}
-		committedAnchor := viewportAnchor{
-			index:     ix,
-			top:       top,
-			page:      page,
-			following: following,
-			followSet: p.FollowEnd,
-		}
+				pending := pendingScrollRef.Current
+				if pending == nil || was.index == ix && was.page == page {
+					return
+				}
+				i, ok := ix.byKey[pending.key]
+				if p.ItemKey == nil {
+					i, ok = pending.index, pending.itemsRev == itemsRev
+				}
+				if ok {
+					maxTop := max(0, ix.offsets[len(p.Items)]-page)
+					top, _, _ := alignTop(ix.offsets[i], ix.offsets[i+1], pending.align, at.top, page)
+					at.top = clamp(top, 0, maxTop)
+					at.following = p.FollowEnd && at.top == maxTop
+				}
+			},
+			items: len(p.Items),
+			span:  func(i int) (int, int) { return ix.offsets[i], ix.offsets[i+1] - ix.offsets[i] },
+			// Rows on the way to an item can turn out higher or lower than estimated, so it is aimed at
+			// again until they are measured.
+			aim: func(i int, align ScrollAlign) {
+				pendingScrollRef.Current = nil
+				if dynamic && i >= 0 {
+					pendingScrollRef.Current = &pendingIndexScroll{
+						key: rowKey(p.ItemKey, p.Items[i], i), index: i, align: align, itemsRev: itemsRev,
+					}
+				}
+			},
+			onScroll: func(to ScrollOffset) {
+				if len(p.Items) == 0 {
+					return
+				}
+				i := min(ix.at(to.Y), len(p.Items)-1)
+				if at := [2]int{i, to.Y - ix.offsets[i]}; at != scrolledRef.Current {
+					scrolledRef.Current = at
+					if p.OnScroll != nil {
+						p.OnScroll(at[0], at[1])
+					}
+				}
+			},
+			onAtBottom: p.OnAtBottomChange, handle: p.HandleRef,
+		})
+		top := view.top
 
 		first := 0
 		visEnd := 0
@@ -157,130 +143,11 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 		renderStart := max(0, first-overscan)
 		renderEnd := min(len(p.Items), visEnd+overscan)
 
-		move := func(y int) {
-			pendingScrollRef.Current = nil
-			prev := anchorRef.Current
-			y = clamp(y)
-			nextFollow := p.FollowEnd && y >= maxTop
-			next := viewportAnchor{
-				index:     ix,
-				top:       y,
-				page:      page,
-				following: nextFollow,
-				followSet: p.FollowEnd,
-			}
-			if y == prev.top && nextFollow == prev.following && prev.followSet == p.FollowEnd {
-				return
-			}
-			anchorRef.Current = next
-			bumpPos(incrementCounter)
-			if y != prev.top && p.OnScroll != nil && len(p.Items) > 0 {
-				i := min(ix.at(y), len(p.Items)-1)
-				p.OnScroll(i, y-ix.offsets[i])
-			}
-		}
-		scrollToIndex := func(index int, align ScrollAlign) {
-			if len(p.Items) == 0 {
-				return
-			}
-			index = max(0, min(index, len(p.Items)-1))
-			prev := anchorRef.Current
-			targetTop, resolvedAlign, track := alignItemTop(ix, index, align, prev.top, page, maxTop)
-			if track && (dynamic || r.Empty()) {
-				pendingScrollRef.Current = &pendingIndexScroll{
-					key:      rowKey(p.ItemKey, p.Items[index], index),
-					index:    index,
-					align:    resolvedAlign,
-					itemsRev: itemsRev,
-				}
-			} else {
-				pendingScrollRef.Current = nil
-			}
-			nextFollow := p.FollowEnd && targetTop >= maxTop
-			next := viewportAnchor{
-				index:     ix,
-				top:       targetTop,
-				page:      page,
-				following: nextFollow,
-				followSet: p.FollowEnd,
-			}
-			if targetTop == prev.top && nextFollow == prev.following && prev.followSet == p.FollowEnd {
-				return
-			}
-			anchorRef.Current = next
-			bumpPos(incrementCounter)
-			if targetTop != prev.top && p.OnScroll != nil {
-				i := min(ix.at(targetTop), len(p.Items)-1)
-				p.OnScroll(i, targetTop-ix.offsets[i])
-			}
-		}
-		scrollToEnd := func() {
-			if len(p.Items) > 0 && (dynamic || r.Empty()) {
-				last := len(p.Items) - 1
-				pendingScrollRef.Current = &pendingIndexScroll{
-					key:      rowKey(p.ItemKey, p.Items[last], last),
-					index:    last,
-					align:    ScrollAlignEnd,
-					itemsRev: itemsRev,
-				}
-			} else {
-				pendingScrollRef.Current = nil
-			}
-			prev := anchorRef.Current
-			targetTop := maxTop
-			nextFollow := p.FollowEnd
-			next := viewportAnchor{
-				index:     ix,
-				top:       targetTop,
-				page:      page,
-				following: nextFollow,
-				followSet: p.FollowEnd,
-			}
-			if targetTop == prev.top && nextFollow == prev.following && prev.followSet == p.FollowEnd {
-				return
-			}
-			anchorRef.Current = next
-			bumpPos(incrementCounter)
-			if targetTop != prev.top && p.OnScroll != nil && len(p.Items) > 0 {
-				i := min(ix.at(targetTop), len(p.Items)-1)
-				p.OnScroll(i, targetTop-ix.offsets[i])
-			}
-		}
-		atBottom := func() bool {
-			return anchorRef.Current.top >= maxTop
-		}
-
 		UseInsertionEffect(c, func() Cleanup {
-			anchorRef.Current = committedAnchor
+			shownRef.Current = shownRows{ix, page}
 			measureDirtyRef.Current = false
-			actionsRef.Current = viewportActions{
-				scrollToIndex: scrollToIndex,
-				scrollToEnd:   scrollToEnd,
-				atBottom:      atBottom,
-			}
 			return nil
 		})
-		UseImperativeHandle(c, p.HandleRef, func() *ViewportHandle {
-			return &ViewportHandle{
-				ScrollToIndex: func(index int, align ScrollAlign) {
-					if fn := actionsRef.Current.scrollToIndex; fn != nil {
-						fn(index, align)
-					}
-				},
-				ScrollToEnd: func() {
-					if fn := actionsRef.Current.scrollToEnd; fn != nil {
-						fn()
-					}
-				},
-				AtBottom: func() bool {
-					if fn := actionsRef.Current.atBottom; fn != nil {
-						return fn()
-					}
-					return false
-				},
-			}
-		}, OnMount)
-
 		UseLayoutEffect(c, func() Cleanup {
 			if r.Empty() {
 				return nil
@@ -295,24 +162,18 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			return nil
 		}, renderStart, renderEnd, r.Empty())
 
-		atBottomNow := top >= maxTop
-		UseLayoutEffect(c, func() Cleanup {
-			if r.Empty() {
-				return nil
-			}
-			st := atBottomRef.Current
-			if !st.known {
-				atBottomRef.Current = atBottomState{known: true, value: atBottomNow}
-				return nil
-			}
-			if st.value != atBottomNow {
-				atBottomRef.Current.value = atBottomNow
-				if p.OnAtBottom != nil {
-					p.OnAtBottom(atBottomNow)
+		// Heights are kept for the items there are.
+		UseEffect(c, func() Cleanup {
+			maps.DeleteFunc(measureCache.heights, func(key string, _ int) bool {
+				if p.ItemKey != nil {
+					_, ok := ix.byKey[key]
+					return !ok
 				}
-			}
+				i, _ := strconv.Atoi(key)
+				return i >= len(p.Items)
+			})
 			return nil
-		}, atBottomNow, r.Empty())
+		}, ix)
 
 		// Clear pending ScrollToIndex re-alignment once layout measurement converges and paints.
 		UseEffect(c, func() Cleanup {
@@ -322,33 +183,9 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			return nil
 		})
 
-		keys := func(ev *KeyEvent) {
-			if ev.Mod&(ModAlt|ModCtrl|ModSuper) != 0 {
-				return
-			}
-			curTop := anchorRef.Current.top
-			switch ev.Key {
-			case KeyUp:
-				move(curTop - 1)
-			case KeyDown:
-				move(curTop + 1)
-			case KeyPageUp:
-				move(curTop - page)
-			case KeyPageDown:
-				move(curTop + page)
-			case KeyHome:
-				move(0)
-			case KeyEnd:
-				scrollToEnd()
-			default:
-				return
-			}
-			ev.StopPropagation()
-			ev.PreventDefault()
-		}
 		var heading Node
 		if grouped {
-			heading = Text(p.Group(p.Items[first]), NewStyle().H(1).Fixed().Truncate().Bold().FGColor(th.Primary))
+			heading = Text(p.Group(p.Items[first]), NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapTruncate).Bold().FGColor(th.Primary))
 		}
 		rows := make([]Node, 0, renderEnd-renderStart)
 		for i := renderStart; i < renderEnd; i++ {
@@ -363,7 +200,7 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 			rowH := ix.offsets[i+1] - ix.offsets[i]
 			measureRow := dynamic && (p.ItemHeight == nil || p.ItemHeight(val) <= 0)
 			if measureRow {
-				st := NewStyle().Absolute().TopOffset(ix.offsets[i] - top).WPct(100)
+				st := NewStyle().Absolute().TopOffset(ix.offsets[i] - top).W(Pct(100))
 				key := k
 				expectedH := rowH
 				rows = append(rows, Box(Props{
@@ -391,30 +228,31 @@ func VirtualViewport[T any](props VirtualViewportProps[T]) *Element {
 					},
 				}, child))
 			} else {
-				st := NewStyle().Absolute().TopOffset(ix.offsets[i] - top).H(rowH).WPct(100).Clip()
+				st := NewStyle().Absolute().TopOffset(ix.offsets[i] - top).H(Cells(rowH)).W(Pct(100)).Clip()
 				rows = append(rows, Box(Props{Style: st, Key: k}, child))
 			}
 		}
 		var body Node
 		if dynamic {
-			body = Col(Props{Ref: bodyRef, Style: NewStyle().Flex(1).HPct(100).Clip()}, rows...)
+			body = Col(Props{Ref: bodyRef, Style: NewStyle().Flex(1).H(Pct(100)).Clip()}, rows...)
 		} else {
 			body = rowBody(rows, nil)
 		}
-		return Col(Props{Style: boxStyle, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnKeyDown: keys,
-			OnWheel: wheelRows(func(delta int) { move(anchorRef.Current.top + delta) })}, heading,
-			Row(Props{Style: NewStyle().WPct(100).Grow(1).Clip()}, body, useScrollbar(c, page, page, total, top, move)))
+		ctl.props.Style, ctl.props.Ref = boxStyle, ref
+		ctl.props.OnKeyDown, ctl.props.OnWheel = view.keyDown, view.wheel
+		return Col(ctl.props, heading,
+			Row(Props{Style: NewStyle().W(Pct(100)).Grow(1).MinH(Cells(0)).Clip()}, body, view.bar))
 	})
 }
 
 // StreamProps configures a [Stream] log viewer with optional ANSI styling,
 // soft-wrapping, gutter columns, built-in search, and custom range highlighting.
 type StreamProps struct {
-	Lines              []string                                 // Append-only sequence of logical lines to display.
+	Lines              []string                                 // Logical lines to display. What is known of a line is kept while lines are added at the end and dropped from the front.
 	ANSI               bool                                     // Parse ANSI SGR and OSC 8 escape sequences into styled spans.
 	SoftWrap           bool                                     // Wrap long lines across multiple visual rows.
 	LeftGutter         func(line int) Node                      // Optional left gutter column rendered per logical line.
-	Searchable         bool                                     // Enable the '/' inline search bar and n/N match navigation.
+	Searchable         bool                                     // Enable the '/' inline search bar and n/N match navigation. It finds the query as it is typed, with its spaces.
 	SearchQuery        *string                                  // Controlled search query owned by the parent.
 	DefaultSearchQuery string                                   // Initial uncontrolled search query.
 	OnSearchChange     func(string)                             // Invoked whenever the search query changes.
@@ -423,12 +261,18 @@ type StreamProps struct {
 	AutoFocus          bool                                     // Focus the stream container when mounted.
 	Style              Style                                    // Container layout and appearance overrides.
 	OnSelect           func(first, last int)                    // Invoked with the inclusive selected line range on selection change.
-	OnCopy             func(text string)                        // Invoked with the copied text when the user presses y.
+	OnAtBottomChange   func(bool)                               // Invoked when the viewport enters or leaves the bottommost scroll offset.
+	HandleRef          *Ref[*ScrollHandle]                      // Populated with imperative scroll controls while mounted.
+	OnCopy             func(text string, err error)             // Invoked with the text when the user presses y, and the error if it did not reach the clipboard.
 }
 
 // Stream follows new lines until the user scrolls back. Select with the
 // mouse or arrows, extend with Shift, copy with y, search with / and n/N,
-// and resume following with End.
+// and resume following with End or by scrolling to the bottom. A selection stays with its lines and ends
+// when one of them changes or all of them are gone.
+//
+// Unlike the fuzzy filter of a [VirtualList] or [Table], a search hides no line, so that a match keeps the lines
+// around it: Enter goes to the first match, and neither a new query nor Escape, which clears it, moves the cursor.
 func Stream(props StreamProps) *Element { return streamComp(props) }
 
 type rowIndex struct {
@@ -454,12 +298,6 @@ type pendingIndexScroll struct {
 	index    int
 	align    ScrollAlign
 	itemsRev uint64
-}
-
-type viewportActions struct {
-	scrollToIndex func(index int, align ScrollAlign)
-	scrollToEnd   func()
-	atBottom      func() bool
 }
 
 func indexRows[T any](p VirtualViewportProps[T], innerW int, mc *measuredHeights, itemsRev uint64) *rowIndex {
@@ -506,155 +344,32 @@ func (ix *rowIndex) at(top int) int {
 	return sort.Search(len(ix.offsets)-1, func(i int) bool { return ix.offsets[i+1] > top })
 }
 
-type viewportAnchor struct {
-	index     *rowIndex
-	top       int
-	page      int
-	following bool
-	followSet bool
+// shownRows is what a [VirtualViewport] rendered.
+type shownRows struct {
+	index *rowIndex
+	page  int
 }
 
-func (a viewportAnchor) resolve(ix *rowIndex) int {
-	old := a.index
-	if old == nil || old == ix || len(old.offsets) <= 1 || len(ix.offsets) <= 1 {
-		return a.top
+// moved returns where the row at top of ix is in to.
+func (ix *rowIndex) moved(top int, to *rowIndex) int {
+	if ix == nil || ix == to || len(ix.offsets) <= 1 || len(to.offsets) <= 1 {
+		return top
 	}
-	i := old.at(a.top)
-	if i >= len(old.offsets)-1 {
-		i = len(old.offsets) - 2
+	i := min(ix.at(top), len(ix.offsets)-2)
+	j, ok := i, ix.itemsRev == to.itemsRev && i < len(to.offsets)-1
+	if len(ix.keys) > 0 && len(to.byKey) > 0 {
+		j, ok = to.byKey[ix.keys[i]]
 	}
-	if len(old.keys) > 0 && len(ix.byKey) > 0 && i < len(old.keys) {
-		if j, ok := ix.byKey[old.keys[i]]; ok {
-			return min(ix.offsets[j]+a.top-old.offsets[i], ix.offsets[j+1]-1)
-		}
-	} else if old.itemsRev == ix.itemsRev && i < len(ix.offsets)-1 {
-		return min(ix.offsets[i]+a.top-old.offsets[i], ix.offsets[i+1]-1)
+	if !ok {
+		return top
 	}
-	return a.top
+	return min(to.offsets[j]+top-ix.offsets[i], to.offsets[j+1]-1)
 }
 
-func alignItemTop(ix *rowIndex, index int, align ScrollAlign, curTop, page, maxTop int) (int, ScrollAlign, bool) {
-	itemTop := ix.offsets[index]
-	itemBottom := ix.offsets[index+1]
-	itemH := itemBottom - itemTop
-	var target int
-	resolved := align
-	switch align {
-	case ScrollAlignStart:
-		target = itemTop
-	case ScrollAlignCenter:
-		target = itemTop - (page-itemH)/2
-	case ScrollAlignEnd:
-		target = itemBottom - page
-	default:
-		switch {
-		case (itemTop >= curTop && itemBottom <= curTop+page) || (itemTop <= curTop && itemBottom >= curTop+page):
-			return max(0, min(curTop, maxTop)), ScrollAlignAuto, false
-		case itemTop < curTop:
-			target = itemTop
-			resolved = ScrollAlignStart
-		default:
-			if itemH > page {
-				target = itemTop
-				resolved = ScrollAlignStart
-			} else {
-				target = itemBottom - page
-				resolved = ScrollAlignEnd
-			}
-		}
-	}
-	return max(0, min(target, maxTop)), resolved, true
-}
-
-func isASCIIString(s string) bool {
-	for i := range len(s) {
-		if s[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCIIByte(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
-// findSearchRanges returns non-overlapping case-insensitive byte intervals matching query in s.
-// If limit > 0, scanning stops once limit matches are collected.
-func findSearchRanges(s, query string, st Style, limit int) []StyleRange {
-	if query == "" || len(s) == 0 {
-		return nil
-	}
-	var out []StyleRange
-	if isASCIIString(query) && isASCIIString(s) {
-		ql := len(query)
-		if ql > len(s) {
-			return nil
-		}
-		first := lowerASCIIByte(query[0])
-		for i := 0; i <= len(s)-ql; {
-			if lowerASCIIByte(s[i]) != first {
-				i++
-				continue
-			}
-			match := true
-			for j := 1; j < ql; j++ {
-				if lowerASCIIByte(s[i+j]) != lowerASCIIByte(query[j]) {
-					match = false
-					break
-				}
-			}
-			if match {
-				out = append(out, StyleRange{Start: i, End: i + ql, Style: st})
-				if limit > 0 && len(out) >= limit {
-					return out
-				}
-				i += ql
-			} else {
-				i++
-			}
-		}
-		return out
-	}
-
-	qr := []rune(strings.ToLower(query))
-	if len(qr) == 0 {
-		return nil
-	}
-	type runePos struct {
-		r   rune
-		off int
-	}
-	sr := make([]runePos, 0, len(s))
-	for off, r := range s {
-		sr = append(sr, runePos{r: unicode.ToLower(r), off: off})
-	}
-	ql := len(qr)
-	for i := 0; i <= len(sr)-ql; {
-		match := true
-		for j := range ql {
-			if sr[i+j].r != qr[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			start := sr[i].off
-			end := len(s)
-			if i+ql < len(sr) {
-				end = sr[i+ql].off
-			}
-			out = append(out, StyleRange{Start: start, End: end, Style: st})
-			if limit > 0 && len(out) >= limit {
-				return out
-			}
-			i += ql
-		} else {
-			i++
-		}
+// findSearchRanges returns the non-overlapping byte intervals of s that contain query, whatever the case.
+func findSearchRanges(s string, query foldedQuery, st Style) (out []StyleRange) {
+	for start, end := query.in(s, 0); start >= 0; start, end = query.in(s, end) {
+		out = append(out, StyleRange{Start: start, End: end, Style: st})
 	}
 	return out
 }
@@ -665,7 +380,7 @@ func applyRangesToSpans(spans []Span, base Style, ranges []StyleRange) []Span {
 	if len(spans) == 0 || len(ranges) == 0 {
 		return spans
 	}
-	if len(spans) == 1 && spans[0].Style.Equal(Style{}) {
+	if len(spans) == 1 && sameStyle(&spans[0].Style, &Style{}) {
 		return StyleRanges(spans[0].Text, base, ranges...)
 	}
 	out := make([]Span, 0, len(spans)+len(ranges))
@@ -703,13 +418,13 @@ func joinSpanText(spans []Span) string {
 		return spans[0].Text
 	}
 	n := 0
-	for _, sp := range spans {
-		n += len(sp.Text)
+	for i := range spans {
+		n += len(spans[i].Text)
 	}
 	var sb strings.Builder
 	sb.Grow(n)
-	for _, sp := range spans {
-		sb.WriteString(sp.Text)
+	for i := range spans {
+		sb.WriteString(spans[i].Text)
 	}
 	return sb.String()
 }
@@ -726,13 +441,13 @@ type streamVisualRow struct {
 	grapheme int
 	lineIdx  int
 	subRow   int
-	text     string
-	spans    []Span
+	line     textLine
 }
 
 var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+	words := UseWords(c)
+	ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, false)
 	bodyRef, bodyRect := UseMeasure(c)
 	clipboard := UseClipboard(c)
 
@@ -742,25 +457,17 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	gutterWState, setGutterW := UseState(c, 0)
 	gutterStateRef := UseRef(c, streamGutterState{})
 
-	hasSearch := p.Searchable || p.SearchQuery != nil || p.DefaultSearchQuery != ""
 	fb := useFilterBar(c, filterBarOpts{
-		Enabled:      hasSearch,
-		Interactive:  p.Searchable,
-		ParentID:     focus.ID,
-		ParentFocus:  focus.Focused,
-		FocusParent:  focus.Focus,
-		Query:        p.SearchQuery,
-		DefaultQuery: p.DefaultSearchQuery,
-		OnChange:     p.OnSearchChange,
+		Parent: ctl.focus, Interactive: p.Searchable,
+		Query: p.SearchQuery, DefaultQuery: p.DefaultSearchQuery, OnChange: p.OnSearchChange,
 	})
-	activeQuery := ""
-	if hasSearch {
-		activeQuery = fb.query
-	}
+
+	history := UseRef(c, &streamIndex{log: &streamLog{}})
+	log, changed := history.Current.log.follow(p.Lines)
 
 	prevGS := gutterStateRef.Current
 	hasGutter := p.LeftGutter != nil
-	lineCount := len(p.Lines)
+	lineCount := len(log.lines)
 
 	nextGS := prevGS
 	gutterW := gutterWState
@@ -783,47 +490,74 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	}
 	availW := bodyRect.W
 	if availW <= 0 {
-		winW := 80
-		if svc := c.services(); svc != nil {
-			if w := svc.WindowSize().W; w > 0 {
-				winW = w
-			}
-		}
-		availW = max(1, winW-1)
+		availW = max(1, unmeasuredWidth(c, Auto())-1)
 	}
 	wrapW := max(1, availW-gutterW)
 
-	useStyledWrap := p.ANSI || p.Highlights != nil || activeQuery != ""
-	matchLines, searchPending := useStreamSearch(c, p.Lines, activeQuery, p.ANSI)
-	page := max(1, bodyRect.H)
-	if bodyRect.H <= 0 {
-		page = 12
-	}
-	posRef := UseRef(c, rowPosition{following: true})
-	history := UseRef(c, &streamIndex{})
-	wrapped, pos := prepareStream(p, history.Current, posRef.Current, wrapW, page, useStyledWrap)
+	useStyledWrap := p.ANSI || p.Highlights != nil || fb.query != ""
+	matchLines, searchPending := useStreamSearch(c, log, fb.query, p.ANSI)
+	page, height := viewRows(bodyRect, bodyRect.H, 1, 12)
+	posRef := UseRef(c, startPos(true, 0, ""))
+	aim := UseRef(c, (*pendingIndexScroll)(nil))
+	wrapped, pos := prepareStream(p, history.Current, log, changed, posRef.Current, aim.Current, wrapW, page, useStyledWrap)
 	rowCount := wrapped.start(lineCount)
 	rowToLine := func(r int) int { line, _ := wrapped.locate(r); return line }
 	lineToRow := wrapped.start
 
-	lo, hi := min(start, end), max(start, end)
-	valid := lo >= 0 && hi < len(p.Lines)
+	// start and end are numbers of lines, which stay with them when others are dropped.
+	lo, hi := max(0, min(start, end)-log.first), max(start, end)-log.first
+	valid := start >= 0 && lo <= hi && hi < lineCount && !touchesLines(changed, lo, hi+1)
+	UseLayoutEffect(c, func() Cleanup {
+		if !valid {
+			setStart(-1)
+			setEnd(-1)
+		}
+		return nil
+	}, valid, start, end)
 
-	onSelectRow := func(r int) {
-		lineIdx := rowToLine(r)
-		from := start
-		if !extend.Current || !valid {
-			from = lineIdx
-			setStart(lineIdx)
+	var view *rowWindow
+	onSelectRow := func(r int, _ bool) bool {
+		to := rowToLine(r) + log.first
+		from := to
+		if extend.Current && valid {
+			from = max(start, log.first)
+		} else if extend.Current {
+			from = rowToLine(view.selected) + log.first
 		}
-		setEnd(lineIdx)
+		if from == start && to == end {
+			return false
+		}
+		setStart(from)
+		setEnd(to)
 		if p.OnSelect != nil {
-			p.OnSelect(min(from, lineIdx), max(from, lineIdx))
+			p.OnSelect(min(from, to)-log.first, max(from, to)-log.first)
 		}
+		return true
 	}
-	view := usePositionedRowWindow(c, rowCount, page, 1, nil, false, true, 0, focus.Focus, onSelectRow, nil, pos, posRef)
-	wrapped.commit(view.position)
-	UseLayoutEffect(c, func() Cleanup { history.Current = wrapped; return nil })
+	view = useRowWindow(c, rowWindowOpts{
+		scrollerOpts: scrollerOpts{
+			pos: posRef, at: pos,
+			total: rowCount, page: page, height: height, follow: true,
+			items: lineCount,
+			span:  func(i int) (int, int) { return lineToRow(i), lineToRow(i+1) - lineToRow(i) },
+			aim: func(i int, align ScrollAlign) {
+				aim.Current = nil
+				if i >= 0 {
+					aim.Current = &pendingIndexScroll{index: i, align: align}
+				}
+			},
+			onAtBottom: p.OnAtBottomChange, handle: p.HandleRef,
+		},
+		focus: ctl.focus.Focus, onSelect: onSelectRow,
+	})
+	wrapped.commit(view.scrollPos)
+	nav := func(ev *KeyEvent) {
+		plain := *ev
+		plain.Mod &^= ModShift
+		extend.Current = ev.Mod.Has(ModShift)
+		view.nav(ev, navKey(&plain, rowCount, page, true))
+	}
+	UseInsertionEffect(c, func() Cleanup { history.Current, aim.Current = wrapped, nil; return nil })
 
 	jumpMatch := func(dir int) {
 		n := matchLines.Len()
@@ -841,13 +575,13 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		}
 		targetLine := matchLines.at((rank + n) % n)
 		extend.Current = false
-		view.jump(lineToRow(targetLine))
+		view.move(lineToRow(targetLine))
 	}
 	pendingJump := UseRef(c, "")
 	UseLayoutEffect(c, func() Cleanup {
 		if pendingJump.Current != "" {
 			switch {
-			case fb.editing || pendingJump.Current != activeQuery:
+			case fb.editing || pendingJump.Current != fb.query:
 				pendingJump.Current = ""
 			case !searchPending:
 				pendingJump.Current = ""
@@ -857,57 +591,44 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		return nil
 	})
 
-	keyDown := func(ev *KeyEvent) {
-		if fb.editing {
-			return
-		}
-		if fb.handleKey(ev) {
-			return
-		}
+	keyDown := fb.keyDown(func(ev *KeyEvent) {
 		pendingJump.Current = ""
-		if hasSearch && matchLines.Len() > 0 {
+		if matchLines.Len() > 0 {
 			if ev.Matches("n") {
-				ev.StopPropagation()
-				ev.PreventDefault()
+				ev.consume()
 				jumpMatch(1)
 				return
 			}
 			if ev.Matches("N") {
-				ev.StopPropagation()
-				ev.PreventDefault()
+				ev.consume()
 				jumpMatch(-1)
 				return
 			}
 		}
-		extend.Current = ev.Mod.Has(ModShift)
 		if ev.Matches("y") && valid {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			var text string
-			if p.ANSI {
-				cleaned := make([]string, hi-lo+1)
-				for i := lo; i <= hi; i++ {
-					cleaned[i-lo] = joinSpanText(ParseANSI(p.Lines[i]))
+			ev.consume()
+			copied := slices.Clone(log.lines[lo : hi+1])
+			for i, line := range copied {
+				if p.ANSI {
+					copied[i] = streamText(line, true)
 				}
-				text = strings.Join(cleaned, "\n")
-			} else {
-				text = strings.Join(p.Lines[lo:hi+1], "\n")
 			}
-			clipboard.Copy(text)
+			text := strings.Join(copied, "\n")
+			err := clipboard.Copy(text)
 			if p.OnCopy != nil {
-				p.OnCopy(text)
+				p.OnCopy(text, err)
 			}
 			return
 		}
-		view.keyDown(ev)
-	}
+		nav(ev)
+	})
 	onClick := func(ev *MouseEvent) {
 		pendingJump.Current = ""
 		extend.Current = ev.Mod.Has(ModShift)
 		view.click(ev)
 	}
 
-	count := view.end - view.start
+	count := view.end - view.top
 	rows := make([]Node, count)
 	var gutterNodes []Node
 	lastGutterRow := -1
@@ -915,7 +636,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 	if hasGutter && count > 0 {
 		gutterNodes = make([]Node, count)
 		for i := range count {
-			visIdx := view.start + i
+			visIdx := view.top + i
 			lineIdx := visIdx
 			subRow := 0
 			if p.SoftWrap {
@@ -939,14 +660,14 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			if lastGutterRow >= 0 {
 				nextGS.adoptNextWidth = true
 				nextGS.adoptLineCount = lineCount
-				nextGS.adoptViewStart = view.start
+				nextGS.adoptViewStart = view.top
 			} else {
 				nextGS.adoptNextWidth = false
 				if sawSubRow0 {
 					targetGutterW = 0
 				}
 			}
-		} else if nextGS.adoptNextWidth && (lineCount != nextGS.adoptLineCount || view.start != nextGS.adoptViewStart) {
+		} else if nextGS.adoptNextWidth && (lineCount != nextGS.adoptLineCount || view.top != nextGS.adoptViewStart) {
 			nextGS.adoptNextWidth = false
 		}
 	}
@@ -992,12 +713,13 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		}
 		return nil
 	})
+	query := foldQuery(fb.query)
 	cachedLine := -1
 	cachedSelected := false
-	var cachedWrapped []styledLine
+	var cachedWrapped []textLine
 
 	for i := range rows {
-		visIdx := view.start + i
+		visIdx := view.top + i
 		lineIdx := visIdx
 		subRow := 0
 		var vr streamVisualRow
@@ -1005,19 +727,19 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			vr = wrapped.visual(visIdx)
 			lineIdx, subRow = vr.lineIdx, vr.subRow
 		}
-		raw := p.Lines[lineIdx]
+		raw := log.lines[lineIdx]
 		selected := visIdx == view.selected
 
-		baseSt := NewStyle().H(1).Fixed().Truncate().CursorShape(MouseShapeText).FGColor(th.FG)
+		baseSt := NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapTruncate).CursorShape(MouseShapeText).FGColor(th.FG)
 		if p.LeftGutter != nil {
 			baseSt = baseSt.Grow(1)
 		} else {
-			baseSt = baseSt.WPct(100)
+			baseSt = baseSt.W(Pct(100))
 		}
 		switch {
 		case valid && lineIdx >= lo && lineIdx <= hi:
 			baseSt = baseSt.BGColor(th.FGHighlightBG).FGColor(th.FGHighlight)
-		case lineIdx == len(p.Lines)-1:
+		case lineIdx == lineCount-1:
 			baseSt = baseSt.BGColor(th.BGTinted)
 		}
 		if selected && fb.hasFocus {
@@ -1025,7 +747,7 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		}
 
 		var ansiSpans []Span
-		plain := raw
+		plain := StripANSI(raw)
 		if p.ANSI {
 			ansiSpans = ParseANSI(raw)
 			plain = joinSpanText(ansiSpans)
@@ -1035,46 +757,35 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		if p.Highlights != nil {
 			ranges = append(ranges, p.Highlights(lineIdx, plain)...)
 		}
-		if activeQuery != "" {
+		if fb.query != "" {
 			matchBG := th.Warning
 			if selected {
 				matchBG = th.Primary
 			}
 			matchSt := NewStyle().BGColor(matchBG).FGColor(contrastInk(matchBG)).Bold()
-			ranges = append(ranges, findSearchRanges(plain, activeQuery, matchSt, 0)...)
+			ranges = append(ranges, findSearchRanges(plain, query, matchSt)...)
 		}
 
 		var content Node
 		if p.SoftWrap {
-			if useStyledWrap {
-				var spans []Span
-				if len(ranges) > 0 {
-					if lineIdx != cachedLine || selected != cachedSelected {
-						var baseSpans []Span
-						if p.ANSI {
-							baseSpans = ansiSpans
-						} else {
-							baseSpans = []Span{{Text: plain}}
-						}
-						baseSpans = applyRangesToSpans(baseSpans, Style{}, ranges)
-						cachedWrapped = wrapStyledSpansOpts(baseSpans, Style{}, wrapW, WrapWord, true)
-						cachedLine = lineIdx
-						cachedSelected = selected
+			ln := vr.line
+			if len(ranges) > 0 {
+				if lineIdx != cachedLine || selected != cachedSelected {
+					baseSpans := ansiSpans
+					if !p.ANSI {
+						baseSpans = []Span{{Text: plain}}
 					}
-					if subRow < len(cachedWrapped) {
-						spans = cachedWrapped[subRow].spans
-					}
-				} else {
-					spans = vr.spans
+					baseSpans = applyRangesToSpans(baseSpans, Style{}, ranges)
+					cachedWrapped = wrapSpans(baseSpans, DirLTR, wrapW, WrapWord, true)
+					cachedLine = lineIdx
+					cachedSelected = selected
 				}
-				if len(spans) > 0 {
-					content = RichText(Props{Style: baseSt}, spans...)
-				} else {
-					content = Text("", baseSt)
+				ln = textLine{}
+				if subRow < len(cachedWrapped) {
+					ln = cachedWrapped[subRow]
 				}
-			} else {
-				content = Text(vr.text, baseSt)
 			}
+			content = ln.element(baseSt)
 		} else {
 			switch {
 			case p.ANSI:
@@ -1098,28 +809,28 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 		if p.LeftGutter != nil {
 			var gBox Node
 			if subRow == 0 {
-				gSt := NewStyle().Row().H(1).Fixed().Clip()
+				gSt := NewStyle().Row().H(Cells(1)).Shrink(0).Clip()
 				if gutterW > 0 {
 					gSt.MinWidth = Cells(gutterW)
 				}
 				gutterContent := gutterNodes[i]
 				if i == lastGutterRow {
-					gutterContent = Box(Props{OnLayout: onGutterLayout, Style: NewStyle().H(1).Fixed()}, gutterContent)
+					gutterContent = Box(Props{OnLayout: onGutterLayout, Style: NewStyle().H(Cells(1)).Shrink(0)}, gutterContent)
 				}
 				gBox = Box(Props{Style: gSt}, gutterContent)
 			} else {
-				gBox = Box(Props{Style: NewStyle().W(gutterW).H(1).Fixed()})
+				gBox = Box(Props{Style: NewStyle().W(Cells(gutterW)).H(Cells(1)).Shrink(0)})
 			}
-			rows[i] = Row(Props{Key: rowKeyStr, Style: NewStyle().WPct(100).H(1).Fixed().Clip()}, gBox, content)
+			rows[i] = Row(Props{Key: rowKeyStr, Style: NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Clip()}, gBox, content)
 		} else {
-			rows[i] = Box(Props{Key: rowKeyStr, Style: NewStyle().WPct(100).H(1).Fixed().Clip()}, content)
+			rows[i] = Box(Props{Key: rowKeyStr, Style: NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Clip()}, content)
 		}
 	}
 
 	right := ""
-	if hasSearch && (fb.editing || fb.query != "") && activeQuery != "" {
+	if fb.query != "" {
 		if searchPending {
-			right = "searching…"
+			right = words.Searching
 		} else if matchLines.Len() == 0 {
 			right = "0/0"
 		} else {
@@ -1127,22 +838,17 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 			if idx, found := matchLines.index(curLine); found {
 				right = fmt.Sprintf("%d/%d", idx+1, matchLines.Len())
 			} else {
-				right = fmt.Sprintf("%d matches", matchLines.Len())
+				right = words.Matches(matchLines.Len())
 			}
 		}
 	}
 	searchBar := fb.render(th, filterBarView{
-		Key:         "stream-search",
-		Prefix:      "/",
-		Placeholder: "Search…",
-		Trailing:    filterCountNode(th, right),
-		OnNavKey: func(ev *KeyEvent) {
-			extend.Current = ev.Mod.Has(ModShift)
-			view.keyDown(ev)
-		},
+		Placeholder: words.Search,
+		Trailing:    filterCountNode(th.FGSecondary, right),
+		OnNavKey:    nav,
 		OnSubmit: func(q string) {
 			fb.close(false, true)
-			if searchPending || q != activeQuery {
+			if searchPending || q != fb.query {
 				pendingJump.Current = q
 			} else if q != "" {
 				jumpMatch(0)
@@ -1152,17 +858,12 @@ var streamComp = Component(func(c *Ctx, p StreamProps) Node {
 
 	st := fillStyle(p.Style)
 	st.FlexDirection = FlexColumn
-	return Col(Props{
-		ID:        focus.ID,
-		Focusable: true,
-		AutoFocus: p.AutoFocus,
-		Style:     st,
-		OnKeyDown: keyDown,
-	},
+	ctl.props.Style, ctl.props.OnKeyDown = st, keyDown
+	return Col(ctl.props,
 		searchBar,
-		Row(Props{Key: "stream-body", Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
-			Col(Props{Ref: bodyRef, Style: NewStyle().Grow(1).HPct(100).Clip(), OnClick: onClick}, rows...),
-			useScrollbar(c, bodyRect.H, page, rowCount, view.start, view.scroll),
+		Row(Props{Key: "stream-body", Style: NewStyle().W(Pct(100)).Grow(1).MinH(Cells(0)).Clip(), OnWheel: view.wheel},
+			Col(Props{Ref: bodyRef, Style: NewStyle().Grow(1).H(Pct(100)).Clip(), OnClick: onClick}, rows...),
+			view.bar,
 		),
 	)
 })

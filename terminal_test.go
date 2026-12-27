@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -74,8 +75,8 @@ func TestTerminalProtocolsProbeClipboardFocusAndKittyKeys(t *testing.T) {
 				clip.RequestRead(true)
 			}
 		})
-		return matrix.Textf("mode=%s focus=%v sys=%s pri=%s key=%s",
-			th.Mode, winFocus, clip.Text, clip.Primary, keyEv.String())
+		return matrix.Text(fmt.Sprintf("mode=%s focus=%v sys=%s pri=%s key=%s",
+			th.Mode, winFocus, clip.Text, clip.Primary, keyEv.String()))
 	})
 
 	live := matrixtest.Run(t, app(), matrixtest.WithTerminal(term), matrixtest.WithProbe(), matrixtest.WithRootOptions(matrix.WithAutoTheme()))
@@ -119,8 +120,8 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 				Title:      "Modal-Active",
 				TerminalFG: matrix.Hex("#eeeeee"),
 				TerminalBG: matrix.Hex("#112233"),
-				Progress:   matrix.NewProgressBar(matrix.ProgressDefault, 65),
-				Status:     matrix.NewProgramStatus(matrix.StatusWorking, "Building"),
+				Progress:   &matrix.ProgressBar{State: matrix.ProgressDefault, Value: 65},
+				Status:     &matrix.ProgramStatus{State: matrix.StatusWorking, Message: "Building"},
 			})
 		}
 		return matrix.Box(matrix.Props{
@@ -172,7 +173,7 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 		matrix.UseKey(c, func(ev *matrix.KeyEvent) {
 			switch {
 			case ev.Matches("p"):
-				app.PrintAbove(matrix.Textf("LogEntry-%d", count+1))
+				app.PrintAbove(matrix.Text(fmt.Sprintf("LogEntry-%d", count+1)))
 				setCount(count + 1)
 			case ev.Matches("e"):
 				var stdout bytes.Buffer
@@ -184,8 +185,8 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 				}
 			}
 		})
-		return matrix.Box(matrix.Props{Style: matrix.NewStyle().H(2)},
-			matrix.Textf("LiveInlineUI count=%d", count),
+		return matrix.Box(matrix.Props{Style: matrix.NewStyle().H(matrix.Cells(2))},
+			matrix.Text(fmt.Sprintf("LiveInlineUI count=%d", count)),
 		)
 	})
 
@@ -232,8 +233,7 @@ func TestDeclarativeWindowHoistingPrintAboveExecAndInterrupt(t *testing.T) {
 	liveGuard.WaitText("GuardArmed")
 	liveGuard.Input("\x03") // First Ctrl+C vetoed by UseBeforeQuit!
 	liveGuard.WaitText("GuardConfirmQuit")
-	time.Sleep(450 * time.Millisecond) // Outside 400ms double-Ctrl+C emergency window
-	liveGuard.Input("\x03")            // Second Ctrl+C allowed -> returns ErrInterrupted
+	liveGuard.Input("\x03") // Second Ctrl+C allowed -> returns ErrInterrupted
 	err := liveGuard.Wait(2 * time.Second)
 	if !errors.Is(err, matrix.ErrInterrupted) {
 		t.Fatalf("expected ErrInterrupted on unhandled Ctrl+C, got %v", err)
@@ -304,7 +304,7 @@ func FuzzInputParser(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		term := matrixtest.NewTerminal(40, 12)
-		root, err := matrix.CreateRoot(matrix.WithTerminal(term), matrix.WithoutProbe(), matrix.WithoutSignals())
+		root, err := matrix.CreateRoot(matrix.WithTerminal(term), matrix.WithProbeTimeout(-1), matrix.Without(matrix.FeatureSignals))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -321,7 +321,7 @@ func FuzzDiffRenderer(f *testing.F) {
 		vt := matrixtest.NewVT(32, 8)
 		st := matrixtest.NewStage(t, vt)
 		st.Element = matrix.Box(matrix.Props{
-			Style: matrix.NewStyle().W(32).H(8).BGColor(matrix.RGB(r, g, 90)),
+			Style: matrix.NewStyle().W(matrix.Cells(32)).H(matrix.Cells(8)).BGColor(matrix.RGB(r, g, 90)),
 		}, matrix.Text(a, matrix.NewStyle().FGColor(matrix.RGB(255-r, 255-g, 180))))
 		st.Frame()
 		if diff := st.Mismatch(0); diff != "" {
@@ -329,7 +329,7 @@ func FuzzDiffRenderer(f *testing.F) {
 		}
 
 		st.Element = matrix.Box(matrix.Props{
-			Style: matrix.NewStyle().W(32).H(8).BGColor(matrix.RGB(g, r, 40)),
+			Style: matrix.NewStyle().W(matrix.Cells(32)).H(matrix.Cells(8)).BGColor(matrix.RGB(g, r, 40)),
 		}, matrix.Text(b, matrix.NewStyle().Bold()))
 		st.Frame()
 		if diff := st.Mismatch(0); diff != "" {
@@ -375,7 +375,7 @@ func TestParseCSIKeyKittyEventTypes(t *testing.T) {
 				upEvs = append(upEvs, *ev)
 				mu.Unlock()
 			},
-		}, matrix.Textf("focused=%v", focus.Focused))
+		}, matrix.Text(fmt.Sprintf("focused=%v", focus.Focused)))
 	})
 
 	live := matrixtest.Run(t, app())

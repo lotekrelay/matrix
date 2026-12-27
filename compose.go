@@ -1,35 +1,5 @@
 package matrix
 
-import "strings"
-
-// Stack is an immutable, directly renderable flex container. Use [Row] or [Col]
-// for event handlers, refs, or explicit host props.
-type Stack struct {
-	children   []Node
-	style      Style
-	horizontal bool
-}
-
-// VStack arranges its children from top to bottom.
-func VStack(children ...Node) Stack { return Stack{children: normalizeChildren(children)} }
-
-// HStack arranges its children from left to right.
-func HStack(children ...Node) Stack {
-	return Stack{children: normalizeChildren(children), horizontal: true}
-}
-
-// Gap sets spacing between children in terminal cells.
-func (s Stack) Gap(n int) Stack { s.style.Gap = n; return s }
-
-// Padding adds an inset on all four sides.
-func (s Stack) Padding(n int) Stack { s.style.Padding = Pad(n); return s }
-
-// Style merges layout and paint overrides.
-func (s Stack) Style(style Style) Stack { s.style = s.style.Merge(style); return s }
-
-// Key assigns a stable identity among siblings.
-func (s Stack) Key(key string) *Element { e := s.element(); e.key = key; return e }
-
 // CommandItem defines an executable command shared across shortcuts
 // ([UseCommands]), [HelpBar], [CommandPalette], and [CommandItem.Button].
 type CommandItem struct {
@@ -39,51 +9,17 @@ type CommandItem struct {
 	Description string          // Optional secondary detail rendered and matched in [CommandPalette].
 	Badge       string          // Optional short tag rendered beside the shortcut in [CommandPalette].
 	Keywords    []string        // Additional searchable terms matched by [CommandPalette].
-	Shortcut    string          // Display label, also used as the key pattern when Keys is empty.
+	Shortcut    string          // Display label (the first of Keys when empty), also used as the key pattern when Keys is empty.
 	Keys        []string        // Key patterns in precedence order (e.g. "j", "down").
 	Disabled    bool            // Disables matching and invocation when true.
+	Global      bool            // Dispatches the shortcut before the focused element sees the key, so it works while a text field has focus.
 	Action      func()          // Action invoked on shortcut, palette, button, or HelpBar activation.
-	Handler     func(*KeyEvent) // Optional raw key handler; takes precedence over Action when set.
+	Handler     func(*KeyEvent) // Optional handler that receives the key event, which the command has consumed; takes precedence over Action when set.
 }
 
 // Command defines one action for shortcuts, buttons, help, and the command palette.
 func Command(id, title string, action func(), keys ...string) CommandItem {
-	c := CommandItem{ID: id, Title: title, Action: action, Keys: keys}
-	if len(keys) > 0 {
-		c.Shortcut = keys[0]
-	}
-	return c
-}
-
-// WithHelp returns a copy of c with display shortcut label and title for [HelpBar] and [CommandPalette].
-func (c CommandItem) WithHelp(shortcut, title string) CommandItem {
-	c.Shortcut = shortcut
-	c.Title = title
-	return c
-}
-
-// WithCategory returns a copy of c with Category set.
-func (c CommandItem) WithCategory(category string) CommandItem {
-	c.Category = category
-	return c
-}
-
-// WithDisabled returns a copy of c with Disabled set.
-func (c CommandItem) WithDisabled(disabled bool) CommandItem {
-	c.Disabled = disabled
-	return c
-}
-
-// WithAction returns a copy of c with Action set.
-func (c CommandItem) WithAction(fn func()) CommandItem {
-	c.Action = fn
-	return c
-}
-
-// WithHandler returns a copy of c whose Handler runs when matched in [UseCommands] or [HelpBar].
-func (c CommandItem) WithHandler(fn func(*KeyEvent)) CommandItem {
-	c.Handler = fn
-	return c
+	return CommandItem{ID: id, Title: title, Action: action, Keys: keys}
 }
 
 // Enabled reports whether c is active and has at least one key pattern.
@@ -104,7 +40,10 @@ func (c CommandItem) Matches(ev KeyEvent) bool {
 	return false
 }
 
-// Button renders the command as a [Button] with optional appearance and label overrides.
+// Button renders the command as a [Button] with optional appearance and label overrides. A press runs
+// the command, then the OnClick of the overrides. The button is disabled with the command, and while
+// neither the command nor the overrides give it anything to do. It gets the ID of the overrides, or one
+// of its own, so a command can have several buttons.
 func (c CommandItem) Button(opts ...ButtonProps) *Element {
 	var p ButtonProps
 	if len(opts) > 0 {
@@ -113,29 +52,41 @@ func (c CommandItem) Button(opts ...ButtonProps) *Element {
 	if p.Label == "" {
 		p.Label = c.Title
 	}
-	if p.ID == "" {
-		p.ID = c.ID
+	click := p.OnClick
+	p.Disabled = p.Disabled || c.Disabled || !c.hasHandler() && click == nil && p.OnChange == nil
+	p.OnClick = func() {
+		c.invoke(nil)
+		if click != nil {
+			click()
+		}
 	}
-	if c.hasHandler() {
-		p.OnClick = func() { c.invoke(nil) }
-	}
-	p.Disabled = p.Disabled || c.Disabled || !c.hasHandler()
 	return Button(p)
 }
 
-// Heading renders a bold, single-line title.
-func Heading(text string) *Element { return Text(text, NewStyle().Bold().Truncate()) }
-
 // UseCommands subscribes to root key events and dispatches the first matching enabled
-// [CommandItem] that defines an Action or Handler. It returns commands so the slice
-// can be passed straight to [HelpBar] or [CommandPalette].
+// [CommandItem] that defines an Action or Handler. A command with Global set is dispatched
+// before the focused element sees the key (see [KeyPhaseCapture]), so its shortcut works while
+// a text field has focus; every other command runs only for keys the focused element let
+// through. A command that runs consumes its key. UseCommands returns commands so the slice can be
+// passed straight to [HelpBar] or [CommandPalette].
 func UseCommands(c *Ctx, commands ...CommandItem) []CommandItem {
 	UseKey(c, func(ev *KeyEvent) {
 		if ev == nil || ev.Release || ev.PropagationStopped() || ev.DefaultPrevented() {
 			return
 		}
 		for i := range commands {
-			if commands[i].hasHandler() && commands[i].Matches(*ev) {
+			if commands[i].Global && commands[i].hasHandler() && commands[i].Matches(*ev) {
+				commands[i].invoke(ev)
+				return
+			}
+		}
+	}, KeyPhaseCapture)
+	UseKey(c, func(ev *KeyEvent) {
+		if ev == nil || ev.Release || ev.PropagationStopped() || ev.DefaultPrevented() {
+			return
+		}
+		for i := range commands {
+			if !commands[i].Global && commands[i].hasHandler() && commands[i].Matches(*ev) {
 				commands[i].invoke(ev)
 				return
 			}
@@ -143,18 +94,6 @@ func UseCommands(c *Ctx, commands ...CommandItem) []CommandItem {
 	})
 	return commands
 }
-
-func (s Stack) element() *Element {
-	name := "Col"
-	s.style.FlexDirection = FlexColumn
-	if s.horizontal {
-		name = "Row"
-		s.style.FlexDirection = FlexRow
-	}
-	return hostBox(name, Props{Style: s.style}, s.children)
-}
-
-func (s Stack) isVNode() {}
 
 func (c CommandItem) keys() []string {
 	if len(c.Keys) > 0 {
@@ -166,38 +105,30 @@ func (c CommandItem) keys() []string {
 	return nil
 }
 
+// shortcutLabel returns the key that everything showing the command shows for it, or "".
 func (c CommandItem) shortcutLabel() string {
-	if c.Shortcut != "" {
-		return c.Shortcut
+	if c.Shortcut == "" && len(c.Keys) > 0 {
+		return c.Keys[0]
 	}
-	if len(c.Keys) > 0 {
-		return strings.Join(c.Keys, "/")
-	}
-	return ""
+	return c.Shortcut
 }
 
 func (c CommandItem) hasHandler() bool {
 	return c.Handler != nil || c.Action != nil
 }
 
-func (c CommandItem) invoke(ev *KeyEvent) bool {
-	if c.Disabled {
-		return false
+// invoke runs the command, for the key press ev if it is not nil.
+func (c CommandItem) invoke(ev *KeyEvent) {
+	if ev == nil {
+		ev = &KeyEvent{}
 	}
-	if c.Handler != nil {
-		if ev == nil {
-			ev = &KeyEvent{}
-		}
+	switch {
+	case c.Disabled:
+	case c.Handler != nil:
+		ev.consume()
 		c.Handler(ev)
-		return true
-	}
-	if c.Action != nil {
-		if ev != nil {
-			ev.StopPropagation()
-			ev.PreventDefault()
-		}
+	case c.Action != nil:
+		ev.consume()
 		c.Action()
-		return true
 	}
-	return false
 }

@@ -8,7 +8,8 @@ import (
 )
 
 // Responsive renders against the measured space of its container. The render
-// function receives terminal coordinates and runs after the first measurement.
+// function receives the content rectangle of the container, inside its border and
+// padding, in terminal coordinates, and runs after the first measurement.
 // Give the container a size independent of its children to avoid feedback.
 func Responsive(style Style, render func(Rect) Node) *Element {
 	return responsiveComp(responsiveProps{style, render})
@@ -64,9 +65,9 @@ var responsiveComp = Component(func(c *Ctx, p responsiveProps) Node {
 	ref, bounds := UseMeasure(c)
 	var child Node
 	if !bounds.Empty() && p.render != nil {
-		child = p.render(bounds)
+		child = p.render(bounds.Inset(p.style.borderInsetsAt(bounds.W, bounds.H)).Inset(p.style.Padding))
 	}
-	return Box(Props{Style: p.style, Ref: ref}, child)
+	return Box(Props{Style: boundStyle(p.style), Ref: ref}, child)
 })
 
 type motionPosition struct {
@@ -138,7 +139,7 @@ var dockComp = Component(func(c *Ctx, p DockProps) Node {
 			p.OnChange(next)
 		}
 	}
-	return dockContext.Provider(dockState{ratios, resize}, Box(Props{Style: fillStyle(p.Style)}, c.Children()...))
+	return dockContext.Provider(dockState{ratios, resize}, Box(Props{Style: boundStyle(fillStyle(p.Style))}, c.Children()...))
 })
 
 var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
@@ -146,7 +147,10 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	focus := UseFocus(c, FocusOpts{ID: p.ID})
 	measureRef, boxRect := UseMeasure(c)
 
-	dock := UseContext(c, dockContext)
+	dock := Use(c, dockContext)
+	if !(p.DefaultRatio > 0 && p.DefaultRatio < 1) {
+		p.DefaultRatio = 0.5
+	}
 	managed := p.Ratio == nil && dock.resize != nil && p.ID != ""
 	if managed {
 		ratio, ok := dock.ratios[p.ID]
@@ -155,18 +159,20 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		}
 		p.Ratio = &ratio
 	}
+	// A ratio the parent owns is taken as given: 0 and 1 mean a pane at its minimum, not the middle.
 	ratio, setRatio := useControlValue(c, p.Ratio, p.DefaultRatio, p.OnChange)
-	if !(ratio > 0 && ratio < 1) {
-		ratio = 0.5
+	if ratio != ratio {
+		ratio = p.DefaultRatio
 	}
+	ratio = min(1, max(0, ratio))
 
 	prev, next, cursor := KeyLeft, KeyRight, MouseShapeResizeEW
-	st := fillStyle(p.Style).Row()
-	first, second, handle := NewStyle().HPct(100), NewStyle().HPct(100), NewStyle().W(1).HPct(100)
+	st := boundStyle(fillStyle(p.Style)).Row()
+	first, second, handle := NewStyle().H(Pct(100)), NewStyle().H(Pct(100)), NewStyle().W(Cells(1)).H(Pct(100))
 	if p.Vertical {
 		prev, next, cursor = KeyUp, KeyDown, MouseShapeResizeNS
 		st = st.Col()
-		first, second, handle = NewStyle().WPct(100), NewStyle().WPct(100), NewStyle().WPct(100).H(1)
+		first, second, handle = NewStyle().W(Pct(100)), NewStyle().W(Pct(100)), NewStyle().W(Pct(100)).H(Cells(1))
 	}
 	inner := boxRect.Inset(st.borderInsetsAt(boxRect.W, boxRect.H)).Inset(st.Padding)
 	total := inner.W - 1
@@ -190,7 +196,7 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 	}
 	cells := clamp(int(math.Round(ratio * float64(total))))
 	if total > 0 {
-		first = first.Basis(Cells(cells)).Fixed()
+		first = first.Basis(Cells(cells)).Shrink(0)
 	} else {
 		first = first.Grow(ratio)
 	}
@@ -206,7 +212,7 @@ var splitPaneComp = Component(func(c *Ctx, p SplitPaneProps) Node {
 		gripSize = 0
 	}
 	before := length/2 - gripSize/2
-	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Fixed().Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
+	divider := RichText(Props{ID: focus.ID, Focusable: true, Style: handle.Shrink(0).Clip().CursorShape(cursor).FGColor(fg).WrapMode(WrapChar),
 		OnKeyDown: func(ev *KeyEvent) {
 			if ev.Mod != ModNone {
 				return

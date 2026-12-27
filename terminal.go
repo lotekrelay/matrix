@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -69,41 +71,122 @@ func (c Capabilities) SupportsPixels() bool {
 	return c.KittyGraphics || c.ITerm2Graphics || c.Sixel
 }
 
+// setDefaultColors takes over what from knows of the terminal's default colors.
+func (c *Capabilities) setDefaultColors(from Capabilities) {
+	c.ForegroundColor, c.HasForeground = from.ForegroundColor, from.HasForeground
+	c.BackgroundColor, c.HasBackground, c.BackgroundIsDark = from.BackgroundColor, from.HasBackground, from.BackgroundIsDark
+}
+
 // Terminal abstracts raw terminal I/O so local TTYs, SSH/WebSocket transports, and headless
 // test simulators work with [WithTerminal].
+//
+// These methods are all a full interactive backend needs. The runtime learns what the terminal can do by
+// asking it through Write and Read, and writes the sequences of the modes it wants (alternate screen,
+// hidden cursor, mouse, bracketed paste, focus reports, keyboard protocol) through Write itself, after
+// EnterRaw and before Restore. Further interfaces that a backend may implement:
+//   - [CapabilityNegotiator] has it say what the terminal can do and learn what the runtime found out.
+//   - [ModeSetter] has it enter and leave the terminal modes in place of the runtime.
+//   - [TerminalReleaser] has it give up its input, and name its files, for [Root.Exec] and
+//     [Root.ReleaseTerminal].
+//   - [EventReader] has it deliver input that does not come as bytes.
+//   - [ClipboardReader] has it read the system clipboard without asking the terminal.
+//
+// Suspending the process ([Root.Suspend], Ctrl+Z) and intercepting its signals ([FeatureSignals]) concern
+// the terminal the process was started from, so only the backends of this package do that.
 type Terminal interface {
+	// Read waits for input and returns it as the terminal sent it. It runs on a goroutine of its own.
+	// [io.EOF] or any other error ends the input and with it [Root.Run], as [ErrInterrupted] if the
+	// error is [ErrInputSignaled]. Close must end a waiting Read.
 	io.Reader
+	// Write sends output to the terminal unchanged. The runtime makes one call at a time.
 	io.Writer
+	// EnterRaw has input arrive unechoed, byte by byte and with no key turned into a signal, and output
+	// pass unprocessed, where the transport has such a mode. It must not write mode sequences unless the
+	// backend is a [ModeSetter]. The runtime calls it when it starts and again after each Restore that
+	// lent the terminal to another program.
 	EnterRaw() error
+	// Restore undoes EnterRaw. It can be called more than once, and after Close.
 	Restore() error
+	// Size returns the size in cells. With an error the runtime uses 80 by 24 or the last known size.
 	Size() (width, height int, err error)
+	// ResizeCh delivers each new size. It can be nil if [Root.Dispatch] is given a [ResizeEvent] instead.
 	ResizeCh() <-chan ResizeEvent
+	// ColorProfile is the color output to begin with, which the startup probe can raise. [ProfilePlain]
+	// rules out every escape sequence.
 	ColorProfile() ColorProfile
+	// SetTitle sets the title of the terminal's window.
 	SetTitle(title string) error
+	// CopyClipboard puts text on the system clipboard of the user. It returns an error, such as
+	// [ErrNoClipboard], if it cannot.
 	CopyClipboard(text string) error
+	// Close ends the use of the terminal for good.
 	Close() error
 }
 
-// CapabilityProvider is an optional interface implemented by [Terminal] backends
-// that supply pre-detected or negotiated terminal capabilities.
-type CapabilityProvider interface {
-	Capabilities() Capabilities
-}
+// ErrNoClipboard is the error of copying to a terminal without clipboard access (OSC 52).
+var ErrNoClipboard = errors.New("matrix: terminal has no clipboard access")
 
-// CapabilityApplier is an optional interface implemented by [Terminal] backends
-// that synchronize runtime mode flags when startup capability probing completes.
-type CapabilityApplier interface {
+// ErrInputSignaled is returned by [Terminal.Read] when a termination signal, rather than the end of the
+// input, stopped it. [Root.Run] then returns [ErrInterrupted].
+var ErrInputSignaled = errors.New("matrix: input ended by a termination signal")
+
+// CapabilityNegotiator is an optional interface of [Terminal] backends that keep the [Capabilities] of the
+// terminal. Without it the runtime keeps them, starting from a color terminal with SGR mouse reports
+// or from [WithEnv].
+type CapabilityNegotiator interface {
+	// Capabilities returns those in effect. The runtime asks for them on every frame.
+	Capabilities() Capabilities
+	// ApplyCapabilities replaces them with what options and the startup probe have established.
 	ApplyCapabilities(Capabilities)
 }
 
-// AltScreenController is an optional interface implemented by [Terminal] backends
-// supporting inline rendering and live screen buffer switching.
-type AltScreenController interface {
-	SetAltScreen(enabled bool)
+// TerminalModes is the set of modes the runtime wants a terminal to be in while it is raw.
+type TerminalModes struct {
+	AltScreen      bool      // Draw on the alternate screen rather than inline below the prompt.
+	Mouse          MouseMode // Pointer tracking, never [MouseModeInherit].
+	BracketedPaste bool      // DEC mode 2004 bracketed paste.
+	FocusReporting bool      // DEC mode 1004 window focus reports.
+	KittyKeyboard  int       // Kitty keyboard protocol flags to request, 0 for none.
 }
 
-// ClipboardReader is an optional interface implemented by [Terminal] backends
-// that support reading host clipboard contents synchronously.
+// ModeSetter is an optional interface of [Terminal] backends that hold the terminal modes themselves.
+// The runtime then writes no mode sequences: EnterRaw has to enter the modes set last, as far as the
+// terminal has them, and hide the cursor, and Restore has to undo that. SetModes is called before
+// [Terminal.EnterRaw] and again, with immediate effect on a raw terminal, whenever a mounted [Window]
+// changes the modes.
+type ModeSetter interface {
+	SetModes(TerminalModes)
+}
+
+// TerminalReleaser is an optional interface of [Terminal] backends that can lend the terminal to another
+// program for [Root.Exec] and [Root.ReleaseTerminal]. Without it a waiting Read goes on, and competes
+// with that program for the input if both read the same stream, and Exec gives the program the
+// standard streams of the process.
+type TerminalReleaser interface {
+	// PauseInput makes the waiting Read leave the input alone until ResumeInput. Read does not return
+	// for that, and PauseInput does not return before it is so.
+	PauseInput()
+	ResumeInput()
+	// TTYFiles returns the files a program run by [Root.Exec] talks to the terminal with. In place of a
+	// nil one it gets that of the process.
+	TTYFiles() (in, out *os.File)
+}
+
+// EventReader is an optional interface of [Terminal] backends that get some of their input as events, such
+// as the Windows console, which can report the mouse and the window focus beside the keys. A backend that
+// wraps the one of [OpenTTY] has to pass these on.
+type EventReader interface {
+	// ReadEvents returns, without waiting, the events that came after the bytes Read returned last and
+	// before those it returns next, in order: a [KeyEvent], [MouseEvent] or [PasteEvent], or one that
+	// another EventReader returned. The runtime calls it after every Read, on the same goroutine, and
+	// handles the events after the bytes of that Read. Read has to return for an event to be seen, if
+	// need be with no bytes and no error.
+	ReadEvents() []Event
+}
+
+// ClipboardReader is an optional interface of [Terminal] backends that can read the system clipboard
+// themselves. [ClipboardHandle] asks it first, and falls back to OSC 52, or else to the text copied
+// last, when it returns an error. It can be called while another goroutine is in Write.
 type ClipboardReader interface {
 	ReadClipboard() (string, error)
 }
@@ -117,40 +200,31 @@ type ProgramResume struct {
 	Label   string   // Human-readable session label shown by the terminal emulator
 }
 
-// DetectCapabilities inspects active process environment variables to initialize conservative terminal [Capabilities].
-func DetectCapabilities() Capabilities {
-	return detectCapabilitiesFromEnv(os.Getenv)
-}
-
-// DetectCapabilitiesEnv detects terminal [Capabilities] from an [os.Environ]-formatted KEY=VALUE slice.
-func DetectCapabilitiesEnv(env []string) Capabilities {
+// DetectCapabilities detects conservative terminal [Capabilities] from env, an
+// [os.Environ]-formatted KEY=VALUE slice such as the environment of one SSH session.
+// A nil env reads the environment of the process.
+func DetectCapabilities(env []string) Capabilities {
+	if env == nil {
+		return detectCapabilitiesFromEnv(os.Getenv)
+	}
 	return detectCapabilitiesFromEnv(envLookup(env))
 }
 
-// errInputSignaled is returned by a terminal's Read when a termination signal, rather than the
-// end of its input, stopped it, so Run can report [ErrInterrupted].
-var errInputSignaled = errors.New("matrix: input ended by a termination signal")
-
-// Internal optional interfaces implemented by Matrix's built-in TTY and I/O backends.
+// The optional interfaces of the backends that belong to the terminal the process was started from.
 type (
-	mouseModeController      interface{ SetMouseMode(mode MouseMode) }
-	bracketedPasteController interface{ SetBracketedPaste(enabled bool) }
-	focusReportingController interface{ SetFocusReporting(enabled bool) }
-	kittyKeyboardController  interface{ SetKittyKeyboardFlags(flags int) }
-	signalController         interface{ SetWithoutSignals(without bool) }
-	suspendController        interface{ SuspendProcess() error }
-	ttyFilesProvider         interface {
-		TTYFiles() (in *os.File, out *os.File)
+	signalController interface{ setWithoutSignals(without bool) }
+	// jobController is a terminal with a shell that can stop and continue the process. From a suspension
+	// until the root says it has handled the resume it drops output, so a frame meant for the screen
+	// before cannot land in the shell or on the screen after.
+	jobController interface {
+		runUnder(e *Root) // Names the root to turn to when a signal stops or ends the process.
+		// suspendProcess restores the terminal and stops the process, unless it was asked for by
+		// Root.requestSuspend and something else has done it since.
+		suspendProcess(asked bool)
+		suspendAsked() bool // Whether such a request is still to be met.
+		outputHeld() bool
+		resumeOutput()
 	}
-	outputGate interface {
-		GateOutputOnSuspend()
-		ResumeOutput()
-	}
-	inputPauser interface {
-		PauseInput()
-		ResumeInput()
-	}
-	primaryClipboardCopier interface{ CopyPrimaryClipboard(text string) error }
 )
 
 func containsAny(s string, subs ...string) bool {
@@ -189,11 +263,18 @@ func envLookup(env []string) func(string) string {
 	}
 }
 
+// parseColorEnv reads the variables by which users force color off or on, and returns the normalized
+// FORCE_COLOR, which can name a level.
+func parseColorEnv(getenv func(string) string) (noColor, forced bool, level string) {
+	noColor = getenv("NO_COLOR") != ""
+	cli := strings.TrimSpace(getenv("CLICOLOR_FORCE"))
+	level = strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR")))
+	forced = !noColor && (cli != "" && cli != "0" || level != "" && level != "0" && level != "false")
+	return noColor, forced, level
+}
+
 // detectCapabilitiesFromEnv detects terminal capabilities from environment variables supplied by getenv.
 func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
-	if getenv == nil {
-		getenv = func(string) string { return "" }
-	}
 	t := strings.ToLower(getenv("TERM"))
 	tp := strings.ToLower(getenv("TERM_PROGRAM"))
 	inTmux := getenv("TMUX") != ""
@@ -212,16 +293,8 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	isKonsole := hasKonsole && tp == "" && !inTmux && !inScreen && !inVSCode &&
 		!isKitty && !isGhostty && !isWezTerm && !isAlacritty && !isFoot && !isWT
 
-	noColor := getenv("NO_COLOR") != ""
-	cliColor := strings.TrimSpace(getenv("CLICOLOR"))
-	cliForce := false
-	if v := strings.TrimSpace(getenv("CLICOLOR_FORCE")); v != "" && v != "0" {
-		cliForce = true
-	}
-	fc := strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR")))
-	forceOff := fc == "0" || fc == "false"
-	forceOn := fc != "" && !forceOff
-	forced := !noColor && (cliForce || forceOn)
+	noColor, forced, level := parseColorEnv(getenv)
+	colorOff := strings.TrimSpace(getenv("CLICOLOR")) == "0" || level == "0" || level == "false"
 
 	profile := ProfileANSI256
 	ct := strings.ToLower(getenv("COLORTERM"))
@@ -230,7 +303,7 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		profile = ProfilePlain
 	case noColor:
 		profile = ProfileNone
-	case (cliColor == "0" || forceOff) && !forced:
+	case colorOff && !forced:
 		profile = ProfileNone
 	case strings.Contains(ct, "truecolor") || strings.Contains(ct, "24bit"),
 		strings.Contains(t, "direct") || containsAny(t, trueColorTermNames...):
@@ -246,8 +319,8 @@ func detectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		strings.HasPrefix(t, "vt"), strings.HasPrefix(t, "cons"):
 		profile = ProfileANSI16
 	}
-	if !noColor && forceOn {
-		switch fc {
+	if !noColor {
+		switch level {
 		case "3", "truecolor", "24bit":
 			profile = ProfileTrueColor
 		case "2", "256":
@@ -304,19 +377,6 @@ func sanitizePlainCapabilities(caps *Capabilities) {
 	caps.OSC52 = false
 	caps.OSC8 = false
 	caps.ColorSchemeNotify = false
-}
-
-func envColorForced(getenv func(string) string) bool {
-	if getenv == nil || getenv("NO_COLOR") != "" {
-		return false
-	}
-	if v := strings.TrimSpace(getenv("CLICOLOR_FORCE")); v != "" && v != "0" {
-		return true
-	}
-	if v := strings.ToLower(strings.TrimSpace(getenv("FORCE_COLOR"))); v != "" && v != "0" && v != "false" {
-		return true
-	}
-	return false
 }
 
 func pinGraphics(caps *Capabilities, value string) {
@@ -386,13 +446,6 @@ const (
 	defaultKittyKeyboardFlags = 3 // Disambiguate escape codes (1) + report event types (2)
 )
 
-func formatPushKittyKeyboard(flags int) string {
-	if flags <= 0 {
-		flags = defaultKittyKeyboardFlags
-	}
-	return "\x1b[>" + strconv.Itoa(flags) + "u"
-}
-
 func kittyFlagsForEnhancements(k KeyboardEnhancements) int {
 	if !k.Set {
 		return defaultKittyKeyboardFlags
@@ -405,7 +458,7 @@ func kittyFlagsForEnhancements(k KeyboardEnhancements) int {
 		flags |= 4
 	}
 	if k.ReportAllKeysAsEscapeCodes {
-		flags |= 8
+		flags |= 4 | 8 | 16 // Without its alternates and text a key does not say what it types.
 	}
 	if k.ReportAssociatedText {
 		flags |= 16
@@ -491,45 +544,12 @@ func formatOSC52Query(primary bool) string {
 	return "\x1b]52;c;?\x07"
 }
 
-func sanitizeOSCString(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n' || r == '\t':
-			return ' '
-		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
-			return -1
-		}
-		return r
-	}, s)
-}
-
 func formatWindowTitle(title string) string {
-	return "\x1b]2;" + sanitizeOSCString(title) + "\x07"
+	return "\x1b]2;" + scrubText(title, "", "") + "\x07"
 }
 
 func formatOSCColor(code int, c Color) string {
-	r, g, b := c.ResolveRGB()
-	const hex = "0123456789abcdef"
-	var out [16]byte
-	n := 0
-	out[n] = 0x1b
-	n++
-	out[n] = ']'
-	n++
-	s := strconv.Itoa(code)
-	copy(out[n:], s)
-	n += len(s)
-	out[n] = ';'
-	n++
-	out[n] = '#'
-	n++
-	out[n], out[n+1] = hex[r>>4], hex[r&0x0f]
-	out[n+2], out[n+3] = hex[g>>4], hex[g&0x0f]
-	out[n+4], out[n+5] = hex[b>>4], hex[b&0x0f]
-	n += 6
-	out[n] = 0x07
-	n++
-	return string(out[:n])
+	return fmt.Sprintf("\x1b]%d;%s\x07", code, c.HexString())
 }
 
 func formatProgressBar(pb *ProgressBar) string {
@@ -551,11 +571,16 @@ func formatProgressBar(pb *ProgressBar) string {
 	}
 }
 
+// isAlnumOr reports whether r is an ASCII letter or digit, or one of extra.
+func isAlnumOr(r rune, extra string) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(extra, r)
+}
+
 // sanitizeOSC7501Val keeps the characters the Program Status Protocol allows in a value:
 // [A-Za-z0-9_.,+/=-].
 func sanitizeOSC7501Val(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.,+/=-", r) {
+		if isAlnumOr(r, "_.,+/=-") {
 			return r
 		}
 		return -1
@@ -569,7 +594,7 @@ func formatProgramStatusID(id string) string {
 	n := 0
 	for seg := range strings.SplitSeq(id, "/") {
 		seg = strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.+-", r) {
+			if isAlnumOr(r, "_.+-") {
 				return r
 			}
 			return '_'
@@ -605,11 +630,11 @@ func formatProgramStatus(ps *ProgramStatus) string {
 		sb.WriteString(":kind=")
 		sb.WriteString(sanitizeOSC7501Val(string(ps.Kind)))
 	}
-	if ps.Percent >= 0 {
+	if ps.Percent.Set {
 		sb.WriteString(":progress=")
-		sb.WriteString(strconv.Itoa(min(100, ps.Percent)))
+		sb.WriteString(strconv.Itoa(min(100, max(0, ps.Percent.Val))))
 	}
-	if msg := sanitizeOSCString(ps.Message); msg != "" {
+	if msg := scrubText(ps.Message, "", ""); msg != "" {
 		if len(msg) > 2048 {
 			cut := 2048
 			for cut > 0 && !utf8.RuneStart(msg[cut]) {
@@ -654,322 +679,566 @@ func signOSC7577(body, token string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func formatProgramResume(token string, r ProgramResume) string {
+// formatOSC7577 encodes fields as a signed message about this process.
+func formatOSC7577(token, fields string) string {
 	if token == "" {
 		return ""
 	}
-	var argv []string
+	body := "pid=" + strconv.Itoa(os.Getpid()) + ":time=" + strconv.FormatInt(time.Now().Unix(), 10) + ":" + fields
+	return "\x1b]7577;" + body + ":mac=" + signOSC7577(body, token) + "\x1b\\"
+}
+
+// formatProgramResume encodes r, or clears the resume command when r is empty or too long to send.
+func formatProgramResume(token string, r ProgramResume) string {
+	argv := r.Args
 	if r.Command != "" {
-		argv = make([]string, 0, 1+len(r.Args))
-		argv = append(argv, r.Command)
-		argv = append(argv, r.Args...)
-	} else if len(r.Args) > 0 {
-		argv = r.Args
+		argv = append([]string{r.Command}, r.Args...)
 	}
-	if len(argv) == 0 {
+	if len(argv) == 0 || len(argv) > maxOSC7577Args {
 		return seqClearProgramResume(token)
 	}
-	if len(argv) > maxOSC7577Args {
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(128)
-	sb.WriteString("pid=")
-	sb.WriteString(strconv.Itoa(os.Getpid()))
-	sb.WriteString(":time=")
-	sb.WriteString(strconv.FormatInt(time.Now().Unix(), 10))
-	sb.WriteString(":argv=")
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	args := make([]string, len(argv))
 	for i, arg := range argv {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(arg)))
+		args[i] = b64(arg)
 	}
+	fields := "argv=" + strings.Join(args, ",")
 	if r.Dir != "" {
-		sb.WriteString(":cwd=")
-		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(r.Dir)))
+		fields += ":cwd=" + b64(r.Dir)
 	}
-	if label := sanitizeOSCString(r.Label); label != "" {
-		sb.WriteString(":label=")
-		sb.WriteString(base64.StdEncoding.EncodeToString([]byte(label)))
+	if label := scrubText(r.Label, "", ""); label != "" {
+		fields += ":label=" + b64(label)
 	}
-	body := sb.String()
-	if len(body)+len(":mac=")+64 > maxOSC7577Bytes {
-		return ""
-	}
-	return "\x1b]7577;" + body + ":mac=" + signOSC7577(body, token) + "\x1b\\"
-}
-
-func seqClearProgramResume(token string) string {
-	if token == "" {
-		return ""
-	}
-	body := "pid=" + strconv.Itoa(os.Getpid()) + ":time=" + strconv.FormatInt(time.Now().Unix(), 10) + ":clear=1"
-	return "\x1b]7577;" + body + ":mac=" + signOSC7577(body, token) + "\x1b\\"
-}
-
-type modeTracker struct {
-	Raw              bool
-	AltScreen        bool
-	AltScreenEntered bool
-	CursorHidden     bool
-	Mouse            MouseMode
-	ActiveMouse      MouseMode
-	BracketedPaste   bool
-	BracketedPasteOn bool
-	FocusReporting   bool
-	FocusReportingOn bool
-	KittyFlags       int
-	KittyPushed      bool
-	KittyPushedFlags int
-	ModifyOtherOn    bool
-	UnicodeCoreOn    bool
-	SchemeNotifyOn   bool
-}
-
-func newModeTracker(altScreen bool) modeTracker {
-	return modeTracker{
-		AltScreen:      altScreen,
-		Mouse:          MouseModeInherit,
-		ActiveMouse:    MouseModeNone,
-		BracketedPaste: true,
-		FocusReporting: true,
-		KittyFlags:     defaultKittyKeyboardFlags,
-	}
-}
-
-func (m *modeTracker) resolvedMouse(caps Capabilities) MouseMode {
-	if !caps.MouseSGR || caps.NoInput {
-		return MouseModeNone
-	}
-	if m.Mouse != MouseModeInherit {
-		return m.Mouse
-	}
-	if m.AltScreen {
-		return MouseModeAll
-	}
-	return MouseModeNone
-}
-
-func mouseSequence(prev, next MouseMode) string {
-	if prev == MouseModeInherit {
-		prev = MouseModeNone
-	}
-	if next == MouseModeInherit {
-		next = MouseModeNone
-	}
-	if prev == next {
-		return ""
-	}
-	var seq string
-	if prev != MouseModeNone {
-		seq += seqDisableMouse
-	}
-	switch next {
-	case MouseModeCell:
-		seq += seqEnableMouseCell
-	case MouseModeAll:
-		seq += seqEnableMouseAll
+	seq := formatOSC7577(token, fields)
+	if len(seq)-len("\x1b]7577;\x1b\\") > maxOSC7577Bytes {
+		return seqClearProgramResume(token)
 	}
 	return seq
 }
 
-func syncBoolMode(sb *strings.Builder, on *bool, want bool, enableSeq, disableSeq string) {
-	if want && !*on {
-		sb.WriteString(enableSeq)
-		*on = true
-	} else if !want && *on {
-		sb.WriteString(disableSeq)
-		*on = false
-	}
+func seqClearProgramResume(token string) string { return formatOSC7577(token, "clear=1") }
+
+// modeTracker knows the modes a terminal is to be in while it is raw and those it is in.
+type modeTracker struct {
+	Raw bool
+	TerminalModes
+
+	AltScreenOn      bool
+	CursorHidden     bool
+	UnicodeCoreOn    bool
+	BracketedPasteOn bool
+	FocusReportingOn bool
+	ActiveMouse      MouseMode
+	ModifyOtherOn    bool
+	SchemeNotifyOn   bool
+	KittyPushed      int // The flags pushed, 0 for none.
 }
 
-func (m *modeTracker) syncModes(sb *strings.Builder, caps Capabilities) {
-	if caps.ColorProfile == ProfilePlain {
-		return
-	}
-	syncBoolMode(sb, &m.UnicodeCoreOn, caps.UnicodeCore && caps.ColorProfile != ProfileNone && caps.ColorProfile != ProfilePlain, seqEnableUnicodeCore, seqDisableUnicodeCore)
-	syncBoolMode(sb, &m.BracketedPasteOn, m.BracketedPaste && !caps.NoInput, seqEnableBracketPaste, seqDisableBracketPaste)
-	syncBoolMode(sb, &m.FocusReportingOn, m.FocusReporting && !caps.NoInput, seqEnableFocus, seqDisableFocus)
+func newModeTracker(modes TerminalModes) modeTracker {
+	return modeTracker{TerminalModes: modes, ActiveMouse: MouseModeNone}
+}
 
-	wantMouse := m.resolvedMouse(caps)
-	if seq := mouseSequence(m.ActiveMouse, wantMouse); seq != "" {
-		sb.WriteString(seq)
-		m.ActiveMouse = wantMouse
+func (m *modeTracker) wantMouse(caps Capabilities) MouseMode {
+	if !caps.MouseSGR || caps.NoInput {
+		return MouseModeNone
 	}
+	return m.Mouse
+}
 
-	wantFlags := m.KittyFlags
-	if wantFlags <= 0 {
-		wantFlags = defaultKittyKeyboardFlags
-	}
-	wantKitty := caps.KittyKeyboard && !caps.NoInput
-	switch {
-	case wantKitty && !m.KittyPushed:
-		if m.ModifyOtherOn {
-			sb.WriteString(seqDisableModifyOtherKeys)
-			m.ModifyOtherOn = false
+// sync returns what takes the terminal from the modes it is in to those it is to be in: the ones asked
+// for, as far as caps has them, while it is raw, and none otherwise.
+func (m *modeTracker) sync(caps Capabilities) string {
+	raw := m.Raw && caps.ColorProfile != ProfilePlain
+	input := raw && !caps.NoInput
+	var sb strings.Builder
+	set := func(on *bool, want bool, enable, disable string) (changed bool) {
+		if *on == want {
+			return false
 		}
-		sb.WriteString(formatPushKittyKeyboard(wantFlags))
-		m.KittyPushed = true
-		m.KittyPushedFlags = wantFlags
-	case wantKitty && m.KittyPushed && m.KittyPushedFlags != wantFlags:
-		sb.WriteString(seqPopKittyKeyboard)
-		sb.WriteString(formatPushKittyKeyboard(wantFlags))
-		m.KittyPushedFlags = wantFlags
-	case !wantKitty && m.KittyPushed:
-		sb.WriteString(seqPopKittyKeyboard)
-		m.KittyPushed = false
-		m.KittyPushedFlags = 0
+		*on = want
+		if want {
+			sb.WriteString(enable)
+		} else {
+			sb.WriteString(disable)
+		}
+		return true
 	}
 
-	syncBoolMode(sb, &m.ModifyOtherOn, !wantKitty && caps.MouseSGR && !caps.InScreen && !caps.NoInput && caps.Probed, seqEnableModifyOtherKeys, seqDisableModifyOtherKeys)
-	syncBoolMode(sb, &m.SchemeNotifyOn, caps.ColorSchemeNotify && !caps.NoInput, seqEnableColorSchemeNotify, seqDisableColorSchemeNotify)
-}
-
-func (m *modeTracker) beginEnter(caps Capabilities) string {
-	m.Raw = true
-	if caps.ColorProfile == ProfilePlain {
-		m.AltScreenEntered = false
-		m.CursorHidden = false
-		return ""
-	}
-	m.AltScreenEntered = m.AltScreen
-	m.CursorHidden = true
-	var sb strings.Builder
-	sb.Grow(96)
-	if m.AltScreenEntered {
-		sb.WriteString(seqEnterAltScreen)
-	}
-	sb.WriteString(seqHideCursor)
-	m.syncModes(&sb, caps)
-	return sb.String()
-}
-
-func (m *modeTracker) endRestore(syncHold bool) string {
-	if !m.Raw {
-		return ""
-	}
-	m.Raw = false
-	mouseActive := m.ActiveMouse == MouseModeCell || m.ActiveMouse == MouseModeAll
-	if !m.CursorHidden && !m.AltScreenEntered && !m.SchemeNotifyOn && !m.KittyPushed &&
-		!m.ModifyOtherOn && !m.FocusReportingOn && !m.BracketedPasteOn &&
-		!mouseActive && !m.UnicodeCoreOn {
-		m.ActiveMouse = MouseModeNone
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(96)
-	if syncHold {
+	if m.CursorHidden && !raw && caps.SyncHold {
 		sb.WriteString(seqEndSyncOutput)
 	}
-	if m.SchemeNotifyOn {
-		sb.WriteString(seqDisableColorSchemeNotify)
-		m.SchemeNotifyOn = false
+	keys := 0
+	if input && caps.KittyKeyboard {
+		keys = m.KittyKeyboard
 	}
-	if m.KittyPushed {
+	alt := raw && m.AltScreen
+	if m.KittyPushed != 0 && (keys != m.KittyPushed || alt != m.AltScreenOn) {
+		// Each screen has a stack of keyboard flags of its own.
 		sb.WriteString(seqPopKittyKeyboard)
-		m.KittyPushed = false
-		m.KittyPushedFlags = 0
+		m.KittyPushed = 0
 	}
-	if m.ModifyOtherOn {
-		sb.WriteString(seqDisableModifyOtherKeys)
-		m.ModifyOtherOn = false
-	}
-	if m.FocusReportingOn {
-		sb.WriteString(seqDisableFocus)
-		m.FocusReportingOn = false
-	}
-	if m.BracketedPasteOn {
-		sb.WriteString(seqDisableBracketPaste)
-		m.BracketedPasteOn = false
-	}
-	if mouseActive {
-		sb.WriteString(seqDisableMouse)
-	}
-	m.ActiveMouse = MouseModeNone
-	if m.UnicodeCoreOn {
-		sb.WriteString(seqDisableUnicodeCore)
-		m.UnicodeCoreOn = false
-	}
-	if m.CursorHidden {
-		sb.WriteString(seqResetSGR)
-		sb.WriteString(seqShowCursor)
+	// Scroll margins outlive the alternate screen, so a frame cut off between setting and
+	// resetting them would leave the shell scrolling inside a band.
+	if set(&m.AltScreenOn, alt, seqEnterAltScreen, seqResetScrollRegion+seqExitAltScreen) && raw {
 		m.CursorHidden = false
 	}
-	if m.AltScreenEntered {
-		// Scroll margins outlive the alternate screen, so a frame cut off between setting
-		// and resetting them would leave the shell scrolling inside a band.
-		sb.WriteString(seqResetScrollRegion)
-		sb.WriteString(seqExitAltScreen)
-		m.AltScreenEntered = false
+	set(&m.CursorHidden, raw, seqHideCursor, seqResetSGR+seqShowCursor)
+	set(&m.UnicodeCoreOn, raw && caps.UnicodeCore && caps.ColorProfile != ProfileNone, seqEnableUnicodeCore, seqDisableUnicodeCore)
+	set(&m.BracketedPasteOn, input && m.BracketedPaste, seqEnableBracketPaste, seqDisableBracketPaste)
+	set(&m.FocusReportingOn, input && m.FocusReporting, seqEnableFocus, seqDisableFocus)
+	mouse := MouseModeNone
+	if input {
+		mouse = m.wantMouse(caps)
+	}
+	if mouse != m.ActiveMouse {
+		if m.ActiveMouse != MouseModeNone {
+			sb.WriteString(seqDisableMouse)
+		}
+		switch mouse {
+		case MouseModeCell:
+			sb.WriteString(seqEnableMouseCell)
+		case MouseModeAll:
+			sb.WriteString(seqEnableMouseAll)
+		}
+		m.ActiveMouse = mouse
+	}
+	set(&m.ModifyOtherOn, input && keys == 0 && caps.MouseSGR && !caps.InScreen && caps.Probed, seqEnableModifyOtherKeys, seqDisableModifyOtherKeys)
+	set(&m.SchemeNotifyOn, input && caps.ColorSchemeNotify, seqEnableColorSchemeNotify, seqDisableColorSchemeNotify)
+	if keys != m.KittyPushed {
+		sb.WriteString("\x1b[>")
+		sb.WriteString(strconv.Itoa(keys))
+		sb.WriteString("u")
+		m.KittyPushed = keys
 	}
 	return sb.String()
 }
 
-func (m *modeTracker) syncCapabilities(caps Capabilities) string {
-	if !m.Raw || caps.ColorProfile == ProfilePlain {
-		return ""
-	}
-	var sb strings.Builder
-
-	if m.AltScreen != m.AltScreenEntered {
-		if m.KittyPushed {
-			sb.WriteString(seqPopKittyKeyboard)
-			m.KittyPushed = false
-			m.KittyPushedFlags = 0
-		}
-		if m.AltScreen {
-			sb.WriteString(seqEnterAltScreen)
-		} else {
-			sb.WriteString(seqResetScrollRegion)
-			sb.WriteString(seqExitAltScreen)
-		}
-		sb.WriteString(seqHideCursor)
-		m.AltScreenEntered = m.AltScreen
-	}
-
-	m.syncModes(&sb, caps)
-	return sb.String()
-}
-
-// terminalBase holds capability/mode tracking and OSC helpers shared by built-in [Terminal] backends.
+// terminalBase is the skeleton of the built-in [Terminal] backends. A backend adds its [backend]
+// methods, the source its input comes from and its size.
+//
+// Locks are taken in the order readMu, transMu, outMu, mu.
 type terminalBase struct {
-	mu       sync.Mutex
-	modes    modeTracker
-	caps     Capabilities
-	resizeCh chan ResizeEvent
-	writeSeq func(string) error
-	writeOut func(string) error // used by SetTitle/CopyClipboard; defaults to writeSeq when nil
-	onAlt    func(bool)
-	onCaps   func(*Capabilities)
+	self    backend
+	mu      sync.Mutex
+	modes   modeTracker
+	caps    Capabilities
+	noInput bool // There is no input to read, so nothing would answer a query.
+
+	resizeCh       chan ResizeEvent // Nil in a backend that cannot tell when its size changes.
+	withoutSignals atomic.Bool
+
+	inFile, outFile *os.File   // The streams, where they are files.
+	ttyIn, ttyOut   *os.File   // The terminals that raw mode applies to, nil on a side that has none.
+	owned           []*os.File // Files that Close closes.
+	fdMu            sync.RWMutex
+
+	out     io.Writer
+	outMu   sync.Mutex
+	transMu sync.Mutex // Held while entering or leaving raw mode.
+	closed  atomic.Bool
+	stopCh  chan struct{} // Closed by Close.
+
+	input      inputSource
+	readMu     sync.Mutex    // Held by Read.
+	pauseAckCh chan struct{} // Closed once no read is running, nil after that.
+	resumeCh   chan struct{} // Closed by ResumeInput, nil unless input is paused.
+	signaled   bool          // Read is to end with ErrInputSignaled.
 }
 
-func (b *terminalBase) initBase(caps Capabilities, resizeBuf int, writeSeq, writeOut func(string) error) {
-	b.modes = newModeTracker(true)
-	b.caps = caps
-	b.resizeCh = make(chan ResizeEvent, resizeBuf)
-	b.writeSeq = writeSeq
-	b.writeOut = writeOut
+// backend is what one kind of terminal does differently. terminalBase has the methods of a plain stream.
+type backend interface {
+	live() bool                     // Whether the screen is the application's to write to.
+	onWrite(p []byte)               // Sees each frame before it is written, under outMu.
+	setRaw(plain, mouse bool) error // Puts the terminals in raw mode, under transMu.
+	setCooked() error               // Gives them the mode they had before the first setRaw, under transMu.
+	onRestore()                     // Runs when the application leaves raw mode, under transMu.
 }
 
-func (b *terminalBase) syncModesSeqLocked() (string, func(string) error) {
-	if !b.modes.Raw {
-		return "", nil
+func (b *terminalBase) live() bool              { return true }
+func (b *terminalBase) onWrite([]byte)          {}
+func (b *terminalBase) setRaw(bool, bool) error { return nil }
+func (b *terminalBase) setCooked() error        { return nil }
+func (b *terminalBase) onRestore()              {}
+
+// inputSource is where the Read of a backend gets its bytes.
+type inputSource interface {
+	// read is called by one goroutine at a time. It returns errInputWoken, having taken no input,
+	// when wake stops it or has been called since the last read.
+	read(p []byte) (int, error)
+	// wake stops the running read. A read that is just starting can miss it on some systems.
+	wake()
+	// close frees what the source holds beside the stream itself. No read runs or follows.
+	close()
+}
+
+var errInputWoken = errors.New("matrix: input read was interrupted")
+
+const (
+	pauseInputGrace = 50 * time.Millisecond
+	wakeInterval    = 10 * time.Millisecond
+)
+
+// streamInput reads an [io.Reader]. A read runs on a goroutine of its own, so wake always stops the
+// wait for it, and stops the read itself where the reader has a working SetReadDeadline. What a read
+// that cannot be stopped returns goes to the next call of read.
+type streamInput struct {
+	in      io.Reader // Nil blocks until wake.
+	woken   chan struct{}
+	pending chan struct{} // Closed when the running read has set data and err, nil when none runs.
+	data    []byte
+	err     error
+}
+
+func (s *streamInput) read(p []byte) (int, error) {
+	if s.pending != nil || (len(s.data) == 0 && s.err == nil) {
+		if s.pending == nil && s.in != nil {
+			done, buf := make(chan struct{}), make([]byte, len(p))
+			s.pending = done
+			go func() {
+				defer close(done)
+				n, err := s.in.Read(buf)
+				s.data, s.err = buf[:n], err
+			}()
+		}
+		select {
+		case <-s.pending:
+			s.pending = nil
+		case <-s.woken:
+			d, ok := s.in.(interface{ SetReadDeadline(time.Time) error })
+			if ok && s.pending != nil && d.SetReadDeadline(time.Now()) == nil {
+				<-s.pending
+				s.pending = nil
+				_ = d.SetReadDeadline(time.Time{})
+				if errors.Is(s.err, os.ErrDeadlineExceeded) {
+					s.err = nil
+				}
+			}
+			return 0, errInputWoken
+		}
 	}
-	return b.modes.syncCapabilities(b.caps), b.writeSeq
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	if len(s.data) > 0 {
+		return n, nil
+	}
+	err := s.err
+	s.err = nil
+	return n, err
 }
 
-func emitSyncSeq(seq string, writeSeq func(string) error) {
-	if seq != "" && writeSeq != nil {
-		_ = writeSeq(seq)
+func (s *streamInput) wake() { notify(s.woken) }
+
+func (s *streamInput) close() {}
+
+func (b *terminalBase) initBase(self backend, in io.Reader, out io.Writer) (err error) {
+	b.self = self
+	b.inFile, _ = in.(*os.File)
+	b.outFile, _ = out.(*os.File)
+	if isFileTTY(b.inFile) {
+		b.ttyIn = b.inFile
+	}
+	if isFileTTY(b.outFile) {
+		b.ttyOut = b.outFile
+	}
+	b.out = out
+	if out == nil {
+		b.out = io.Discard
+	}
+	b.noInput = in == nil
+	b.caps = DetectCapabilities(nil)
+	b.caps.NoInput = b.noInput
+	b.modes = newModeTracker((&options{Mouse: MouseModeAll}).modes())
+	b.stopCh = make(chan struct{})
+	if b.inFile != nil {
+		b.input, err = newFileInput(b.inFile)
+	} else {
+		b.input = &streamInput{in: in, woken: make(chan struct{}, 1)}
+	}
+	return err
+}
+
+// pipedInput reports whether the input is a file or a pipe, where \n ends a line and nobody presses Ctrl+J.
+func (b *terminalBase) pipedInput() bool { return b.inFile != nil && b.ttyIn == nil }
+
+func (b *terminalBase) TTYFiles() (in, out *os.File) { return b.inFile, b.outFile }
+
+func (b *terminalBase) setWithoutSignals(without bool) { b.withoutSignals.Store(without) }
+
+// EnterRaw puts the terminal in raw mode and writes the sequences of the modes to hold.
+func (b *terminalBase) EnterRaw() error {
+	b.transMu.Lock()
+	defer b.transMu.Unlock()
+	return b.enterRaw()
+}
+
+// enterRaw is EnterRaw for a caller that holds transMu. Whoever ends the terminal meanwhile waits for
+// transMu and then takes it out of raw mode.
+func (b *terminalBase) enterRaw() error {
+	b.mu.Lock()
+	raw := b.modes.Raw
+	plain := b.caps.ColorProfile == ProfilePlain
+	mouse := b.modes.wantMouse(b.caps) != MouseModeNone
+	b.mu.Unlock()
+	if b.closed.Load() {
+		return os.ErrClosed
+	}
+	if raw {
+		return nil
+	}
+	if err := b.self.setRaw(plain, mouse); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.modes.Raw = true
+	b.mu.Unlock()
+	writeBounded(&b.outMu, b.out, b.syncModes)
+	return nil
+}
+
+func (b *terminalBase) Restore() error {
+	b.transMu.Lock()
+	defer b.transMu.Unlock()
+	b.self.onRestore()
+	return b.restore(func(seq string) string { return seq })
+}
+
+// restore takes the terminal out of raw mode, writing what wrap makes of the sequence that resets the
+// modes. The caller holds transMu.
+func (b *terminalBase) restore(wrap func(seq string) string) error {
+	b.mu.Lock()
+	raw := b.modes.Raw
+	b.modes.Raw = false
+	b.mu.Unlock()
+	if !raw {
+		return nil
+	}
+	writeBounded(&b.outMu, b.out, func() string { return wrap(b.syncModes()) })
+	return b.self.setCooked()
+}
+
+func (b *terminalBase) raw() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.modes.Raw
+}
+
+// syncModes returns the sequence that brings the terminal to its modes. The caller holds outMu and writes
+// it, so that sequences go out in the order they are made up in.
+func (b *terminalBase) syncModes() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.modes.sync(b.caps)
+}
+
+// writeModes brings a raw terminal to its modes after they, or the capabilities, have changed.
+func (b *terminalBase) writeModes() {
+	if !b.raw() {
+		return
+	}
+	b.outMu.Lock()
+	defer b.outMu.Unlock()
+	var seq string
+	b.mu.Lock()
+	if b.modes.Raw {
+		seq = b.modes.sync(b.caps)
+	}
+	b.mu.Unlock()
+	if seq != "" {
+		_, _ = io.WriteString(b.out, seq)
 	}
 }
 
-func (b *terminalBase) liveWriterLocked() func(string) error {
-	if b.writeOut != nil {
-		return b.writeOut
+// writeBounded writes to out what seq returns, calling it with mu held. An output that has stopped
+// draining (a stalled PTY, SSH session or pipe) blocks the write, possibly behind a frame write that
+// never returns. The shell must still get its line editing back, so after a grace period this gives up.
+func writeBounded(mu *sync.Mutex, out io.Writer, seq func() string) {
+	var abandoned atomic.Bool
+	if !waitBounded(restoreWriteGrace, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if abandoned.Load() {
+			return
+		}
+		if s := seq(); s != "" {
+			_, _ = io.WriteString(out, s)
+		}
+	}) {
+		abandoned.Store(true)
 	}
-	return b.writeSeq
+}
+
+// writable reports whether output may be written now, and the error for a write that finds it may not.
+func (b *terminalBase) writable() (bool, error) {
+	if b.closed.Load() {
+		return false, os.ErrClosed
+	}
+	return b.self.live(), nil
+}
+
+// Write writes a frame. While the screen is not the application's the frame is dropped.
+func (b *terminalBase) Write(p []byte) (int, error) {
+	if ok, err := b.writable(); err != nil {
+		return 0, err
+	} else if !ok {
+		return len(p), nil
+	}
+	b.outMu.Lock()
+	defer b.outMu.Unlock()
+	if ok, err := b.writable(); err != nil {
+		return 0, err
+	} else if !ok {
+		return len(p), nil
+	}
+	b.self.onWrite(p)
+	return b.out.Write(p)
+}
+
+// Read waits for input. It ends with [io.EOF] once the terminal is closed.
+func (b *terminalBase) Read(p []byte) (int, error) {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	for {
+		if err := b.awaitInput(); err != nil {
+			return 0, err
+		}
+		if n, err := b.input.read(p); !errors.Is(err, errInputWoken) {
+			return n, err
+		}
+	}
+}
+
+// awaitInput returns once input is not paused, with the error that ends Read if there is one.
+func (b *terminalBase) awaitInput() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.resumeCh != nil && !b.closed.Load() {
+		b.ackPauseLocked()
+		resumed := b.resumeCh
+		b.mu.Unlock()
+		select {
+		case <-resumed:
+		case <-b.stopCh:
+		}
+		b.mu.Lock()
+	}
+	switch {
+	case b.closed.Load():
+		return io.EOF
+	case b.signaled:
+		return ErrInputSignaled
+	}
+	return nil
+}
+
+func (b *terminalBase) ackPauseLocked() {
+	if b.pauseAckCh != nil {
+		close(b.pauseAckCh)
+		b.pauseAckCh = nil
+	}
+}
+
+// wakeReader stops the running read until done is closed, and reports whether that was within grace.
+func (b *terminalBase) wakeReader(done <-chan struct{}, grace time.Duration) bool {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	retry := time.NewTicker(wakeInterval)
+	defer retry.Stop()
+	for {
+		b.mu.Lock()
+		b.input.wake()
+		b.mu.Unlock()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			return false
+		case <-retry.C:
+		}
+	}
+}
+
+// PauseInput stops the running Read, so that another program can have the input, until ResumeInput.
+func (b *terminalBase) PauseInput() {
+	b.mu.Lock()
+	if b.closed.Load() || b.resumeCh != nil {
+		b.mu.Unlock()
+		return
+	}
+	ack := make(chan struct{})
+	b.pauseAckCh, b.resumeCh = ack, make(chan struct{})
+	b.mu.Unlock()
+	if b.readMu.TryLock() {
+		// No Read is running, and one that starts finds the input paused.
+		b.readMu.Unlock()
+		return
+	}
+	b.wakeReader(ack, pauseInputGrace)
+}
+
+func (b *terminalBase) ResumeInput() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.resumeCh != nil {
+		b.ackPauseLocked()
+		close(b.resumeCh)
+		b.resumeCh = nil
+	}
+}
+
+// endInput has Read return ErrInputSignaled, and reports whether the terminal is still open for that.
+func (b *terminalBase) endInput() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed.Load() {
+		return false
+	}
+	b.signaled = true
+	b.input.wake()
+	return true
+}
+
+func (b *terminalBase) Close() error {
+	b.mu.Lock()
+	if b.closed.Swap(true) {
+		b.mu.Unlock()
+		return nil
+	}
+	close(b.stopCh)
+	b.ackPauseLocked()
+	b.mu.Unlock()
+
+	idle := make(chan struct{})
+	go func() {
+		b.readMu.Lock()
+		defer b.readMu.Unlock()
+		close(idle)
+	}()
+	stopped := b.wakeReader(idle, defaultFlushGrace)
+	err := b.Restore()
+	if stopped {
+		b.release()
+	} else {
+		go func() {
+			<-idle
+			b.release()
+		}()
+	}
+	return err
+}
+
+func (b *terminalBase) release() {
+	b.mu.Lock()
+	b.input.close()
+	b.mu.Unlock()
+	b.fdMu.Lock()
+	defer b.fdMu.Unlock()
+	closeFiles(b.owned)
+}
+
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		_ = f.Close()
+	}
 }
 
 func (b *terminalBase) Capabilities() Capabilities {
@@ -989,197 +1258,101 @@ func (b *terminalBase) ApplyCapabilities(caps Capabilities) {
 	if caps.TerminalName == "" && b.caps.TerminalName != "" {
 		caps.TerminalName = b.caps.TerminalName
 	}
-	if b.onCaps != nil {
-		b.onCaps(&caps)
-	}
+	caps.NoInput = caps.NoInput || b.noInput
 	sanitizePlainCapabilities(&caps)
 	b.caps = caps
-	seq, writeSeq := b.syncModesSeqLocked()
 	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
+	b.writeModes()
 }
 
-func (b *terminalBase) SetAltScreen(enabled bool) {
+func (b *terminalBase) SetModes(m TerminalModes) {
 	b.mu.Lock()
-	b.modes.AltScreen = enabled
-	if b.onAlt != nil {
-		b.onAlt(enabled)
-	}
-	seq, writeSeq := b.syncModesSeqLocked()
+	b.modes.TerminalModes = m
 	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
-}
-
-func (b *terminalBase) SetMouseMode(mode MouseMode) {
-	b.mu.Lock()
-	b.modes.Mouse = mode
-	seq, writeSeq := b.syncModesSeqLocked()
-	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
-}
-
-func (b *terminalBase) SetBracketedPaste(enabled bool) {
-	b.mu.Lock()
-	b.modes.BracketedPaste = enabled
-	seq, writeSeq := b.syncModesSeqLocked()
-	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
-}
-
-func (b *terminalBase) SetFocusReporting(enabled bool) {
-	b.mu.Lock()
-	b.modes.FocusReporting = enabled
-	seq, writeSeq := b.syncModesSeqLocked()
-	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
-}
-
-func (b *terminalBase) SetKittyKeyboardFlags(flags int) {
-	b.mu.Lock()
-	b.modes.KittyFlags = flags
-	seq, writeSeq := b.syncModesSeqLocked()
-	b.mu.Unlock()
-	emitSyncSeq(seq, writeSeq)
+	b.writeModes()
 }
 
 func (b *terminalBase) ResizeCh() <-chan ResizeEvent { return b.resizeCh }
 
-func (b *terminalBase) ColorProfile() ColorProfile {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.caps.ColorProfile
-}
+func (b *terminalBase) ColorProfile() ColorProfile { return b.Capabilities().ColorProfile }
 
 func (b *terminalBase) SetTitle(title string) error {
-	b.mu.Lock()
-	plain := b.caps.ColorProfile == ProfilePlain
-	fn := b.liveWriterLocked()
-	b.mu.Unlock()
-	if plain || fn == nil {
+	if b.ColorProfile() == ProfilePlain {
 		return nil
 	}
-	return fn(formatWindowTitle(title))
-}
-
-func (b *terminalBase) copySelection(sel, text string) error {
-	b.mu.Lock()
-	osc52 := b.caps.OSC52
-	fn := b.liveWriterLocked()
-	b.mu.Unlock()
-	if !osc52 || fn == nil {
-		return nil
-	}
-	return fn(formatOSC52Selection(sel, text))
+	_, err := io.WriteString(b, formatWindowTitle(title))
+	return err
 }
 
 func (b *terminalBase) CopyClipboard(text string) error {
-	return b.copySelection("c", text)
+	if !b.Capabilities().OSC52 {
+		return ErrNoClipboard
+	}
+	_, err := io.WriteString(b, formatOSC52Selection("c", text))
+	return err
 }
 
-func (b *terminalBase) CopyPrimaryClipboard(text string) error {
-	return b.copySelection("p", text)
+// isTTY reports whether stream is a file open on a terminal.
+func isTTY(stream any) bool {
+	f, ok := stream.(*os.File)
+	return ok && isFileTTY(f)
 }
 
-func openTTYStreamFallback(cur *os.File, path string, flag int) (f *os.File, owned bool) {
-	if isFileTTY(cur) {
-		return cur, false
-	}
-	if tty, err := os.OpenFile(path, flag, 0); err == nil {
-		return tty, true
-	}
-	return cur, false
+// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
+// Entering raw mode fails unless in is a terminal; out can be any file.
+func OpenTTY(in, out *os.File) (Terminal, error) {
+	return openTTY(in, out, nil)
 }
 
-// ioTerminal wraps arbitrary io.Reader / io.Writer streams (for [WithIO] and [WithOutput] when not
-// backed by a platform TTY). When in is nil, input reading blocks quietly until Close and all
-// terminal queries are suppressed.
-type ioTerminal struct {
-	terminalBase
-	outMu  sync.Mutex
-	in     io.Reader
-	out    io.Writer
-	w, h   int
-	doneCh chan struct{}
-	closed bool
+// openTTY is OpenTTY with files that the terminal closes when it is closed, or right away on failure.
+func openTTY(in, out *os.File, owned []*os.File) (Terminal, error) {
+	if in == nil || out == nil {
+		closeFiles(owned)
+		return nil, os.ErrInvalid
+	}
+	t, err := newTTYTerminal(in, out)
+	if err != nil {
+		closeFiles(owned)
+		return nil, err
+	}
+	t.ttyIn = in
+	t.owned = append(t.owned, owned...)
+	return t, nil
 }
 
-func newIOTerminal(in io.Reader, out io.Writer, caps Capabilities) *ioTerminal {
-	if out == nil {
-		out = io.Discard
+func openDefaultTTY() (Terminal, error) {
+	var owned []*os.File
+	pick := func(std *os.File, path string) *os.File {
+		if !isFileTTY(std) {
+			if tty, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+				owned = append(owned, tty)
+				return tty
+			}
+		}
+		return std
 	}
-	if in == nil {
-		caps.NoInput = true
-	}
-	t := &ioTerminal{
-		in:     in,
-		out:    out,
-		w:      80,
-		h:      24,
-		doneCh: make(chan struct{}),
-	}
-	t.initBase(caps, 4, func(seq string) error {
-		_, err := t.Write([]byte(seq))
-		return err
-	}, nil)
-	if in == nil {
-		t.onCaps = func(c *Capabilities) { c.NoInput = true }
-	}
-	return t
+	in, out := pick(os.Stdin, ttyInPath), pick(os.Stdout, ttyOutPath)
+	return openTTY(in, out, owned)
 }
 
-func (t *ioTerminal) EnterRaw() error {
-	t.mu.Lock()
-	if t.modes.Raw {
-		t.mu.Unlock()
-		return nil
+// openIO opens the backend of [WithIO]: that of the terminal where either stream is one.
+func openIO(in io.Reader, out io.Writer) (Terminal, error) {
+	if isTTY(in) || isTTY(out) {
+		t, err := newTTYTerminal(in, out)
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
 	}
-	seq := t.modes.beginEnter(t.caps)
-	t.mu.Unlock()
-	if seq != "" {
-		_, err := t.Write([]byte(seq))
-		return err
+	t := &ioTerminal{}
+	if err := t.initBase(t, in, out); err != nil {
+		return nil, err
 	}
-	return nil
+	return t, nil
 }
 
-func (t *ioTerminal) Restore() error {
-	t.mu.Lock()
-	seq := t.modes.endRestore(t.caps.SyncHold)
-	t.mu.Unlock()
-	if seq != "" {
-		_, err := t.Write([]byte(seq))
-		return err
-	}
-	return nil
-}
+// ioTerminal is the backend of streams that are not terminals. Its size is whatever the application
+// says, with [WithWindowSize] and a dispatched [ResizeEvent].
+type ioTerminal struct{ terminalBase }
 
-func (t *ioTerminal) Size() (int, int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.w, t.h, nil
-}
-
-func (t *ioTerminal) Read(p []byte) (int, error) {
-	if t.in == nil {
-		<-t.doneCh
-		return 0, io.EOF
-	}
-	return t.in.Read(p)
-}
-
-func (t *ioTerminal) Write(p []byte) (int, error) {
-	t.outMu.Lock()
-	defer t.outMu.Unlock()
-	return t.out.Write(p)
-}
-
-func (t *ioTerminal) Close() error {
-	_ = t.Restore()
-	t.mu.Lock()
-	if !t.closed {
-		t.closed = true
-		close(t.doneCh)
-	}
-	t.mu.Unlock()
-	return nil
-}
+func (t *ioTerminal) Size() (int, int, error) { return 80, 24, nil }

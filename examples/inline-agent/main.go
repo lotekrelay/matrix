@@ -60,8 +60,10 @@ var (
 
 var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	app := m.UseApp(c)
-	tc := m.UseThemeControls(c)
-	th := tc.Theme
+	th, updateTheme := m.UseThemeControls(c)
+	toggleTheme := func() { updateTheme(func(o *m.Override) { o.Mode = th.Mode.Toggle() }) }
+	win := m.UseWindowSize(c)
+	short, narrow := win.H < 12, win.W < 40
 
 	prompt, setPrompt := m.UseState(c, "")
 	phase, setPhase := m.UseState(c, phaseIdle)
@@ -175,11 +177,10 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		}
 		switch q {
 		case "/theme":
-			next := tc.Mode.Toggle()
-			tc.ToggleMode()
+			toggleTheme()
 			setPrompt("")
 			setSlashIdx(0)
-			app.PrintAbove(m.Markdown(m.MarkdownProps{Content: fmt.Sprintf("Switched theme to **%s**.", next)}))
+			app.PrintAbove(m.Markdown(m.MarkdownProps{Content: fmt.Sprintf("Switched theme to **%s**.", th.Mode.Toggle())}))
 			return
 		case "/help":
 			setPrompt("")
@@ -256,29 +257,29 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 	})
 
 	m.UseCommands(c,
-		m.Command("theme", "Theme", tc.ToggleMode, "alt+t"),
+		m.Command("theme", "Theme", toggleTheme, "alt+t"),
 	)
 
 	// Hoist native OSC 9;4 tab progress & OSC 7501 agent status (including BlockPermission)
-	winStatus := m.NewProgramStatus(m.StatusIdle, "Ready")
+	winStatus := &m.ProgramStatus{State: m.StatusIdle, Message: "Ready"}
 	var winProg *m.ProgressBar
 	switch phase {
 	case phasePlanning:
 		pct := min(60, (stepIdx*60)/len(planSteps))
-		winStatus = &m.ProgramStatus{State: m.StatusWorking, Message: "Planning: " + topic, Percent: pct}
-		winProg = m.NewProgressBar(m.ProgressDefault, pct)
+		winStatus = &m.ProgramStatus{State: m.StatusWorking, Message: "Planning: " + topic, Percent: m.Int(pct)}
+		winProg = &m.ProgressBar{State: m.ProgressDefault, Value: pct}
 	case phaseApproval:
 		winStatus = &m.ProgramStatus{
 			State:   m.StatusBlocked,
 			Kind:    m.BlockPermission,
 			Message: "Approve proposed diff for diff.go",
-			Percent: 65,
+			Percent: m.Int(65),
 		}
-		winProg = m.NewProgressBar(m.ProgressWarning, 65)
+		winProg = &m.ProgressBar{State: m.ProgressWarning, Value: 65}
 	case phaseTesting:
 		pct := 65 + min(35, (stepIdx*35)/len(testSteps))
-		winStatus = &m.ProgramStatus{State: m.StatusWorking, Message: "Verifying tests", Percent: pct}
-		winProg = m.NewProgressBar(m.ProgressDefault, pct)
+		winStatus = &m.ProgramStatus{State: m.StatusWorking, Message: "Verifying tests", Percent: m.Int(pct)}
+		winProg = &m.ProgressBar{State: m.ProgressDefault, Value: pct}
 	}
 
 	var meta m.Node
@@ -287,19 +288,19 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		if turns == 1 {
 			unit = "turn"
 		}
-		meta = m.Text(fmt.Sprintf("%d %s", turns, unit), m.NewStyle().FGColor(th.FGSecondary).NoWrapText())
+		meta = m.Text(fmt.Sprintf("%d %s", turns, unit), m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapNone))
 	}
-	header := m.HStack(
+	header := m.Row(m.Props{Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).Align(m.AlignCenter)},
 		m.Text("agent", m.NewStyle().Bold().FGColor(th.FGHighlight)),
 		m.Spacer(),
 		meta,
-	).Style(m.NewStyle().WPct(100).H(1).Fixed().Align(m.AlignCenter))
+	)
 
 	var activeBlock m.Node
 	switch phase {
 	case phaseIdle:
 		activeBlock = m.Text("Ready · Type a prompt or /fix, /review, /bench",
-			m.NewStyle().FGColor(th.FGSecondary).Truncate())
+			m.NewStyle().FGColor(th.FGSecondary).WrapMode(m.WrapTruncate))
 	case phasePlanning, phaseTesting:
 		label := fmt.Sprintf("Planning %q (%d/%d)…", topic, stepIdx, len(planSteps))
 		frac := float64(stepIdx) / float64(len(planSteps)) * 0.6
@@ -310,7 +311,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		if confirmExit {
 			label = "Run in progress — press Esc or Ctrl+C again to abort."
 		}
-		activeBlock = m.VStack(
+		activeBlock = m.Col(m.Props{},
 			m.Spinner(m.SpinnerProps{Label: label, Role: m.RolePrimary}),
 			m.Progress(m.ProgressProps{Value: frac, ShowPercent: true, Role: m.RolePrimary}),
 		)
@@ -319,29 +320,43 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		if confirmExit {
 			hint = "Pending approval — press Esc or Ctrl+C again to quit."
 		}
+		approve, reject := "Approve & Test", "Reject"
+		if narrow {
+			approve, reject = "Yes", "No"
+		}
+		confirm := m.Confirm(m.ConfirmProps{
+			ID:           "patch-confirm",
+			Inline:       true,
+			Affirmative:  approve,
+			Negative:     reject,
+			DefaultValue: true,
+			Role:         m.RoleSuccess,
+			AutoFocus:    true,
+			OnSubmit: func(ok bool) {
+				if ok {
+					approvePatch()
+				} else {
+					rejectPatch()
+				}
+			},
+		})
+		if win.H < 10 {
+			// The card's frame, title and buttons alone take up more than there is.
+			title := "Apply patch?"
+			if confirmExit {
+				title = hint
+			}
+			activeBlock = m.Col(m.Props{}, m.Text(title, m.NewStyle().Bold().WrapMode(m.WrapTruncate)), confirm)
+			break
+		}
 		activeBlock = m.Card(m.CardProps{
 			Title:     "Proposed Patch · diff.go",
 			Subtitle:  hint,
 			Elevation: 2,
 			Role:      m.RoleWarning,
 			Rounded:   m.RadiusLG,
-			Style:     m.NewStyle().WPct(100).PadXY(2, 0).GapAll(1),
-			Footer: m.Confirm(m.ConfirmProps{
-				ID:           "patch-confirm",
-				Inline:       true,
-				Affirmative:  "Approve & Test",
-				Negative:     "Reject",
-				DefaultValue: true,
-				Role:         m.RoleSuccess,
-				AutoFocus:    true,
-				OnSubmit: func(ok bool) {
-					if ok {
-						approvePatch()
-					} else {
-						rejectPatch()
-					}
-				},
-			}),
+			Style:     m.NewStyle().W(m.Pct(100)).Pad(m.XY(2, 0)).GapAll(1),
+			Footer:    confirm,
 		}, m.CodeBlock(m.CodeBlockProps{Code: proposedDiff, Lang: "diff"}))
 	}
 
@@ -352,7 +367,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		rows := make([]m.Node, 0, len(slashMatches))
 		for i, sc := range slashMatches {
 			cmd := sc
-			rowStyle := m.NewStyle().WPct(100).H(1).Fixed().PadXY(1, 0).CursorShape(m.MouseShapePointer)
+			rowStyle := m.NewStyle().W(m.Pct(100)).H(m.Cells(1)).Shrink(0).Pad(m.XY(1, 0)).CursorShape(m.MouseShapePointer)
 			prefix := "  "
 			if i == curSlashIdx {
 				rowStyle = rowStyle.BGColor(th.FGHighlightBG)
@@ -363,7 +378,7 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 				Style:   rowStyle,
 				OnClick: func(*m.MouseEvent) { submit(cmd.Cmd) },
 			},
-				m.RichText(m.Props{Style: m.NewStyle().NoWrapText().Truncate()},
+				m.RichText(m.Props{Style: m.NewStyle().WrapMode(m.WrapNone).WrapMode(m.WrapTruncate)},
 					m.S(prefix, m.NewStyle().Bold().FGColor(th.Primary)),
 					m.S(fmt.Sprintf("%-9s ", cmd.Cmd), m.NewStyle().Bold().FGColor(th.Primary)),
 					m.S(cmd.Desc, m.NewStyle().FGColor(th.FGSecondary)),
@@ -373,12 +388,24 @@ var inlineAgent = m.View(func(c *m.Ctx) m.Node {
 		slashMenu = m.Surface(m.SurfaceProps{
 			Elevation: 2,
 			Rounded:   m.RadiusMD,
-			Style:     m.NewStyle().WPct(100).PadXY(1, 0).Col(),
-		}, rows...)
+			// The frame and all the rows if there is room, and one row at the least.
+			Style: m.NewStyle().W(m.Pct(100)).H(m.Cells(len(rows) + 2)).MinH(m.Cells(3)).Pad(m.XY(1, 0)).Col(),
+		}, m.Responsive(m.NewStyle().W(m.Pct(100)).Flex(1), func(r m.Rect) m.Node {
+			// Scroll just as far as the selected row needs.
+			first := max(0, curSlashIdx-r.H+1)
+			return m.Col(m.Props{}, rows[first:min(len(rows), first+r.H)]...)
+		}))
 	}
 
+	gap, padX := 1, 2
+	if short {
+		gap = 0
+	}
+	if narrow {
+		padX = 1
+	}
 	return m.Col(m.Props{
-		Style: m.NewStyle().WClamp(m.Cells(36), m.Pct(100), m.Cells(108)).PadXY(2, 0).GapAll(1),
+		Style: m.NewStyle().W(m.Pct(100)).MaxW(m.Cells(108)).MaxH(m.Pct(100)).Pad(m.XY(padX, 0)).GapAll(gap),
 	},
 		m.Window(m.WindowProps{
 			Title:    "agent",

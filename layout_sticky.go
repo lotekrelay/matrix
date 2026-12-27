@@ -69,7 +69,11 @@ func clampStickyAxis(target, size, vpStart, vpSize, cbStart, cbSize int, startOf
 		}
 	}
 	if endOff.Set {
-		if maxPos := vpStart + vpSize - size - endOff.Val; target > maxPos {
+		maxPos := vpStart + vpSize - size - endOff.Val
+		if startOff.Set {
+			maxPos = max(maxPos, vpStart+startOff.Val)
+		}
+		if target > maxPos {
 			target = min(target, max(maxPos, cbStart))
 		}
 	}

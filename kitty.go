@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -124,11 +125,7 @@ func kittyReleaseRGB24(bp *[]byte) {
 	}
 }
 
-func kittyAppendTransmit(dst []byte, pb *Framebuffer, id uint32, compress bool) []byte {
-	return kittyAppendTransmitFormat(dst, pb, id, compress, false)
-}
-
-func kittyAppendTransmitFormat(dst []byte, pb *Framebuffer, id uint32, compress, opaque bool) []byte {
+func kittyAppendTransmitFormat(dst []byte, pb *Framebuffer, id uint32, opaque bool) []byte {
 	if id == 0 || !pb.valid() {
 		return dst
 	}
@@ -141,11 +138,7 @@ func kittyAppendTransmitFormat(dst []byte, pb *Framebuffer, id uint32, compress,
 	} else {
 		raw = pb.Pix[:pb.Width*pb.Height*4]
 	}
-	compressed := false
-	var zenc *kittyPooledZlibEncoder
-	if compress {
-		zenc, raw, compressed = kittyCompressPayload(raw)
-	}
+	zenc, raw, compressed := kittyCompressPayload(raw)
 
 	var hdrBuf [96]byte
 	hdr := append(hdrBuf[:0], fmtPrefix...)
@@ -227,8 +220,7 @@ const (
 	kittyImageIDBase uint32 = 0x4D580000
 	kittyImageIDSpan uint32 = 1 << 24
 
-	kittyDefaultStoreBudget   = 48 << 20
-	kittyMaxStoreBudget       = 128 << 20
+	kittyStoreBudget          = 48 << 20
 	kittyStoreMaxImages       = 4096
 	kittyMaxImageDimension    = 10000
 	kittyStreamingEvictThresh = 256 << 10
@@ -309,12 +301,9 @@ func kittyPlanUpload(img *placement) kittyUploadPlan {
 	vis := img.sourceRect()
 	tw := min(vis.W, kittyMaxImageDimension)
 	th := min(vis.H, kittyMaxImageDimension)
-	h := fnv64Offset
-	h = fnv64Mix(h, img.hash)
-	h = fnv64Mix(h, uint64(uint32(pb.Width))<<32|uint64(uint32(pb.Height)))
-	h = fnv64Mix(h, uint64(uint32(vis.X))<<32|uint64(uint32(vis.Y)))
-	h = fnv64Mix(h, uint64(uint32(vis.W))<<32|uint64(uint32(vis.H)))
-	h = fnv64Mix(h, uint64(uint32(tw))<<32|uint64(uint32(th)))
+	h := fnv64Mix(fnv64Offset, img.hash)
+	h = fnv64Rect(h, vis)
+	h = fnv64Rect(h, pixelRect{X: pb.Width, Y: pb.Height, W: tw, H: th})
 	h = fnv64Mix(h, 0x63726F70)
 	return kittyUploadPlan{Key: kittyImageKey{Hash: h, W: tw, H: th}, Resolved: true}
 }
@@ -336,11 +325,10 @@ type kittyStore struct {
 	stale      []*kittyStoredImage
 	quarantine []kittyQuarantinedID
 	freeIDs    []uint32
-	highID     uint32
+	highID     atomic.Uint32 // The highest ID in use; a terminal handed back in an emergency reads it.
 	bytes      int
 	frame      uint64
 
-	claimed     map[uint32]struct{}
 	rejects     map[kittyImageKey]*kittyRejectState
 	lossPending bool
 }
@@ -370,8 +358,7 @@ func (k *kittyStore) allocID() uint32 {
 		k.freeIDs = k.freeIDs[:n-1]
 		return id
 	}
-	k.highID++
-	return k.highID
+	return k.highID.Add(1)
 }
 
 func (k *kittyStore) releaseID(id uint32) {
@@ -392,7 +379,7 @@ func (k *kittyStore) reset() {
 	k.quarantine = k.quarantine[:0]
 	k.deletes = k.deletes[:0]
 	k.freeIDs = k.freeIDs[:0]
-	k.highID = 0
+	k.highID.Store(0)
 	k.bytes = 0
 	k.lossPending = false
 }
@@ -519,14 +506,13 @@ func (k *kittyStore) rejected(key kittyImageKey, now time.Time) bool {
 	return false
 }
 
-func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time.Time, touched func(Rect) bool) ([]byte, bool) {
+func (k *kittyStore) encode(buf []byte, images []placement, now time.Time, touched func(Rect) bool) ([]byte, bool) {
 	k.init()
 	k.frame++
 	emitted := false
 	next := k.scratch[:0]
 	puts := k.puts[:0]
 	deletes := k.deletes[:0]
-	claimedBuilt := false
 
 	if len(k.quarantine) > 0 {
 		kept := k.quarantine[:0]
@@ -569,7 +555,7 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 			stored = &kittyStoredImage{id: k.allocID(), key: plan.Key, size: plan.Key.W * plan.Key.H * bpp, uploadedAt: now, lastUse: k.frame}
 			k.images[plan.Key] = stored
 			k.bytes += stored.size
-			buf = kittyAppendTransmitFormat(buf, pixels, kittyImageIDBase+stored.id, true, opaque)
+			buf = kittyAppendTransmitFormat(buf, pixels, kittyImageIDBase+stored.id, opaque)
 			emitted = true
 		} else {
 			if stored.lastUse != k.frame {
@@ -578,36 +564,12 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 			}
 		}
 
-		slotID := sanitizePlacementID(img.id)
-		slot := k.slots[slotID]
-		if slot != nil && slot.frame == k.frame {
-			if !claimedBuilt {
-				claimedBuilt = true
-				if k.claimed == nil {
-					k.claimed = make(map[uint32]struct{}, len(images))
-				}
-				clear(k.claimed)
-				for j := range images {
-					if kittyValidPlacement(&images[j]) {
-						k.claimed[sanitizePlacementID(images[j].id)] = struct{}{}
-					}
-				}
-			}
-			for {
-				slotID = nextPlacementID(slotID)
-				if _, taken := k.claimed[slotID]; !taken {
-					break
-				}
-			}
-			k.claimed[slotID] = struct{}{}
-			slot = k.slots[slotID]
-		}
-
+		slot := k.slots[img.id]
 		put := false
 		switch {
 		case slot == nil:
-			slot = &kittySlotState{id: slotID}
-			k.slots[slotID] = slot
+			slot = &kittySlotState{id: img.id}
+			k.slots[img.id] = slot
 			put = true
 		case slot.img != stored || slot.rect != img.rect || slot.z != img.zIndex || slot.src != plan.Src:
 			put = true
@@ -682,11 +644,8 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 			slices.SortFunc(victims, func(a, b *kittyStoredImage) int { return cmp.Compare(a.id, b.id) })
 		}
 		for _, im := range victims {
-			buf = kittyAppendDelete(buf, kittyImageIDBase+im.id)
+			buf = k.dropImage(buf, im)
 			emitted = true
-			delete(k.images, im.key)
-			k.bytes -= im.size
-			k.releaseID(im.id)
 		}
 		clear(victims)
 		k.victims = victims[:0]
@@ -714,16 +673,19 @@ func (k *kittyStore) encode(buf []byte, images []placement, budget int, now time
 	k.deletes = deletes[:0]
 
 	var evicted bool
-	buf, evicted = k.evict(buf, budget)
+	buf, evicted = k.evict(buf)
 	return buf, emitted || evicted
 }
 
-func (k *kittyStore) evict(buf []byte, budget int) ([]byte, bool) {
-	if budget <= 0 {
-		budget = kittyDefaultStoreBudget
-	}
-	budget = min(budget, kittyMaxStoreBudget)
-	if k.bytes <= budget && len(k.images) <= kittyStoreMaxImages {
+func (k *kittyStore) dropImage(buf []byte, im *kittyStoredImage) []byte {
+	delete(k.images, im.key)
+	k.bytes -= im.size
+	k.releaseID(im.id)
+	return kittyAppendDelete(buf, kittyImageIDBase+im.id)
+}
+
+func (k *kittyStore) evict(buf []byte) ([]byte, bool) {
+	if k.bytes <= kittyStoreBudget && len(k.images) <= kittyStoreMaxImages {
 		return buf, false
 	}
 	victims := k.victims[:0]
@@ -738,18 +700,15 @@ func (k *kittyStore) evict(buf []byte, budget int) ([]byte, bool) {
 		}
 		return cmp.Compare(a.id, b.id)
 	})
-	byteTarget := budget - budget/8
+	byteTarget := kittyStoreBudget - kittyStoreBudget/8
 	countTarget := kittyStoreMaxImages - kittyStoreMaxImages/8
 	emitted := false
 	for _, im := range victims {
 		if k.bytes <= byteTarget && len(k.images) <= countTarget {
 			break
 		}
-		buf = kittyAppendDelete(buf, kittyImageIDBase+im.id)
+		buf = k.dropImage(buf, im)
 		emitted = true
-		delete(k.images, im.key)
-		k.bytes -= im.size
-		k.releaseID(im.id)
 	}
 	clear(victims)
 	k.victims = victims[:0]

@@ -807,8 +807,7 @@ func vtParseColor(fields []string) (VTColor, int) {
 // SGR 58 has no 16-color form.
 func vtUnderlineColorOf(c matrix.Color) VTColor {
 	if c == matrix.ANSI16(c.Index) || c == matrix.ANSI256(c.Index) {
-		r, g, b := c.ResolveRGB()
-		return VTColor{Kind: 1, R: r, G: g, B: b}
+		return VTColor{Kind: 1, R: c.R, G: c.G, B: c.B}
 	}
 	return VTColorOf(c)
 }

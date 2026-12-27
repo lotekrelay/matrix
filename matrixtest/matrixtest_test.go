@@ -176,7 +176,7 @@ func TestAssertGoldenPNG(t *testing.T) {
 	hPath := filepath.Join(dir, "ui.png")
 	t.Setenv("UPDATE_GOLDEN", "1")
 	h := matrixtest.Render(t, matrix.Box(matrix.Props{
-		Style: matrix.NewStyle().W(12).H(3).BGColor(matrix.Hex("#112233")),
+		Style: matrix.NewStyle().W(matrix.Cells(12)).H(matrix.Cells(3)).BGColor(matrix.Hex("#112233")),
 	}, matrix.Text("PNG", matrix.NewStyle().FGColor(matrix.Hex("#ffcc00")))), matrixtest.WithSize(12, 3))
 	h.AssertGoldenPNG(hPath, 8, 16)
 
@@ -377,7 +377,7 @@ func TestHarnessInteractionAndClock(t *testing.T) {
 		matrix.UseTimeout(c, 50*time.Millisecond, func() {
 			setLabel("ready")
 		})
-		return matrix.Textf("count=%d status=%s", count, label)
+		return matrix.Text(fmt.Sprintf("count=%d status=%s", count, label))
 	})
 
 	h := matrixtest.Render(t, app(), matrixtest.WithSize(40, 4))
@@ -472,7 +472,7 @@ func TestPTYCloseRaceSafety(t *testing.T) {
 }
 
 func TestDetectCapabilitiesWTNoKittyKeyboard(t *testing.T) {
-	wtCaps := matrix.DetectCapabilitiesEnv([]string{"WT_SESSION=test-session-id"})
+	wtCaps := matrix.DetectCapabilities([]string{"WT_SESSION=test-session-id"})
 	if wtCaps.KittyKeyboard {
 		t.Fatalf("Windows Terminal (WT_SESSION) must not assume KittyKeyboard=true")
 	}
@@ -483,7 +483,7 @@ func TestDetectCapabilitiesWTNoKittyKeyboard(t *testing.T) {
 		t.Fatalf("WT_SESSION RoundedCaps = false, want true")
 	}
 
-	kittyCaps := matrix.DetectCapabilitiesEnv([]string{"KITTY_WINDOW_ID=1"})
+	kittyCaps := matrix.DetectCapabilities([]string{"KITTY_WINDOW_ID=1"})
 	if !kittyCaps.KittyKeyboard {
 		t.Fatalf("KITTY_WINDOW_ID should set KittyKeyboard=true")
 	}

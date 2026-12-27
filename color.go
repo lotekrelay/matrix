@@ -11,7 +11,13 @@ import (
 var NoColor = Color{}
 
 // DefaultColor requests the terminal emulator's configured default foreground or background (SGR 39/49).
-var DefaultColor = Color{kind: colorDefault, A: 255, aFlt: 1}
+//
+// Color math needs the RGB value of that color. Wherever Matrix draws, and for the tokens of the
+// [Theme] that [UseTheme] returns, it is the one the terminal reports or [WindowProps] sets, and until
+// one is known a neutral that fits the terminal's dark or light mode. A color function that is given
+// DefaultColor itself, with no terminal to ask, counts it as the background of a dark terminal,
+// [NeoGrey]; [Capabilities] has the terminal's own colors.
+var DefaultColor = Color{kind: colorDefault, A: 255}.drawnAs(NeoGrey)
 
 // Transparent is fully transparent black (oklch(0 0 0 / 0)).
 var Transparent = OKLCHA(0, 0, 0, 0)
@@ -23,7 +29,6 @@ var (
 	NeoBlack       = OKLCH(0, 0, 0)
 	NeoGrey        = OKLCH(0.2768, 0, 0)
 	NeoGreyDark    = OKLCH(0.3768, 0, 0)
-	NeoGreyLight   = OKLCH(0.4768, 0, 0)
 	NeoBlue        = OKLCH(0.50, 0.302, 264.206)
 	NeoBlueDark    = NeoBlue.DeltaL(0.35)
 	NeoPurple      = OKLCH(0.50, 0.302, 304.206)
@@ -36,44 +41,45 @@ var (
 	NeoGreenLight  = NeoGreen.DeltaL(0.25)
 )
 
-// Color represents an immutable terminal and perceptual CSS Color 4 OKLCH color.
-// Colors constructed via [OKLCH] and [OKLCHA] retain full float64 perceptual coordinates
-// (including out-of-gamut chroma prior to sRGB mixing or compositing) while caching precomputed
-// 8-bit sRGB channels for zero-cost terminal cell painting and SGR diffing.
+// Color is an immutable terminal or perceptual OKLCH color.
+//
+// Its sRGB channels are fixed when it is made, and everything that draws, mixes or blends reads those. An
+// [OKLCH] color outside the sRGB gamut has each linear channel clipped to [0, 1], which can shift its hue.
+// Its OKLCH coordinates stay as they were given, for [Color.ToOKLCH], [Color.DeltaL] and [Gradient].
 type Color struct {
 	kind          colorKind
-	R, G, B, A    uint8 // Precomputed 8-bit sRGB channels and alpha (0..255).
-	Index         uint8 // Palette index for ANSI-16 (0..15) and ANSI-256 (0..255) colors.
-	l, c, h, aFlt float64
+	R, G, B, A    uint8   // 8-bit sRGB channels and alpha (0..255).
+	Index         uint8   // Palette index for ANSI-16 (0..15) and ANSI-256 (0..255) colors.
+	l, c, h, aFlt float64 // What an OKLCH color was made with.
 }
 
 // RGB constructs an opaque 24-bit sRGB [Color].
 func RGB(r, g, b uint8) Color {
-	return Color{kind: colorRGB, R: r, G: g, B: b, A: 255, aFlt: 1}
+	return Color{kind: colorRGB, R: r, G: g, B: b, A: 255}
 }
 
 // RGBA constructs a 32-bit sRGB [Color] with alpha a in [0, 255].
 func RGBA(r, g, b, a uint8) Color {
-	return Color{kind: colorRGB, R: r, G: g, B: b, A: a, aFlt: normZero(float64(a) / 255.0)}
+	return Color{kind: colorRGB, R: r, G: g, B: b, A: a}
 }
 
 // ANSI16 constructs a 4-bit ANSI palette [Color] (index 0..15).
 func ANSI16(idx uint8) Color {
 	idx &= 0x0F
 	c := ansiPaletteRGB(idx)
-	return Color{kind: colorANSI16, R: c[0], G: c[1], B: c[2], A: 255, Index: idx, aFlt: 1}
+	return Color{kind: colorANSI16, R: c[0], G: c[1], B: c[2], A: 255, Index: idx}
 }
 
 // ANSI256 constructs an 8-bit xterm-256 palette [Color] (index 0..255).
 func ANSI256(idx uint8) Color {
 	c := ansiPaletteRGB(idx)
-	return Color{kind: colorANSI256, R: c[0], G: c[1], B: c[2], A: 255, Index: idx, aFlt: 1}
+	return Color{kind: colorANSI256, R: c[0], G: c[1], B: c[2], A: 255, Index: idx}
 }
 
 // Hex parses #RGB, #RGBA, #RRGGBB, or #RRGGBBAA (with or without leading #) into a [Color].
 // Invalid inputs return [NoColor].
 func Hex(s string) Color {
-	s = strings.TrimSpace(strings.TrimPrefix(s, "#"))
+	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
 	switch len(s) {
 	case 3:
 		r, ok1 := parseHexNibble(s[0])
@@ -109,13 +115,14 @@ func Hex(s string) Color {
 	}
 }
 
-// OKLCH constructs an opaque perceptual CSS Color 4 OKLCH [Color]
+// OKLCH constructs an opaque perceptual OKLCH [Color]
 // (lightness l in [0, 1], chroma c >= 0, hue h in degrees [0, 360)).
 func OKLCH(l, c, h float64) Color {
 	return OKLCHA(l, c, h, 1.0)
 }
 
-// OKLCHA constructs a perceptual CSS Color 4 OKLCH [Color] with explicit alpha a in [0, 1].
+// OKLCHA constructs a perceptual OKLCH [Color] with explicit alpha a in [0, 1]. See [Color] for
+// what becomes of one outside the sRGB gamut.
 func OKLCHA(l, c, h, a float64) Color {
 	l = normZero(clamp01(l))
 	if math.IsNaN(c) || c < 0 {
@@ -139,116 +146,23 @@ func OKLCHA(l, c, h, a float64) Color {
 	}
 }
 
-// FromOKLab constructs an OKLCH [Color] from rectangular OKLab (l, a, b) coordinates and alpha.
-func FromOKLab(l, a, b, alpha float64) Color {
-	ch := math.Hypot(a, b)
-	h := 0.0
-	if ch > 1e-7 {
-		h = normHue(math.Atan2(b, a) * (180.0 / math.Pi))
-	}
-	return OKLCHA(l, ch, h, alpha)
-}
-
-// FromSRGB constructs an OKLCH [Color] from normalized [0, 1] gamma-encoded sRGB + alpha channels.
-func FromSRGB(r, g, b, a float64) Color {
-	L, oa, ob := linearSRGBToOKLab(
-		srgbToLinear(clamp01(r)),
-		srgbToLinear(clamp01(g)),
-		srgbToLinear(clamp01(b)),
-	)
-	return FromOKLab(L, oa, ob, a)
-}
-
 // IsSet reports whether c is any configured color (not [NoColor]).
 func (c Color) IsSet() bool { return c.kind != colorNone }
 
 // IsDefault reports whether c is [DefaultColor].
-func (c Color) IsDefault() bool { return c.kind == colorDefault }
+func (c Color) IsDefault() bool { return c.kind == colorDefault && c.A == 255 }
 
-// IsOpaque reports whether c is set and completely opaque (alpha == 1).
-func (c Color) IsOpaque() bool {
-	if !c.IsSet() {
-		return false
-	}
-	if c.kind == colorOKLCH {
-		return c.aFlt >= 1.0-1e-7
-	}
-	return c.A == 255
-}
-
-// BlendOverBackdrop composites c over dst, substituting backdrop when dst is unset or [DefaultColor].
-func (c Color) BlendOverBackdrop(dst, backdrop Color) Color {
-	if !dst.IsSet() || dst.IsDefault() {
-		dst = backdrop
-	}
-	return c.BlendOver(dst)
-}
-
-// IsANSI16 reports whether c is a 4-bit ANSI palette color.
-func (c Color) IsANSI16() bool { return c.kind == colorANSI16 }
-
-// IsANSI256 reports whether c is an 8-bit xterm-256 palette color.
-func (c Color) IsANSI256() bool { return c.kind == colorANSI256 }
-
-// ResolveRGB returns c's 8-bit sRGB channels.
-func (c Color) ResolveRGB() (uint8, uint8, uint8) {
-	return c.R, c.G, c.B
-}
-
-// FloatAlpha returns c's alpha channel in [0, 1].
-func (c Color) FloatAlpha() float64 {
-	if c.kind == colorNone {
-		return 0
-	}
-	if c.kind == colorOKLCH {
-		return c.aFlt
-	}
-	return float64(c.A) / 255.0
-}
+// IsOpaque reports whether c is set and completely opaque.
+func (c Color) IsOpaque() bool { return c.A == 255 }
 
 // ToOKLCH returns c's perceptual OKLCH coordinates (L, C, H, A).
 func (c Color) ToOKLCH() (l, ch, h, a float64) {
 	if c.kind == colorOKLCH {
 		return c.l, c.c, c.h, c.aFlt
 	}
-	if !c.IsSet() {
-		return 0, 0, 0, 0
-	}
-	ok := FromSRGB(float64(c.R)/255.0, float64(c.G)/255.0, float64(c.B)/255.0, c.FloatAlpha())
-	return ok.l, ok.c, ok.h, ok.aFlt
-}
-
-// ToOKLab returns c's rectangular OKLab coordinates (L, a, b).
-func (c Color) ToOKLab() (l, a, b float64) {
-	L, ch, h, _ := c.ToOKLCH()
-	oa, ob := oklchLabAB(ch, h)
-	return L, oa, ob
-}
-
-// InGamut reports whether c maps inside the [0, 1] linear sRGB cube.
-func (c Color) InGamut() bool {
-	r, g, b := c.toLinearSRGBRaw()
-	const eps = -1e-6
-	const hi = 1.0 + 1e-6
-	return r >= eps && r <= hi && g >= eps && g <= hi && b >= eps && b <= hi
-}
-
-// ToSRGB converts c to clipped [0, 1] gamma-encoded sRGB channels plus alpha in [0, 1].
-func (c Color) ToSRGB() (r, g, b, a float64) {
-	if c.kind == colorOKLCH {
-		sr, sg, sb := oklchToClippedSRGB(c.l, c.c, c.h)
-		return sr, sg, sb, c.aFlt
-	}
-	if !c.IsSet() {
-		return 0, 0, 0, 0
-	}
-	return float64(c.R) / 255.0, float64(c.G) / 255.0, float64(c.B) / 255.0, c.FloatAlpha()
-}
-
-// WithLightness returns c in OKLCH space with lightness replaced by l (clamped to [0, 1]).
-func (c Color) WithLightness(l float64) Color {
-	_, ch, h, a := c.ToOKLCH()
-	return OKLCHA(l, ch, h, a)
+	l, oa, ob := c.toOKLab()
+	ch, h = labPolar(oa, ob)
+	return l, ch, h, c.floatAlpha()
 }
 
 // DeltaL shifts c's OKLCH lightness by dl (CSS oklch(from c calc(l + dl) c h)).
@@ -257,90 +171,35 @@ func (c Color) DeltaL(dl float64) Color {
 	return OKLCHA(l+dl, ch, h, a)
 }
 
-// WithChroma returns c in OKLCH space with chroma replaced by ch (>= 0).
-func (c Color) WithChroma(ch float64) Color {
-	l, _, h, a := c.ToOKLCH()
-	return OKLCHA(l, ch, h, a)
-}
-
-// DeltaC shifts c's OKLCH chroma by dc.
-func (c Color) DeltaC(dc float64) Color {
-	l, ch, h, a := c.ToOKLCH()
-	return OKLCHA(l, ch+dc, h, a)
-}
-
-// WithHue returns c in OKLCH space with hue replaced by h (degrees normalized to [0, 360)).
-func (c Color) WithHue(h float64) Color {
-	l, ch, _, a := c.ToOKLCH()
-	return OKLCHA(l, ch, h, a)
-}
-
-// DeltaH rotates c's OKLCH hue by dh degrees.
-func (c Color) DeltaH(dh float64) Color {
-	l, ch, h, a := c.ToOKLCH()
-	return OKLCHA(l, ch, h+dh, a)
-}
-
 // Alpha returns a copy of c with alpha set to a in [0, 1].
 func (c Color) Alpha(a float64) Color {
-	if !c.IsSet() {
-		return OKLCHA(0, 0, 0, a)
-	}
-	if c.kind == colorOKLCH {
+	switch a = clamp01(a); c.kind {
+	case colorNone, colorOKLCH:
 		return OKLCHA(c.l, c.c, c.h, a)
+	case colorDefault:
+		c.A = srgbFloatToByte(a)
+		return c
+	default:
+		return RGBA(c.R, c.G, c.B, srgbFloatToByte(a))
 	}
-	ca := clamp01(a)
-	return RGBA(c.R, c.G, c.B, srgbFloatToByte(ca))
 }
 
 // Luminance returns c's relative WCAG sRGB luminance in [0, 1].
 func (c Color) Luminance() float64 {
-	r, g, b, _ := c.ToSRGB()
-	return 0.2126*srgbToLinear(r) + 0.7152*srgbToLinear(g) + 0.0722*srgbToLinear(b)
+	r, g, b := c.toLinear()
+	return 0.2126*r + 0.7152*g + 0.0722*b
 }
 
-// BlendOver composites c over dst using Porter-Duff source-over in CSS Color 4 sRGB space.
+// BlendOver composites c over dst with Porter-Duff source-over on 8-bit gamma-encoded sRGB channels.
+// Over [NoColor] there is nothing to blend with, and c keeps its alpha.
 func (c Color) BlendOver(dst Color) Color {
-	if !c.IsSet() {
+	switch {
+	case c.A == 0:
 		return dst
-	}
-	sa := c.FloatAlpha()
-	if sa >= 1.0-1e-7 {
+	case c.A == 255 || !dst.IsSet():
 		return c
 	}
-	if sa <= 1e-7 {
-		return dst
-	}
-	if !dst.IsSet() || dst.IsDefault() {
-		return c.Alpha(1)
-	}
-	if c.kind == colorOKLCH || dst.kind == colorOKLCH {
-		sr, sg, sb, sa := c.toSRGBRaw()
-		dr, dg, db, da := dst.toSRGBRaw()
-		inv := 1.0 - sa
-		outA := sa + da*inv
-		if outA <= 1e-7 {
-			return Transparent
-		}
-		outR := (clamp01(sr*sa) + dr*da*inv) / outA
-		outG := (clamp01(sg*sa) + dg*da*inv) / outA
-		outB := (clamp01(sb*sa) + db*da*inv) / outA
-		return fromSRGBRaw(outR, outG, outB, outA)
-	}
-	da := dst.FloatAlpha()
-	inv := 1.0 - sa
-	outA := sa + da*inv
-	if outA <= 1e-7 {
-		return RGBA(0, 0, 0, 0)
-	}
-	sr, sg, sb := byteToUnitFloat[c.R], byteToUnitFloat[c.G], byteToUnitFloat[c.B]
-	dr, dg, db := byteToUnitFloat[dst.R], byteToUnitFloat[dst.G], byteToUnitFloat[dst.B]
-	return RGBA(
-		srgbFloatToByte((sr*sa+dr*da*inv)/outA),
-		srgbFloatToByte((sg*sa+dg*da*inv)/outA),
-		srgbFloatToByte((sb*sa+db*da*inv)/outA),
-		srgbFloatToByte(outA),
-	)
+	return RGBA(overStraight(c.R, c.G, c.B, c.A, dst.R, dst.G, dst.B, dst.A))
 }
 
 // HexString formats c as #rrggbb.
@@ -350,50 +209,26 @@ func (c Color) HexString() string {
 
 // String formats c for diagnostics.
 func (c Color) String() string {
-	switch c.kind {
-	case colorNone:
+	switch {
+	case !c.IsSet():
 		return "none"
-	case colorDefault:
+	case c.IsDefault():
 		return "default"
-	case colorANSI16:
+	case c.kind == colorANSI16:
 		return fmt.Sprintf("ansi16(%d)", c.Index)
-	case colorANSI256:
+	case c.kind == colorANSI256:
 		return fmt.Sprintf("ansi256(%d)", c.Index)
-	case colorOKLCH:
+	case c.kind == colorOKLCH:
 		return fmt.Sprintf("oklch(%.4f %.4f %.2f / %.2f)", c.l, c.c, c.h, c.aFlt)
+	case c.A < 255:
+		return fmt.Sprintf("rgba(%d,%d,%d,%d)", c.R, c.G, c.B, c.A)
 	default:
-		if c.A < 255 {
-			return fmt.Sprintf("rgba(%d,%d,%d,%d)", c.R, c.G, c.B, c.A)
-		}
 		return c.HexString()
 	}
 }
 
-// Downgrade maps c down to profile when writing to 256-color, 16-color, or monochrome terminals.
-func (c Color) Downgrade(profile ColorProfile) Color {
-	if !c.IsSet() || c.IsDefault() {
-		return c
-	}
-	switch profile {
-	case ProfileNone, ProfilePlain:
-		return NoColor
-	case ProfileANSI16:
-		if c.kind == colorANSI16 {
-			return c
-		}
-		return ANSI16(c.toANSI16())
-	case ProfileANSI256:
-		if c.kind == colorANSI16 || c.kind == colorANSI256 {
-			return c
-		}
-		return ANSI256(c.toANSI256())
-	default:
-		return c
-	}
-}
-
-// Mix interpolates from a to b in unclamped premultiplied sRGB by ratio in [0, 1],
-// matching CSS color-mix(in srgb, a, b <ratio*100>%).
+// Mix interpolates from a to b by ratio in [0, 1] in gamma-encoded sRGB with premultiplied alpha,
+// as CSS color-mix(in srgb, a, b <ratio*100>%) does with two colors inside the sRGB gamut.
 func Mix(a, b Color, ratio float64) Color {
 	t := clamp01(ratio)
 	if t <= 0 {
@@ -402,42 +237,29 @@ func Mix(a, b Color, ratio float64) Color {
 	if t >= 1 {
 		return b
 	}
-	ar, ag, ab, aa := a.toSRGBRaw()
-	br, bg, bb, ba := b.toSRGBRaw()
-	return mixRawSRGB(ar, ag, ab, aa, br, bg, bb, ba, t)
+	ar, ag, ab, aa := premultipliedSRGB(a)
+	br, bg, bb, ba := premultipliedSRGB(b)
+	alpha := lerpF(aa, ba, t)
+	if alpha <= 1e-7 {
+		return Transparent
+	}
+	l, oa, ob := linearSRGBToOKLab(
+		srgbToLinear(lerpF(ar, br, t)/alpha),
+		srgbToLinear(lerpF(ag, bg, t)/alpha),
+		srgbToLinear(lerpF(ab, bb, t)/alpha),
+	)
+	return fromOKLab(l, oa, ob, alpha)
 }
 
-// LerpOKLCH interpolates from a to b directly in perceptual OKLab/OKLCH space by t in [0, 1].
-func LerpOKLCH(a, b Color, t float64) Color {
-	t = clamp01(t)
-	if t <= 0 {
-		return a
+// Gradient returns the color at position t in [0, 1] along stops, which are spread evenly from
+// 0 to 1. It interpolates in perceptual OKLab with premultiplied alpha, so a fade to a transparent
+// stop keeps its hue instead of darkening. Two stops make a plain perceptual blend.
+func Gradient(t float64, stops ...Color) Color {
+	g := make(okLabGradient, 0, 8)
+	for _, c := range stops {
+		g = append(g, toOKLabStop(c))
 	}
-	if t >= 1 {
-		return b
-	}
-	return lerpOKLabPrecomputed(a, b, toOKLabStop(a), toOKLabStop(b), t)
-}
-
-// Blend1D computes a perceptual multi-stop OKLCH 1D gradient of length steps across stops.
-func Blend1D(steps int, stops ...Color) []Color {
-	if steps <= 0 || len(stops) == 0 {
-		return nil
-	}
-	out := make([]Color, steps)
-	if len(stops) == 1 || steps == 1 {
-		for i := range out {
-			out[i] = stops[0]
-		}
-		return out
-	}
-	var g okLabGradient
-	g.init(stops)
-	inv := 1.0 / float64(steps-1)
-	for i := range out {
-		out[i] = g.at(float64(i) * inv)
-	}
-	return out
+	return g.at(t)
 }
 
 type colorKind uint8
@@ -464,310 +286,135 @@ func parseHexNibble(b byte) (uint8, bool) {
 	}
 }
 
-// toLinearSRGBRaw returns c's unclamped linear sRGB channels using the CSS Color 4 OKLab matrix.
-func (c Color) toLinearSRGBRaw() (r, g, b float64) {
-	L, oa, ob := c.ToOKLab()
-	return oklabToLinearSRGB(L, oa, ob)
+// fromOKLab constructs an OKLCH color from rectangular OKLab coordinates and alpha.
+func fromOKLab(l, a, b, alpha float64) Color {
+	ch, h := labPolar(a, b)
+	return OKLCHA(l, ch, h, alpha)
 }
 
-func (c Color) toSRGBRaw() (r, g, b, a float64) {
+// drawnAs gives [DefaultColor], at any alpha, the RGB value of def, which the terminal draws it in. It
+// stays a default color. Any other color is returned as it is.
+func (c Color) drawnAs(def Color) Color {
+	if c.kind == colorDefault {
+		c.R, c.G, c.B = def.R, def.G, def.B
+	}
+	return c
+}
+
+func (c Color) floatAlpha() float64 {
 	if c.kind == colorOKLCH {
-		oa, ob := oklchLabAB(c.c, c.h)
-		lr, lg, lb := oklabToLinearSRGB(c.l, oa, ob)
-		return linearToSRGBExt(lr), linearToSRGBExt(lg), linearToSRGBExt(lb), c.aFlt
+		return c.aFlt
 	}
-	if !c.IsSet() {
-		return 0, 0, 0, 0
-	}
-	return float64(c.R) / 255.0, float64(c.G) / 255.0, float64(c.B) / 255.0, c.FloatAlpha()
+	return float64(c.A) / 255.0
 }
 
-func fromSRGBRaw(r, g, b, a float64) Color {
-	L, oa, ob := linearSRGBToOKLab(srgbToLinearExt(r), srgbToLinearExt(g), srgbToLinearExt(b))
-	return FromOKLab(L, oa, ob, a)
+// toSRGB returns c's gamma-encoded sRGB channels and alpha in [0, 1].
+func (c Color) toSRGB() (r, g, b, a float64) {
+	return float64(c.R) / 255.0, float64(c.G) / 255.0, float64(c.B) / 255.0, float64(c.A) / 255.0
 }
 
-func mixRawSRGB(ar, ag, ab, aa, br, bg, bb, ba, t float64) Color {
-	w1 := 1.0 - t
-	w2 := t
-	outA := aa*w1 + ba*w2
-	if outA <= 1e-7 {
-		return Transparent
+func premultipliedSRGB(c Color) (r, g, b, a float64) {
+	r, g, b, a = c.toSRGB()
+	return r * a, g * a, b * a, a
+}
+
+func (c Color) toLinear() (r, g, b float64) {
+	r, g, b, _ = c.toSRGB()
+	return srgbToLinear(r), srgbToLinear(g), srgbToLinear(b)
+}
+
+// toOKLab returns c's rectangular OKLab coordinates.
+func (c Color) toOKLab() (l, a, b float64) {
+	if c.kind == colorOKLCH {
+		a, b = oklchLabAB(c.c, c.h)
+		return c.l, a, b
 	}
-	outR := (ar*aa*w1 + br*ba*w2) / outA
-	outG := (ag*aa*w1 + bg*ba*w2) / outA
-	outB := (ab*aa*w1 + bb*ba*w2) / outA
-	return fromSRGBRaw(outR, outG, outB, outA)
-}
-
-type srgbMix struct {
-	a, b           Color
-	ar, ag, ab, aa float64
-	br, bg, bb, ba float64
-}
-
-func newSRGBMix(a, b Color) srgbMix {
-	m := srgbMix{a: a, b: b}
-	m.ar, m.ag, m.ab, m.aa = a.toSRGBRaw()
-	m.br, m.bg, m.bb, m.ba = b.toSRGBRaw()
-	return m
-}
-
-func (m *srgbMix) at(ratio float64) Color {
-	t := clamp01(ratio)
-	if t <= 0 {
-		return m.a
-	}
-	if t >= 1 {
-		return m.b
-	}
-	return mixRawSRGB(m.ar, m.ag, m.ab, m.aa, m.br, m.bg, m.bb, m.ba, t)
+	return linearSRGBToOKLab(c.toLinear())
 }
 
 type okLabStop struct {
+	color          Color
 	l, a, b, alpha float64
 }
 
 func toOKLabStop(c Color) okLabStop {
-	l, a, b := c.ToOKLab()
-	return okLabStop{l: l, a: a, b: b, alpha: c.FloatAlpha()}
+	l, a, b := c.toOKLab()
+	return okLabStop{color: c, l: l, a: a, b: b, alpha: c.floatAlpha()}
 }
 
-func lerpOKLabPrecomputed(a, b Color, sa, sb okLabStop, t float64) Color {
-	t = clamp01(t)
-	if t <= 0 {
-		return a
-	}
-	if t >= 1 {
-		return b
-	}
-	return FromOKLab(
-		sa.l+(sb.l-sa.l)*t,
-		sa.a+(sb.a-sa.a)*t,
-		sa.b+(sb.b-sa.b)*t,
-		sa.alpha+(sb.alpha-sa.alpha)*t,
-	)
-}
+// okLabGradient is the stops of a [Gradient].
+type okLabGradient []okLabStop
 
-type okLabGradient struct {
-	colors []Color
-	stops  []okLabStop
-	inline [8]okLabStop
-}
-
-func (g *okLabGradient) init(colors []Color) {
-	g.colors = colors
-	if len(colors) <= 1 {
-		g.stops = nil
-		return
-	}
-	if len(colors) <= len(g.inline) {
-		g.stops = g.inline[:len(colors)]
-	} else {
-		g.stops = make([]okLabStop, len(colors))
-	}
-	for i, c := range colors {
-		g.stops[i] = toOKLabStop(c)
-	}
-}
-
-func (g *okLabGradient) at(t float64) Color {
-	n := len(g.colors)
-	if n == 0 {
+func (g okLabGradient) at(t float64) Color {
+	if len(g) == 0 {
 		return NoColor
 	}
-	if n == 1 {
-		return g.colors[0]
+	seg, t := math.Modf(clamp01(t) * float64(len(g)-1))
+	from := &g[int(seg)]
+	if t <= 1e-9 {
+		return from.color
 	}
-	t = clamp01(t)
-	if t <= 1e-12 {
-		return g.colors[0]
+	to := &g[int(seg)+1]
+	if t >= 1-1e-9 {
+		return to.color
 	}
-	if t >= 1-1e-12 {
-		return g.colors[n-1]
+	// Weigh each stop by its alpha, as CSS does: a transparent stop then gives no color of its
+	// own to the blend, only its transparency.
+	wf, wt := from.alpha*(1-t), to.alpha*t
+	alpha := wf + wt
+	if alpha <= 0 {
+		wf, wt = 1-t, t
 	}
-	scaled := t * float64(n-1)
-	seg := int(scaled)
-	if seg >= n-1 {
-		return g.colors[n-1]
-	}
-	return lerpOKLabPrecomputed(g.colors[seg], g.colors[seg+1], g.stops[seg], g.stops[seg+1], scaled-float64(seg))
+	n := wf + wt
+	return fromOKLab((from.l*wf+to.l*wt)/n, (from.a*wf+to.a*wt)/n, (from.b*wf+to.b*wt)/n, alpha)
 }
 
-var byteToUnitFloat = func() (t [256]float64) {
-	for i := range t {
-		t[i] = float64(i) / 255.0
-	}
-	return t
-}()
+// over8 composites channel s with alpha a over channel d of an opaque pixel.
+func over8(s, d, a uint8) uint8 {
+	return uint8((uint32(s)*uint32(a) + uint32(d)*uint32(255-a) + 127) / 255)
+}
 
-// blendOverToCell composites c over dst (substituting backdrop when dst is DefaultColor)
-// directly into a canonical terminal cell color, bypassing the OKLCH round-trip whenever
-// the composited sRGB channels remain inside the [0, 1] sRGB cube.
-func (c Color) blendOverToCell(dst, backdrop Color) Color {
-	if !c.IsSet() {
-		return dst.toCellColor()
+// overStraight composites a straight-alpha RGBA pixel s over d.
+func overStraight(sr, sg, sb, sa, dr, dg, db, da uint8) (r, g, b, a uint8) {
+	switch {
+	case sa == 0:
+		return dr, dg, db, da
+	case sa == 255 || da == 0:
+		return sr, sg, sb, sa
+	case da == 255:
+		return over8(sr, dr, sa), over8(sg, dg, sa), over8(sb, db, sa), 255
 	}
-	sa := c.FloatAlpha()
-	if sa <= 1e-7 {
-		return dst.toCellColor()
+	ws, wd := uint32(sa)*255, uint32(da)*uint32(255-sa)
+	outA := uint32(sa) + (wd+127)/255
+	denom := outA * 255
+	ch := func(s, d uint8) uint8 {
+		return uint8(min(255, (uint32(s)*ws+uint32(d)*wd+denom/2)/denom))
 	}
-	if sa >= 1.0-1e-7 {
-		return c.toCellColor()
-	}
-	if !dst.IsSet() {
-		return c.toCellColor()
+	return ch(sr, dr), ch(sg, dg), ch(sb, db), uint8(outA)
+}
+
+// blendOverToCell is [Color.BlendOver] for the cells of a terminal that draws [DefaultColor] in backdrop,
+// giving a canonical terminal cell color.
+func (c Color) blendOverToCell(dst, backdrop *Color) Color {
+	if c.A == 0 || c.A == 255 || !dst.IsSet() {
+		return c.BlendOver(*dst).toCellColor()
 	}
 	if dst.IsDefault() {
 		dst = backdrop
 	}
-	if !dst.IsSet() || dst.IsDefault() {
-		return c.Alpha(1).toCellColor()
-	}
-	if c.kind != colorOKLCH && dst.kind != colorOKLCH && dst.A == 255 {
-		saInt := uint32(c.A)
-		invInt := 255 - saInt
-		return RGB(
-			uint8((uint32(c.R)*saInt+uint32(dst.R)*invInt+127)/255),
-			uint8((uint32(c.G)*saInt+uint32(dst.G)*invInt+127)/255),
-			uint8((uint32(c.B)*saInt+uint32(dst.B)*invInt+127)/255),
-		)
-	}
-	sr, sg, sb, sa := c.toSRGBRaw()
-	var dr, dg, db, da float64
-	if dst.kind == colorOKLCH {
-		dr, dg, db, da = dst.toSRGBRaw()
-	} else {
-		dr, dg, db, da = byteToUnitFloat[dst.R], byteToUnitFloat[dst.G], byteToUnitFloat[dst.B], byteToUnitFloat[dst.A]
-	}
-	inv := 1.0 - sa
-	psr, psg, psb := clamp01(sr*sa), clamp01(sg*sa), clamp01(sb*sa)
-	if da >= 1.0-1e-7 {
-		outR := psr + dr*inv
-		outG := psg + dg*inv
-		outB := psb + db*inv
-		if outR >= 0 && outR <= 1 && outG >= 0 && outG <= 1 && outB >= 0 && outB <= 1 {
-			return RGB(srgbFloatToByte(outR), srgbFloatToByte(outG), srgbFloatToByte(outB))
-		}
-		return fromSRGBRaw(outR, outG, outB, 1).toCellColor()
-	}
-	outA := sa + da*inv
-	if outA <= 1e-7 {
-		return RGBA(0, 0, 0, 0)
-	}
-	outR := (psr + dr*da*inv) / outA
-	outG := (psg + dg*da*inv) / outA
-	outB := (psb + db*da*inv) / outA
-	if outR >= 0 && outR <= 1 && outG >= 0 && outG <= 1 && outB >= 0 && outB <= 1 {
-		return RGBA(srgbFloatToByte(outR), srgbFloatToByte(outG), srgbFloatToByte(outB), srgbFloatToByte(outA))
-	}
-	return fromSRGBRaw(outR, outG, outB, outA).toCellColor()
-}
-
-// cellTint precomputes premultiplied sRGB source terms for compositing a uniform translucent
-// tint across many cells in Buffer.fillRect without per-cell OKLCH conversions.
-type cellTint struct {
-	src           Color
-	srcCell       Color
-	srcOpaqueCell Color
-	backdrop      Color
-	psr, psg, psb float64
-	sa, inv       float64
-	saInt, invInt uint32
-	rInt, gInt    uint32
-	bInt          uint32
-	intRGB        bool
-	inGamutOpaque bool
-	noop          bool
-	opaque        bool
-}
-
-func newCellTint(src, backdrop Color) cellTint {
-	ct := cellTint{
-		src:      src,
-		srcCell:  src.toCellColor(),
-		backdrop: backdrop.toCellColor(),
-	}
-	if !src.IsSet() {
-		ct.noop = true
-		return ct
-	}
-	sa := src.FloatAlpha()
-	if sa <= 1e-7 {
-		ct.noop = true
-		return ct
-	}
-	if sa >= 1.0-1e-7 {
-		ct.opaque = true
-		return ct
-	}
-	ct.srcOpaqueCell = src.Alpha(1).toCellColor()
-	if src.kind != colorOKLCH {
-		ct.intRGB = true
-		ct.saInt = uint32(src.A)
-		ct.invInt = 255 - ct.saInt
-		ct.rInt = uint32(src.R) * ct.saInt
-		ct.gInt = uint32(src.G) * ct.saInt
-		ct.bInt = uint32(src.B) * ct.saInt
-	}
-	sr, sg, sb, sa := src.toSRGBRaw()
-	ct.sa = sa
-	ct.inv = 1.0 - sa
-	ct.psr = clamp01(sr * sa)
-	ct.psg = clamp01(sg * sa)
-	ct.psb = clamp01(sb * sa)
-	ct.inGamutOpaque = ct.psr >= 0 && ct.psg >= 0 && ct.psb >= 0 &&
-		ct.psr+ct.inv <= 1.0 && ct.psg+ct.inv <= 1.0 && ct.psb+ct.inv <= 1.0
-	return ct
-}
-
-func (ct *cellTint) composite(dst Color) Color {
-	if ct.noop {
-		return dst.toCellColor()
-	}
-	if ct.opaque || !dst.IsSet() {
-		return ct.srcCell
-	}
-	d := dst
-	if d.IsDefault() {
-		d = ct.backdrop
-		if !d.IsSet() || d.IsDefault() {
-			return ct.srcOpaqueCell
-		}
-	}
-	if d.kind != colorOKLCH && d.A == 255 {
-		if ct.intRGB {
-			return RGB(
-				uint8((ct.rInt+uint32(d.R)*ct.invInt+127)/255),
-				uint8((ct.gInt+uint32(d.G)*ct.invInt+127)/255),
-				uint8((ct.bInt+uint32(d.B)*ct.invInt+127)/255),
-			)
-		}
-		outR := ct.psr + byteToUnitFloat[d.R]*ct.inv
-		outG := ct.psg + byteToUnitFloat[d.G]*ct.inv
-		outB := ct.psb + byteToUnitFloat[d.B]*ct.inv
-		if ct.inGamutOpaque || (outR >= 0 && outR <= 1 && outG >= 0 && outG <= 1 && outB >= 0 && outB <= 1) {
-			return RGB(srgbFloatToByte(outR), srgbFloatToByte(outG), srgbFloatToByte(outB))
-		}
-		return fromSRGBRaw(outR, outG, outB, 1).toCellColor()
-	}
-	return ct.src.blendOverToCell(dst, ct.backdrop)
+	return RGBA(overStraight(c.R, c.G, c.B, c.A, dst.R, dst.G, dst.B, dst.A))
 }
 
 // toCellColor normalizes c into its canonical terminal cell representation so OKLCH and RGB
 // colors producing identical terminal SGR sequences compare equal (==) inside [Buffer].
 func (c Color) toCellColor() Color {
-	switch c.kind {
-	case colorNone:
-		return NoColor
-	case colorDefault:
+	switch {
+	case c.IsDefault():
 		return DefaultColor
-	case colorANSI16:
-		return Color{kind: colorANSI16, R: c.R, G: c.G, B: c.B, A: 255, Index: c.Index, aFlt: 1}
-	case colorANSI256:
-		return Color{kind: colorANSI256, R: c.R, G: c.G, B: c.B, A: 255, Index: c.Index, aFlt: 1}
+	case c.kind == colorOKLCH || c.kind == colorDefault:
+		return RGBA(c.R, c.G, c.B, c.A)
 	default:
-		return Color{kind: colorRGB, R: c.R, G: c.G, B: c.B, A: c.A, aFlt: normZero(float64(c.A) / 255.0)}
+		return c
 	}
 }
 
@@ -775,7 +422,7 @@ func (c Color) toANSI16() uint8 {
 	if c.kind == colorANSI16 {
 		return c.Index & 0x0F
 	}
-	return nearestANSI16(c.R, c.G, c.B)
+	return nearestANSI16(c)
 }
 
 func (c Color) toANSI256() uint8 {
@@ -796,6 +443,15 @@ func oklchLabAB(ch, h float64) (a, b float64) {
 	return ch * math.Cos(rad), ch * math.Sin(rad)
 }
 
+// labPolar returns the chroma and hue of rectangular OKLab a and b.
+func labPolar(a, b float64) (ch, h float64) {
+	if ch = math.Hypot(a, b); ch > 1e-7 {
+		h = normHue(math.Atan2(b, a) * (180.0 / math.Pi))
+	}
+	return ch, h
+}
+
+// oklchToClippedSRGB converts to gamma-encoded sRGB, clipping each linear channel to [0, 1].
 func oklchToClippedSRGB(l, ch, h float64) (r, g, b float64) {
 	L := clamp01(l)
 	if L <= 0 {
@@ -851,20 +507,6 @@ func srgbToLinear(c float64) float64 {
 		return c / 12.92
 	}
 	return math.Pow((c+0.055)/1.055, 2.4)
-}
-
-func linearToSRGBExt(c float64) float64 {
-	if c < 0 {
-		return -linearToSRGB(-c)
-	}
-	return linearToSRGB(c)
-}
-
-func srgbToLinearExt(c float64) float64 {
-	if c < 0 {
-		return -srgbToLinear(-c)
-	}
-	return srgbToLinear(c)
 }
 
 func normHue(h float64) float64 {
@@ -942,8 +584,7 @@ var ansi16Palettes = [...][16][3]uint8{
 var ansi16Lab = func() (lab [16][3]float64) {
 	for i := range lab {
 		for _, pal := range ansi16Palettes {
-			c := pal[i]
-			l, a, b := linearSRGBToOKLab(srgbToLinear(float64(c[0])/255), srgbToLinear(float64(c[1])/255), srgbToLinear(float64(c[2])/255))
+			l, a, b := RGB(pal[i][0], pal[i][1], pal[i][2]).toOKLab()
 			lab[i][0] += l / float64(len(ansi16Palettes))
 			lab[i][1] += a / float64(len(ansi16Palettes))
 			lab[i][2] += b / float64(len(ansi16Palettes))
@@ -981,26 +622,26 @@ const (
 	ansi16HueLightness = 0.25
 )
 
-// nearestANSI16 maps an sRGB color to one of the 16 palette entries. A grey or tinted grey
+// nearestANSI16 maps the sRGB value of c to one of the 16 palette entries. A grey or tinted grey
 // takes the closest of the four greys. A color takes the perceptually closest hue, so that
 // an accent stays the color it was and light and dark variants keep their order.
-func nearestANSI16(r, g, b uint8) uint8 {
-	l, a, bb := linearSRGBToOKLab(srgbToLinear(float64(r)/255), srgbToLinear(float64(g)/255), srgbToLinear(float64(b)/255))
-	if l >= ansi16HueLightness && math.Hypot(a, bb) >= ansi16HueChroma {
+func nearestANSI16(c Color) uint8 {
+	l, a, b := linearSRGBToOKLab(c.toLinear())
+	if l >= ansi16HueLightness && math.Hypot(a, b) >= ansi16HueChroma {
 		best, bestDist := uint8(1), math.Inf(1)
 		for i := range uint8(16) {
 			if ansi16IsNeutral(i) {
 				continue
 			}
 			p := ansi16Lab[i]
-			dl, da, db := l-p[0], a-p[1], bb-p[2]
+			dl, da, db := l-p[0], a-p[1], b-p[2]
 			if d := dl*dl + da*da + db*db; d < bestDist {
 				best, bestDist = i, d
 			}
 		}
 		return best
 	}
-	rgb := [3]uint8{r, g, b}
+	rgb := [3]uint8{c.R, c.G, c.B}
 	best, bestDist := uint8(0), int(1<<30)
 	for _, i := range ansi16Neutrals {
 		if d := rgbDistSq(rgb, ansi16Table[i]); d < bestDist {
@@ -1058,7 +699,7 @@ func ansi16TextEntry(fg Color, fi, bi uint8, want float64) uint8 {
 	} else if ansi16Contrast[fi][bi] >= want {
 		return fi
 	}
-	l, _, _ := fg.ToOKLab()
+	l, _, _ := fg.toOKLab()
 	best, bestDist := fi, math.Inf(1)
 	for _, n := range ansi16Neutrals {
 		if d := math.Abs(l - ansi16Lab[n][0]); ansi16Contrast[n][bi] >= want && d < bestDist {

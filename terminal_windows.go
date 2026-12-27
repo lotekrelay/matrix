@@ -3,12 +3,12 @@
 package matrix
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"runtime"
-	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf16"
@@ -18,334 +18,38 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// OpenTTY wraps the given OS input and output file descriptors in a platform-native raw [Terminal].
-func OpenTTY(in, out *os.File) (Terminal, error) {
-	return newWindowsTerminal(in, out), nil
-}
+const (
+	ttyInPath  = "CONIN$"
+	ttyOutPath = "CONOUT$"
+)
+
+// winSizeInterval is how often the size is looked up when no console input tells of its changes.
+const winSizeInterval = 250 * time.Millisecond
 
 type windowsTerminal struct {
 	terminalBase
-	in             *os.File
-	out            *os.File
-	ownsIn         bool
-	ownsOut        bool
-	origIn         uint32
-	origOut        uint32
-	hadIn          bool
-	hadOut         bool
-	withoutSignals bool
-	stopCh         chan struct{}
-	wakeEvt        windows.Handle
-	readWG         sync.WaitGroup
-	activeReads    int
-	paused         bool
-	pauseGen       uint64
-	pauseAckCh     chan struct{}
-	resumeCh       chan struct{}
-	reading        bool
-	closed         atomic.Bool
-	lastW          int
-	lastH          int
-	outMu          sync.Mutex
-	transMu        sync.Mutex
-	fdMu           sync.RWMutex
-	rawActive      atomic.Bool
+	screen   *os.File // The console output that has the size, nil if there is none.
+	origIn   uint32   // The modes of ttyIn and ttyOut before the first raw mode.
+	origOut  uint32
+	hadModes bool
+	watching bool
+	lastW    int
+	lastH    int
+	console  fileInput // The console input, if that is what Read reads.
+	wakeEvt  windows.Handle
 
 	// Input reader state (owned solely by Read).
-	pending               []byte
-	auxPending            []byte
-	vt                    winVTState
+	recordBuf             [64]consoleInputRecord
+	records               []consoleInputRecord // Those of recordBuf still to be processed.
+	pending               []byte               // What Read returns next.
+	events                []Event              // The mouse and focus events that follow pending.
 	pendingSurrogate      uint16
 	pendingSurrogateCount int
-	surrogateSince        time.Time
 	lastMouseButtons      uint32
 }
 
-type winVTMode uint8
-
-const (
-	winVTGround winVTMode = iota
-	winVTEsc
-	winVTEscEsc
-	winVTCSI
-	winVTCSILinuxFn
-	winVTCSIX10Mouse
-	winVTSS3
-	winVTOSC
-	winVTString
-	winVTOSCStringEsc
-	winVTStringEsc
-)
-
-const (
-	// winVTEscPrefixTimeout is slightly longer than loop.go's 25ms escape timer so
-	// standalone Esc / Alt+[ prefixes flush before queued aux events are emitted.
-	winVTEscPrefixTimeout  = 35 * time.Millisecond
-	winVTSequenceTimeout   = 250 * time.Millisecond
-	winVTPasteStallTimeout = 1100 * time.Millisecond
-	winMaxAuxPendingBytes  = 64 << 10
-)
-
-// winVTState tracks whether the KEY_EVENT byte stream (produced under
-// ENABLE_VIRTUAL_TERMINAL_INPUT) is currently inside a multi-byte VT escape sequence
-// or bracketed paste, so synthesized MOUSE_EVENT / FOCUS_EVENT sequences are only
-// spliced into the stream at safe ground-state boundaries.
-type winVTState struct {
-	mode          winVTMode
-	inPaste       bool
-	pasteEndMatch uint8
-	csiLen        uint8
-	csiParams     [8]byte
-	ss3Len        uint8
-	oscInNum      bool
-	strIsAPC      bool
-	bodyLen       int
-	x10Rem        int
-	lastKey       time.Time
-}
-
-func (s *winVTState) inGround() bool {
-	return !s.inPaste && s.mode == winVTGround
-}
-
-func (s *winVTState) reset() {
-	s.mode = winVTGround
-	s.inPaste = false
-	s.pasteEndMatch = 0
-	s.csiLen = 0
-	s.ss3Len = 0
-	s.oscInNum = false
-	s.strIsAPC = false
-	s.bodyLen = 0
-	s.x10Rem = 0
-}
-
-func (s *winVTState) timeout() time.Duration {
-	if s.inPaste {
-		return winVTPasteStallTimeout
-	}
-	switch s.mode {
-	case winVTGround:
-		return 0
-	case winVTEsc, winVTEscEsc:
-		return winVTEscPrefixTimeout
-	case winVTCSI:
-		if s.csiLen == 0 {
-			return winVTEscPrefixTimeout
-		}
-		return winVTSequenceTimeout
-	case winVTSS3:
-		if s.ss3Len == 0 {
-			return winVTEscPrefixTimeout
-		}
-		return winVTSequenceTimeout
-	case winVTOSC, winVTString:
-		if s.bodyLen == 0 {
-			return winVTEscPrefixTimeout
-		}
-		return winVTSequenceTimeout
-	default:
-		return winVTSequenceTimeout
-	}
-}
-
-func (s *winVTState) enterAfterEsc(b byte) {
-	switch b {
-	case '[':
-		s.mode = winVTCSI
-		s.csiLen = 0
-	case 'O':
-		s.mode = winVTSS3
-		s.ss3Len = 0
-	case ']':
-		s.mode = winVTOSC
-		s.oscInNum = true
-		s.bodyLen = 0
-	case 'P':
-		s.mode = winVTString
-		s.strIsAPC = false
-		s.bodyLen = 0
-	case '_':
-		s.mode = winVTString
-		s.strIsAPC = true
-		s.bodyLen = 0
-	case 0x1b:
-		s.mode = winVTEscEsc
-	default:
-		s.mode = winVTGround
-	}
-}
-
-func (s *winVTState) feedRune(r rune, now time.Time) {
-	s.lastKey = now
-	if s.inPaste {
-		const pasteEnd = "\x1b[201~"
-		if r < 0x80 {
-			b := byte(r)
-			if b == pasteEnd[s.pasteEndMatch] {
-				s.pasteEndMatch++
-				if int(s.pasteEndMatch) == len(pasteEnd) {
-					s.inPaste = false
-					s.pasteEndMatch = 0
-					s.mode = winVTGround
-				}
-				return
-			}
-			if b == 0x1b {
-				s.pasteEndMatch = 1
-				return
-			}
-		}
-		s.pasteEndMatch = 0
-		return
-	}
-
-	if r >= 0x80 {
-		switch s.mode {
-		case winVTGround:
-		case winVTCSIX10Mouse:
-			n := utf8.RuneLen(r)
-			if n < 1 {
-				n = 1
-			}
-			s.x10Rem -= n
-			if s.x10Rem <= 0 {
-				s.x10Rem = 0
-				s.mode = winVTGround
-			}
-		case winVTOSC:
-			if s.oscInNum {
-				s.mode = winVTGround
-			} else {
-				s.bodyLen++
-			}
-		case winVTString:
-			if s.bodyLen == 0 {
-				s.mode = winVTGround
-			} else {
-				s.bodyLen++
-			}
-		default:
-			s.mode = winVTGround
-		}
-		return
-	}
-
-	b := byte(r)
-	switch s.mode {
-	case winVTGround:
-		if b == 0x1b {
-			s.mode = winVTEsc
-		}
-	case winVTEsc:
-		s.enterAfterEsc(b)
-	case winVTEscEsc:
-		switch b {
-		case '[':
-			s.mode = winVTCSI
-			s.csiLen = 0
-		case 'O':
-			s.mode = winVTSS3
-			s.ss3Len = 0
-		case 0x1b:
-			s.mode = winVTEsc
-		default:
-			s.mode = winVTGround
-		}
-	case winVTCSI:
-		if s.csiLen == 0 {
-			switch b {
-			case '[':
-				s.mode = winVTCSILinuxFn
-				return
-			case 'M':
-				s.mode = winVTCSIX10Mouse
-				s.x10Rem = 3
-				return
-			}
-		}
-		switch {
-		case b >= 0x40 && b <= 0x7e:
-			if b == '~' && s.csiLen == 3 && s.csiParams[0] == '2' && s.csiParams[1] == '0' {
-				if s.csiParams[2] == '0' {
-					s.inPaste = true
-					s.pasteEndMatch = 0
-				} else if s.csiParams[2] == '1' {
-					s.inPaste = false
-					s.pasteEndMatch = 0
-				}
-			}
-			s.mode = winVTGround
-		case b >= 0x20 && b <= 0x3f:
-			if int(s.csiLen) < len(s.csiParams) {
-				s.csiParams[s.csiLen] = b
-			}
-			if s.csiLen < 255 {
-				s.csiLen++
-			}
-		case b == 0x1b:
-			s.mode = winVTEsc
-		default:
-			s.mode = winVTGround
-		}
-	case winVTCSILinuxFn:
-		if b == 0x1b {
-			s.mode = winVTEsc
-		} else {
-			s.mode = winVTGround
-		}
-	case winVTCSIX10Mouse:
-		s.x10Rem--
-		if s.x10Rem <= 0 {
-			s.x10Rem = 0
-			s.mode = winVTGround
-		}
-	case winVTSS3:
-		switch {
-		case b >= '0' && b <= '9' && s.ss3Len < maxSS3ModifierDigits:
-			s.ss3Len++
-		case b == 0x1b:
-			s.mode = winVTEsc
-		default:
-			s.mode = winVTGround
-		}
-	case winVTOSC:
-		switch {
-		case b == 0x07:
-			s.mode = winVTGround
-		case b == 0x1b:
-			s.mode = winVTOSCStringEsc
-		case s.oscInNum && b >= '0' && b <= '9':
-			s.bodyLen++
-		case s.oscInNum && b == ';' && s.bodyLen > 0:
-			s.oscInNum = false
-			s.bodyLen++
-		case s.oscInNum || b < 0x20 || b == 0x7f:
-			s.mode = winVTGround
-		default:
-			s.bodyLen++
-		}
-	case winVTString:
-		switch {
-		case b == 0x1b:
-			s.mode = winVTStringEsc
-		case b < 0x20 || b == 0x7f:
-			s.mode = winVTGround
-		case s.bodyLen == 0 && s.strIsAPC && b != 'G':
-			s.mode = winVTGround
-		case s.bodyLen == 0 && !s.strIsAPC && b > 0x3f:
-			s.mode = winVTGround
-		default:
-			s.bodyLen++
-		}
-	case winVTOSCStringEsc, winVTStringEsc:
-		if b == '\\' {
-			s.mode = winVTGround
-		} else {
-			s.enterAfterEsc(b)
-		}
-	}
-}
+// surrogateTimeout is how long half a surrogate pair waits for the other.
+const surrogateTimeout = 250 * time.Millisecond
 
 // consoleInputRecord matches the 20-byte Win32 INPUT_RECORD structure (4-byte aligned).
 type consoleInputRecord struct {
@@ -412,74 +116,38 @@ func isFileTTY(f *os.File) bool {
 	return err == nil
 }
 
-func openTTYInput() (*os.File, bool) {
-	return openTTYStreamFallback(os.Stdin, "CONIN$", os.O_RDWR)
-}
-
-func openOwnedTTY(in, out *os.File, ownsIn, ownsOut bool) (Terminal, error) {
-	t := newWindowsTerminal(in, out)
-	t.ownsIn = ownsIn
-	t.ownsOut = ownsOut
+func newTTYTerminal(in io.Reader, out io.Writer) (*windowsTerminal, error) {
+	t := &windowsTerminal{}
+	if err := t.initBase(t, in, out); err != nil {
+		return nil, err
+	}
+	t.resizeCh = make(chan ResizeEvent, 8)
+	if t.ttyIn != nil {
+		evt, err := windows.CreateEvent(nil, 0, 0, nil)
+		if err != nil {
+			return nil, fmt.Errorf("matrix: console wake event: %w", err)
+		}
+		t.console.f, t.wakeEvt = t.ttyIn, evt
+		t.input = t
+	}
+	// The input mode belongs to one end of the console and the size to the other, so an end that is
+	// not among the streams is opened for that.
+	open := func(path string) *os.File {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return nil
+		}
+		t.owned = append(t.owned, f)
+		return f
+	}
+	t.screen = t.ttyOut
+	if t.screen == nil {
+		t.screen = open(ttyOutPath)
+	}
+	if t.ttyIn == nil && !t.noInput {
+		t.ttyIn = open(ttyInPath)
+	}
 	return t, nil
-}
-
-func openDefaultTTY() (Terminal, error) {
-	in, ownsIn := openTTYInput()
-	out, ownsOut := openTTYStreamFallback(os.Stdout, "CONOUT$", os.O_RDWR)
-	return openOwnedTTY(in, out, ownsIn, ownsOut)
-}
-
-func newWindowsTerminal(in, out *os.File) *windowsTerminal {
-	wakeEvt, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		wakeEvt = 0
-	}
-	t := &windowsTerminal{
-		in:      in,
-		out:     out,
-		stopCh:  make(chan struct{}),
-		wakeEvt: wakeEvt,
-	}
-	t.initBase(DetectCapabilities(), 8, func(seq string) error {
-		_, err := t.writeControl(seq)
-		return err
-	}, t.writeIfLive)
-	return t
-}
-
-func (t *windowsTerminal) TTYFiles() (*os.File, *os.File) {
-	return t.in, t.out
-}
-
-func (t *windowsTerminal) SetWithoutSignals(without bool) {
-	t.mu.Lock()
-	t.withoutSignals = without
-	t.mu.Unlock()
-}
-
-func (t *windowsTerminal) writeControl(seq string) (int, error) {
-	if !t.rawActive.Load() || t.closed.Load() {
-		return 0, nil
-	}
-	t.outMu.Lock()
-	defer t.outMu.Unlock()
-	if !t.rawActive.Load() || t.closed.Load() || t.out == nil {
-		return 0, nil
-	}
-	return t.out.WriteString(seq)
-}
-
-func (t *windowsTerminal) writeIfLive(seq string) error {
-	if t.closed.Load() {
-		return nil
-	}
-	t.outMu.Lock()
-	defer t.outMu.Unlock()
-	if t.closed.Load() || t.out == nil {
-		return nil
-	}
-	_, err := t.out.WriteString(seq)
-	return err
 }
 
 func computeWinInputMode(base uint32, wantMouse bool) uint32 {
@@ -502,16 +170,22 @@ func (t *windowsTerminal) syncConsoleInputMode() {
 	defer t.transMu.Unlock()
 
 	t.mu.Lock()
-	if !t.modes.Raw || t.closed.Load() || !t.hadIn || t.in == nil {
-		t.mu.Unlock()
-		return
-	}
-	in := t.in
-	inMode := computeWinInputMode(t.origIn, t.modes.ActiveMouse != MouseModeNone)
+	raw, mouse := t.modes.Raw, t.modes.ActiveMouse != MouseModeNone
 	t.mu.Unlock()
+	if raw && t.ttyIn != nil {
+		_ = setConsoleMode(t.ttyIn, computeWinInputMode(t.origIn, mouse))
+	}
+}
 
-	_ = windows.SetConsoleMode(windows.Handle(in.Fd()), inMode)
-	runtime.KeepAlive(in)
+func setConsoleMode(f *os.File, mode uint32) error {
+	defer runtime.KeepAlive(f)
+	return windows.SetConsoleMode(windows.Handle(f.Fd()), mode)
+}
+
+func consoleMode(f *os.File) (mode uint32, err error) {
+	defer runtime.KeepAlive(f)
+	err = windows.GetConsoleMode(windows.Handle(f.Fd()), &mode)
+	return mode, err
 }
 
 func (t *windowsTerminal) ApplyCapabilities(caps Capabilities) {
@@ -519,206 +193,115 @@ func (t *windowsTerminal) ApplyCapabilities(caps Capabilities) {
 	t.syncConsoleInputMode()
 }
 
-func (t *windowsTerminal) SetAltScreen(enabled bool) {
-	t.terminalBase.SetAltScreen(enabled)
+func (t *windowsTerminal) SetModes(m TerminalModes) {
+	t.terminalBase.SetModes(m)
 	t.syncConsoleInputMode()
 }
 
-func (t *windowsTerminal) SetMouseMode(mode MouseMode) {
-	t.terminalBase.SetMouseMode(mode)
-	t.syncConsoleInputMode()
-}
-
-func (t *windowsTerminal) EnterRaw() error {
-	t.transMu.Lock()
-	defer t.transMu.Unlock()
-
-	t.mu.Lock()
-	if t.closed.Load() {
-		t.mu.Unlock()
-		return os.ErrClosed
-	}
-	if t.modes.Raw {
-		t.rawActive.Store(true)
-		t.mu.Unlock()
-		return nil
-	}
-	if t.in == nil || t.out == nil {
-		t.mu.Unlock()
-		return os.ErrInvalid
-	}
-	in := t.in
-	out := t.out
-	hadIn := t.hadIn
-	hadOut := t.hadOut
-	origIn := t.origIn
-	origOut := t.origOut
-	wantMouse := t.modes.resolvedMouse(t.caps) != MouseModeNone
-	plain := t.caps.ColorProfile == ProfilePlain
-	t.mu.Unlock()
-
-	inH := windows.Handle(in.Fd())
-	outH := windows.Handle(out.Fd())
-	if !hadIn {
-		if err := windows.GetConsoleMode(inH, &origIn); err != nil {
-			runtime.KeepAlive(in)
-			return fmt.Errorf("matrix: console input mode: %w", err)
-		}
-	}
-	if !hadOut {
-		if err := windows.GetConsoleMode(outH, &origOut); err != nil {
-			runtime.KeepAlive(out)
-			return fmt.Errorf("matrix: console output mode: %w", err)
-		}
-	}
-
-	// Clear ENABLE_QUICK_EDIT_MODE (with ENABLE_EXTENDED_FLAGS required by Win32) so clicks
-	// in conhost.exe never freeze the process, enable virtual terminal + window resize input,
-	// and enable ENABLE_MOUSE_INPUT whenever mouse reporting is active.
-	inMode := computeWinInputMode(origIn, wantMouse)
-	outMode := origOut | windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
-	if !plain {
-		outMode |= windows.DISABLE_NEWLINE_AUTO_RETURN
-	}
-	if err := windows.SetConsoleMode(inH, inMode); err != nil {
-		runtime.KeepAlive(in)
-		return fmt.Errorf("matrix: enabling virtual terminal input: %w", err)
-	}
-	if err := windows.SetConsoleMode(outH, outMode); err != nil {
-		_ = windows.SetConsoleMode(inH, origIn)
-		runtime.KeepAlive(in)
-		runtime.KeepAlive(out)
-		return fmt.Errorf("matrix: enabling virtual terminal output: %w", err)
-	}
-	runtime.KeepAlive(in)
-	runtime.KeepAlive(out)
-
-	w, h, sizeErr := t.Size()
-
-	t.mu.Lock()
-	if t.closed.Load() {
-		t.mu.Unlock()
-		_ = windows.SetConsoleMode(inH, origIn)
-		_ = windows.SetConsoleMode(outH, origOut)
-		runtime.KeepAlive(in)
-		runtime.KeepAlive(out)
-		return os.ErrClosed
-	}
-	if !t.hadIn {
-		t.origIn = origIn
-		t.hadIn = true
-	}
-	if !t.hadOut {
-		t.origOut = origOut
-		t.hadOut = true
-	}
-	if sizeErr == nil {
-		t.lastW, t.lastH = w, h
-	}
-	seq := t.modes.beginEnter(t.caps)
-	t.rawActive.Store(true)
-	t.mu.Unlock()
-
-	if seq != "" {
-		var abandoned atomic.Bool
-		if !waitBounded(restoreWriteGrace, func() {
-			t.outMu.Lock()
-			defer t.outMu.Unlock()
-			if abandoned.Load() || !t.rawActive.Load() || t.closed.Load() || t.out == nil {
-				return
+func (t *windowsTerminal) setRaw(plain, mouse bool) error {
+	if !t.hadModes {
+		var err error
+		if t.ttyIn != nil {
+			if t.origIn, err = consoleMode(t.ttyIn); err != nil {
+				return fmt.Errorf("matrix: console input mode: %w", err)
 			}
-			_, _ = out.WriteString(seq)
-		}) {
-			abandoned.Store(true)
 		}
+		if t.ttyOut != nil {
+			if t.origOut, err = consoleMode(t.ttyOut); err != nil {
+				return fmt.Errorf("matrix: console output mode: %w", err)
+			}
+		}
+		t.hadModes = true
+	}
+	if t.ttyIn != nil {
+		// Clear ENABLE_QUICK_EDIT_MODE (with ENABLE_EXTENDED_FLAGS required by Win32) so clicks
+		// in conhost.exe never freeze the process, enable virtual terminal + window resize input,
+		// and enable ENABLE_MOUSE_INPUT whenever mouse reporting is active.
+		if err := setConsoleMode(t.ttyIn, computeWinInputMode(t.origIn, mouse)); err != nil {
+			return fmt.Errorf("matrix: enabling virtual terminal input: %w", err)
+		}
+	}
+	if t.ttyOut != nil {
+		mode := t.origOut | windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
+		if !plain {
+			mode |= windows.DISABLE_NEWLINE_AUTO_RETURN
+		}
+		if err := setConsoleMode(t.ttyOut, mode); err != nil {
+			_ = t.setCooked()
+			return fmt.Errorf("matrix: enabling virtual terminal output: %w", err)
+		}
+	}
+	if w, h, err := t.Size(); err == nil {
+		t.mu.Lock()
+		t.lastW, t.lastH = w, h
+		t.mu.Unlock()
+	}
+	if t.console.f == nil && !t.watching {
+		t.watching = true
+		go t.watchConsole()
 	}
 	return nil
 }
 
-func (t *windowsTerminal) Restore() error {
-	t.transMu.Lock()
-	defer t.transMu.Unlock()
-	return t.restoreUnderTransMu()
+func (t *windowsTerminal) setCooked() error {
+	var errIn, errOut error
+	if t.ttyIn != nil {
+		errIn = setConsoleMode(t.ttyIn, t.origIn)
+	}
+	if t.ttyOut != nil {
+		errOut = setConsoleMode(t.ttyOut, t.origOut)
+	}
+	return errors.Join(errIn, errOut)
 }
 
-func (t *windowsTerminal) restoreUnderTransMu() error {
-	t.mu.Lock()
-	t.rawActive.Store(false)
-	if !t.modes.Raw {
-		t.mu.Unlock()
-		return nil
+// watchConsole does what console input records do for a terminal that reads them: it reports changes
+// of the size and, where nothing reads the keys, ends the input on Ctrl+C.
+func (t *windowsTerminal) watchConsole() {
+	size := time.NewTicker(winSizeInterval)
+	defer size.Stop()
+	interrupt := make(chan os.Signal, 1)
+	if t.noInput && !t.withoutSignals.Load() {
+		signal.Notify(interrupt, os.Interrupt)
+		defer signal.Stop(interrupt)
 	}
-	seq := t.modes.endRestore(t.caps.SyncHold)
-	in := t.in
-	out := t.out
-	origIn := t.origIn
-	origOut := t.origOut
-	hadIn := t.hadIn
-	hadOut := t.hadOut
-	t.mu.Unlock()
-
-	if seq != "" && out != nil {
-		var abandoned atomic.Bool
-		if !waitBounded(restoreWriteGrace, func() {
-			t.outMu.Lock()
-			defer t.outMu.Unlock()
-			if abandoned.Load() {
-				return
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		case <-size.C:
+			if t.raw() {
+				t.emitResizeEvent(0, 0)
 			}
-			_, _ = out.WriteString(seq)
-		}) {
-			abandoned.Store(true)
+		case <-interrupt:
+			if t.raw() {
+				t.endInput()
+			}
 		}
 	}
-
-	var errIn, errOut error
-	if hadIn && in != nil {
-		errIn = windows.SetConsoleMode(windows.Handle(in.Fd()), origIn)
-		runtime.KeepAlive(in)
-	}
-	if hadOut && out != nil {
-		errOut = windows.SetConsoleMode(windows.Handle(out.Fd()), origOut)
-		runtime.KeepAlive(out)
-	}
-	if errIn != nil {
-		return errIn
-	}
-	return errOut
 }
 
-func (t *windowsTerminal) Size() (int, int, error) {
+// window returns the part of the screen buffer that the console shows.
+func (t *windowsTerminal) window() (r windows.SmallRect, err error) {
 	t.fdMu.RLock()
 	defer t.fdMu.RUnlock()
 	if t.closed.Load() {
-		return 80, 24, os.ErrClosed
+		return r, os.ErrClosed
 	}
-	if t.out == nil {
-		return 80, 24, os.ErrInvalid
+	if t.screen == nil {
+		return r, os.ErrInvalid
 	}
 	var info windows.ConsoleScreenBufferInfo
-	err := windows.GetConsoleScreenBufferInfo(windows.Handle(t.out.Fd()), &info)
-	runtime.KeepAlive(t.out)
+	err = windows.GetConsoleScreenBufferInfo(windows.Handle(t.screen.Fd()), &info)
+	runtime.KeepAlive(t.screen)
+	return info.Window, err
+}
+
+func (t *windowsTerminal) Size() (int, int, error) {
+	r, err := t.window()
 	if err != nil {
 		return 80, 24, err
 	}
-	w := max(1, int(info.Window.Right-info.Window.Left+1))
-	h := max(1, int(info.Window.Bottom-info.Window.Top+1))
-	return w, h, nil
-}
-
-func (t *windowsTerminal) viewportOrigin() (left, top int) {
-	t.fdMu.RLock()
-	defer t.fdMu.RUnlock()
-	if t.closed.Load() || t.out == nil {
-		return 0, 0
-	}
-	var info windows.ConsoleScreenBufferInfo
-	err := windows.GetConsoleScreenBufferInfo(windows.Handle(t.out.Fd()), &info)
-	runtime.KeepAlive(t.out)
-	if err != nil {
-		return 0, 0
-	}
-	return int(info.Window.Left), int(info.Window.Top)
+	return max(1, int(r.Right-r.Left+1)), max(1, int(r.Bottom-r.Top+1)), nil
 }
 
 var (
@@ -726,121 +309,8 @@ var (
 	procReadConsoleInputW = kernel32.NewProc("ReadConsoleInputW")
 )
 
-func (t *windowsTerminal) PauseInput() {
-	t.mu.Lock()
-	if t.closed.Load() || t.paused {
-		t.mu.Unlock()
-		return
-	}
-	t.paused = true
-	t.pauseGen++
-	gen := t.pauseGen
-	ackCh := make(chan struct{})
-	t.pauseAckCh = ackCh
-	t.resumeCh = make(chan struct{})
-	hasReader := t.activeReads > 0
-	if t.wakeEvt != 0 {
-		_ = windows.SetEvent(t.wakeEvt)
-	}
-	if t.reading && t.in != nil {
-		_ = windows.CancelIoEx(windows.Handle(t.in.Fd()), nil)
-		runtime.KeepAlive(t.in)
-	}
-	stopCh := t.stopCh
-	t.mu.Unlock()
-
-	if !hasReader {
-		return
-	}
-
-	timer := time.NewTimer(50 * time.Millisecond)
-	defer timer.Stop()
-	retry := time.NewTicker(10 * time.Millisecond)
-	defer retry.Stop()
-	for {
-		select {
-		case <-ackCh:
-			return
-		case <-stopCh:
-			return
-		case <-timer.C:
-			return
-		case <-retry.C:
-			t.mu.Lock()
-			stillSame := !t.closed.Load() && t.paused && t.pauseGen == gen
-			if stillSame && t.reading && t.in != nil {
-				_ = windows.CancelIoEx(windows.Handle(t.in.Fd()), nil)
-				runtime.KeepAlive(t.in)
-			}
-			t.mu.Unlock()
-			if !stillSame {
-				return
-			}
-		}
-	}
-}
-
-func (t *windowsTerminal) ResumeInput() {
-	t.mu.Lock()
-	if !t.paused {
-		t.mu.Unlock()
-		return
-	}
-	t.paused = false
-	ackCh := t.pauseAckCh
-	t.pauseAckCh = nil
-	resCh := t.resumeCh
-	t.resumeCh = nil
-	if !t.closed.Load() && t.wakeEvt != 0 {
-		_ = windows.ResetEvent(t.wakeEvt)
-	}
-	t.mu.Unlock()
-	if ackCh != nil {
-		close(ackCh)
-	}
-	if resCh != nil {
-		close(resCh)
-	}
-}
-
-// waitPausedLocked blocks while paused, acknowledging the current pause generation.
-// Caller must hold t.mu; returns with t.mu still held and reports whether the terminal remains open.
-func (t *windowsTerminal) waitPausedLocked() bool {
-	for t.paused && !t.closed.Load() {
-		if t.pauseAckCh != nil {
-			close(t.pauseAckCh)
-			t.pauseAckCh = nil
-		}
-		resCh := t.resumeCh
-		stopCh := t.stopCh
-		t.mu.Unlock()
-		select {
-		case <-resCh:
-		case <-stopCh:
-			t.mu.Lock()
-			return false
-		}
-		t.mu.Lock()
-	}
-	return !t.closed.Load()
-}
-
-func (t *windowsTerminal) waitIfPaused() bool {
-	t.mu.Lock()
-	ok := t.waitPausedLocked()
-	t.mu.Unlock()
-	return ok
-}
-
-func (t *windowsTerminal) isClosed() bool {
-	return t.closed.Load()
-}
-
 func (t *windowsTerminal) emitResizeEvent(recW, recH int) {
-	t.mu.Lock()
-	noSig := t.withoutSignals
-	t.mu.Unlock()
-	if noSig {
+	if t.withoutSignals.Load() {
 		return
 	}
 	w, h, err := t.Size()
@@ -860,75 +330,19 @@ func (t *windowsTerminal) emitResizeEvent(recW, recH int) {
 	sendLatestResize(t.resizeCh, ResizeEvent{Width: w, Height: h})
 }
 
-func (t *windowsTerminal) canFlushAux() bool {
-	return t.vt.inGround() && t.pendingSurrogate == 0
-}
-
-func (t *windowsTerminal) auxFlushRemaining(now time.Time) time.Duration {
-	var rem time.Duration
-	if !t.vt.inGround() {
-		if r := t.vt.timeout() - now.Sub(t.vt.lastKey); r > rem {
-			rem = r
-		}
-	}
-	if t.pendingSurrogate != 0 {
-		if r := winVTSequenceTimeout - now.Sub(t.surrogateSince); r > rem {
-			rem = r
-		}
-	}
-	return rem
-}
-
-func (t *windowsTerminal) flushAux() {
-	if len(t.auxPending) == 0 {
-		return
-	}
-	t.pending = append(t.pending, t.auxPending...)
-	t.auxPending = t.auxPending[:0]
-}
-
-func (t *windowsTerminal) forceFlushAux() {
-	if t.pendingSurrogate != 0 {
-		orphanCount := max(1, t.pendingSurrogateCount)
-		t.pendingSurrogate = 0
-		t.pendingSurrogateCount = 0
-		for range orphanCount {
-			t.pending = utf8.AppendRune(t.pending, utf8.RuneError)
-		}
-	}
-	t.vt.reset()
-	t.flushAux()
-}
-
-func (t *windowsTerminal) appendAux(seq []byte, now time.Time) {
-	if len(seq) == 0 {
-		return
-	}
-	if t.canFlushAux() {
-		t.pending = append(t.pending, seq...)
-		return
-	}
-	if t.auxFlushRemaining(now) <= 0 {
-		t.forceFlushAux()
-		t.pending = append(t.pending, seq...)
-		return
-	}
-	if len(t.auxPending)+len(seq) <= winMaxAuxPendingBytes {
-		t.auxPending = append(t.auxPending, seq...)
-	}
-}
-
-func (t *windowsTerminal) emitKeyRunes(r rune, count int, now time.Time) {
+func (t *windowsTerminal) emitKeyRunes(r rune, count int) {
 	for range count {
 		t.pending = utf8.AppendRune(t.pending, r)
-		t.vt.feedRune(r, now)
-	}
-	if len(t.auxPending) > 0 && t.canFlushAux() {
-		t.flushAux()
 	}
 }
 
-func (t *windowsTerminal) appendKeyRecord(rec *consoleInputRecord, now time.Time) {
+// dropSurrogate gives up on the other half of a surrogate pair.
+func (t *windowsTerminal) dropSurrogate() {
+	t.emitKeyRunes(utf8.RuneError, t.pendingSurrogateCount)
+	t.pendingSurrogate, t.pendingSurrogateCount = 0, 0
+}
+
+func (t *windowsTerminal) appendKeyRecord(rec *consoleInputRecord) {
 	keyDown, repeat, vk, uChar := rec.keyFields()
 	if uChar == 0 {
 		return
@@ -941,175 +355,119 @@ func (t *windowsTerminal) appendKeyRecord(rec *consoleInputRecord, now time.Time
 		count = 1
 	}
 
-	if utf16.IsSurrogate(rune(uChar)) {
-		if uChar >= 0xD800 && uChar <= 0xDBFF {
-			if t.pendingSurrogate != 0 {
-				orphanCount := max(1, t.pendingSurrogateCount)
-				t.pendingSurrogate = 0
-				t.pendingSurrogateCount = 0
-				t.emitKeyRunes(utf8.RuneError, orphanCount, now)
-			}
-			t.pendingSurrogate = uChar
-			t.pendingSurrogateCount = count
-			t.surrogateSince = now
-			return
-		}
-		if t.pendingSurrogate != 0 {
-			r := utf16.DecodeRune(rune(t.pendingSurrogate), rune(uChar))
-			emitCount := max(count, t.pendingSurrogateCount)
-			t.pendingSurrogate = 0
+	r := rune(uChar)
+	if t.pendingSurrogate != 0 {
+		if pair := utf16.DecodeRune(rune(t.pendingSurrogate), r); pair != utf8.RuneError {
+			r, count = pair, max(count, t.pendingSurrogateCount)
 			t.pendingSurrogateCount = 0
-			t.emitKeyRunes(r, emitCount, now)
-			return
 		}
-		t.emitKeyRunes(utf8.RuneError, count, now)
+		t.dropSurrogate()
+	}
+	if uChar >= 0xD800 && uChar <= 0xDBFF {
+		t.pendingSurrogate, t.pendingSurrogateCount = uChar, count
 		return
 	}
-
-	if t.pendingSurrogate != 0 {
-		orphanCount := max(1, t.pendingSurrogateCount)
-		t.pendingSurrogate = 0
-		t.pendingSurrogateCount = 0
-		t.emitKeyRunes(utf8.RuneError, orphanCount, now)
-	}
-	t.emitKeyRunes(rune(uChar), count, now)
+	t.emitKeyRunes(r, count)
 }
 
-func appendWinSGRMouse(dst []byte, cb, x, y int, release bool) []byte {
-	dst = append(dst, '\x1b', '[', '<')
-	dst = strconv.AppendInt(dst, int64(cb), 10)
-	dst = append(dst, ';')
-	dst = strconv.AppendInt(dst, int64(max(1, x+1)), 10)
-	dst = append(dst, ';')
-	dst = strconv.AppendInt(dst, int64(max(1, y+1)), 10)
-	if release {
-		return append(dst, 'm')
-	}
-	return append(dst, 'M')
-}
-
-func winMouseModBits(ctrlState uint32) int {
-	mod := 0
+func winMouseMods(ctrlState uint32) (mod ModMask) {
 	if ctrlState&winShiftPressed != 0 {
-		mod |= 4
+		mod |= ModShift
 	}
 	if ctrlState&(winLeftAltPressed|winRightAltPressed) != 0 {
-		mod |= 8
+		mod |= ModAlt
 	}
 	if ctrlState&(winLeftCtrlPressed|winRightCtrlPressed) != 0 {
-		mod |= 16
+		mod |= ModCtrl
 	}
 	return mod
 }
 
-func (t *windowsTerminal) appendMouseRecord(rec *consoleInputRecord, mode MouseMode, now time.Time) {
+var winMouseButtons = [...]struct {
+	mask   uint32
+	button MouseButton
+}{
+	{winMouseLeft, MouseLeft},
+	{winMouseMiddle, MouseMiddle},
+	{winMouseRight, MouseRight},
+}
+
+func (t *windowsTerminal) appendMouseRecord(rec *consoleInputRecord, mode MouseMode) {
 	x, y, buttons, ctrlState, flags := rec.mouseFields()
-	left, top := t.viewportOrigin()
-	x = max(0, x-left)
-	y = max(0, y-top)
-	mod := winMouseModBits(ctrlState)
-
-	var seqBuf [96]byte
-	seq := seqBuf[:0]
-
-	if flags&winMouseWheeled != 0 {
-		delta := int16(buttons >> 16)
-		cb := 64 | mod
-		if delta < 0 {
-			cb = 65 | mod
-		}
-		seq = appendWinSGRMouse(seq, cb, x, y, false)
-		t.appendAux(seq, now)
-		return
+	if r, err := t.window(); err == nil {
+		x -= int(r.Left)
+		y -= int(r.Top)
 	}
-	if flags&winMouseHWheeled != 0 {
-		delta := int16(buttons >> 16)
-		cb := 67 | mod
-		if delta < 0 {
-			cb = 66 | mod
+	emit := func(button MouseButton, action MouseAction) {
+		t.events = append(t.events, MouseEvent{X: max(0, x), Y: max(0, y), Button: button, Action: action, Mod: winMouseMods(ctrlState)})
+	}
+
+	if flags&(winMouseWheeled|winMouseHWheeled) != 0 {
+		action, back := MouseWheelUp, MouseWheelDown
+		if flags&winMouseWheeled == 0 {
+			action, back = MouseWheelRight, MouseWheelLeft
 		}
-		seq = appendWinSGRMouse(seq, cb, x, y, false)
-		t.appendAux(seq, now)
+		if int16(buttons>>16) < 0 {
+			action = back
+		}
+		emit(MouseNone, action)
 		return
 	}
 
-	mouseButtons := [...]struct {
-		mask uint32
-		code int
-	}{
-		{winMouseLeft, 0},
-		{winMouseMiddle, 1},
-		{winMouseRight, 2},
-	}
-
-	if flags&winMouseMoved != 0 {
-		prev := t.lastMouseButtons
-		t.lastMouseButtons = buttons
-		if released := prev &^ buttons; released != 0 {
-			for _, b := range mouseButtons {
-				if released&b.mask != 0 {
-					seq = appendWinSGRMouse(seq, b.code|mod, x, y, true)
-				}
-			}
-		}
-		btn := 3
-		switch {
-		case buttons&winMouseLeft != 0:
-			btn = 0
-		case buttons&winMouseMiddle != 0:
-			btn = 1
-		case buttons&winMouseRight != 0:
-			btn = 2
-		}
-		if btn != 3 || mode == MouseModeAll {
-			seq = appendWinSGRMouse(seq, 32|btn|mod, x, y, false)
-		}
-		if len(seq) > 0 {
-			t.appendAux(seq, now)
-		}
-		return
-	}
-
-	prev := t.lastMouseButtons
+	moved := flags&winMouseMoved != 0
+	changed := t.lastMouseButtons ^ buttons
 	t.lastMouseButtons = buttons
-	changed := prev ^ buttons
-	for _, b := range mouseButtons {
-		if changed&b.mask == 0 {
-			continue
-		}
+	held := MouseNone
+	for _, b := range winMouseButtons {
 		pressed := buttons&b.mask != 0
-		seq = appendWinSGRMouse(seq, b.code|mod, x, y, !pressed)
+		if pressed && held == MouseNone {
+			held = b.button
+		}
+		switch {
+		case changed&b.mask == 0:
+		case !pressed:
+			emit(b.button, MouseRelease)
+		case !moved:
+			emit(b.button, MousePress)
+		}
 	}
-	if len(seq) > 0 {
-		t.appendAux(seq, now)
+	switch {
+	case !moved:
+	case held != MouseNone:
+		emit(held, MouseDrag)
+	case mode == MouseModeAll:
+		emit(MouseNone, MouseMove)
 	}
 }
 
-func (t *windowsTerminal) processInputRecord(rec *consoleInputRecord, now time.Time) {
+func (t *windowsTerminal) processInputRecord(rec *consoleInputRecord) {
+	t.mu.Lock()
+	focusOn, mouseMode := t.modes.FocusReportingOn, t.modes.ActiveMouse
+	t.mu.Unlock()
 	switch rec.EventType {
 	case consoleWindowBufferSizeEvent:
 		t.emitResizeEvent(rec.windowSize())
 	case consoleFocusEvent:
-		t.mu.Lock()
-		focusOn := t.modes.FocusReportingOn
-		t.mu.Unlock()
 		if focusOn {
-			if rec.focused() {
-				t.appendAux([]byte("\x1b[I"), now)
-			} else {
-				t.appendAux([]byte("\x1b[O"), now)
-			}
+			t.events = append(t.events, windowFocusEvent{Focused: rec.focused()})
 		}
 	case consoleKeyEvent:
-		t.appendKeyRecord(rec, now)
+		t.appendKeyRecord(rec)
 	case consoleMouseEvent:
-		t.mu.Lock()
-		mouseMode := t.modes.ActiveMouse
-		t.mu.Unlock()
 		if mouseMode != MouseModeNone {
-			t.appendMouseRecord(rec, mouseMode, now)
+			t.appendMouseRecord(rec, mouseMode)
 		}
 	}
+}
+
+// ReadEvents implements [EventReader] with the mouse and focus events that follow what Read has returned.
+func (t *windowsTerminal) ReadEvents() []Event {
+	if len(t.pending) > 0 {
+		return nil
+	}
+	events := t.events
+	t.events = nil
+	return events
 }
 
 func (t *windowsTerminal) drainPending(p []byte) int {
@@ -1123,303 +481,125 @@ func (t *windowsTerminal) drainPending(p []byte) int {
 	return n
 }
 
-func (t *windowsTerminal) Read(p []byte) (int, error) {
-	t.mu.Lock()
-	if t.closed.Load() {
-		t.mu.Unlock()
-		return 0, io.EOF
+// fileInput reads a file with calls that block, which CancelIoEx stops.
+type fileInput struct {
+	f       *os.File
+	reading atomic.Bool
+	woken   atomic.Bool
+}
+
+func newFileInput(f *os.File) (inputSource, error) { return &fileInput{f: f}, nil }
+
+func (in *fileInput) read(p []byte) (n int, err error) {
+	err = in.cancelable(func() (err error) {
+		n, err = in.f.Read(p)
+		return err
+	})
+	if n > 0 {
+		return n, nil
 	}
-	if t.in == nil {
-		stopCh := t.stopCh
-		t.mu.Unlock()
-		<-stopCh
-		return 0, io.EOF
+	return 0, err
+}
+
+// cancelable runs read, or returns errInputWoken when wake keeps it from starting or cuts it short.
+func (in *fileInput) cancelable(read func() error) error {
+	in.reading.Store(true)
+	defer in.reading.Store(false)
+	if in.woken.Swap(false) {
+		return errInputWoken
 	}
-	t.readWG.Add(1)
-	t.activeReads++
-	inFile := t.in
-	wakeEvt := t.wakeEvt
-	t.mu.Unlock()
-	defer func() {
-		t.mu.Lock()
-		t.activeReads--
-		t.mu.Unlock()
-		t.readWG.Done()
-	}()
-	defer runtime.KeepAlive(inFile)
-
-	if !t.waitIfPaused() {
-		return 0, io.EOF
+	err := read()
+	if err != nil && in.woken.Swap(false) {
+		return errInputWoken
 	}
-	if len(t.pending) > 0 {
-		return t.drainPending(p), nil
+	return err
+}
+
+func (in *fileInput) wake() {
+	in.woken.Store(true)
+	if in.reading.Load() {
+		_ = windows.CancelIoEx(windows.Handle(in.f.Fd()), nil)
+		runtime.KeepAlive(in.f)
 	}
+}
 
-	inH := windows.Handle(inFile.Fd())
-	var mode uint32
-	isConsole := windows.GetConsoleMode(inH, &mode) == nil
+func (in *fileInput) close() {}
 
-	if !isConsole || wakeEvt == 0 {
-		for {
-			t.mu.Lock()
-			if !t.waitPausedLocked() {
-				t.mu.Unlock()
-				return 0, io.EOF
+func (t *windowsTerminal) wake() {
+	t.console.wake()
+	if t.wakeEvt != 0 {
+		_ = windows.SetEvent(t.wakeEvt)
+	}
+}
+
+func (t *windowsTerminal) close() {
+	_ = windows.CloseHandle(t.wakeEvt)
+	t.wakeEvt = 0
+}
+
+// read turns console input records of keys into the bytes a terminal would send. It returns early, and
+// maybe without a byte, for a record that ReadEvents has an event for.
+func (t *windowsTerminal) read(p []byte) (int, error) {
+	if len(t.pending) == 0 {
+		t.events = nil // Nobody took them.
+	}
+	for len(t.pending) == 0 && len(t.events) == 0 {
+		if len(t.records) == 0 {
+			if err := t.readRecords(); err != nil {
+				return 0, err
 			}
-			gen := t.pauseGen
-			t.reading = true
-			t.mu.Unlock()
-
-			n, err := inFile.Read(p)
-
-			t.mu.Lock()
-			t.reading = false
-			closed := t.closed.Load()
-			paused := t.paused
-			genChanged := t.pauseGen != gen
-			t.mu.Unlock()
-
-			if n > 0 {
-				return n, nil
-			}
-			if closed {
-				return 0, io.EOF
-			}
-			if err != nil && (paused || genChanged) {
-				continue
-			}
-			return n, err
 		}
+		// A key after an event is for the next read, which keeps the two in order.
+		for len(t.records) > 0 && (len(t.events) == 0 || t.records[0].EventType != consoleKeyEvent) {
+			t.processInputRecord(&t.records[0])
+			t.records = t.records[1:]
+		}
+	}
+	return t.drainPending(p), nil
+}
+
+// readRecords waits for console input, but no longer than surrogateTimeout if half a character is pending.
+func (t *windowsTerminal) readRecords() error {
+	inFile := t.console.f
+	defer runtime.KeepAlive(inFile)
+	inH := windows.Handle(inFile.Fd())
+	waitMS := uint32(windows.INFINITE)
+	if t.pendingSurrogate != 0 {
+		waitMS = uint32(surrogateTimeout / time.Millisecond)
 	}
 
 	// Put wakeEvt at index 0 so WaitForMultipleObjects always prioritizes wakeEvt
 	// (pause / close) over a concurrently ready console input handle.
-	handles := []windows.Handle{wakeEvt, inH}
-	var recs [64]consoleInputRecord
-	for {
-		if !t.waitIfPaused() {
-			return 0, io.EOF
-		}
-
-		waitMS := uint32(windows.INFINITE)
-		if len(t.auxPending) > 0 || t.pendingSurrogate != 0 {
-			now := time.Now()
-			if len(t.auxPending) > 0 && t.canFlushAux() {
-				t.flushAux()
-				if len(t.pending) > 0 {
-					return t.drainPending(p), nil
-				}
-			} else if rem := t.auxFlushRemaining(now); rem <= 0 {
-				t.forceFlushAux()
-				if len(t.pending) > 0 {
-					return t.drainPending(p), nil
-				}
-			} else {
-				ms := int64((rem + time.Millisecond - 1) / time.Millisecond)
-				waitMS = uint32(max(int64(1), ms))
-			}
-		}
-
-		ev, err := windows.WaitForMultipleObjects(handles, false, waitMS)
-		if err != nil {
-			if t.isClosed() {
-				return 0, io.EOF
-			}
-			return 0, err
-		}
-		if ev == uint32(windows.WAIT_TIMEOUT) {
-			if (len(t.auxPending) > 0 || t.pendingSurrogate != 0) && t.auxFlushRemaining(time.Now()) <= 0 {
-				t.forceFlushAux()
-				if len(t.pending) > 0 {
-					return t.drainPending(p), nil
-				}
-			}
-			continue
-		}
-		if ev == uint32(windows.WAIT_OBJECT_0) {
-			t.mu.Lock()
-			if t.closed.Load() {
-				t.mu.Unlock()
-				return 0, io.EOF
-			}
-			if !t.paused && t.wakeEvt != 0 {
-				_ = windows.ResetEvent(t.wakeEvt)
-			}
-			t.mu.Unlock()
-			continue
-		}
-		if ev != uint32(windows.WAIT_OBJECT_0+1) {
-			continue
-		}
-
-		// Re-check pause/close before reading from inH so a concurrent PauseInput
-		// never loses console input bytes to this reader.
-		t.mu.Lock()
-		if t.closed.Load() {
-			t.mu.Unlock()
-			return 0, io.EOF
-		}
-		if t.paused {
-			t.mu.Unlock()
-			continue
-		}
-		gen := t.pauseGen
-		t.reading = true
-		t.mu.Unlock()
-
-		var count uint32
-		ok, _, callErr := procReadConsoleInputW.Call(
-			uintptr(inH),
-			uintptr(unsafe.Pointer(&recs[0])),
-			uintptr(len(recs)),
-			uintptr(unsafe.Pointer(&count)),
-		)
-
-		t.mu.Lock()
-		t.reading = false
-		closed := t.closed.Load()
-		paused := t.paused
-		genChanged := t.pauseGen != gen
-		t.mu.Unlock()
-
-		if ok == 0 {
-			if closed {
-				return 0, io.EOF
-			}
-			if paused || genChanged {
-				continue
-			}
-			return 0, callErr
-		}
-		now := time.Now()
-		for i := range count {
-			t.processInputRecord(&recs[i], now)
-		}
-		if len(t.auxPending) > 0 && t.canFlushAux() {
-			t.flushAux()
-		}
-		if len(t.pending) > 0 {
-			return t.drainPending(p), nil
-		}
-	}
-}
-
-func (t *windowsTerminal) Write(p []byte) (int, error) {
-	if t.closed.Load() {
-		return 0, os.ErrClosed
-	}
-	t.outMu.Lock()
-	defer t.outMu.Unlock()
-	if t.closed.Load() {
-		return 0, os.ErrClosed
-	}
-	if t.out == nil {
-		return 0, os.ErrInvalid
-	}
-	return t.out.Write(p)
-}
-
-func (t *windowsTerminal) waitReadersOnClose(inFile *os.File) bool {
-	done := make(chan struct{})
-	go func() {
-		t.readWG.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return true
-	default:
-	}
-
-	deadline := time.NewTimer(defaultFlushGrace)
-	defer deadline.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return true
-		case <-deadline.C:
-			return false
-		case <-ticker.C:
-			if inFile != nil {
-				t.mu.Lock()
-				reading := t.reading
-				t.mu.Unlock()
-				if reading {
-					_ = windows.CancelIoEx(windows.Handle(inFile.Fd()), nil)
-					runtime.KeepAlive(inFile)
-				}
-			}
-		}
-	}
-}
-
-func (t *windowsTerminal) Close() error {
-	t.mu.Lock()
-	if t.closed.Load() {
-		t.mu.Unlock()
+	ev, err := windows.WaitForMultipleObjects([]windows.Handle{t.wakeEvt, inH}, false, waitMS)
+	switch {
+	case err != nil:
+		return err
+	case ev == uint32(windows.WAIT_TIMEOUT):
+		t.dropSurrogate()
+		return nil
+	case ev == uint32(windows.WAIT_OBJECT_0):
+		t.console.woken.Store(false)
+		return errInputWoken
+	case ev != uint32(windows.WAIT_OBJECT_0+1):
 		return nil
 	}
-	t.closed.Store(true)
-	close(t.stopCh)
-	ackCh := t.pauseAckCh
-	t.pauseAckCh = nil
-	wakeEvt := t.wakeEvt
-	t.wakeEvt = 0
-	inFile := t.in
-	reading := t.reading
-	var ownedIn, ownedOut *os.File
-	if t.ownsIn {
-		ownedIn = t.in
-		t.ownsIn = false
-	}
-	if t.ownsOut {
-		ownedOut = t.out
-		t.ownsOut = false
-	}
-	t.mu.Unlock()
 
-	if ackCh != nil {
-		close(ackCh)
-	}
-	if wakeEvt != 0 {
-		_ = windows.SetEvent(wakeEvt)
-	}
-	if reading && inFile != nil {
-		_ = windows.CancelIoEx(windows.Handle(inFile.Fd()), nil)
-		runtime.KeepAlive(inFile)
-	}
-
-	readersDone := t.waitReadersOnClose(inFile)
-
-	t.transMu.Lock()
-	err := t.restoreUnderTransMu()
-	t.transMu.Unlock()
-
-	closeHandles := func() {
-		if ownedIn != nil || ownedOut != nil {
-			t.fdMu.Lock()
-			if ownedIn != nil {
-				_ = ownedIn.Close()
-			}
-			if ownedOut != nil {
-				_ = ownedOut.Close()
-			}
-			t.fdMu.Unlock()
+	var count uint32
+	err = t.console.cancelable(func() error {
+		ok, _, callErr := procReadConsoleInputW.Call(
+			uintptr(inH),
+			uintptr(unsafe.Pointer(&t.recordBuf[0])),
+			uintptr(len(t.recordBuf)),
+			uintptr(unsafe.Pointer(&count)),
+		)
+		if ok == 0 {
+			return callErr
 		}
-		if wakeEvt != 0 {
-			_ = windows.CloseHandle(wakeEvt)
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if readersDone {
-		closeHandles()
-	} else if ownedIn != nil || ownedOut != nil || wakeEvt != 0 {
-		go func() {
-			t.readWG.Wait()
-			closeHandles()
-		}()
-	}
-	return err
+	t.records = t.recordBuf[:count]
+	return nil
 }

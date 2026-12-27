@@ -62,7 +62,6 @@ type iconGraphic struct {
 	Name  IconName
 	Color Color
 	Role  ColorRole
-	Scale float64
 	Bold  bool
 }
 
@@ -83,11 +82,7 @@ func (g iconGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) 
 
 	physW, physH := float64(fb.Width), float64(fb.Height)
 	cx, cy := physW*0.5, physH*0.5
-	scale := g.Scale
-	if scale <= 0 {
-		scale = 0.65
-	}
-	sz := min(physW, physH) * clampF(scale, 0.25, 1.0)
+	sz := min(physW, physH) * 0.65
 	shadeMorphFramebuffer(fb, alphaOut, canvas, func(fx, fy float64, out *morphLayer) {
 		if cov := evalIconCoverage(g.Name, fx, fy, cx, cy, sz, g.Bold); cov > 0 {
 			out.over(col, cov)
@@ -117,23 +112,85 @@ func (g iconGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	})
 }
 
-type iconButtonGraphic struct {
-	Icon       IconName
-	Variant    ButtonVariant
-	Rounded    Radius
-	Role       ColorRole
-	HoverRole  ColorRole
-	Borderless bool
-	Shadow     bool
-	Disabled   bool
-	Hovered    bool
-	Focused    bool
-	Pressed    bool
-	CustomFG   Color
-	CustomBG   Color
+// iconChip is a [Surface] drawn as a small chip with an icon.
+type iconChip struct {
+	morphVisual
+	Icon      IconName
+	Variant   ButtonVariant
+	HoverRole ColorRole
+	Hovered   bool // The pointer is on it. The Hovered of its visual is also true with the focus.
+	Disabled  bool
 }
 
-func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink Color, border Color, borderAlpha float64) {
+// relief returns how much of the light, or of the shadow if it is negative, falls on the point (nx, ny)
+// of the chip, which has its edges at -1 and 1.
+func (g iconChip) relief(nx, ny float64, ml morphLighting) float64 {
+	e, k := float64(g.Elevation), 0.8
+	switch {
+	case g.Convex && e >= 0:
+		e, k = max(e, 2), 1.6
+	case e < 0:
+		k = 1.2
+	}
+	return clamp(0.5*(nx*ml.lx+ny*ml.ly)*k*e/MaxElevation, -0.6, 0.6)
+}
+
+// lighting returns the light on a chip of color fill. An accent is lit in its own shades.
+func (g iconChip) lighting(fill Color, th *Theme) morphLighting {
+	ml := resolveMorphLighting(g.Elevation, fill, th, th.Light)
+	if g.Filled {
+		ml.lightPeak, ml.darkPeak = Mix(fill, NeoWhite, .6), Mix(fill, NeoBlack, .6)
+	}
+	return ml
+}
+
+// material puts what the surface is made of on top of the fill of the chip.
+func (g iconChip) material(fill Color, alpha float64, th *Theme) (Color, float64) {
+	if g.Glass && !g.Disabled {
+		if g.Filled {
+			return fill, alpha * .8
+		}
+		v := g.morphVisual
+		v.Hovered, v.Elevation = g.Hovered, 0
+		if g.Active {
+			v.Elevation = -1
+		}
+		veil := surfaceInteriorBG(v, th)
+		return veil.Alpha(1), veil.floatAlpha()
+	}
+	tinted := g.Tinted && !g.Disabled && !g.Filled
+	if g.Elevation == 0 && !g.Convex && !tinted {
+		return fill, alpha
+	}
+	fill, alpha = Mix(th.BG, fill, alpha), 1
+	if tinted {
+		fill = Mix(fill, th.accentOr(g.Role, th.Primary), .12)
+	}
+	if g.Filled {
+		return fill, alpha
+	}
+	if g.Elevation < 0 {
+		return Mix(fill, th.ShadowDark, -.08*float64(g.Elevation)), alpha
+	}
+	return Mix(fill, th.ShadowLight, .05*float64(g.Elevation)), alpha
+}
+
+// wave returns how far the wave ring is from the center to the edge, its color, and its strength.
+func (g iconChip) wave(ink Color, th *Theme) (at float64, col Color, alpha float64) {
+	if g.Wave <= 0 {
+		return 0, col, 0
+	}
+	at, alpha = wavePulse(quantizeWave(g.Wave))
+	if g.WaveCoalesce {
+		at, alpha = waveCoalesce(quantizeWave(g.Wave))
+	}
+	if g.Filled {
+		return at, ink, alpha
+	}
+	return at, th.Primary, alpha
+}
+
+func (g iconChip) colors(th *Theme) (fill Color, fillAlpha float64, ink Color, border Color, borderAlpha float64) {
 	isDark := th.Mode == ModeDark
 	accent := th.accentOr(g.Role, th.Primary)
 	solid := g.Variant == ButtonSolid
@@ -143,9 +200,11 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 	if g.Disabled {
 		ink = th.disabledInk()
 		if textVar {
-			return th.BG, 0, ink, th.BorderDisabled, 0
+			fill, fillAlpha = g.material(th.BG, 0, th)
+			return fill, fillAlpha, ink, th.BorderDisabled, 0
 		}
-		return th.BGSecondary, 1, ink, th.BorderDisabled, 0.5
+		fill, fillAlpha = g.material(th.BGSecondary, 1, th)
+		return fill, fillAlpha, ink, th.BorderDisabled, 0.5
 	}
 
 	switch {
@@ -156,7 +215,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 		}
 		fill = baseFill
 		fillAlpha = 1.0
-		if g.Pressed {
+		if g.Active {
 			fill = Mix(baseFill, NeoBlack, 0.16)
 		} else if g.Hovered {
 			if isDark {
@@ -166,19 +225,11 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			}
 		}
 		// Derive ink contrast from the resting base fill so press darkening never flips ink polarity.
-		if baseFill.Luminance() > 0.36 {
-			if isDark {
-				ink = Hex("#07131A")
-			} else {
-				ink = slateInk
-			}
-		} else {
-			ink = NeoWhite
-		}
+		ink = contrastInk(baseFill)
 	case textVar:
 		fill = th.FG
 		fillAlpha = 0
-		if g.Pressed {
+		if g.Active {
 			fillAlpha = 0.14
 			if !isDark {
 				fillAlpha = 0.10
@@ -195,7 +246,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 		}
 		if g.Role != RoleDefault {
 			ink = accent
-		} else if g.Hovered || g.Focused || g.Pressed {
+		} else if g.Hovered || g.Focused || g.Active {
 			ink = th.FG
 		}
 	case flat:
@@ -209,7 +260,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			fill = g.CustomBG
 		}
 		fillAlpha = 1.0
-		if g.Pressed {
+		if g.Active {
 			if isDark {
 				fill = Mix(fill, NeoBlack, 0.22)
 			} else {
@@ -237,7 +288,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			fill = g.CustomBG
 		}
 		fillAlpha = 1.0
-		if g.Pressed {
+		if g.Active {
 			if isDark {
 				fill = Mix(fill, NeoBlack, 0.20)
 			} else {
@@ -253,7 +304,7 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 		ink = Mix(th.FG, th.BG, 0.52)
 		if g.Role != RoleDefault {
 			ink = accent
-		} else if g.Hovered || g.Focused || g.Pressed {
+		} else if g.Hovered || g.Focused || g.Active {
 			ink = th.FG
 		}
 		if !g.Borderless {
@@ -272,16 +323,20 @@ func (g iconButtonGraphic) colors(th *Theme) (fill Color, fillAlpha float64, ink
 			}
 		}
 	}
-	if g.HoverRole != RoleDefault && (g.Hovered || g.Focused || g.Pressed) && !solid {
+	if g.HoverRole != RoleDefault && (g.Hovered || g.Focused || g.Active) && !solid {
 		ink = th.RoleColor(g.HoverRole)
 	}
 	if g.CustomFG.IsSet() && !solid && !textVar {
 		ink = g.CustomFG
 	}
+	if g.Glass && !g.Borderless {
+		border, borderAlpha = th.GlassBorder.Alpha(1), th.GlassBorder.floatAlpha()
+	}
+	fill, fillAlpha = g.material(fill, fillAlpha, th)
 	return fill, fillAlpha, ink, border, borderAlpha
 }
 
-func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
+func (g iconChip) paintNative(fb *Framebuffer, th *Theme, caps Capabilities) {
 	if !fb.valid() {
 		return
 	}
@@ -311,7 +366,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 			margin = 3.0 // 50x60 -> r=22 (exact 44x44 circle with crisp ring-offset room)
 		}
 		r := max(4.0, minDim*0.5-margin)
-		if g.Pressed {
+		if g.Active {
 			r *= 0.94
 		}
 		hx, hy, rad = r, r, r
@@ -322,7 +377,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 		}
 		hx = max(4.0, physW*0.5-margin)
 		hy = max(4.0, physH*0.5-margin)
-		if g.Pressed {
+		if g.Active {
 			hx *= 0.95
 			hy *= 0.95
 		}
@@ -334,9 +389,21 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	if min(2*hx, 2*hy) >= 36 {
 		iconPx = min(2*hx, 2*hy) * 0.44
 	}
-	if g.Pressed {
+	if g.Active {
 		iconPx *= 0.95
 	}
+	ml := g.lighting(fillCol, th)
+	lit, dark := okRGB(ml.lightPeak), okRGB(ml.darkPeak)
+	raised := g.Shadow
+	if g.Elevation > 0 {
+		if !raised {
+			shdAlpha *= 0.4
+		}
+		raised = true
+		shdAlpha *= 1 + 0.2*float64(g.Elevation)
+	}
+	waveAt, waveCol, waveAlpha := g.wave(inkCol, th)
+	waveInk := okRGB(waveCol)
 	iconBold := g.Variant == ButtonSolid || g.Role != RoleDefault
 
 	shadeMorphFramebuffer(fb, alphaOut, canvas, func(fx, fy float64, out *morphLayer) {
@@ -344,7 +411,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 		cov := clamp01(0.5 - d)
 
 		// Subtle drop shadow for elevated/shadowed circles & solid hover glow.
-		if cov < 1.0 && (g.Shadow || (g.Variant == ButtonSolid && g.Hovered)) {
+		if cov < 1.0 && (raised || (g.Variant == ButtonSolid && g.Hovered)) {
 			dShd := sdRoundedBox(fx, fy-1.4, cx, cy, hx, hy, rad)
 			if g.Variant == ButtonSolid && g.Hovered {
 				if gw := gaussianShadowWeight(d, 3.0) * 0.24; gw > 0.004 {
@@ -357,7 +424,17 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 
 		// Button body fill.
 		if cov > 0 && fillA > 0 {
-			out.over(fill, cov*fillA)
+			body := fill
+			if t := g.relief((fx-cx)/hx, (fy-cy)/hy, ml); t > 0 {
+				body = mixRGB(fill, lit, t)
+			} else if t < 0 {
+				body = mixRGB(fill, dark, -t)
+			}
+			out.over(body, cov*fillA)
+		}
+		if cov > 0 && waveAlpha > 0 {
+			// The ring runs between the icon and the edge.
+			out.over(waveInk, cov*waveAlpha*0.7*clamp01(1.5-math.Abs(d+1.5+(1-waveAt)*0.6*min(hx, hy))))
 		}
 
 		// Crisp 1px inner border rim (e.g. 28x28 corner theme chip).
@@ -392,7 +469,7 @@ func (g iconButtonGraphic) paintNative(fb *Framebuffer, th *Theme, caps Capabili
 	})
 }
 
-func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
+func (g iconChip) paintCells(buf *Buffer, r Rect, th *Theme) {
 	if buf == nil || r.Empty() {
 		return
 	}
@@ -401,11 +478,28 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	accent := th.accentOr(g.Role, th.Primary)
 	glyph := g.Icon.TextGlyph()
 	var attrs TextAttr
-	if g.Variant == ButtonSolid || g.Focused || g.Hovered || g.Pressed || g.Role != RoleDefault {
+	if g.Variant == ButtonSolid || g.Focused || g.Hovered || g.Active || g.Role != RoleDefault {
 		attrs = AttrBold
 	}
 
 	outerAt := func(x, y int) Color { return buf.bgOr(x, y, th.BG) }
+	ml := g.lighting(fillCol, th)
+	_, waveCol, waveAlpha := g.wave(inkCol, th)
+	bodyAt := func(outer Color, nx, ny float64) Color {
+		bg := outer
+		if fillA > 0 {
+			bg = fillCol.Alpha(fillA).BlendOver(outer)
+			if t := g.relief(nx, ny, ml); t > 0 {
+				bg = Mix(bg, ml.lightPeak, t)
+			} else if t < 0 {
+				bg = Mix(bg, ml.darkPeak, -t)
+			}
+		}
+		if waveAlpha > 0 {
+			bg = Mix(bg, waveCol, waveAlpha*0.45)
+		}
+		return bg
+	}
 
 	// Large circular/square icon button (e.g. 5x3 = 40x40 tactile button in text mode).
 	if r.W >= 5 && r.H >= 3 && g.Variant != ButtonText {
@@ -434,7 +528,7 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 				case 2:
 					ch = '▖'
 				}
-				buf.setCell(x, my-1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my-1)})
+				buf.setCell(x, my-1, Cell{Rune: ch, Width: 1, FG: bodyAt(outerAt(x, my-1), float64(dx)/2, -1), BG: haloBG(x, my-1)})
 			}
 			if clip.Contains(x, my+1) {
 				ch := '▀'
@@ -444,14 +538,14 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 				case 2:
 					ch = '▘'
 				}
-				buf.setCell(x, my+1, Cell{Rune: ch, Width: 1, FG: fillCol, BG: haloBG(x, my+1)})
+				buf.setCell(x, my+1, Cell{Rune: ch, Width: 1, FG: bodyAt(outerAt(x, my+1), float64(dx)/2, 1), BG: haloBG(x, my+1)})
 			}
 		}
 		if clip.Contains(mx-2, my) {
-			buf.setCell(mx-2, my, Cell{Rune: '▐', Width: 1, FG: fillCol, BG: haloBG(mx-2, my)})
+			buf.setCell(mx-2, my, Cell{Rune: '▐', Width: 1, FG: bodyAt(outerAt(mx-2, my), -1, 0), BG: haloBG(mx-2, my)})
 		}
 		if clip.Contains(mx+2, my) {
-			buf.setCell(mx+2, my, Cell{Rune: '▌', Width: 1, FG: fillCol, BG: haloBG(mx+2, my)})
+			buf.setCell(mx+2, my, Cell{Rune: '▌', Width: 1, FG: bodyAt(outerAt(mx+2, my), 1, 0), BG: haloBG(mx+2, my)})
 		}
 		for dx := -1; dx <= 1; dx++ {
 			x := mx + dx
@@ -462,7 +556,7 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 			if dx == 0 {
 				ch = glyph
 			}
-			buf.setCell(x, my, Cell{Rune: ch, Width: 1, FG: inkCol, BG: fillCol, Attrs: attrs})
+			buf.setCell(x, my, Cell{Rune: ch, Width: 1, FG: inkCol, BG: bodyAt(outerAt(x, my), float64(dx)/2, 0), Attrs: attrs})
 		}
 		return
 	}
@@ -477,12 +571,15 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 		return
 	}
 	outer := outerAt(cx, cy)
-	bg := outer
-	if fillA > 0 {
-		bg = fillCol.Alpha(fillA).BlendOver(outer)
+	shown := func(nx float64) Color {
+		bg := bodyAt(outer, nx, 0)
+		if g.Focused {
+			bg = Mix(bg, accent, 0.24)
+		}
+		return bg
 	}
+	bg := shown(0)
 	if g.Focused {
-		bg = Mix(bg, accent, 0.24)
 		inkCol = accent
 		if g.Variant == ButtonSolid {
 			inkCol = contrastInk(bg)
@@ -490,10 +587,10 @@ func (g iconButtonGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	}
 	if g.Variant != ButtonText && r.W >= 3 {
 		if clip.Contains(cx-1, cy) {
-			buf.setCell(cx-1, cy, Cell{Rune: '▐', Width: 1, FG: bg, BG: outerAt(cx-1, cy)})
+			buf.setCell(cx-1, cy, Cell{Rune: '▐', Width: 1, FG: shown(-1), BG: outerAt(cx-1, cy)})
 		}
 		if clip.Contains(cx+1, cy) {
-			buf.setCell(cx+1, cy, Cell{Rune: '▌', Width: 1, FG: bg, BG: outerAt(cx+1, cy)})
+			buf.setCell(cx+1, cy, Cell{Rune: '▌', Width: 1, FG: shown(1), BG: outerAt(cx+1, cy)})
 		}
 		buf.setCell(cx, cy, Cell{Rune: glyph, Width: 1, FG: inkCol, BG: bg, Attrs: attrs})
 		return

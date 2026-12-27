@@ -32,13 +32,14 @@ func ParseANSI(s string) []Span {
 	if s == "" {
 		return nil
 	}
-	if isCleanPlainText(s, true) {
+	if isCleanText(s, "\t\n") {
 		return []Span{{Text: s}}
 	}
 
 	var spans []Span
 	var buf strings.Builder
 	var cur, spanSt ansiState
+	var cleared sgrResets
 
 	flush := func() {
 		if buf.Len() == 0 {
@@ -48,103 +49,85 @@ func ParseANSI(s string) []Span {
 		buf.Reset()
 	}
 
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			switch seq.kind {
-			case ansiSeqSGR:
-				applySGR(&cur, s[seq.pStart:seq.pEnd])
-			case ansiSeqOSC8:
-				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
-					cur.link = uri
-				}
-			}
-			i = seq.end
+	for rest := s; rest != ""; {
+		var tok ansiToken
+		tok, rest = nextANSI(rest)
+		switch tok.kind {
+		case ansiSGR:
+			applySGR(&cur, tok.arg, &cleared)
 			continue
-		}
-
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b != '\n' && b != '\t' && (b < 0x20 || b == 0x7f) {
-				i++
+		case ansiOSC8:
+			cur.link = tok.arg
+			continue
+		case ansiOther:
+			continue
+		case ansiControl:
+			if tok.raw != "\n" && tok.raw != "\t" {
 				continue
 			}
-			if buf.Len() == 0 {
-				spanSt = cur
-			} else if cur != spanSt {
-				flush()
-				spanSt = cur
-			}
-			buf.WriteByte(b)
-			i++
-			continue
 		}
-
-		if _, size, ok := decodeC1(s, i); ok {
-			i += size
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if buf.Len() == 0 {
-			spanSt = cur
-		} else if cur != spanSt {
+		if cur != spanSt {
 			flush()
 			spanSt = cur
 		}
-		buf.WriteString(s[i : i+size])
-		i += size
+		buf.WriteString(tok.raw)
 	}
 	flush()
 	return spans
 }
 
-// StripANSI removes all ANSI escape sequences (CSI, OSC, DCS, APC, SOS, PM, and 2-byte/nF ESC)
-// from s, returning s directly with zero allocations when no ESC or C1 introducer is present.
+// StripANSI removes all ANSI escape sequences (CSI, OSC, DCS, APC, SOS, PM, and 2-byte/nF ESC) and
+// C1 control characters from s, returning s directly with zero allocations when no ESC or C1 introducer is present.
 func StripANSI(s string) string {
 	if !hasESCOrC1(s) {
 		return s
 	}
 	var sb strings.Builder
 	sb.Grow(len(s))
-	textStart := 0
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			if i > textStart {
-				sb.WriteString(s[textStart:i])
-			}
-			i = seq.end
-			textStart = i
-			continue
+	for rest := s; rest != ""; {
+		var tok ansiToken
+		tok, rest = nextANSI(rest)
+		if !tok.isEscape() {
+			sb.WriteString(tok.raw)
 		}
-		if s[i] < utf8.RuneSelf {
-			i++
-		} else {
-			_, size := utf8.DecodeRuneInString(s[i:])
-			i += size
-		}
-	}
-	if textStart < len(s) {
-		sb.WriteString(s[textStart:])
 	}
 	return sb.String()
 }
 
-type ansiSeqKind uint8
+// stripLines is [StripANSI] for every line of s on its own, so an unclosed sequence hides no other line.
+func stripLines(s string) string {
+	if !hasESCOrC1(s) {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = StripANSI(lines[i])
+	}
+	return strings.Join(lines, "\n")
+}
+
+type ansiKind uint8
 
 const (
-	ansiSeqNone ansiSeqKind = iota
-	ansiSeqSGR
-	ansiSeqOSC8
-	ansiSeqOther
+	ansiText    ansiKind = iota // A run of valid UTF-8 without control characters.
+	ansiInvalid                 // One byte that is not UTF-8.
+	ansiControl                 // One C0 or C1 control character, or DEL.
+	ansiSGR
+	ansiOSC8
+	ansiOther // Any other escape sequence, or one cut short.
 )
 
-type ansiSeq struct {
-	kind     ansiSeqKind
-	end      int
-	pStart   int
-	pEnd     int
-	uriStart int
-	uriEnd   int
-	sevenBit bool
+// ansiToken is one piece of a string with escape sequences.
+type ansiToken struct {
+	kind   ansiKind
+	raw    string
+	arg    string // The parameters of an SGR sequence, or the URI of a hyperlink.
+	params string // The key=value parameters of a hyperlink.
+}
+
+// isEscape reports whether t is an escape sequence or a C1 control character.
+func (t ansiToken) isEscape() bool {
+	return t.kind >= ansiSGR || (t.kind == ansiControl && t.raw[0] >= utf8.RuneSelf)
 }
 
 type ansiState struct {
@@ -171,219 +154,186 @@ func (s ansiState) toStyle() Style {
 // at s[i].
 func decodeC1(s string, i int) (c1 byte, size int, ok bool) {
 	b := s[i]
-	if b < utf8.RuneSelf {
-		return 0, 0, false
-	}
 	if b == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
 		return s[i+1], 2, true
 	}
-	if b >= 0x80 && b <= 0x9f {
-		return b, 1, true
-	}
-	return 0, 0, false
+	return b, 1, b >= 0x80 && b <= 0x9f
 }
 
-// sanitizeOSC8URI rejects any URI or OSC 8 parameter fragment containing C0 (0x00..0x1f),
-// DEL (0x7f), C1 (0x80..0x9f) control bytes/runes, or invalid UTF-8 bytes.
-func sanitizeOSC8URI(uri string) (string, bool) {
-	for i := 0; i < len(uri); {
-		b := uri[i]
-		if b < utf8.RuneSelf {
-			if b <= 0x1f || b == 0x7f {
-				return "", false
-			}
-			i++
-			continue
-		}
-		if _, _, ok := decodeC1(uri, i); ok {
-			return "", false
-		}
-		r, size := utf8.DecodeRuneInString(uri[i:])
-		if r == utf8.RuneError && size == 1 {
-			return "", false
-		}
-		i += size
+// textRun returns the length of the valid UTF-8 without control characters that s starts with.
+func textRun(s string) int {
+	i := 0
+	for i < len(s) && s[i] >= 0x20 && s[i] < 0x7f {
+		i++
 	}
-	return uri, true
-}
-
-func hasESCOrC1(s string) bool {
-	for i := 0; i < len(s); {
+	for i < len(s) {
 		b := s[i]
 		if b < utf8.RuneSelf {
-			if b == 0x1b {
-				return true
+			if b < 0x20 || b == 0x7f {
+				return i
 			}
 			i++
 			continue
 		}
-		if _, _, ok := decodeC1(s, i); ok {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r <= 0x9f || (r == utf8.RuneError && size == 1) {
+			return i
+		}
+		i += size
+	}
+	return len(s)
+}
+
+func isPlainText(s string) bool { return textRun(s) == len(s) }
+
+// isCleanText reports whether s is plain text but for control characters listed in keep.
+func isCleanText(s, keep string) bool {
+	for {
+		s = s[textRun(s):]
+		if s == "" {
 			return true
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		i += size
+		if strings.IndexByte(keep, s[0]) < 0 {
+			return false
+		}
+		s = s[1:]
+	}
+}
+
+// hasESCOrC1 reports whether s contains an escape sequence or a C1 control character.
+func hasESCOrC1(s string) bool {
+	for s = s[textRun(s):]; s != ""; s = s[textRun(s):] {
+		var tok ansiToken
+		tok, s = nextANSI(s)
+		if tok.isEscape() {
+			return true
+		}
 	}
 	return false
 }
 
-func scanANSISeq(s string, i int) ansiSeq {
-	b := s[i]
-	if b == 0x1b {
-		if i+1 >= len(s) {
-			return ansiSeq{kind: ansiSeqOther, end: len(s), sevenBit: true}
-		}
-		next := s[i+1]
-		switch next {
-		case '[':
-			return scanCSI(s, i+2, true)
-		case ']':
-			return scanOSC(s, i+2, true)
-		case 'P', 'X', '^', '_':
-			return scanStringSeq(s, i+2, true)
-		}
-		if next >= 0x20 && next <= 0x2f {
-			j := i + 1
-			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
-				j++
-			}
-			if j < len(s) && s[j] >= 0x30 && s[j] <= 0x7e {
-				j++
-			}
-			return ansiSeq{kind: ansiSeqOther, end: j, sevenBit: true}
-		}
-		if next >= 0x30 && next <= 0x7e {
-			return ansiSeq{kind: ansiSeqOther, end: i + 2, sevenBit: true}
-		}
-		return ansiSeq{kind: ansiSeqOther, end: i + 1, sevenBit: true}
+// nextANSI splits the first token off s, which must not be empty.
+func nextANSI(s string) (tok ansiToken, rest string) {
+	n := textRun(s)
+	if n == 0 {
+		tok, n = scanControl(s)
 	}
+	tok.raw = s[:n]
+	return tok, s[n:]
+}
 
-	c1, introLen, ok := decodeC1(s, i)
-	if !ok {
-		return ansiSeq{}
+// scanControl scans the control character, escape sequence or invalid byte at the start of s and
+// returns where it ends.
+func scanControl(s string) (ansiToken, int) {
+	c, i, kind := s[0], 1, ansiControl
+	switch {
+	case c == 0x1b:
+		kind = ansiOther
+		i = skipRange(s, 1, 0x20, 0x2f)
+		if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
+			if i == 1 {
+				c = s[i] + 0x40 // ESC with a byte from @ to _ stands for a C1 control.
+			}
+			i++
+		}
+	case c >= utf8.RuneSelf:
+		var ok bool
+		if c, i, ok = decodeC1(s, 0); !ok {
+			kind = ansiInvalid
+		}
 	}
-
-	switch c1 {
+	switch c {
 	case 0x9b:
-		return scanCSI(s, i+introLen, false)
+		return scanCSI(s, i)
 	case 0x9d:
-		return scanOSC(s, i+introLen, false)
+		return scanString(s, i, true)
 	case 0x90, 0x98, 0x9e, 0x9f:
-		return scanStringSeq(s, i+introLen, false)
-	default:
-		return ansiSeq{}
+		return scanString(s, i, false)
 	}
+	return ansiToken{kind: kind}, i
 }
 
-func scanCSI(s string, pStart int, sevenBit bool) ansiSeq {
-	j := pStart
-	sgrParamsOnly := true
-	for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
-		if s[j] > ';' {
-			sgrParamsOnly = false
-		}
-		j++
+// skipRange returns the index of the first byte of s from i on that is not in lo to hi.
+func skipRange(s string, i int, lo, hi byte) int {
+	for i < len(s) && s[i] >= lo && s[i] <= hi {
+		i++
 	}
-	hasInterm := false
-	for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
-		hasInterm = true
-		j++
-	}
-	if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-		if s[j] == 'm' && sgrParamsOnly && !hasInterm {
-			return ansiSeq{
-				kind:     ansiSeqSGR,
-				end:      j + 1,
-				pStart:   pStart,
-				pEnd:     j,
-				sevenBit: sevenBit,
-			}
-		}
-		return ansiSeq{kind: ansiSeqOther, end: j + 1, sevenBit: sevenBit}
-	}
-	return ansiSeq{kind: ansiSeqOther, end: j, sevenBit: sevenBit}
+	return i
 }
 
-func scanOSC(s string, pStart int, sevenBit bool) ansiSeq {
-	j := pStart
-	for j < len(s) {
-		b := s[j]
-		if b == 0x07 {
-			return finishOSC(s, pStart, j, j+1, sevenBit)
-		}
-		if b == 0x1b {
-			if j+1 < len(s) && s[j+1] == '\\' {
-				return finishOSC(s, pStart, j, j+2, sevenBit)
-			}
-			return ansiSeq{kind: ansiSeqOther, end: j, sevenBit: sevenBit}
-		}
-		if b < utf8.RuneSelf {
-			j++
-			continue
-		}
-		if c1, size, ok := decodeC1(s, j); ok {
-			if c1 == 0x9c {
-				return finishOSC(s, pStart, j, j+size, false)
-			}
-			sevenBit = false
-			j += size
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[j:])
-		j += size
+func scanCSI(s string, start int) (ansiToken, int) {
+	params := skipRange(s, start, 0x30, 0x3f)
+	end := skipRange(s, params, 0x20, 0x2f)
+	if end == len(s) || s[end] < 0x40 || s[end] > 0x7e {
+		return ansiToken{kind: ansiOther}, end
 	}
-	return ansiSeq{kind: ansiSeqOther, end: len(s), sevenBit: sevenBit}
+	if s[end] == 'm' && end == params && !strings.ContainsAny(s[start:end], "<=>?") {
+		return ansiToken{kind: ansiSGR, arg: s[start:end]}, end + 1
+	}
+	return ansiToken{kind: ansiOther}, end + 1
 }
 
-func finishOSC(s string, pStart, pEnd, termEnd int, sevenBit bool) ansiSeq {
-	payload := s[pStart:pEnd]
-	if strings.HasPrefix(payload, "8;") {
-		rest := payload[2:]
-		if semi := strings.IndexByte(rest, ';'); semi >= 0 {
-			uriStart := pStart + 2 + semi + 1
-			if _, ok := sanitizeOSC8URI(rest[:semi]); ok {
-				if _, ok := sanitizeOSC8URI(s[uriStart:pEnd]); ok {
-					return ansiSeq{
-						kind:     ansiSeqOSC8,
-						end:      termEnd,
-						pStart:   pStart,
-						pEnd:     pEnd,
-						uriStart: uriStart,
-						uriEnd:   pEnd,
-						sevenBit: sevenBit,
-					}
+// scanString scans the rest of an OSC, or of a DCS, SOS, PM or APC, whose payload begins at start.
+func scanString(s string, start int, osc bool) (ansiToken, int) {
+	for i := start; i < len(s); {
+		b := s[i]
+		size := 1
+		done := false
+		switch {
+		case b == 0x07:
+			done = osc
+		case b == 0x1b:
+			if !strings.HasPrefix(s[i:], "\x1b\\") {
+				return ansiToken{kind: ansiOther}, i
+			}
+			size, done = 2, true
+		case b >= utf8.RuneSelf:
+			c1, n, ok := decodeC1(s, i)
+			if !ok {
+				_, n = utf8.DecodeRuneInString(s[i:])
+			}
+			size, done = n, ok && c1 == 0x9c
+		}
+		if done {
+			if link, ok := strings.CutPrefix(s[start:i], "8;"); ok && osc {
+				params, uri, ok := strings.Cut(link, ";")
+				if ok && isPlainText(link) {
+					return ansiToken{kind: ansiOSC8, arg: uri, params: params}, i + size
 				}
 			}
+			return ansiToken{kind: ansiOther}, i + size
 		}
+		i += size
 	}
-	return ansiSeq{kind: ansiSeqOther, end: termEnd, sevenBit: sevenBit}
+	return ansiToken{kind: ansiOther}, len(s)
 }
 
-func scanStringSeq(s string, pStart int, sevenBit bool) ansiSeq {
-	j := pStart
-	for j < len(s) {
-		b := s[j]
-		if b == 0x1b {
-			if j+1 < len(s) && s[j+1] == '\\' {
-				return ansiSeq{kind: ansiSeqOther, end: j + 2, sevenBit: sevenBit}
-			}
-			return ansiSeq{kind: ansiSeqOther, end: j, sevenBit: sevenBit}
+// appendOSC8 opens a hyperlink to uri, or closes the open one if uri is empty. What a URI may not hold
+// is percent-encoded. params are the key=value parameters of the link, which must be plain text.
+func appendOSC8(buf []byte, params, uri string) []byte {
+	const hex = "0123456789ABCDEF"
+	buf = append(buf, "\x1b]8;"...)
+	buf = append(buf, params...)
+	buf = append(buf, ';')
+	for i := range len(uri) {
+		if c := uri[i]; c > 0x20 && c < 0x7f {
+			buf = append(buf, c)
+		} else {
+			buf = append(buf, '%', hex[c>>4], hex[c&0x0f])
 		}
-		if b < utf8.RuneSelf {
-			j++
-			continue
-		}
-		if c1, size, ok := decodeC1(s, j); ok {
-			if c1 == 0x9c {
-				return ansiSeq{kind: ansiSeqOther, end: j + size, sevenBit: false}
-			}
-			sevenBit = false
-			j += size
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[j:])
-		j += size
 	}
-	return ansiSeq{kind: ansiSeqOther, end: len(s), sevenBit: sevenBit}
+	return append(buf, "\x1b\\"...)
+}
+
+// appendANSIClose ends the hyperlink and the styles of st.
+func appendANSIClose(buf []byte, st ansiState) []byte {
+	if st.link != "" {
+		buf = appendOSC8(buf, "", "")
+	}
+	if st.hasSGR() {
+		buf = append(buf, seqResetSGR...)
+	}
+	return buf
 }
 
 func parseSGRUint(s string) (int, bool) {
@@ -462,6 +412,16 @@ func splitColonSGR(tok string, dst *[8]string) int {
 	return n
 }
 
+func parseSGRRGB(red, green, blue string) (Color, bool) {
+	r, okR := parseSGRByte(red)
+	g, okG := parseSGRByte(green)
+	b, okB := parseSGRByte(blue)
+	if !okR || !okG || !okB {
+		return NoColor, false
+	}
+	return RGB(r, g, b), true
+}
+
 func parseSGRColonColor(args []string) (Color, bool) {
 	if len(args) == 0 {
 		return NoColor, false
@@ -478,23 +438,11 @@ func parseSGRColonColor(args []string) (Color, bool) {
 			}
 		}
 	case 2:
-		switch {
-		case len(args) >= 5:
-			// 2:<colorspace>:r:g:b[:...]
-			r, okR := parseSGRByte(args[2])
-			g, okG := parseSGRByte(args[3])
-			b, okB := parseSGRByte(args[4])
-			if okR && okG && okB {
-				return RGB(r, g, b), true
-			}
-		case len(args) == 4:
-			// 2:r:g:b
-			r, okR := parseSGRByte(args[1])
-			g, okG := parseSGRByte(args[2])
-			b, okB := parseSGRByte(args[3])
-			if okR && okG && okB {
-				return RGB(r, g, b), true
-			}
+		if len(args) >= 5 { // 2:<colorspace>:r:g:b[:...]
+			return parseSGRRGB(args[2], args[3], args[4])
+		}
+		if len(args) == 4 { // 2:r:g:b
+			return parseSGRRGB(args[1], args[2], args[3])
 		}
 	}
 	return NoColor, false
@@ -522,19 +470,14 @@ func parseSGRSemiColor(sc *sgrScanner) (Color, bool) {
 		rt, ok1 := sc.next()
 		gt, ok2 := sc.next()
 		bt, ok3 := sc.next()
-		if !ok1 || !ok2 || !ok3 {
-			return NoColor, false
-		}
-		r, okR := parseSGRByte(rt)
-		g, okG := parseSGRByte(gt)
-		b, okB := parseSGRByte(bt)
-		if okR && okG && okB {
-			return RGB(r, g, b), true
+		if ok1 && ok2 && ok3 {
+			return parseSGRRGB(rt, gt, bt)
 		}
 	}
 	return NoColor, false
 }
 
+// sgrResets records what SGR sequences have turned off.
 type sgrResets struct {
 	fg, bg, ul bool
 	attrs      TextAttr
@@ -560,9 +503,7 @@ func applyColonSGR(st *ansiState, tok string, cleared *sgrResets) {
 		}
 		switch sub {
 		case 0:
-			if cleared != nil {
-				cleared.attrs |= underlineAttrs
-			}
+			cleared.attrs |= underlineAttrs
 		case 1, 2:
 			st.attrs |= AttrUnderline
 		case 3:
@@ -579,19 +520,8 @@ func applyColonSGR(st *ansiState, tok string, cleared *sgrResets) {
 	}
 }
 
-func applySGR(st *ansiState, params string) {
-	applySGRTracked(st, params, nil)
-}
-
-func applySGRTracked(st *ansiState, params string, cleared *sgrResets) {
-	if params == "" {
-		st.fg, st.bg, st.ul, st.attrs = NoColor, NoColor, NoColor, AttrNone
-		if cleared != nil {
-			cleared.fg, cleared.bg, cleared.ul = true, true, true
-			cleared.attrs = ^TextAttr(0)
-		}
-		return
-	}
+// applySGR applies the parameters of an SGR sequence to st and adds what they turn off to cleared.
+func applySGR(st *ansiState, params string, cleared *sgrResets) {
 	sc := sgrScanner{params: params}
 	for {
 		tok, ok := sc.next()
@@ -606,13 +536,12 @@ func applySGRTracked(st *ansiState, params string, cleared *sgrResets) {
 		if !ok {
 			continue
 		}
+		off := AttrNone
 		switch {
 		case n == 0:
-			st.fg, st.bg, st.ul, st.attrs = NoColor, NoColor, NoColor, AttrNone
-			if cleared != nil {
-				cleared.fg, cleared.bg, cleared.ul = true, true, true
-				cleared.attrs = ^TextAttr(0)
-			}
+			st.fg, st.bg, st.ul = NoColor, NoColor, NoColor
+			cleared.fg, cleared.bg, cleared.ul = true, true, true
+			off = ^AttrNone
 		case n == 1:
 			st.attrs |= AttrBold
 		case n == 2:
@@ -628,50 +557,23 @@ func applySGRTracked(st *ansiState, params string, cleared *sgrResets) {
 		case n == 9:
 			st.attrs |= AttrStrikethrough
 		case n == 22:
-			st.attrs &^= AttrBold | AttrDim
-			if cleared != nil {
-				cleared.attrs |= AttrBold | AttrDim
-			}
+			off = weightAttrs
 		case n == 23:
-			st.attrs &^= AttrItalic
-			if cleared != nil {
-				cleared.attrs |= AttrItalic
-			}
+			off = AttrItalic
 		case n == 24:
-			st.attrs &^= underlineAttrs
-			if cleared != nil {
-				cleared.attrs |= underlineAttrs
-			}
+			off = underlineAttrs
 		case n == 25:
-			st.attrs &^= AttrBlink
-			if cleared != nil {
-				cleared.attrs |= AttrBlink
-			}
+			off = AttrBlink
 		case n == 27:
-			st.attrs &^= AttrReverse
-			if cleared != nil {
-				cleared.attrs |= AttrReverse
-			}
+			off = AttrReverse
 		case n == 29:
-			st.attrs &^= AttrStrikethrough
-			if cleared != nil {
-				cleared.attrs |= AttrStrikethrough
-			}
+			off = AttrStrikethrough
 		case n == 39:
-			st.fg = NoColor
-			if cleared != nil {
-				cleared.fg = true
-			}
+			st.fg, cleared.fg = NoColor, true
 		case n == 49:
-			st.bg = NoColor
-			if cleared != nil {
-				cleared.bg = true
-			}
+			st.bg, cleared.bg = NoColor, true
 		case n == 59:
-			st.ul = NoColor
-			if cleared != nil {
-				cleared.ul = true
-			}
+			st.ul, cleared.ul = NoColor, true
 		case n >= 30 && n <= 37:
 			st.fg = ANSI16(uint8(n - 30))
 		case n >= 90 && n <= 97:
@@ -685,51 +587,8 @@ func applySGRTracked(st *ansiState, params string, cleared *sgrResets) {
 				setExtendedColor(st, n, c)
 			}
 		}
-	}
-}
-
-func isCleanPlainText(s string, keepNewline bool) bool {
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b == '\t' || (keepNewline && b == '\n') || (b >= 0x20 && b < 0x7f) {
-				i++
-				continue
-			}
-			return false
-		}
-		if _, _, ok := decodeC1(s, i); ok {
-			return false
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			return false
-		}
-		i += size
-	}
-	return true
-}
-
-func scanANSIState(s string, st *ansiState) {
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			switch seq.kind {
-			case ansiSeqSGR:
-				applySGR(st, s[seq.pStart:seq.pEnd])
-			case ansiSeqOSC8:
-				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
-					st.link = uri
-				}
-			}
-			i = seq.end
-			continue
-		}
-		if s[i] < utf8.RuneSelf {
-			i++
-		} else {
-			_, size := utf8.DecodeRuneInString(s[i:])
-			i += size
-		}
+		st.attrs &^= off
+		cleared.attrs |= off
 	}
 }
 
@@ -742,77 +601,50 @@ func ansiTruncate(s string, maxW int, ellipsis string) string {
 	}
 
 	ellW := StringWidth(ellipsis)
-	if ellW >= maxW {
+	if ellW > maxW {
 		ellipsis = ""
 		ellW = 0
 	}
 	budget := maxW - ellW
 
-	var out strings.Builder
-	out.Grow(len(s) + len(ellipsis) + 16)
-	var pendingEsc strings.Builder
+	out := make([]byte, 0, len(s)+len(ellipsis)+16)
+	var pending []byte // The sequences since the last visible text.
 	var pendingSt, emittedSt ansiState
 	var pendingCleared sgrResets
 	pendingClearedLink := false
 	col := 0
 	truncated := false
 
-	for i := 0; i < len(s) && !truncated; {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			switch seq.kind {
-			case ansiSeqSGR:
-				applySGRTracked(&pendingSt, s[seq.pStart:seq.pEnd], &pendingCleared)
-				if seq.sevenBit {
-					pendingEsc.WriteString(s[i:seq.end])
-				} else {
-					pendingEsc.WriteString("\x1b[")
-					pendingEsc.WriteString(s[seq.pStart:seq.pEnd])
-					pendingEsc.WriteByte('m')
-				}
-			case ansiSeqOSC8:
-				if uri, ok := sanitizeOSC8URI(s[seq.uriStart:seq.uriEnd]); ok {
-					if uri == "" || uri != emittedSt.link {
-						pendingClearedLink = true
-					}
-					pendingSt.link = uri
-					if seq.sevenBit {
-						pendingEsc.WriteString(s[i:seq.end])
-					} else {
-						pendingEsc.WriteString("\x1b]8;;")
-						pendingEsc.WriteString(uri)
-						pendingEsc.WriteString("\x1b\\")
-					}
-				}
+	for rest := s; rest != "" && !truncated; {
+		var tok ansiToken
+		tok, rest = nextANSI(rest)
+		switch tok.kind {
+		case ansiSGR:
+			applySGR(&pendingSt, tok.arg, &pendingCleared)
+			pending = append(append(append(pending, "\x1b["...), tok.arg...), 'm')
+			continue
+		case ansiOSC8:
+			if tok.arg == "" || tok.arg != emittedSt.link {
+				pendingClearedLink = true
 			}
-			i = seq.end
+			pendingSt.link = tok.arg
+			pending = appendOSC8(pending, tok.params, tok.arg)
+			continue
+		case ansiOther:
 			continue
 		}
 
-		// Collect contiguous plain text chunk until next escape sequence.
-		textStart := i
-		for i < len(s) {
-			if scanANSISeq(s, i).kind != ansiSeqNone {
-				break
-			}
-			if s[i] < utf8.RuneSelf {
-				i++
-			} else {
-				_, size := utf8.DecodeRuneInString(s[i:])
-				i += size
-			}
-		}
-
-		gr := uniseg.NewGraphemes(s[textStart:i])
+		gr := uniseg.NewGraphemes(tok.raw)
 		for gr.Next() {
 			w := gr.Width()
 			if w == 0 {
 				if col >= budget {
 					continue
 				}
-				if pendingEsc.Len() > 0 {
-					pendingEsc.WriteString(gr.Str())
+				if len(pending) > 0 {
+					pending = append(pending, gr.Str()...)
 				} else {
-					out.WriteString(gr.Str())
+					out = append(out, gr.Str()...)
 				}
 				continue
 			}
@@ -820,14 +652,14 @@ func ansiTruncate(s string, maxW int, ellipsis string) string {
 				truncated = true
 				break
 			}
-			if pendingEsc.Len() > 0 {
-				out.WriteString(pendingEsc.String())
-				pendingEsc.Reset()
+			if len(pending) > 0 {
+				out = append(out, pending...)
+				pending = pending[:0]
 				emittedSt = pendingSt
 				pendingCleared = sgrResets{}
 				pendingClearedLink = false
 			}
-			out.WriteString(gr.Str())
+			out = append(out, gr.Str()...)
 			col += w
 		}
 	}
@@ -837,42 +669,37 @@ func ansiTruncate(s string, maxW int, ellipsis string) string {
 		// so styles or hyperlinks already closed before the cut point never bleed onto ellipsis,
 		// while still dropping unused new styles introduced only for discarded text.
 		if emittedSt.link != "" && (pendingClearedLink || pendingSt.link != emittedSt.link) {
-			out.WriteString("\x1b]8;;\x1b\\")
+			out = appendOSC8(out, "", "")
 			emittedSt.link = ""
 		}
-		if emittedSt.hasSGR() {
-			kept := ansiState{
-				attrs: emittedSt.attrs & pendingSt.attrs &^ pendingCleared.attrs,
-			}
-			if pendingSt.fg.IsSet() && !pendingCleared.fg {
-				kept.fg = emittedSt.fg
-			}
-			if pendingSt.bg.IsSet() && !pendingCleared.bg {
-				kept.bg = emittedSt.bg
-			}
-			if pendingSt.ul.IsSet() && !pendingCleared.ul {
-				kept.ul = emittedSt.ul
-			}
-			if kept.fg != emittedSt.fg || kept.bg != emittedSt.bg || kept.ul != emittedSt.ul || kept.attrs != emittedSt.attrs {
-				if !kept.hasSGR() {
-					out.WriteString(seqResetSGR)
-				} else {
-					dr := diffRenderer{Profile: ProfileTrueColor}
-					out.Write(dr.appendSGRDiff(nil, true, emittedSt.attrs, emittedSt.fg, emittedSt.bg, emittedSt.ul, kept.attrs, kept.fg, kept.bg, kept.ul))
-				}
-				emittedSt.fg, emittedSt.bg, emittedSt.ul, emittedSt.attrs = kept.fg, kept.bg, kept.ul, kept.attrs
+		kept := ansiState{
+			attrs: emittedSt.attrs & pendingSt.attrs &^ pendingCleared.attrs,
+			link:  emittedSt.link,
+		}
+		if pendingSt.fg.IsSet() && !pendingCleared.fg {
+			kept.fg = emittedSt.fg
+		}
+		if pendingSt.bg.IsSet() && !pendingCleared.bg {
+			kept.bg = emittedSt.bg
+		}
+		if pendingSt.ul.IsSet() && !pendingCleared.ul {
+			kept.ul = emittedSt.ul
+		}
+		dr := diffRenderer{Profile: ProfileTrueColor}
+		out = append(dr.appendSGRTransition(out, emittedSt, kept), ellipsis...)
+		emittedSt = kept
+		for rest := ellipsis; rest != ""; {
+			var tok ansiToken
+			tok, rest = nextANSI(rest)
+			switch tok.kind {
+			case ansiSGR:
+				applySGR(&emittedSt, tok.arg, &pendingCleared)
+			case ansiOSC8:
+				emittedSt.link = tok.arg
 			}
 		}
-		out.WriteString(ellipsis)
-		scanANSIState(ellipsis, &emittedSt)
 	}
-	if emittedSt.link != "" {
-		out.WriteString("\x1b]8;;\x1b\\")
-	}
-	if emittedSt.hasSGR() {
-		out.WriteString(seqResetSGR)
-	}
-	return out.String()
+	return string(appendANSIClose(out, emittedSt))
 }
 
 func ansiWrap(s string, maxW int, mode TextWrap) []string {
@@ -883,18 +710,15 @@ func ansiWrap(s string, maxW int, mode TextWrap) []string {
 	if len(spans) == 0 {
 		return []string{""}
 	}
-	lines := wrapStyledSpansOpts(spans, Style{}, maxW, mode, false)
+	lines := wrapSpans(spans, DirLTR, maxW, mode, false)
 	out := make([]string, len(lines))
 	for i, ln := range lines {
-		out[i] = renderSpansANSI(ln.spans)
+		out[i] = renderSpansANSI(tokSpans(ln.toks))
 	}
 	return out
 }
 
 func renderSpansANSI(spans []Span) string {
-	if len(spans) == 0 {
-		return ""
-	}
 	dr := diffRenderer{Profile: ProfileTrueColor}
 	var buf []byte
 	var cur ansiState
@@ -902,116 +726,42 @@ func renderSpansANSI(spans []Span) string {
 		if sp.Text == "" {
 			continue
 		}
-		link := ""
-		if sp.Style.LinkURL != "" {
-			if safe, ok := sanitizeOSC8URI(sp.Style.LinkURL); ok {
-				link = safe
-			}
-		}
-		target := ansiState{
+		next := ansiState{
 			fg:    sp.Style.FG,
 			bg:    sp.Style.BG,
 			ul:    sp.Style.UnderlineColor,
 			attrs: sp.Style.Attrs,
-			link:  link,
+			link:  sp.Style.LinkURL,
 		}
-		if cur.link != target.link {
-			if target.link == "" {
-				buf = append(buf, "\x1b]8;;\x1b\\"...)
-			} else {
-				buf = append(buf, "\x1b]8;;"...)
-				buf = append(buf, target.link...)
-				buf = append(buf, "\x1b\\"...)
-			}
+		if next.link != cur.link {
+			buf = appendOSC8(buf, "", next.link)
 		}
-		if cur.fg != target.fg || cur.bg != target.bg || cur.ul != target.ul || cur.attrs != target.attrs {
-			if !target.hasSGR() {
-				buf = append(buf, seqResetSGR...)
-			} else {
-				buf = dr.appendSGRDiff(buf, true, cur.attrs, cur.fg, cur.bg, cur.ul, target.attrs, target.fg, target.bg, target.ul)
-			}
-		}
-		cur = target
-		buf = append(buf, sp.Text...)
+		buf = append(dr.appendSGRTransition(buf, cur, next), sp.Text...)
+		cur = next
 	}
-	if cur.link != "" {
-		buf = append(buf, "\x1b]8;;\x1b\\"...)
-	}
-	if cur.hasSGR() {
-		buf = append(buf, seqResetSGR...)
-	}
-	return string(buf)
+	return string(appendANSIClose(buf, cur))
 }
 
-func sanitizePlain(s string) string {
-	if isCleanPlainText(s, false) {
+// scrubText removes escape sequences, control characters, invalid UTF-8 and every occurrence of drop
+// from s. The control characters listed in keep stay, and any other newline or tab becomes a space.
+func scrubText(s, keep, drop string) string {
+	if isCleanText(s, keep) && (drop == "" || !strings.Contains(s, drop)) {
 		return s
 	}
-
 	var sb strings.Builder
 	sb.Grow(len(s))
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			i = seq.end
-			continue
+	for rest := s; rest != ""; {
+		var tok ansiToken
+		tok, rest = nextANSI(rest)
+		switch {
+		case tok.kind == ansiText:
+			sb.WriteString(strings.ReplaceAll(tok.raw, drop, ""))
+		case tok.kind != ansiControl:
+		case strings.Contains(keep, tok.raw):
+			sb.WriteString(tok.raw)
+		case tok.raw == "\n" || tok.raw == "\t":
+			sb.WriteByte(' ')
 		}
-
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b == '\t' || (b >= 0x20 && b < 0x7f) {
-				sb.WriteByte(b)
-			}
-			i++
-			continue
-		}
-
-		if _, size, ok := decodeC1(s, i); ok {
-			i += size
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			i++
-			continue
-		}
-		sb.WriteString(s[i : i+size])
-		i += size
-	}
-	return sb.String()
-}
-
-func sanitizeNotificationText(s string, stripSemicolon bool) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); {
-		if seq := scanANSISeq(s, i); seq.kind != ansiSeqNone {
-			i = seq.end
-			continue
-		}
-		b := s[i]
-		if b < utf8.RuneSelf {
-			switch {
-			case b == '\n' || b == '\t':
-				sb.WriteByte(' ')
-			case b < 0x20 || b == 0x7f:
-			case stripSemicolon && b == ';':
-			default:
-				sb.WriteByte(b)
-			}
-			i++
-			continue
-		}
-		if _, size, ok := decodeC1(s, i); ok {
-			i += size
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			i++
-			continue
-		}
-		sb.WriteString(s[i : i+size])
-		i += size
 	}
 	return sb.String()
 }
@@ -1045,9 +795,11 @@ func encodeNotification(n Notification, caps Capabilities) string {
 		return ""
 	}
 	proto := selectNotificationProtocol(caps)
-	stripSemi := proto != notifyOSC99
-	title := sanitizeNotificationText(n.Title, stripSemi)
-	body := sanitizeNotificationText(n.Body, stripSemi)
+	drop := ";"
+	if proto == notifyOSC99 {
+		drop = ""
+	}
+	title, body := scrubText(n.Title, "", drop), scrubText(n.Body, "", drop)
 	if title == "" && body == "" {
 		return ""
 	}

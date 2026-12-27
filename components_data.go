@@ -14,13 +14,6 @@ import (
 	"unsafe"
 )
 
-// ScrollHandle exposes imperative scroll controls on a mounted [ScrollView].
-type ScrollHandle struct {
-	ScrollTo    func(x, y int) // Scrolls to the clamped offset (x, y).
-	ScrollToEnd func()         // Scrolls to the bottommost vertical offset and re-engages FollowEnd when enabled.
-	AtBottom    func() bool    // Reports whether the viewport is currently at the bottommost vertical offset.
-}
-
 // ScrollViewProps configures a scrollable container [ScrollView] with an optional Neo scrollbar.
 type ScrollViewProps struct {
 	Scroll           *ScrollOffset       // Controlled scroll offset owned by the parent.
@@ -32,9 +25,12 @@ type ScrollViewProps struct {
 	Focusable        bool                // Registers the viewport as a keyboard focus target.
 	AutoFocus        bool                // Requests focus automatically when mounted and Focusable is true.
 	Style            Style               // Layout and visual style overrides (defaults width and height to 100%).
-	OnScroll         func(ScrollOffset)  // Called with the new offset whenever scrolling occurs.
+	OnScroll         func(ScrollOffset)  // Called with the new offset whenever it changes, by the user, the handle, or FollowEnd, and with the requested one when Scroll is set.
 	OnAtBottomChange func(bool)          // Called when the viewport enters or leaves the bottommost vertical offset.
 	HandleRef        *Ref[*ScrollHandle] // Populated with imperative scroll controls while mounted.
+
+	gap  int         // Cells between the children.
+	keys func() bool // While it reports true, keys that nothing took scroll the view wherever the focus is.
 }
 
 // ScrollView renders a scrollable viewport with keyboard/wheel scrolling and a Neo scrollbar indicator.
@@ -64,6 +60,8 @@ type TabsProps struct {
 	ID              string          // Element identifier prefix for the container and tab triggers.
 	Style           Style           // Layout and visual style overrides for the outer column.
 	OnChange        func(id string) // Called with the newly selected tab ID.
+
+	plain bool // Leaves out the bar around the triggers.
 }
 
 // Tabs renders a tab strip and the active panel.
@@ -74,13 +72,13 @@ func Tabs(props TabsProps) *Element {
 // VirtualListProps configures a windowed [VirtualList].
 type VirtualListProps[T any] struct {
 	Items             []T                                                  // Slice of data items displayed by the list.
-	FollowEnd         bool                                                 // Follow appended items until the user scrolls away.
+	FollowEnd         bool                                                 // Stays pinned to the bottom as items are appended until the user scrolls away; a selection on the last item goes along. Has no effect with Selected.
 	ItemHeight        int                                                  // Fixed item height in rows (default 1).
-	Selected          *int                                                 // Display index owned by the parent (original slice index when filtered).
-	DefaultSelected   int                                                  // Initial selected item index when Selected is nil.
+	Selected          *int                                                 // Index into Items of the selected item, owned by the parent. One that is not shown selects none.
+	DefaultSelected   int                                                  // Initial selected index into Items when Selected is nil; negative for none.
 	ItemKey           func(T) string                                       // Stable unique item key. Defaults to the index.
 	RenderItem        func(item T, index int, selected, focused bool) Node // Custom row renderer (defaults to plain text via [fmt.Sprint]).
-	Filterable        bool                                                 // Enables inline '/' fuzzy filtering bar.
+	Filterable        bool                                                 // Enables inline '/' fuzzy filtering bar. White space around the query does not count.
 	FilterText        *string                                              // Controlled filter query owned by the parent.
 	DefaultFilterText string                                               // Initial uncontrolled filter query.
 	FilterKey         func(T) string                                       // Extracts searchable text per item (defaults to [fmt.Sprint]).
@@ -88,108 +86,57 @@ type VirtualListProps[T any] struct {
 	ID                string                                               // Focus and element identifier (auto-generated when empty).
 	AutoFocus         bool                                                 // Requests focus automatically when mounted.
 	Style             Style                                                // Layout and visual style overrides.
-	OnSelect          func(index int, item T)                              // Called when selection moves; index is the item's position in Items.
+	OnSelect          func(index int, item T)                              // Called when the user moves the selection; index is the item's position in Items.
 	OnActivate        func(index int, item T)                              // Called on Enter or click; index is the item's position in Items.
+	OnAtBottomChange  func(bool)                                           // Called when the viewport enters or leaves the bottommost scroll offset.
+	HandleRef         *Ref[*ScrollHandle]                                  // Populated with imperative scroll controls while mounted.
 }
 
 // VirtualList renders only visible items inside a viewport, scaling to 100,000+ entries in O(visible) time.
+//
+// A filter opens with '/', as letters are for navigation, and keeps the items in their order, which means
+// something in a list, unlike the ranked results of a [Select] or [CommandPalette]. Enter keeps the query and
+// returns to the list; Escape clears it, there or in the bar. The selection stays on its item. While the filter
+// hides that, the first match stands in for it until the user moves.
 func VirtualList[T any](props VirtualListProps[T]) *Element {
 	return genericComponent("VirtualList", props, func(c *Ctx, p VirtualListProps[T]) Node {
 		th := UseTheme(c)
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+		words := UseWords(c)
+		ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, false)
 		measureRef, vpRect := UseMeasure(c)
-		hasFilterFeature := p.Filterable || p.FilterText != nil || p.DefaultFilterText != ""
 		fb := useFilterBar(c, filterBarOpts{
-			Enabled:      hasFilterFeature,
-			Interactive:  p.Filterable,
-			ParentID:     focus.ID,
-			ParentFocus:  focus.Focused,
-			FocusParent:  focus.Focus,
-			Query:        p.FilterText,
-			DefaultQuery: p.DefaultFilterText,
-			OnChange:     p.OnFilterChange,
+			Parent: ctl.focus, Interactive: p.Filterable,
+			Query: p.FilterText, DefaultQuery: p.DefaultFilterText, OnChange: p.OnFilterChange,
 		})
-		activeQuery := ""
-		if hasFilterFeature {
-			activeQuery = fb.query
-		}
-		prevFilterRef := UseRef(c, activeQuery)
-		filtered := useFilteredOrder(c, p.Items, activeQuery, p.FilterKey)
-		displayCount := len(p.Items)
-		if filtered.active {
-			displayCount = len(filtered.index)
-		}
-		origIndex := func(d int) int {
-			if filtered.active {
-				return filtered.index[d]
-			}
-			return d
-		}
-
-		selPtr := p.Selected
-		defaultSel := p.DefaultSelected
-		if filtered.active {
-			if p.Selected != nil {
-				mapped := -1
-				if *p.Selected >= 0 && *p.Selected < len(filtered.pos) && filtered.pos[*p.Selected] >= 0 {
-					mapped = filtered.pos[*p.Selected]
-				}
-				selPtr = &mapped
-			}
-			if defaultSel >= 0 && defaultSel < len(filtered.pos) && filtered.pos[defaultSel] >= 0 {
-				defaultSel = filtered.pos[defaultSel]
-			} else {
-				defaultSel = 0
-			}
-		}
-		var onSelectIdx, onActivateIdx func(int)
-		if p.OnSelect != nil {
-			onSelectIdx = func(d int) {
-				i := origIndex(d)
-				p.OnSelect(i, p.Items[i])
-			}
-		}
-		if p.OnActivate != nil {
-			onActivateIdx = func(d int) {
-				i := origIndex(d)
-				p.OnActivate(i, p.Items[i])
-			}
-		}
+		order := useFilteredOrder(c, p.Items, fb.match, p.FilterKey)
 
 		var rowStyle Style
 		innerH := vpRect.H
-		if !hasFilterFeature {
+		if !fb.enabled {
 			rowStyle = fillStyle(p.Style).Row()
-			if vpRect.H > 0 {
-				innerH = vpRect.Inset(rowStyle.borderInsetsAt(vpRect.W, vpRect.H)).Inset(rowStyle.Padding).H
-			}
+			innerH = vpRect.Inset(rowStyle.borderInsetsAt(vpRect.W, vpRect.H)).Inset(rowStyle.Padding).H
 		}
-		itemH := max(1, p.ItemHeight)
-		page := max(1, innerH/itemH)
-		if vpRect.H <= 0 {
-			page = 12
-		}
-		view := useRowIndexWindow(c, displayCount, page, itemH, selPtr, false, defaultSel, p.FollowEnd, 0, focus.Focus, onSelectIdx, onActivateIdx)
+		rowOpts := itemRows(p.Items, order, p.Selected, p.OnSelect, p.OnActivate)
+		rowOpts.follow = p.FollowEnd && p.Selected == nil
+		pos := UseRef(c, startPos(rowOpts.follow, p.DefaultSelected, fb.match))
+		rowOpts.pos, rowOpts.at, rowOpts.key, rowOpts.focus = pos, pos.Current, fb.match, ctl.focus.Focus
+		rowOpts.step = max(1, p.ItemHeight)
+		rowOpts.page, rowOpts.height = viewRows(vpRect, innerH, rowOpts.step, 12)
+		rowOpts.onAtBottom, rowOpts.handle = p.OnAtBottomChange, p.HandleRef
+		view := useRowWindow(c, rowOpts)
 
-		if hasFilterFeature && activeQuery != prevFilterRef.Current {
-			prevFilterRef.Current = activeQuery
-			if p.Selected == nil {
-				view.reset()
-			}
-		}
-
-		count := view.end - view.start
+		count := view.end - view.top
 		cache := UseMemo(c, func() []listLabel {
 			if p.RenderItem != nil {
 				return nil
 			}
 			return make([]listLabel, count)
-		}, count, p.RenderItem != nil, itemH, filtered.active, activeQuery, th.FG, th.Primary, th.FGHighlight, th.FGHighlightBG)
+		}, count, p.RenderItem != nil, rowOpts.step, fb.match, th.FG, th.Primary, th.FGHighlight, th.FGHighlightBG)
 		rows := make([]Node, count)
-		stRow := NewStyle().WPct(100).H(itemH).Fixed().Clip()
+		stRow := NewStyle().W(Pct(100)).H(Cells(rowOpts.step)).Shrink(0).Clip()
 		for i := range rows {
-			idx := view.start + i
-			origIdx := origIndex(idx)
+			idx := view.top + i
+			origIdx := order.item(idx)
 			it := p.Items[origIdx]
 			selected := idx == view.selected
 			key := rowKey(p.ItemKey, it, origIdx)
@@ -197,27 +144,19 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 				rows[i] = Box(Props{Key: key, Style: stRow}, p.RenderItem(it, origIdx, selected, fb.hasFocus))
 				continue
 			}
-			label := toLabel(it)
+			label := StripANSI(toLabel(it))
 			slot := &cache[idx%count]
 			if slot.node != nil && slot.key == key && slot.text == label && slot.selected == selected {
 				rows[i] = slot.node
 				continue
 			}
-			rowSt := stRow.Truncate().FGColor(th.FG)
+			rowSt := stRow.WrapMode(WrapTruncate).FGColor(th.FG)
 			if selected {
 				rowSt = rowSt.FGColor(th.Primary).BGColor(th.FGHighlightBG).Bold()
 			}
 			var node *Element
-			if filtered.active {
-				if _, positions, ok := FuzzyMatch(activeQuery, label); ok && len(positions) > 0 {
-					baseSt := NewStyle().FGColor(th.FG)
-					matchSt := NewStyle().FGColor(th.Primary).Bold().Underline()
-					if selected {
-						baseSt = NewStyle().FGColor(th.Primary).Bold()
-						matchSt = NewStyle().FGColor(th.FGHighlight).Bold().Underline()
-					}
-					node = RichText(Props{Key: key, Style: rowSt}, styleRuneIndices(label, positions, matchSt, baseSt)...)
-				}
+			if _, positions, ok := FuzzyMatch(fb.match, label); ok && len(positions) > 0 {
+				node = RichText(Props{Key: key, Style: rowSt}, styleRuneIndices(label, positions, th.matchStyle(selected), Style{})...)
 			}
 			if node == nil {
 				node = Text(label, rowSt).Key(key)
@@ -226,52 +165,26 @@ func VirtualList[T any](props VirtualListProps[T]) *Element {
 			rows[i] = node
 		}
 
-		if !hasFilterFeature {
-			return Row(Props{
-				ID:        focus.ID,
-				Ref:       measureRef,
-				Focusable: true,
-				AutoFocus: p.AutoFocus,
-				Style:     rowStyle,
-				OnWheel:   view.wheel,
-				OnKeyDown: view.keyDown,
-			},
-				rowBody(rows, view.click),
-				useScrollbar(c, innerH, page, displayCount, view.start, view.scroll),
-			)
-		}
-
-		keyDown := func(ev *KeyEvent) {
-			if fb.editing {
-				return
-			}
-			if fb.handleKey(ev) {
-				return
-			}
-			view.keyDown(ev)
+		if !fb.enabled {
+			ctl.props.Ref, ctl.props.Style = measureRef, rowStyle
+			ctl.props.OnWheel, ctl.props.OnKeyDown = view.wheel, view.keyDown
+			return Row(ctl.props, rowBody(rows, view.click), view.bar)
 		}
 
 		filterBar := fb.render(th, filterBarView{
-			Key:         "vl-filter",
-			Prefix:      "/",
-			Placeholder: "Filter…",
-			Trailing:    filterCountNode(th, fmt.Sprintf("%d/%d", displayCount, len(p.Items))),
+			Placeholder: words.Filter,
+			Trailing:    filterCountNode(th.FGSecondary, fmt.Sprintf("%d/%d", rowOpts.total, len(p.Items))),
 			OnNavKey:    view.keyDown,
 		})
 
 		st := fillStyle(p.Style)
 		st.FlexDirection = FlexColumn
-		return Col(Props{
-			ID:        focus.ID,
-			Focusable: true,
-			AutoFocus: p.AutoFocus,
-			Style:     st,
-			OnKeyDown: keyDown,
-		},
+		ctl.props.Style, ctl.props.OnKeyDown = st, fb.keyDown(view.keyDown)
+		return Col(ctl.props,
 			filterBar,
-			Row(Props{Key: "vl-body", Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+			Row(Props{Key: "vl-body", Ref: measureRef, Style: NewStyle().W(Pct(100)).Grow(1).MinH(Cells(0)).Clip(), OnWheel: view.wheel},
 				rowBody(rows, view.click),
-				useScrollbar(c, vpRect.H, page, displayCount, view.start, view.scroll),
+				view.bar,
 			),
 		)
 	})
@@ -292,9 +205,9 @@ type TableProps[T any] struct {
 	Columns           []TableColumn[T]       // Column definitions rendered from left to right.
 	Rows              []T                    // Row data items displayed by the table.
 	Selected          *int                   // Index into Rows of the selected row, owned by the parent.
-	DefaultSelected   int                    // Initial selected index into Rows when Selected is nil.
-	RowKey            func(T) string         // Stable unique row key. Defaults to the display index.
-	Filterable        bool                   // Enables inline '/' fuzzy filtering bar.
+	DefaultSelected   int                    // Initial selected index into Rows when Selected is nil; negative for none.
+	RowKey            func(T) string         // Stable unique row key. Defaults to the index into Rows.
+	Filterable        bool                   // Enables inline '/' fuzzy filtering bar. White space around the query does not count.
 	FilterText        *string                // Controlled filter query owned by the parent.
 	DefaultFilterText string                 // Initial uncontrolled filter query.
 	FilterKey         func(T) string         // Extracts searchable text per row (defaults to [fmt.Sprint]).
@@ -305,35 +218,24 @@ type TableProps[T any] struct {
 	Style             Style                  // Layout and visual style overrides.
 	OnSelect          func(index int, row T) // Called when selection moves; index is the row's position in Rows regardless of filter or sort.
 	OnActivate        func(index int, row T) // Called on Enter or click; index is the row's position in Rows regardless of filter or sort.
+	OnAtBottomChange  func(bool)             // Called when the rows enter or leave the bottommost scroll offset.
+	HandleRef         *Ref[*ScrollHandle]    // Populated with imperative scroll controls while mounted.
 }
 
 // Table renders a Neo morphonic data table with sortable columns, optional fuzzy filtering,
-// box-drawing borders, keyboard navigation, and windowed rows.
+// box-drawing borders, keyboard navigation, and windowed rows. Its filter works as that of a [VirtualList],
+// and what it matched is marked in the texts of the cells, except in those that components draw.
 func Table[T any](props TableProps[T]) *Element {
 	return genericComponent("Table", props, func(c *Ctx, p TableProps[T]) Node {
-		focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+		ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, false)
 		measureRef, bodyRect := UseMeasure(c)
 
 		sortCol, setSortCol := UseState(c, -1)
 		sortDesc, setSortDesc := UseState(c, false)
-		selRow, setSelRow := useControlValue(c, p.Selected, p.DefaultSelected, nil)
-		hasFilterFeature := p.Filterable || p.FilterText != nil || p.DefaultFilterText != ""
 		fb := useFilterBar(c, filterBarOpts{
-			Enabled:      hasFilterFeature,
-			Interactive:  p.Filterable,
-			ParentID:     focus.ID,
-			ParentFocus:  focus.Focused,
-			FocusParent:  focus.Focus,
-			Query:        p.FilterText,
-			DefaultQuery: p.DefaultFilterText,
-			OnChange:     p.OnFilterChange,
+			Parent: ctl.focus, Interactive: p.Filterable,
+			Query: p.FilterText, DefaultQuery: p.DefaultFilterText, OnChange: p.OnFilterChange,
 		})
-
-		activeQuery := ""
-		if hasFilterFeature {
-			activeQuery = fb.query
-		}
-		filtered := useFilteredOrder(c, p.Rows, activeQuery, p.FilterKey)
 
 		var compare func(T, T) int
 		var colTitle string
@@ -341,113 +243,28 @@ func Table[T any](props TableProps[T]) *Element {
 			compare = p.Columns[sortCol].Compare
 			colTitle = p.Columns[sortCol].Title
 		}
-		order := useTableOrder(c, p.Rows, filtered, sortCol, colTitle, compare, sortDesc)
+		order := useTableOrder(c, p.Rows, useFilteredOrder(c, p.Rows, fb.match, p.FilterKey), sortCol, colTitle, compare, sortDesc)
 
-		// Selection is a Rows index; the row window works in display order.
-		shown := selRow
-		if order.count == 0 {
-			shown = -1
-		} else if compare != nil {
-			inSet := selRow >= 0 && selRow < len(p.Rows) && (!filtered.active || filtered.pos[selRow] >= 0)
-			if inSet {
-				d := sort.Search(order.count, func(k int) bool {
-					a, b := order.index[k], selRow
-					if a == b {
-						return true
-					}
-					var res int
-					if sortDesc {
-						res = compare(p.Rows[b], p.Rows[a])
-					} else {
-						res = compare(p.Rows[a], p.Rows[b])
-					}
-					if res != 0 {
-						return res > 0
-					}
-					return a > b
-				})
-				if d >= order.count || order.index[d] != selRow {
-					d = slices.Index(order.index, selRow)
-				}
-				shown = d
-			} else if p.Selected != nil {
-				shown = -1
-			} else {
-				shown = 0
-			}
-		} else if order.pos != nil {
-			if selRow >= 0 && selRow < len(order.pos) && order.pos[selRow] >= 0 {
-				shown = order.pos[selRow]
-			} else if p.Selected != nil {
-				shown = -1
-			} else {
-				shown = 0
-			}
-		} else if p.Selected != nil && (*p.Selected < 0 || *p.Selected >= order.count) {
-			shown = -1
-		}
-		rowsIndex := func(d int) int {
-			if order.index != nil && d >= 0 && d < len(order.index) {
-				return order.index[d]
-			}
-			return d
-		}
-		onSelect := func(d int) {
-			i := rowsIndex(d)
-			setSelRow(i)
-			if p.OnSelect != nil {
-				p.OnSelect(i, p.Rows[i])
-			}
-		}
-		var onActivate func(int)
-		if p.OnActivate != nil {
-			onActivate = func(d int) {
-				i := rowsIndex(d)
-				p.OnActivate(i, p.Rows[i])
-			}
-		}
+		rowOpts := itemRows(p.Rows, order, p.Selected, p.OnSelect, p.OnActivate)
+		pos := UseRef(c, startPos(false, p.DefaultSelected, fb.match))
+		rowOpts.pos, rowOpts.at, rowOpts.key, rowOpts.focus = pos, pos.Current, fb.match, ctl.focus.Focus
+		rowOpts.page, rowOpts.height = viewRows(bodyRect, bodyRect.H, 1, 10)
+		rowOpts.onAtBottom, rowOpts.handle = p.OnAtBottomChange, p.HandleRef
+		view := useRowWindow(c, rowOpts)
+		count := rowOpts.total
 
-		page := bodyRect.H
-		if page <= 0 {
-			page = 10
-		}
-		view := useRowIndexWindow(c, order.count, page, 1, &shown, p.Selected == nil, shown, false, 0, focus.Focus, onSelect, onActivate)
-
-		keyDown := view.keyDown
-		if hasFilterFeature {
-			keyDown = func(ev *KeyEvent) {
-				if fb.editing {
-					return
-				}
-				if fb.handleKey(ev) {
-					return
-				}
-				view.keyDown(ev)
-			}
-		}
-
-		bar := useScrollbar(c, bodyRect.H, page, order.count, view.start, view.scroll)
 		width := bodyRect.W
 		if width <= 0 {
-			winW := 80
-			if svc := c.services(); svc != nil {
-				if w := svc.WindowSize().W; w > 0 {
-					winW = w
-				}
-			}
-			if w, ok := p.Style.Width.Resolve(winW); ok && w > 0 {
-				width = w
-			} else {
-				width = winW
-			}
+			width = unmeasuredWidth(c, p.Style.Width)
 			if !p.Bordered {
 				width = max(1, width-2)
 			}
 		}
-		if bar != nil {
+		if view.bar != nil {
 			width = max(1, width-1)
 		}
 		th := UseTheme(c)
+		words := UseWords(c)
 		hover, setHover := UseState(c, -1)
 
 		var colW []int
@@ -458,13 +275,13 @@ func Table[T any](props TableProps[T]) *Element {
 			gridLine = tableStyle(p.Columns, width)
 		}
 
-		borderSt := NewStyle().FGColor(th.Border).NoWrapText().Fixed()
-		vSep := func() Node { return Text("│", borderSt.W(1).H(1)) }
+		borderSt := NewStyle().FGColor(th.Border).WrapMode(WrapNone).Shrink(0)
+		vSep := func() Node { return Text("│", borderSt.W(Cells(1)).H(Cells(1))) }
 		ruleNode := func(left, join, right rune) Node {
 			if len(colW) == 0 {
 				return nil
 			}
-			return Text(tableRule(left, join, right, colW), borderSt.WPct(100).H(1).Clip())
+			return Text(tableRule(left, join, right, colW), borderSt.W(Pct(100)).H(Cells(1)).Clip())
 		}
 
 		wrapRow := func(key string, bg Color, isHeader bool, hoverIdx int, cells []Node) Node {
@@ -482,7 +299,7 @@ func Table[T any](props TableProps[T]) *Element {
 				if len(cells) > 0 {
 					parts = append(parts, vSep())
 				}
-				rowSt := NewStyle().WPct(100).H(1).Fixed().Clip()
+				rowSt := NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Clip()
 				if bg.IsSet() {
 					rowSt.BG = bg
 				}
@@ -494,7 +311,7 @@ func Table[T any](props TableProps[T]) *Element {
 				}, parts...)
 			}
 			rowSt := gridLine
-			if isHeader && bar != nil {
+			if isHeader && view.bar != nil {
 				rowSt.Padding.Right++
 			}
 			if bg.IsSet() {
@@ -532,9 +349,9 @@ func Table[T any](props TableProps[T]) *Element {
 			// Preserve active sort direction even when the column title is clipped.
 			var status Node
 			if suffix != "" {
-				status = Text(suffix, textSt.Fixed().NoWrapText())
+				status = Text(suffix, textSt.Shrink(0).WrapMode(WrapNone))
 			}
-			rowSt := NewStyle().WPct(100).H(1).Clip()
+			rowSt := NewStyle().W(Pct(100)).H(Cells(1)).Clip()
 			switch col.Align {
 			case TextRight:
 				rowSt.JustifyContent = JustifyEnd
@@ -542,20 +359,20 @@ func Table[T any](props TableProps[T]) *Element {
 				rowSt.JustifyContent = JustifyCenter
 			}
 			if p.Bordered {
-				rowSt = rowSt.W(colW[i]).Fixed().PadXY(borderedCellPad(colW[i]), 0)
+				rowSt = rowSt.W(Cells(colW[i])).Shrink(0).Pad(XY(borderedCellPad(colW[i]), 0))
 			}
 			cellProps := Props{Style: rowSt}
 			if onSort != nil {
 				cellProps.Style.MouseShape = MouseShapePointer
 				cellProps.OnClick = onSort
 			}
-			titles[i] = Row(cellProps, Text(title, textSt.Truncate()), status)
+			titles[i] = Row(cellProps, Text(title, textSt.WrapMode(WrapTruncate)), status)
 		}
 		header := wrapRow("", NoColor, true, -1, titles)
 
-		bodyNodes := make([]Node, 0, view.end-view.start)
-		for i := view.start; i < view.end; i++ {
-			origIdx := rowsIndex(i)
+		bodyNodes := make([]Node, 0, view.end-view.top)
+		for i := view.top; i < view.end; i++ {
+			origIdx := order.item(i)
 			item := p.Rows[origIdx]
 			selected := i == view.selected
 			var rowBG Color
@@ -571,7 +388,7 @@ func Table[T any](props TableProps[T]) *Element {
 			for j, col := range p.Columns {
 				cellSt := NewStyle().Clip()
 				if p.Bordered {
-					cellSt = cellSt.W(colW[j]).H(1).Fixed().PadXY(borderedCellPad(colW[j]), 0)
+					cellSt = cellSt.W(Cells(colW[j])).H(Cells(1)).Shrink(0).Pad(XY(borderedCellPad(colW[j]), 0))
 				}
 				switch col.Align {
 				case TextRight:
@@ -588,24 +405,24 @@ func Table[T any](props TableProps[T]) *Element {
 				}
 				cells[j] = Row(Props{Style: cellSt}, content)
 			}
+			if fb.match != "" {
+				markMatches(cells, fb.match, th.matchStyle(selected))
+			}
 			bodyNodes = append(bodyNodes, wrapRow(rowKey(p.RowKey, item, origIdx), rowBG, false, i, cells))
 		}
 
-		showFilterBar := hasFilterFeature && (fb.editing || fb.query != "")
 		filterBar := fb.render(th, filterBarView{
-			Key:         "tbl-filter",
-			Prefix:      "/",
-			Placeholder: "Filter…",
-			Trailing:    filterCountNode(th, fmt.Sprintf("%d/%d", order.count, len(p.Rows))),
+			Placeholder: words.Filter,
+			Trailing:    filterCountNode(th.FGSecondary, fmt.Sprintf("%d/%d", count, len(p.Rows))),
 			OnNavKey:    view.keyDown,
 		})
 
-		body := Row(Props{Key: "tbl-body", Ref: measureRef, Style: NewStyle().WPct(100).Grow(1).Clip(), OnWheel: view.wheel},
+		body := Row(Props{Key: "tbl-body", Ref: measureRef, Style: NewStyle().W(Pct(100)).Grow(1).Clip(), OnWheel: view.wheel},
 			Col(Props{
-				Style:   NewStyle().Grow(1).HPct(100).Clip().CursorShape(MouseShapePointer),
+				Style:   NewStyle().Grow(1).H(Pct(100)).Clip().CursorShape(MouseShapePointer),
 				OnClick: view.click,
 			}, bodyNodes...),
-			bar,
+			view.bar,
 		)
 
 		st := p.Style
@@ -617,21 +434,17 @@ func Table[T any](props TableProps[T]) *Element {
 			if p.Bordered {
 				overhead, maxH = 4, 16
 			}
-			if showFilterBar {
+			if filterBar != nil {
 				overhead++
 			}
-			st.Height = Cells(min(maxH, order.count+overhead))
+			st.Height = Cells(min(maxH, count+overhead))
 		}
 		st.FlexDirection = FlexColumn
 
+		ctl.props.OnKeyDown = fb.keyDown(view.keyDown)
 		if p.Bordered {
-			return Box(Props{
-				ID:        focus.ID,
-				Focusable: true,
-				AutoFocus: p.AutoFocus,
-				Style:     st,
-				OnKeyDown: keyDown,
-			},
+			ctl.props.Style = st
+			return Box(ctl.props,
 				filterBar,
 				ruleNode('┌', '┬', '┐'),
 				header,
@@ -642,16 +455,13 @@ func Table[T any](props TableProps[T]) *Element {
 		}
 
 		if st.Padding == (Edges{}) {
-			st.Padding = PadXY(1, 0)
+			st.Padding = XY(1, 0)
 		}
 		return Surface(SurfaceProps{
-			ID:        focus.ID,
-			Focusable: true,
-			AutoFocus: p.AutoFocus,
+			host:      &ctl.props,
 			Elevation: 2,
-			Focused:   fb.hasFocus && order.count == 0,
+			Focused:   fb.hasFocus && count == 0,
 			Style:     st,
-			OnKeyDown: keyDown,
 		},
 			filterBar,
 			header,
@@ -680,8 +490,8 @@ type TreeNode struct {
 // TreeProps configures an interactive hierarchical [Tree].
 type TreeProps struct {
 	Roots             []TreeNode                                       // Top-level nodes of the tree.
-	SelectedID        *string                                          // Controlled selected node ID owned by the parent.
-	DefaultSelectedID string                                           // Initial selected node ID when SelectedID is nil.
+	SelectedID        *string                                          // Controlled selected node ID owned by the parent. An unknown or empty one selects no node.
+	DefaultSelectedID string                                           // Initial selected node ID when SelectedID is nil. Without one no node is selected.
 	Connectors        Border                                           // Branch connector glyphs (supports [BorderSingle], [BorderRounded], [BorderHeavy], [BorderDouble], [BorderASCII]; [BorderNone] disables).
 	OpenIcon          string                                           // Disclosure indicator for expanded parent nodes (defaults to "▾").
 	ClosedIcon        string                                           // Disclosure indicator for collapsed parent nodes (defaults to "▸").
@@ -692,6 +502,8 @@ type TreeProps struct {
 	Style             Style                                            // Layout and visual style overrides.
 	OnSelect          func(TreeNode)                                   // Called when selection moves to a node.
 	OnActivate        func(TreeNode)                                   // Called when a node is activated with Enter, Space, or click.
+	OnAtBottomChange  func(bool)                                       // Called when the viewport enters or leaves the bottommost scroll offset.
+	HandleRef         *Ref[*ScrollHandle]                              // Populated with imperative scroll controls while mounted.
 }
 
 // Tree renders an interactive collapsible hierarchical tree view.
@@ -751,264 +563,73 @@ func fillStyle(st Style) Style {
 	return st
 }
 
+// boundStyle has a box cut off content that is larger than it, so that it can be made smaller than that.
+func boundStyle(st Style) Style {
+	if st.Overflow == OverflowVisible {
+		st.Overflow = OverflowHidden
+	}
+	return st
+}
+
 func rowBody(rows []Node, click func(*MouseEvent)) Node {
-	return Col(Props{Style: NewStyle().Flex(1).HPct(100).Clip(), OnClick: click}, rows...)
+	return Col(Props{Style: NewStyle().Flex(1).H(Pct(100)).Clip(), OnClick: click}, rows...)
 }
 
-type atBottomState struct {
-	known bool
-	value bool
-}
-
-type scrollActions struct {
-	scrollTo    func(x, y int)
-	scrollToEnd func()
-	atBottom    func() bool
+// scrollMetrics is what the last layout of a [ScrollView] gave it to scroll.
+type scrollMetrics struct {
+	maxX, view, content, children int
 }
 
 var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 	nodeRef := UseRef(c, (*HostNode)(nil))
-	offset, setOffset := useControlValue(c, p.Scroll, p.DefaultScroll, p.OnScroll)
-	offsetRef := UseRef(c, offset)
-	followingRef := UseRef(c, p.FollowEnd)
-	prevFollowRef := UseRef(c, p.FollowEnd)
-	atBottomRef := UseRef(c, atBottomState{})
-	actionsRef := UseRef(c, scrollActions{})
-	contentH, setContentH := UseState(c, 0)
-	viewH, setViewH := UseState(c, 0)
-
-	reportAtBottom := func(at bool) {
-		st := atBottomRef.Current
-		if !st.known {
-			atBottomRef.Current = atBottomState{known: true, value: at}
-			return
-		}
-		if st.value != at {
-			atBottomRef.Current.value = at
-			if p.OnAtBottomChange != nil {
-				p.OnAtBottomChange(at)
-			}
-		}
+	size, setSize := UseState(c, scrollMetrics{view: -1})
+	start := startPos(p.FollowEnd, 0, "")
+	start.x, start.top = p.DefaultScroll.X, p.DefaultScroll.Y
+	pos := UseRef(c, start)
+	at := pos.Current
+	if p.Scroll != nil {
+		at.x, at.top = p.Scroll.X, p.Scroll.Y
 	}
-
-	applyScroll := func(x, y int, updateFollow bool) {
-		n := nodeRef.Current
-		cur := offsetRef.Current
-		nx, ny := max(0, x), max(0, y)
-		maxY := 0
-		if n != nil {
-			maxX, my := n.ScrollBounds()
-			maxY = my
-			nx = max(0, min(maxX, x))
-			ny = max(0, min(maxY, y))
-		}
-		if updateFollow {
-			if ny < maxY {
-				followingRef.Current = false
-			} else if p.FollowEnd {
-				followingRef.Current = true
-			}
-		}
-		if n != nil && (n.ContentRect().H > 0 || !n.Bounds().Empty()) {
-			reportAtBottom(ny >= maxY)
-		}
-		next := ScrollOffset{X: nx, Y: ny}
-		if next != cur {
-			offsetRef.Current = next
-			setOffset(next)
-		}
-	}
-
-	scrollToEnd := func() {
-		if p.FollowEnd {
-			followingRef.Current = true
-		}
-		n := nodeRef.Current
-		if n == nil {
-			return
-		}
-		maxX, maxY := n.ScrollBounds()
-		cur := offsetRef.Current
-		nx := max(0, min(maxX, cur.X))
-		if n.ContentRect().H > 0 || !n.Bounds().Empty() {
-			reportAtBottom(true)
-		}
-		next := ScrollOffset{X: nx, Y: maxY}
-		if next != cur {
-			offsetRef.Current = next
-			setOffset(next)
-		}
-	}
-
-	atBottom := func() bool {
-		n := nodeRef.Current
-		if n == nil {
-			return p.FollowEnd
-		}
-		_, maxY := n.ScrollBounds()
-		return offsetRef.Current.Y >= maxY
-	}
-
-	syncMetrics := func() {
-		n := nodeRef.Current
-		if n == nil {
-			return
-		}
-		maxX, maxY := n.ScrollBounds()
-		vh := n.ContentRect().H
-		ch := vh + maxY
-		if vh != viewH {
-			setViewH(vh)
-		}
-		if ch != contentH {
-			setContentH(ch)
-		}
-		cur := offsetRef.Current
-		nx, ny := cur.X, cur.Y
-		if p.Scroll == nil {
-			nx = max(0, min(maxX, cur.X))
-			if p.FollowEnd && followingRef.Current {
-				ny = maxY
-			} else {
-				ny = max(0, min(maxY, cur.Y))
-			}
-			if nx != cur.X || ny != cur.Y {
-				next := ScrollOffset{X: nx, Y: ny}
-				offsetRef.Current = next
-				setOffset(next)
-			}
-		} else if p.FollowEnd && followingRef.Current && cur.Y != maxY {
-			ny = maxY
-			next := ScrollOffset{X: nx, Y: ny}
-			offsetRef.Current = next
-			setOffset(next)
-		}
-		if vh > 0 || !n.Bounds().Empty() {
-			reportAtBottom(ny >= maxY)
-		}
-	}
-
-	hStep := p.HorizontalStep
-	if hStep <= 0 {
-		hStep = 4
-	}
-	scrollX := func(delta int) bool {
-		n := nodeRef.Current
-		if n == nil {
-			return false
-		}
-		maxX, _ := n.ScrollBounds()
-		cur := offsetRef.Current
-		if maxX <= 0 && cur.X <= 0 {
-			return false
-		}
-		nx := max(0, min(maxX, cur.X+delta))
-		if nx != cur.X {
-			next := ScrollOffset{X: nx, Y: cur.Y}
-			offsetRef.Current = next
-			setOffset(next)
-		}
-		return true
-	}
-	onKeyDown := func(ev *KeyEvent) {
-		if ev.Mod != ModNone {
-			return
-		}
-		switch ev.Key {
-		case KeyLeft:
-			if scrollX(-hStep) {
-				ev.StopPropagation()
-				ev.PreventDefault()
-			}
-		case KeyRight:
-			if scrollX(hStep) {
-				ev.StopPropagation()
-				ev.PreventDefault()
-			}
-		case KeyUp, KeyDown, KeyPageUp, KeyPageDown, KeyHome, KeyEnd:
+	s := useScroller(c, scrollerOpts{
+		pos: pos, at: at, owned: p.Scroll != nil,
+		total: size.content, page: max(0, size.view), height: size.view, maxX: size.maxX,
+		follow: p.FollowEnd, hideBar: p.HideScrollbar,
+		items: size.children,
+		span: func(i int) (int, int) {
 			n := nodeRef.Current
-			if n == nil {
-				return
-			}
-			_, maxY := n.ScrollBounds()
-			if maxY <= 0 {
-				return
-			}
-			page := max(1, n.ContentRect().H-1)
-			cur := offsetRef.Current
-			var targetY int
-			switch ev.Key {
-			case KeyUp:
-				targetY = cur.Y - 1
-			case KeyDown:
-				targetY = cur.Y + 1
-			case KeyPageUp:
-				targetY = cur.Y - page
-			case KeyPageDown:
-				targetY = cur.Y + page
-			case KeyHome:
-				targetY = 0
-			case KeyEnd:
-				targetY = maxY
-			}
-			applyScroll(cur.X, targetY, true)
-			ev.StopPropagation()
-			ev.PreventDefault()
-		}
+			child := n.children[min(i, len(n.children)-1)]
+			first := child.rect.Y - child.stickyOffY - n.contentRect.Y + n.lastScrollY
+			return max(0, first), child.rect.H
+		},
+		onScroll: p.OnScroll, onAtBottom: p.OnAtBottomChange, handle: p.HandleRef,
+	})
+	offset := s.offset()
+
+	stepX := p.HorizontalStep
+	if stepX <= 0 {
+		stepX = columnStep
 	}
-	onWheel := func(ev *MouseEvent) {
-		var dx int
+	keys := func(ev *KeyEvent) {
+		dx := 0
 		switch {
-		case ev.Mod.Has(ModShift) && ev.Action == MouseWheelUp:
-			dx = -hStep
-		case ev.Mod.Has(ModShift) && ev.Action == MouseWheelDown:
-			dx = hStep
-		case ev.Action == MouseWheelLeft:
-			dx = -hStep
-		case ev.Action == MouseWheelRight:
-			dx = hStep
-		default:
+		case ev.Mod != ModNone || size.maxX == 0:
+		case ev.Key == KeyLeft:
+			dx = -stepX
+		case ev.Key == KeyRight:
+			dx = stepX
+		}
+		if dx == 0 {
+			s.keyDown(ev)
 			return
 		}
-		if scrollX(dx) {
-			ev.StopPropagation()
-			ev.PreventDefault()
-		}
+		ev.consume()
+		s.scroll(pos.Current.x+dx, pos.Current.top)
 	}
-
-	UseInsertionEffect(c, func() Cleanup {
-		offsetRef.Current = offset
-		if p.FollowEnd != prevFollowRef.Current {
-			prevFollowRef.Current = p.FollowEnd
-			followingRef.Current = p.FollowEnd
+	UseKey(c, func(ev *KeyEvent) {
+		if p.keys != nil && !ev.PropagationStopped() && !ev.DefaultPrevented() && p.keys() {
+			keys(ev)
 		}
-		actionsRef.Current = scrollActions{
-			scrollTo:    func(x, y int) { applyScroll(x, y, true) },
-			scrollToEnd: scrollToEnd,
-			atBottom:    atBottom,
-		}
-		return nil
 	})
-	UseImperativeHandle(c, p.HandleRef, func() *ScrollHandle {
-		return &ScrollHandle{
-			ScrollTo: func(x, y int) {
-				if fn := actionsRef.Current.scrollTo; fn != nil {
-					fn(x, y)
-				}
-			},
-			ScrollToEnd: func() {
-				if fn := actionsRef.Current.scrollToEnd; fn != nil {
-					fn()
-				}
-			},
-			AtBottom: func() bool {
-				if fn := actionsRef.Current.atBottom; fn != nil {
-					return fn()
-				}
-				return false
-			},
-		}
-	}, OnMount)
 
 	// A scroll view needs a focus target, but doesn't render focus styling.
 	autoID := UseID(c)
@@ -1016,86 +637,37 @@ var scrollViewComp = Component(func(c *Ctx, p ScrollViewProps) Node {
 	if p.Focusable && focusID == "" {
 		focusID = autoID
 	}
-	services := c.services()
+	app := c.app()
 	UseLayoutEffect(c, func() Cleanup {
-		if !p.Focusable || services == nil {
+		if !p.Focusable {
 			return nil
 		}
-		unregister := services.registerFocus(focusID, p.AutoFocus)
-		return unregister
+		return app.registerFocus(focusID, p.AutoFocus)
 	}, focusID, p.Focusable, p.AutoFocus)
 
-	st := fillStyle(p.Style).Row()
-
-	barH := viewH
-	if p.HideScrollbar {
-		barH = 0
-	}
-	bar := useScrollbar(c, barH, viewH, contentH, offset.Y, func(y int) { applyScroll(offsetRef.Current.X, y, true) })
-
-	return Row(Props{Style: st},
+	return Row(Props{Style: fillStyle(p.Style).Row(), OnWheel: s.wheel},
 		Col(Props{
-			ID:        focusID,
-			Focusable: p.Focusable,
-			AutoFocus: p.AutoFocus,
-			Ref:       nodeRef,
-			Scroll:    &offset,
-			Style:     NewStyle().Flex(1).HPct(100).Scroll(),
+			ID:         focusID,
+			Focusable:  p.Focusable,
+			AutoFocus:  p.AutoFocus,
+			Ref:        nodeRef,
+			Scroll:     &offset,
+			columnStep: stepX,
+			Style:      NewStyle().Flex(1).H(Pct(100)).GapAll(p.gap).Scroll(),
 			OnLayout: func(Rect) {
-				syncMetrics()
+				n := nodeRef.Current
+				if n == nil {
+					return
+				}
+				maxX, maxY := n.ScrollBounds()
+				setSize(scrollMetrics{maxX, n.contentRect.H, n.contentRect.H + maxY, len(n.children)})
 			},
-			OnKeyDown: onKeyDown,
-			OnWheel:   onWheel,
-			OnScroll: func(next ScrollOffset) {
-				applyScroll(next.X, next.Y, true)
-			},
+			OnKeyDown: keys,
+			OnScroll:  func(to ScrollOffset) { s.scroll(to.X, to.Y) },
 		}, c.Children()...),
-		bar,
+		s.bar,
 	)
 })
-
-// enabledItem searches in the requested direction, returning fallback if none match.
-func enabledItem(count, start, direction, fallback int, disabled func(int) bool) int {
-	for i := start; i >= 0 && i < count; i += direction {
-		if !disabled(i) {
-			return i
-		}
-	}
-	return fallback
-}
-
-// nearestEnabled searches from start in dir, falling back to the opposite direction.
-func nearestEnabled(count, start, dir, fallback int, disabled func(int) bool) int {
-	if i := enabledItem(count, start, dir, -1, disabled); i >= 0 {
-		return i
-	}
-	return enabledItem(count, start, -dir, fallback, disabled)
-}
-
-// windowReveal adjusts top so index sel stays inside [top, top+page) while
-// clamping top to [0, max(0, total-page)].
-func windowReveal(top, sel, page, total int) int {
-	return max(0, min(total-page, max(sel-page+1, min(top, sel))))
-}
-
-// windowRevealMargin behaves like windowReveal while keeping margin context rows
-// above and below sel when possible.
-func windowRevealMargin(top, sel, page, total, margin int) int {
-	if margin <= 0 || page <= 1 {
-		return windowReveal(top, sel, page, total)
-	}
-	if total <= page {
-		return 0
-	}
-	m := min(margin, (page-1)/2)
-	if sel-m < top {
-		top = sel - m
-	}
-	if sel+m >= top+page {
-		top = sel + m - page + 1
-	}
-	return max(0, min(total-page, top))
-}
 
 var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 	activeState, selectTab := useControlValue(c, p.ActiveID, p.DefaultActiveID, p.OnChange)
@@ -1131,8 +703,7 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 		default:
 			return
 		}
-		ev.StopPropagation()
-		ev.PreventDefault()
+		ev.consume()
 		next := enabledItem(len(p.Items), start, step, i, disabled)
 		if next != i {
 			id := p.Items[next].ID
@@ -1161,7 +732,7 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 
 	for _, item := range p.Items {
 		isActive := item.ID == activeState
-		btnStyle := NewStyle().PadXY(2, 0)
+		btnStyle := NewStyle().Pad(XY(2, 0))
 		role := RoleDefault
 		if isActive {
 			role = activeRole
@@ -1180,25 +751,29 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 		if item.Badge != "" {
 			countColor := Mix(th.BG, th.FGSecondary, .72)
 			if isActive {
-				countColor = activeAccent
+				countColor = readableInk(activeAccent, activeBG)
 			}
-			countNode = Text(item.Badge, NewStyle().FGColor(countColor).NoWrapText().Fixed())
+			countNode = Text(item.Badge, NewStyle().FGColor(countColor).WrapMode(WrapNone).Shrink(0))
 		}
 		triggers = append(triggers, Button(btnProps, countNode).Key("trig-"+item.ID))
 
 		if p.KeepMounted {
 			activityPanels = append(activityPanels, Activity(isActive,
-				Box(Props{Style: NewStyle().WPct(100).Flex(1)}, item.Content),
+				Box(Props{Style: NewStyle().W(Pct(100)).Flex(1).Clip()}, item.Content),
 			).Key("panel-"+item.ID))
-		} else if isActive {
-			activeContent = Box(Props{Style: NewStyle().WPct(100).Flex(1)}, item.Content).Key("panel-" + item.ID)
+		} else if isActive && item.Content != nil {
+			activeContent = Box(Props{Style: NewStyle().W(Pct(100)).Flex(1).Clip()}, item.Content).Key("panel-" + item.ID)
 		}
 	}
 
-	bar := Surface(SurfaceProps{
-		ID: suffixID(p.ID, "bar"), Elevation: -1, Glass: p.Glass, Rounded: p.Rounded, OnKeyDown: keys,
-		Style: NewStyle().Row().WrapItems().Align(AlignCenter).GapXY(1, 1).PadXY(1, 0).Fixed(),
-	}, triggers...)
+	strip := NewStyle().Row().WrapItems().Align(AlignCenter).GapXY(1, 1).Shrink(0)
+	bar := Box(Props{Style: strip, OnKeyDown: keys}, triggers...)
+	if !p.plain {
+		bar = Surface(SurfaceProps{
+			ID: suffixID(p.ID, "bar"), Elevation: -1, Glass: p.Glass, Rounded: p.Rounded, OnKeyDown: keys,
+			Style: strip.Pad(XY(1, 0)),
+		}, triggers...)
+	}
 
 	st := p.Style
 	if st.Width.IsAuto() {
@@ -1218,253 +793,17 @@ var tabsComp = Component(func(c *Ctx, p TabsProps) Node {
 	return Col(Props{ID: p.ID, Style: st}, bar, activeContent)
 })
 
-// Keep the grab point in terminal cells across renders. The scroll offset
-// can be in cells or items, including lists with multi-row items.
-func useScrollbar(c *Ctx, height, page, total, top int, scroll func(int)) Node {
-	th := UseTheme(c)
-	grab := UseRef(c, 0)
-	hover, setHover := UseState(c, false)
-	if height < 2 || page <= 0 || total <= page {
-		return nil
+// unmeasuredWidth is the width a component lays out against before its first measurement: its
+// own style width where that is definite, else the window's.
+func unmeasuredWidth(c *Ctx, own Dimension) int {
+	winW := c.app().WindowSize().W
+	if winW <= 0 {
+		winW = 80
 	}
-	size := min(height-1, max(1, int(math.Round(float64(height)*float64(page)/float64(total)))))
-	limit, travel := total-page, height-size
-	top = max(0, min(top, limit))
-	start := int(math.Round(float64(top) * float64(travel) / float64(limit)))
-	seek := func(y int) {
-		offset := max(0, min(travel, y-grab.Current))
-		scroll(int(math.Round(float64(offset) * float64(limit) / float64(travel))))
+	if w, ok := own.Resolve(winW); ok && w > 0 {
+		return w
 	}
-	thumb := "▎"
-	if hover {
-		thumb = "▌"
-	}
-	// Two plain runs keep the thumb independent of the track without
-	// allocating wrapped Span slices for every screen row on scroll.
-	column := func(mark string, rows int) string {
-		return strings.Repeat(mark+"\n", rows-1) + mark
-	}
-	run := NewStyle().W(1).NoWrapText().IgnorePointer().Fixed()
-	return Box(Props{
-		Style:        NewStyle().W(1).HPct(100).Fixed().CursorShape(MouseShapeGrab).Clip(),
-		OnMouseEnter: func(*MouseEvent) { setHover(true) },
-		OnMouseLeave: func(*MouseEvent) { setHover(false) },
-		OnMouseDown: func(ev *MouseEvent) {
-			if ev.Button != MouseLeft {
-				return
-			}
-			ev.StopPropagation()
-			grab.Current = ev.LocalY - start
-			if grab.Current < 0 || grab.Current >= size {
-				grab.Current = size / 2
-				seek(ev.LocalY)
-			}
-		},
-		OnClick: func(ev *MouseEvent) { ev.StopPropagation() },
-		OnMouseMove: func(ev *MouseEvent) {
-			if ev.Action == MouseDrag {
-				ev.StopPropagation()
-				seek(ev.LocalY)
-			}
-		},
-		OnWheel: wheelRows(func(delta int) { scroll(max(0, min(limit, top+delta))) }),
-	},
-		Text(column("▎", height), run.H(height).FGColor(th.BorderDisabled)),
-		Text(column(thumb, size), run.H(size).Absolute().TopOffset(start).LeftOffset(0).FGColor(th.Primary)),
-	)
-}
-
-func wheelRows(move func(int)) func(*MouseEvent) {
-	return func(ev *MouseEvent) {
-		delta := 3
-		switch ev.Action {
-		case MouseWheelUp:
-			delta = -delta
-		case MouseWheelDown:
-		default:
-			return
-		}
-		ev.StopPropagation()
-		ev.PreventDefault()
-		move(delta)
-	}
-}
-
-type rowPosition struct {
-	selected, top int
-	following     bool
-	manual        bool // Wheel scrolling may leave the selection outside the window.
-}
-
-type rowWindow struct {
-	start, end, selected int
-	position             rowPosition
-	keyDown              func(*KeyEvent)
-	wheel                func(*MouseEvent)
-	click                func(*MouseEvent)
-	scroll               func(int)
-	jump                 func(int)
-	reset                func()
-}
-
-// useRowIndexWindow manages windowed row selection, scrolling, and keyboard/mouse input
-// over a virtual sequence of count items without requiring a materialized backing slice.
-// A negative *selected represents "no selection" (e.g. a controlled selection filtered out).
-func useRowIndexWindow(c *Ctx, count, page, itemHeight int, selected *int, accepts bool, defaultSelected int, followEnd bool, scrollOff int, focus func(), onSelect, onActivate func(int)) rowWindow {
-	posRef := UseRef(c, rowPosition{following: followEnd && selected == nil, selected: defaultSelected})
-	return usePositionedRowWindow(c, count, page, itemHeight, selected, accepts, followEnd, scrollOff, focus, onSelect, onActivate, posRef.Current, posRef)
-}
-
-func usePositionedRowWindow(c *Ctx, count, page, itemHeight int, selected *int, accepts, followEnd bool, scrollOff int, focus func(), onSelect, onActivate func(int), pos rowPosition, posRef *Ref[rowPosition]) rowWindow {
-	last := count - 1
-	maxTop := max(0, count-page)
-	clamp := func(i int) int {
-		if last < 0 {
-			return -1
-		}
-		return max(0, min(i, last))
-	}
-	reveal := func(top, i int) int { return windowRevealMargin(top, i, page, count, scrollOff) }
-
-	followEnd = followEnd && selected == nil
-	_, bump := UseUpdater(c, uint64(0))
-	if selected != nil {
-		pos.following = false
-		want := -1
-		if *selected >= 0 && last >= 0 {
-			want = clamp(*selected)
-		}
-		if pos.selected != want {
-			pos.selected, pos.manual = want, false
-		}
-	} else if followEnd && pos.following {
-		pos.selected, pos.top = last, maxTop
-	}
-	if selected == nil || pos.selected >= 0 {
-		pos.selected = clamp(pos.selected)
-	}
-	pos.top = max(0, min(pos.top, maxTop))
-	if !pos.manual && pos.selected >= 0 {
-		pos.top = reveal(pos.top, pos.selected)
-	}
-	committed := pos
-	UseLayoutEffect(c, func() Cleanup {
-		posRef.Current = committed
-		return nil
-	})
-
-	set := func(next rowPosition) {
-		if posRef.Current != next {
-			posRef.Current = next
-			bump(incrementCounter)
-		}
-	}
-	move := func(i int) {
-		if count == 0 {
-			return
-		}
-		i = clamp(i)
-		cur := posRef.Current
-		if selected == nil || accepts || i == cur.selected {
-			set(rowPosition{following: followEnd && i == last, selected: i, top: reveal(cur.top, i)})
-		}
-		if onSelect != nil {
-			onSelect(i)
-		}
-	}
-	reset := func() {
-		next := rowPosition{following: followEnd, selected: 0, top: 0}
-		committed = next
-		set(next)
-	}
-	keyDown := func(ev *KeyEvent) {
-		if ev.Mod&(ModAlt|ModCtrl|ModSuper) != 0 {
-			return
-		}
-		i := posRef.Current.selected
-		switch {
-		case ev.Key == KeyUp || ev.Matches("k"):
-			if i < 0 {
-				i = last
-			} else {
-				i--
-			}
-		case ev.Key == KeyDown || ev.Matches("j"):
-			if i < 0 {
-				i = 0
-			} else {
-				i++
-			}
-		case ev.Key == KeyPageUp:
-			if i < 0 {
-				i = 0
-			} else {
-				i -= page
-			}
-		case ev.Key == KeyPageDown:
-			if i < 0 {
-				i = 0
-			} else {
-				i += page
-			}
-		case ev.Key == KeyHome:
-			i = 0
-		case ev.Key == KeyEnd:
-			i = last
-		case ev.Key == KeyEnter && onActivate != nil:
-			ev.StopPropagation()
-			ev.PreventDefault()
-			if i >= 0 && i <= last {
-				onActivate(i)
-			}
-			return
-		default:
-			return
-		}
-		ev.StopPropagation()
-		ev.PreventDefault()
-		move(i)
-	}
-	scroll := func(top int) {
-		next := posRef.Current
-		next.top = max(0, min(maxTop, top))
-		next.manual = true
-		next.following = followEnd && next.top == maxTop
-		set(next)
-	}
-	wheel := wheelRows(func(delta int) { scroll(posRef.Current.top + delta) })
-	// One delegated click listener per viewport. Each row occupies an exact
-	// number of cells, so scrolling never needs to rebind per-row closures.
-	end := min(count, pos.top+page)
-	click := func(ev *MouseEvent) {
-		i := pos.top + ev.LocalY/itemHeight
-		if ev.LocalY < 0 || i >= end {
-			return
-		}
-		ev.StopPropagation()
-		focus()
-		move(i)
-		if onActivate != nil {
-			onActivate(i)
-		}
-	}
-	return rowWindow{
-		start: pos.top, end: end, selected: pos.selected, position: pos,
-		keyDown: keyDown, wheel: wheel, click: click, scroll: scroll, jump: move, reset: reset,
-	}
-}
-
-// selected, when set, is the selection a caller owns; accepts reports that the
-// caller always takes the selection it is offered through onSelect.
-func useRowWindow[T any](c *Ctx, rows []T, page, itemHeight int, selected *int, accepts bool, defaultSelected int, followEnd bool, scrollOff int, focus func(), onSelect, onActivate func(int, T)) rowWindow {
-	var selFn, actFn func(int)
-	if onSelect != nil {
-		selFn = func(i int) { onSelect(i, rows[i]) }
-	}
-	if onActivate != nil {
-		actFn = func(i int) { onActivate(i, rows[i]) }
-	}
-	return useRowIndexWindow(c, len(rows), page, itemHeight, selected, accepts, defaultSelected, followEnd, scrollOff, focus, selFn, actFn)
+	return winW
 }
 
 func rowKey[T any](key func(T) string, row T, index int) string {
@@ -1481,46 +820,49 @@ func filterKeyOf[T any](fn func(T) string, item T) string {
 	return toLabel(item)
 }
 
-func filterCountNode(th Theme, text string) Node {
+func filterCountNode(ink Color, text string) Node {
 	if text == "" {
 		return nil
 	}
-	return Text(text, NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed())
+	return Text(text, NewStyle().FGColor(ink).WrapMode(WrapNone).Shrink(0))
 }
 
 type filterBarOpts struct {
-	Enabled      bool
-	Interactive  bool
-	ParentID     string
-	ParentFocus  bool
-	FocusParent  func()
+	Parent       FocusHandle // The control with the bar, which gets the focus back from it.
+	ID           string      // ID of the input, by default that of Parent with "-filter".
+	Interactive  bool        // The user can type a query.
+	AlwaysOpen   bool        // The bar is an input all the time, as that of a [CommandPalette].
+	Disabled     bool        // There is no bar and no query.
 	Query        *string
 	DefaultQuery string
 	OnChange     func(string)
 }
 
 type filterBarView struct {
-	Key         string
-	Prefix      string
 	Placeholder string
 	IdleHint    string
 	AlwaysShow  bool
 	Trailing    Node
+	Field       *InputProps // The look of a bar that is always open.
 	OnNavKey    func(*KeyEvent)
 	OnSubmit    func(string)
 	OnEscape    func()
-	OnTab       func(*KeyEvent)
+	OnTab       func() // Called before Tab moves the focus. With it, Tab does not lead back to the input.
 }
 
 type filterBarHandle struct {
-	query     string
+	enabled   bool   // There can be a query.
+	query     string // As the user typed it.
+	match     string // query without white space around it, which is no part of what a fuzzy filter looks for.
 	editing   bool
 	hasFocus  bool
-	setQuery  func(string)
 	open      func()
 	openWith  func(string)
 	close     func(clear, restoreFocus bool)
+	escape    func(closeAll func()) func()
+	keyDown   func(next func(*KeyEvent)) func(*KeyEvent)
 	handleKey func(ev *KeyEvent) bool
+	typed     func(ev *KeyEvent) (query string, ok bool)
 	render    func(th Theme, v filterBarView) Node
 }
 
@@ -1530,48 +872,45 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 	query, setQuery := useControlValue(c, opts.Query, opts.DefaultQuery, opts.OnChange)
 	editing, setEditing := UseState(c, false)
 	openingRef := UseRef(c, false)
-	filterID := suffixID(opts.ParentID, "filter")
+	filterID := cmp.Or(opts.ID, suffixID(opts.Parent.ID, "filter"))
+	enabled := !opts.Disabled && (opts.Interactive || opts.Query != nil || opts.DefaultQuery != "")
+	opens := enabled && opts.Interactive && !opts.AlwaysOpen
+	canClear := query != "" && (opts.Query == nil || opts.OnChange != nil)
 
-	services := c.services()
-	filterFocused := opts.Enabled && services != nil && services.ActiveFocusID() == filterID
-	reportFilterFocused := useLiveBool(c, filterFocused, func() bool {
-		return opts.Enabled && services != nil && services.ActiveFocusID() == filterID
-	})
-	UseLayoutEffect(c, func() Cleanup {
-		if !opts.Enabled || services == nil {
-			openingRef.Current = false
-			return nil
+	app := c.app()
+	var subscribe func(func()) Cleanup
+	if opens {
+		subscribe = func(onChange func()) Cleanup {
+			return subscribeLocked(&app.focus.mu, &app.focus.subs, onChange)
 		}
-		unsub := services.subscribeFocus(func(activeID string) {
-			reportFilterFocused(activeID == filterID)
-		})
-		reportFilterFocused(services.ActiveFocusID() == filterID)
-		return unsub
-	}, opts.Enabled, filterID)
+	}
+	filterFocused := UseSyncExternalStore(c, subscribe, func() bool {
+		return opens && app.ActiveFocusID() == filterID
+	}, nil, opens)
 	UseLayoutEffect(c, func() Cleanup {
-		if editing && openingRef.Current {
+		if !opens {
 			openingRef.Current = false
-			if services != nil && services.ActiveFocusID() != filterID {
+		} else if editing && openingRef.Current {
+			openingRef.Current = false
+			if app.ActiveFocusID() != filterID {
 				setEditing(false)
 			}
 		}
 		return nil
-	}, editing)
+	}, editing, opens)
 
-	if editing && (!opts.Enabled || !opts.Interactive || (services != nil && !filterFocused && !openingRef.Current)) {
+	if editing && (!opens || (!filterFocused && !openingRef.Current)) {
 		openingRef.Current = false
 		editing = false
 		setEditing(false)
 	}
 
 	openBar := func() {
-		if !opts.Enabled || !opts.Interactive {
+		if !opens {
 			return
 		}
 		if editing {
-			if services != nil {
-				services.SetFocus(filterID)
-			}
+			app.SetFocus(filterID)
 			return
 		}
 		// Let the mounted Input{AutoFocus: true} take focus during commit rather than
@@ -1581,20 +920,10 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 		setEditing(true)
 	}
 	openWith := func(next string) {
-		if !opts.Enabled || !opts.Interactive {
-			return
-		}
-		if next != query {
+		if opens && next != query {
 			setQuery(next)
 		}
-		if editing {
-			if services != nil {
-				services.SetFocus(filterID)
-			}
-			return
-		}
-		openingRef.Current = true
-		setEditing(true)
+		openBar()
 	}
 	closeBar := func(clear, restoreFocus bool) {
 		openingRef.Current = false
@@ -1604,57 +933,102 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 		if clear && query != "" {
 			setQuery("")
 		}
-		if restoreFocus && opts.FocusParent != nil {
-			opts.FocusParent()
+		if restoreFocus && opts.Parent.Focus != nil {
+			opts.Parent.Focus()
 		}
 	}
+	// escape returns what Escape does in a menu or dialog with the bar: it clears the query first, and calls
+	// closeAll when there is none.
+	escape := func(closeAll func()) func() {
+		if !canClear {
+			return closeAll
+		}
+		return func() { setQuery("") }
+	}
 	handleKey := func(ev *KeyEvent) bool {
-		if !opts.Enabled || !opts.Interactive || ev.Mod.Has(ModAlt) {
+		switch {
+		case !opens || ev.Mod.Has(ModAlt):
+			return false
+		case ev.Matches("/"):
+			openBar()
+		case canClear && ev.Key == KeyEscape && ev.Mod == ModNone:
+			setQuery("")
+		default:
 			return false
 		}
-		if ev.Matches("/") {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			openBar()
-			return true
+		ev.consume()
+		return true
+	}
+	// keyDown puts the keys of an idle bar ahead of those that next handles for the parent, which gets none
+	// while the user types.
+	keyDown := func(next func(*KeyEvent)) func(*KeyEvent) {
+		return func(ev *KeyEvent) {
+			if !editing && !handleKey(ev) {
+				next(ev)
+			}
 		}
-		if query != "" && ev.Key == KeyEscape && ev.Mod == ModNone {
-			ev.StopPropagation()
-			ev.PreventDefault()
-			setQuery("")
-			return true
+	}
+
+	// typed is the query to open the bar with on a key that the parent got: "/" leaves it as it is, Backspace and text edit it.
+	typed := func(ev *KeyEvent) (string, bool) {
+		text := ev.typed()
+		switch {
+		case !opens:
+		case ev.Matches("/"):
+			return query, true
+		case ev.Key == KeyBackspace && ev.Mod&^ModShift == 0 && query != "":
+			clusters := splitGraphemes(query)
+			return strings.Join(clusters[:len(clusters)-1], ""), true
+		case ev.Key != KeySpace && text != "":
+			return query + text, true
 		}
-		return false
+		return "", false
 	}
 
 	render := func(th Theme, v filterBarView) Node {
-		if !opts.Enabled || (!editing && !v.AlwaysShow && query == "") {
+		if !enabled || (!editing && !opts.AlwaysOpen && !v.AlwaysShow && query == "") {
 			return nil
 		}
-		prefix := v.Prefix
-		if prefix == "" {
-			prefix = "/"
-		}
-		if editing {
-			inputPad := PadXY(1, 0)
-			rightPad := 0
-			if v.Trailing != nil {
-				inputPad = PadTRBL(0, 0, 0, 1)
-				rightPad = 1
+		const prefix = "/"
+		line := NewStyle().W(Pct(100)).Shrink(0).GapAll(1).Align(AlignCenter)
+		if editing || opts.AlwaysOpen {
+			var field InputProps
+			if v.Field != nil {
+				field = *v.Field
+			} else {
+				field = InputProps{Prefix: prefix, Rounded: RadiusNone,
+					Style: NewStyle().Grow(1).Basis(Cells(0)).H(Cells(1)).BGColor(th.BGTinted).Pad(XY(1, 0))}
+				line = line.H(Cells(1)).BGColor(th.BGTinted).Clip()
+				if v.Trailing != nil {
+					field.Style.Padding.Right = 0
+					line.Padding.Right = 1
+				}
 			}
-			inputSt := NewStyle().Grow(1).Basis(Cells(0)).H(1).BGColor(th.BGTinted)
-			inputSt.Padding = inputPad
+			if v.OnTab != nil {
+				field.tabIndex = -1
+			}
+			field.ID, field.AutoFocus, field.Placeholder = filterID, true, v.Placeholder
+			field.Value, field.OnChange = &query, setQuery
+			field.OnSubmit = func(val string) {
+				if v.OnSubmit != nil {
+					v.OnSubmit(val)
+				} else {
+					closeBar(false, true)
+				}
+			}
 			return Row(Props{
-				Key:   v.Key,
-				Style: NewStyle().WPct(100).H(1).Fixed().BGColor(th.BGTinted).PadTRBL(0, rightPad, 0, 0).GapAll(1).Align(AlignCenter).Clip(),
+				Key:   "filter",
+				Style: line,
 				OnKeyDown: func(ev *KeyEvent) {
 					if ev.Mod.Has(ModAlt) {
 						return
 					}
 					switch ev.Key {
 					case KeyEscape:
-						ev.StopPropagation()
-						ev.PreventDefault()
+						if opts.AlwaysOpen {
+							return // It is for the dialog around.
+						}
+						ev.consume()
 						if v.OnEscape != nil {
 							v.OnEscape()
 						} else {
@@ -1662,7 +1036,7 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 						}
 					case KeyTab, KeyBackTab:
 						if v.OnTab != nil {
-							v.OnTab(ev)
+							v.OnTab()
 						}
 					case KeyUp, KeyDown, KeyPageUp, KeyPageDown:
 						if v.OnNavKey != nil {
@@ -1671,42 +1045,20 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 					}
 				},
 			},
-				Input(InputProps{
-					ID:          filterID,
-					AutoFocus:   true,
-					Value:       &query,
-					Prefix:      prefix,
-					Placeholder: v.Placeholder,
-					Rounded:     RadiusNone,
-					Style:       inputSt,
-					OnChange:    setQuery,
-					OnSubmit: func(val string) {
-						if v.OnSubmit != nil {
-							v.OnSubmit(val)
-						} else {
-							closeBar(false, true)
-						}
-					},
-				}),
+				Input(field),
 				v.Trailing,
 			)
 		}
 
-		hint := v.Placeholder
-		if v.IdleHint != "" {
-			hint = v.IdleHint
-		}
-		var textNode Node
-		if query != "" {
-			textNode = Text(query, NewStyle().Grow(1).H(1).FGColor(th.FG).Truncate())
-		} else {
-			textNode = Text(hint, NewStyle().Grow(1).H(1).FGColor(th.FGSecondary).Truncate())
+		ink := th.FG
+		if query == "" {
+			ink = th.FGSecondary
 		}
 		rowProps := Props{
-			Key:   v.Key,
-			Style: NewStyle().WPct(100).H(1).Fixed().BGColor(th.BGInset).PadXY(1, 0).GapAll(1).Align(AlignCenter).Clip(),
+			Key:   "filter",
+			Style: line.H(Cells(1)).BGColor(th.BGInset).Pad(XY(1, 0)).Clip(),
 		}
-		if opts.Interactive {
+		if opens {
 			rowProps.Style = rowProps.Style.CursorShape(MouseShapeText)
 			rowProps.OnClick = func(ev *MouseEvent) {
 				ev.StopPropagation()
@@ -1714,23 +1066,29 @@ func useFilterBar(c *Ctx, opts filterBarOpts) filterBarHandle {
 			}
 		}
 		return Row(rowProps,
-			Text(prefix, NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()),
-			textNode,
+			Text(prefix, NewStyle().FGColor(th.Primary).Bold().WrapMode(WrapNone).Shrink(0)),
+			Text(cmp.Or(query, v.IdleHint, v.Placeholder), NewStyle().Grow(1).H(Cells(1)).FGColor(ink).WrapMode(WrapTruncate)),
 			v.Trailing,
 		)
 	}
 
-	return filterBarHandle{
-		query:     query,
+	h := filterBarHandle{
+		enabled:   enabled,
 		editing:   editing,
-		hasFocus:  opts.ParentFocus || filterFocused || openingRef.Current,
-		setQuery:  setQuery,
+		hasFocus:  opts.Parent.Focused || filterFocused || openingRef.Current,
 		open:      openBar,
 		openWith:  openWith,
 		close:     closeBar,
+		escape:    escape,
+		keyDown:   keyDown,
 		handleKey: handleKey,
+		typed:     typed,
 		render:    render,
 	}
+	if enabled {
+		h.query, h.match = query, strings.TrimSpace(query)
+	}
+	return h
 }
 
 const diffChunkSize = 256
@@ -1757,137 +1115,204 @@ func diffPlainSlice[T any](snapshot, items []T, elemSize uintptr, onDiff func(i 
 	}
 }
 
-type filteredOrder struct {
-	active bool
-	ver    uint64
-	index  []int // display index -> original index in items
-	pos    []int // original index -> display index (-1 if excluded)
+// rowOrder is the order in which a list or table shows its items after a filter and a sort. It is immutable, as
+// handlers use it until the next commit. Nil shows all items as they are.
+type rowOrder struct {
+	index []int // The item in each row.
+	pos   []int // The row of each item, -1 for one that is not shown.
+}
+
+func newRowOrder(index []int, items int) *rowOrder {
+	o := &rowOrder{index, make([]int, items)}
+	for i := range o.pos {
+		o.pos[i] = -1
+	}
+	for row, i := range index {
+		o.pos[i] = row
+	}
+	return o
+}
+
+func (o *rowOrder) rows(items int) int {
+	if o == nil {
+		return items
+	}
+	return len(o.index)
+}
+
+func (o *rowOrder) item(row int) int {
+	if o == nil {
+		return row
+	}
+	return o.index[row]
+}
+
+func (o *rowOrder) row(item int) int {
+	if o == nil {
+		return item
+	}
+	if item < 0 || item >= len(o.pos) {
+		return -1
+	}
+	return o.pos[item]
+}
+
+// itemRows returns the options of a [rowWindow] that have to do with the items of a list or table shown in
+// order. Its callbacks get the position of an item in items.
+func itemRows[T any](items []T, order *rowOrder, selected *int, onSelect, onActivate func(int, T)) rowWindowOpts {
+	o := rowWindowOpts{
+		scrollerOpts: scrollerOpts{
+			total: order.rows(len(items)), items: len(items),
+			span: func(i int) (int, int) { return order.row(i), 1 },
+		},
+		item: order.item, row: order.row, selected: selected,
+		onSelect: func(row int, moved bool) bool {
+			if moved && onSelect != nil {
+				i := order.item(row)
+				onSelect(i, items[i])
+			}
+			return moved
+		},
+	}
+	if onActivate != nil {
+		o.onActivate = func(row int) {
+			i := order.item(row)
+			onActivate(i, items[i])
+		}
+	}
+	return o
 }
 
 type filterCache[T any] struct {
-	valid    bool
-	ver      uint64
-	plain    bool
-	elemSize uintptr
+	order    *rowOrder
 	snapshot []T
 	keys     []string
-	matcher  fuzzyMatcher
 	query    string
 	keyFn    func(T) string
-	index    []int
-	pos      []int
 }
 
-func useFilteredOrder[T any](c *Ctx, items []T, query string, keyFn func(T) string) filteredOrder {
+// plainSize returns the size of a T, or 0 if equal bytes do not mean equal values.
+func plainSize[T any]() uintptr {
+	var zero T
+	if plainKindOf(reflect.TypeFor[T]()) == notPlain {
+		return 0
+	}
+	return unsafe.Sizeof(zero)
+}
+
+func useFilteredOrder[T any](c *Ctx, items []T, query string, keyFn func(T) string) *rowOrder {
 	cache := UseRef(c, filterCache[T]{})
 	cur := &cache.Current
 	if query == "" {
-		if cur.valid {
-			ver := cur.ver + 1
-			*cur = filterCache[T]{ver: ver}
-			return filteredOrder{ver: ver}
-		}
-		return filteredOrder{ver: cur.ver}
+		*cur = filterCache[T]{}
+		return nil
 	}
 
-	n := len(items)
-	if !cur.valid {
-		cur.plain = plainKindOf(reflect.TypeFor[T]()) != notPlain
-		var zero T
-		cur.elemSize = unsafe.Sizeof(zero)
+	size := plainSize[T]()
+	changed := cur.order == nil || len(cur.keys) != len(items)
+	if changed {
+		cur.keys, cur.snapshot = make([]string, len(items)), nil
 	}
-
-	keysChanged := false
-	if !cur.valid || len(cur.keys) != n || !valuesEqual(cur.keyFn, keyFn) {
-		if cap(cur.keys) < n {
-			cur.keys = make([]string, n)
-		} else {
-			cur.keys = cur.keys[:n]
-		}
-		for i, it := range items {
-			cur.keys[i] = filterKeyOf(keyFn, it)
-		}
-		if cur.plain && cur.elemSize > 0 {
-			if cap(cur.snapshot) < n {
-				cur.snapshot = make([]T, n)
-			} else {
-				cur.snapshot = cur.snapshot[:n]
-			}
-			copy(cur.snapshot, items)
-		} else {
-			cur.snapshot = nil
-		}
-		keysChanged = true
-	} else if n > 0 {
-		if cur.plain && cur.elemSize > 0 {
-			diffPlainSlice(cur.snapshot, items, cur.elemSize, func(i int) {
-				cur.snapshot[i] = items[i]
-				if k := filterKeyOf(keyFn, items[i]); k != cur.keys[i] {
-					cur.keys[i] = k
-					keysChanged = true
-				}
-			})
-		} else {
-			for i, it := range items {
-				k := filterKeyOf(keyFn, it)
-				if k != cur.keys[i] {
-					cur.keys[i] = k
-					keysChanged = true
-				}
-			}
+	setKey := func(i int) {
+		if key := StripANSI(filterKeyOf(keyFn, items[i])); key != cur.keys[i] {
+			cur.keys[i], changed = key, true
 		}
 	}
-
-	if cur.valid && !keysChanged && cur.query == query {
-		return filteredOrder{
-			active: true,
-			ver:    cur.ver,
-			index:  cur.index,
-			pos:    cur.pos,
-		}
-	}
-
-	nextMatcher := newFuzzyMatcher(query)
-	if cur.valid && !keysChanged && nextMatcher.narrows(cur.matcher) {
-		write := 0
-		for _, origIdx := range cur.index {
-			if _, ok := nextMatcher.match(cur.keys[origIdx]); ok {
-				cur.index[write] = origIdx
-				cur.pos[origIdx] = write
-				write++
-			} else {
-				cur.pos[origIdx] = -1
-			}
-		}
-		cur.index = cur.index[:write]
+	stable := size > 0 && valuesEqual(cur.keyFn, keyFn)
+	if stable && cur.snapshot != nil {
+		diffPlainSlice(cur.snapshot, items, size, func(i int) {
+			cur.snapshot[i] = items[i]
+			setKey(i)
+		})
 	} else {
-		if cap(cur.pos) < n {
-			cur.pos = make([]int, n)
-		} else {
-			cur.pos = cur.pos[:n]
+		for i := range items {
+			setKey(i)
 		}
-		cur.index = cur.index[:0]
-		for i, k := range cur.keys {
-			if _, ok := nextMatcher.match(k); ok {
-				cur.pos[i] = len(cur.index)
-				cur.index = append(cur.index, i)
-			} else {
-				cur.pos[i] = -1
-			}
+		cur.snapshot = nil
+		if stable {
+			cur.snapshot = slices.Clone(items)
 		}
+	}
+	cur.keyFn = keyFn
+	if !changed && cur.query == query {
+		return cur.order
 	}
 
-	cur.ver++
-	cur.valid = true
-	cur.query = query
-	cur.matcher = nextMatcher
-	cur.keyFn = keyFn
-	return filteredOrder{
-		active: true,
-		ver:    cur.ver,
-		index:  cur.index,
-		pos:    cur.pos,
+	// Items that did not match the start of a query do not match the rest of it either.
+	var among *rowOrder
+	if !changed && foldQuery(cur.query).match(query) {
+		among = cur.order
 	}
+	matcher := foldQuery(query)
+	var index []int
+	for row := range among.rows(len(items)) {
+		if i := among.item(row); matcher.match(cur.keys[i]) {
+			index = append(index, i)
+		}
+	}
+	cur.order, cur.query = newRowOrder(index, len(items)), query
+	return cur.order
+}
+
+// markMatches has the letters that match query drawn in style in the texts of nodes, which are taken as one line.
+func markMatches(nodes []Node, query string, style Style) {
+	var line strings.Builder
+	shown := func(p *hostTextPayload) string {
+		if p.spans == nil {
+			return StripANSI(p.text)
+		}
+		return p.text
+	}
+	mapTexts(nodes, func(p *hostTextPayload) *hostTextPayload {
+		line.WriteString(shown(p))
+		line.WriteString(" ")
+		return p
+	})
+	_, positions, _ := FuzzyMatch(query, line.String())
+	at := 0
+	mapTexts(nodes, func(p *hostTextPayload) *hostTextPayload {
+		text := shown(p)
+		var ranges []StyleRange
+		for i := range text {
+			if len(positions) > 0 && positions[0] == at {
+				ranges = append(ranges, StyleRange{Start: i, End: i + 1, Style: style})
+				positions = positions[1:]
+			}
+			at++
+		}
+		at++
+		if len(ranges) == 0 {
+			return p
+		}
+		marked := *p
+		marked.text = text
+		if p.spans == nil {
+			marked.spans = []Span{{Text: text}}
+		}
+		marked.spans = applyRangesToSpans(marked.spans, Style{}, ranges)
+		return &marked
+	})
+}
+
+// mapTexts replaces the texts in nodes and their children by what fn returns for them, and reports whether
+// that is another one for any. Elements are copied where they change.
+func mapTexts(nodes []Node, fn func(*hostTextPayload) *hostTextPayload) (changed bool) {
+	for i, n := range nodes {
+		el, _ := n.(*Element)
+		if el == nil {
+			continue
+		}
+		if p, ok := el.props.(*hostTextPayload); ok {
+			if next := fn(p); next != p {
+				cp := *el
+				cp.props, nodes[i], changed = next, &cp, true
+			}
+		} else if children := slices.Clone(el.children); mapTexts(children, fn) {
+			cp := *el
+			cp.children, nodes[i], changed = children, &cp, true
+		}
+	}
+	return changed
 }
 
 func toLabel[T any](v T) string {
@@ -1905,239 +1330,109 @@ type listLabel struct {
 	node      *Element
 }
 
-// tableOrder holds a table's display order without copying row structs. When filtering or
-// sorting is active, index maps each display position to its Rows index; pos is non-nil only
-// when unsorted and filtered (reusing filtered.pos directly).
-type tableOrder struct {
-	count int
-	index []int
-	pos   []int
-}
-
 type tableSortCache[T any] struct {
-	valid        bool
-	plain        bool
-	elemSize     uintptr
-	rowsLen      int
-	filterActive bool
-	filterVer    uint64
-	sortCol      int
-	colTitle     string
-	compare      func(T, T) int
-	sortDesc     bool
-	snapshot     []T
-	index        []int
-	scratch      []int
-	dirty        []int
-	moved        []int
-	oldPos       []int
+	order    *rowOrder
+	from     *rowOrder // What the filter left to sort.
+	sortCol  int
+	colTitle string
+	compare  func(T, T) int
+	desc     bool
+	snapshot []T // The rows, once compare stays the same and tells by their bytes which ones changed.
 }
 
-func useTableOrder[T any](c *Ctx, rows []T, filtered filteredOrder, sortCol int, colTitle string, compare func(T, T) int, sortDesc bool) tableOrder {
+// useTableOrder sorts the rows that a filter left. Rows that change by themselves are put in their new places
+// without another sort.
+func useTableOrder[T any](c *Ctx, rows []T, filtered *rowOrder, sortCol int, colTitle string, compare func(T, T) int, desc bool) *rowOrder {
 	cache := UseRef(c, tableSortCache[T]{})
 	cur := &cache.Current
-	if compare == nil {
-		if cur.valid {
-			*cur = tableSortCache[T]{}
-		}
-		if !filtered.active {
-			return tableOrder{count: len(rows)}
-		}
-		return tableOrder{count: len(filtered.index), index: filtered.index, pos: filtered.pos}
+	m := filtered.rows(len(rows))
+	if compare == nil || m == 0 {
+		*cur = tableSortCache[T]{}
+		return filtered
 	}
-
-	n := len(rows)
-	m := n
-	if filtered.active {
-		m = len(filtered.index)
+	byValue := func(a, b int) int {
+		if desc {
+			a, b = b, a
+		}
+		return compare(rows[a], rows[b])
 	}
-	if m == 0 {
-		if cur.valid {
-			*cur = tableSortCache[T]{}
-		}
-		if filtered.active {
-			return tableOrder{count: 0, pos: filtered.pos}
-		}
-		return tableOrder{count: 0}
-	}
+	// Rows that compare equal keep their order.
+	byRow := func(a, b int) int { return cmp.Or(byValue(a, b), cmp.Compare(a, b)) }
 
-	if !cur.valid {
-		cur.plain = plainKindOf(reflect.TypeFor[T]()) != notPlain
-		var zero T
-		cur.elemSize = unsafe.Sizeof(zero)
-	}
-
-	cmpIdx := func(a, b int) int {
-		if a == b {
-			return 0
+	last := *cur
+	size := plainSize[T]()
+	stable := size > 0 && valuesEqual(last.compare, compare)
+	known := last.order != nil && len(last.order.pos) == len(rows) && last.from == filtered && last.sortCol == sortCol && last.colTitle == colTitle
+	var index []int // Where the order is another one.
+	switch {
+	case !known:
+		index = make([]int, m)
+		for row := range index {
+			index[row] = filtered.item(row)
 		}
-		var res int
-		if sortDesc {
-			res = compare(rows[b], rows[a])
-		} else {
-			res = compare(rows[a], rows[b])
-		}
-		if res != 0 {
-			return res
-		}
-		return cmp.Compare(a, b)
-	}
-
-	sameDataset := cur.valid &&
-		cur.rowsLen == n &&
-		cur.filterActive == filtered.active &&
-		cur.filterVer == filtered.ver &&
-		cur.sortCol == sortCol &&
-		cur.colTitle == colTitle
-
-	// Fast Path 1: same dataset, direction, and stable comparator over plain value rows.
-	if sameDataset && cur.sortDesc == sortDesc && cur.plain && cur.elemSize > 0 && valuesEqual(cur.compare, compare) {
-		cur.dirty = cur.dirty[:0]
-		cur.moved = cur.moved[:0]
-		diffPlainSlice(cur.snapshot, rows, cur.elemSize, func(i int) {
-			cur.dirty = append(cur.dirty, i)
-			if (!filtered.active || filtered.pos[i] >= 0) &&
-				(compare(cur.snapshot[i], rows[i]) != 0 || compare(rows[i], cur.snapshot[i]) != 0) {
-				cur.moved = append(cur.moved, i)
+		slices.SortFunc(index, byRow)
+	case stable && last.desc == desc && last.snapshot != nil:
+		var moved []int
+		diffPlainSlice(last.snapshot, rows, size, func(i int) {
+			old := last.snapshot[i]
+			last.snapshot[i] = rows[i]
+			if last.order.pos[i] >= 0 && (compare(old, rows[i]) != 0 || compare(rows[i], old) != 0) {
+				moved = append(moved, i)
 			}
 		})
-		if len(cur.dirty) == 0 {
-			return tableOrder{count: m, index: cur.index}
+		if len(moved) == 0 {
+			break
 		}
-		if len(cur.moved) == 0 {
-			for _, i := range cur.dirty {
-				cur.snapshot[i] = rows[i]
-			}
-			return tableOrder{count: m, index: cur.index}
+		index = slices.Clone(last.order.index)
+		if len(moved) > m/8 {
+			slices.SortFunc(index, byRow)
+			break
 		}
-		if len(cur.moved) <= m/8 {
-			// Locate old display positions via binary search while cur.snapshot still holds
-			// the previous values under which cur.index is strictly sorted.
-			oldCmpIdx := func(a, b int) int {
-				if a == b {
-					return 0
-				}
-				var res int
-				if sortDesc {
-					res = compare(cur.snapshot[b], cur.snapshot[a])
-				} else {
-					res = compare(cur.snapshot[a], cur.snapshot[b])
-				}
-				if res != 0 {
-					return res
-				}
-				return cmp.Compare(a, b)
-			}
-			cur.oldPos = cur.oldPos[:0]
-			for _, orig := range cur.moved {
-				p := sort.Search(m, func(k int) bool {
-					return oldCmpIdx(cur.index[k], orig) >= 0
-				})
-				if p >= m || cur.index[p] != orig {
-					p = slices.Index(cur.index, orig)
-				}
-				cur.oldPos = append(cur.oldPos, p)
-			}
-			for _, i := range cur.dirty {
-				cur.snapshot[i] = rows[i]
-			}
-			slices.Sort(cur.oldPos)
-			if cap(cur.scratch) < m {
-				cur.scratch = make([]int, m)
-			}
-			kept := cur.scratch[:m-len(cur.moved)]
-			prev, w := 0, 0
-			for _, p := range cur.oldPos {
-				w += copy(kept[w:], cur.index[prev:p])
-				prev = p + 1
-			}
-			w += copy(kept[w:], cur.index[prev:m])
-			kept = kept[:w]
-
-			slices.SortFunc(cur.moved, cmpIdx)
-			aPos, out := 0, 0
-			for _, b := range cur.moved {
-				rel := sort.Search(len(kept)-aPos, func(k int) bool {
-					return cmpIdx(b, kept[aPos+k]) < 0
-				})
-				copy(cur.index[out:out+rel], kept[aPos:aPos+rel])
-				out += rel
-				aPos += rel
-				cur.index[out] = b
-				out++
-			}
-			copy(cur.index[out:], kept[aPos:])
-			return tableOrder{count: m, index: cur.index}
+		for _, i := range moved {
+			index[last.order.pos[i]] = -1
 		}
-		for _, i := range cur.dirty {
-			cur.snapshot[i] = rows[i]
+		kept := len(slices.DeleteFunc(index, func(i int) bool { return i < 0 }))
+		slices.SortFunc(moved, byRow)
+		// Merge from the end, which moves the rows behind each place at most once.
+		for n := len(moved); n > 0; n-- {
+			i := moved[n-1]
+			at := sort.Search(kept, func(row int) bool { return byRow(index[row], i) > 0 })
+			copy(index[at+n:], index[at:kept])
+			index[at+n-1], kept = i, at
 		}
-		slices.SortFunc(cur.index, cmpIdx)
-		return tableOrder{count: m, index: cur.index}
-	}
-
-	// Fast Path 2: same dataset & column, but toggled direction, inline comparator, or pointer rows.
-	if sameDataset {
-		if cur.plain && cur.elemSize > 0 {
-			copy(cur.snapshot, rows)
-		}
-		if cur.sortDesc != sortDesc {
-			slices.Reverse(cur.index)
+	default:
+		if last.desc != desc {
+			index = slices.Clone(last.order.index)
+			slices.Reverse(index)
 			for i := 0; i < m; {
 				j := i + 1
-				for j < m && compare(rows[cur.index[i]], rows[cur.index[j]]) == 0 && compare(rows[cur.index[j]], rows[cur.index[i]]) == 0 {
+				for j < m && byValue(index[i], index[j]) == 0 && byValue(index[j], index[i]) == 0 {
 					j++
 				}
-				if j-i > 1 {
-					slices.Reverse(cur.index[i:j])
-				}
+				slices.Reverse(index[i:j])
 				i = j
 			}
 		}
-		if !slices.IsSortedFunc(cur.index, cmpIdx) {
-			slices.SortFunc(cur.index, cmpIdx)
+		sorted := index
+		if sorted == nil {
+			sorted = last.order.index
 		}
-		cur.compare = compare
-		cur.sortDesc = sortDesc
-		return tableOrder{count: m, index: cur.index}
+		if !slices.IsSortedFunc(sorted, byRow) {
+			index = slices.Clone(sorted)
+			slices.SortFunc(index, byRow)
+		}
 	}
 
-	// Full sort (initial sort, scope/filter change, or column switch).
-	if cap(cur.index) < m {
-		cur.index = make([]int, m)
-	} else {
-		cur.index = cur.index[:m]
-	}
-	if cap(cur.scratch) < m {
-		cur.scratch = make([]int, m)
-	}
-	if filtered.active {
-		copy(cur.index, filtered.index)
-	} else {
-		for i := range m {
-			cur.index[i] = i
-		}
-	}
-	slices.SortFunc(cur.index, cmpIdx)
-	if cur.plain && cur.elemSize > 0 {
-		if cap(cur.snapshot) < n {
-			cur.snapshot = make([]T, n)
-		} else {
-			cur.snapshot = cur.snapshot[:n]
-		}
-		copy(cur.snapshot, rows)
-	} else {
+	*cur = tableSortCache[T]{last.order, filtered, sortCol, colTitle, compare, desc, last.snapshot}
+	if !known || !stable {
 		cur.snapshot = nil
+	} else if cur.snapshot == nil {
+		cur.snapshot = slices.Clone(rows)
 	}
-	cur.valid = true
-	cur.rowsLen = n
-	cur.filterActive = filtered.active
-	cur.filterVer = filtered.ver
-	cur.sortCol = sortCol
-	cur.colTitle = colTitle
-	cur.compare = compare
-	cur.sortDesc = sortDesc
-	return tableOrder{count: m, index: cur.index}
+	if index != nil {
+		cur.order = newRowOrder(index, len(rows))
+	}
+	return cur.order
 }
 
 // Share one grid template across the header and visible rows. Shrink gaps
@@ -2168,7 +1463,7 @@ func tableStyle[T any](cols []TableColumn[T], width int) Style {
 	for i, col := range cols {
 		if col.Width > 0 {
 			w := (fixedSpace*col.Width + fixed/2) / fixed
-			tracks[i] = TrackCells(w)
+			tracks[i] = Track(Cells(w))
 			fixedSpace -= w
 			fixed -= col.Width
 		} else {
@@ -2179,7 +1474,7 @@ func tableStyle[T any](cols []TableColumn[T], width int) Style {
 			tracks[i] = Fr(weight)
 		}
 	}
-	return NewStyle().WPct(100).H(1).Fixed().Grid(tracks...).GridRows(TrackCells(1)).GapXY(gap, 0).PadXY(pad, 0).Clip()
+	return NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Grid(tracks...).GridRows(Track(Cells(1))).GapXY(gap, 0).Pad(XY(pad, 0)).Clip()
 }
 
 func borderedCellPad(colW int) int {
@@ -2320,7 +1615,7 @@ type treeIndex struct {
 }
 
 // treeRowOf finds the row showing id: its own row, or the row of its nearest
-// visible ancestor when a collapsed parent hides it.
+// visible ancestor when a collapsed parent hides it. It is -1 for an unknown id.
 func treeRowOf(roots []TreeNode, byID map[string]int, id string) int {
 	if i, ok := byID[id]; ok {
 		return i
@@ -2344,17 +1639,17 @@ func treeRowOf(roots []TreeNode, byID map[string]int, id string) int {
 			}
 		}
 	}
-	return 0
+	return -1
 }
 
 var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	th := UseTheme(c)
-	focus := UseFocus(c, FocusOpts{ID: p.ID, AutoFocus: p.AutoFocus})
+	ctl := useControl(c, fieldControl, p.ID, p.AutoFocus, false)
 	ref, bounds := UseMeasure(c)
 	overrides, setOverrides := UseUpdater(c, map[string]bool{})
 	hasConnectors := !p.Connectors.IsZero()
-	index := UseMemo(c, func() treeIndex {
-		t := treeIndex{byID: make(map[string]int)}
+	index := UseMemo(c, func() *treeIndex {
+		t := &treeIndex{byID: make(map[string]int)}
 		var midBranch, lastBranch, vertPrefix string
 		if hasConnectors {
 			midBranch, lastBranch, vertPrefix = treeConnectorGlyphs(p.Connectors)
@@ -2390,11 +1685,18 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		return t
 	}, p.Roots, overrides, p.Connectors)
 	sel, setSel := useControlValue(c, p.SelectedID, p.DefaultSelectedID, nil)
-	selectRow := func(_ int, r flatTreeRow) {
-		setSel(r.node.ID)
-		if p.OnSelect != nil {
-			p.OnSelect(r.node)
+	flat := index.rows
+	selRow := UseMemo(c, func() int { return treeRowOf(p.Roots, index.byID, sel) }, index, sel)
+	selectRow := func(i int, _ bool) bool {
+		node := flat[i].node
+		if node.ID == sel {
+			return false
 		}
+		setSel(node.ID)
+		if p.OnSelect != nil {
+			p.OnSelect(node)
+		}
+		return true
 	}
 	toggle := func(r flatTreeRow) {
 		setOverrides(func(old map[string]bool) map[string]bool {
@@ -2403,7 +1705,8 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 			return next
 		})
 	}
-	activate := func(_ int, r flatTreeRow) {
+	activate := func(i int) {
+		r := flat[i]
 		if len(r.node.Children) > 0 {
 			toggle(r)
 		}
@@ -2411,16 +1714,24 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 			p.OnActivate(r.node)
 		}
 	}
-	flat := index.rows
 	boxStyle := fillStyle(p.Style)
 	innerH := bounds.H
 	if !bounds.Empty() {
 		innerH = bounds.Inset(boxStyle.borderInsetsAt(bounds.W, bounds.H)).Inset(boxStyle.Padding).H
 	}
-	page := max(1, innerH)
-	view := useRowWindow(c, flat, page, 1, new(treeRowOf(p.Roots, index.byID, sel)), false, 0, false, p.ScrollOff, focus.Focus, selectRow, activate)
+	page, height := viewRows(bounds, innerH, 1, 1)
+	pos := UseRef(c, startPos(false, 0, ""))
+	view := useRowWindow(c, rowWindowOpts{
+		scrollerOpts: scrollerOpts{
+			pos: pos, at: pos.Current,
+			total: len(flat), page: page, height: height, items: len(flat),
+			onAtBottom: p.OnAtBottomChange, handle: p.HandleRef,
+		},
+		selected: &selRow, scrollOff: p.ScrollOff,
+		focus: ctl.focus.Focus, onSelect: selectRow, onActivate: activate,
+	})
 	keys := func(ev *KeyEvent) {
-		if len(flat) == 0 || ev.Mod&(ModAlt|ModCtrl|ModSuper) != 0 {
+		if len(flat) == 0 || ev.Mod != ModNone {
 			return
 		}
 		i := view.selected
@@ -2430,28 +1741,27 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		}
 		row := flat[i]
 		switch {
-		case ev.Key == KeyRight && ev.Mod == ModNone:
+		case ev.Key == KeyRight:
 			if len(row.node.Children) > 0 {
 				if row.expanded {
-					selectRow(i+1, flat[i+1])
+					selectRow(i+1, true)
 				} else {
 					toggle(row)
 				}
 			}
-		case ev.Key == KeyLeft && ev.Mod == ModNone:
+		case ev.Key == KeyLeft:
 			if len(row.node.Children) > 0 && row.expanded {
 				toggle(row)
 			} else if row.parent >= 0 {
-				selectRow(row.parent, flat[row.parent])
+				selectRow(row.parent, true)
 			}
-		case ev.Key == KeySpace && ev.Mod == ModNone:
-			activate(i, row)
+		case ev.Key == KeySpace:
+			activate(i)
 		default:
 			view.keyDown(ev)
 			return
 		}
-		ev.StopPropagation()
-		ev.PreventDefault()
+		ev.consume()
 	}
 	openIcon := p.OpenIcon
 	if openIcon == "" {
@@ -2461,9 +1771,9 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 	if closedIcon == "" {
 		closedIcon = "▸"
 	}
-	rows := make([]Node, view.end-view.start)
+	rows := make([]Node, view.end-view.top)
 	for j := range rows {
-		i := j + view.start
+		i := j + view.top
 		r := flat[i]
 		selected := i == view.selected
 		hasChildren := len(r.node.Children) > 0
@@ -2477,31 +1787,31 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		} else if !hasConnectors || r.depth == 0 {
 			caret = "  "
 		}
-		st := NewStyle().WPct(100).H(1).Fixed().Truncate().FGColor(th.FG)
+		st := NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).WrapMode(WrapTruncate).FGColor(th.FG)
 		if selected {
 			st = st.BGColor(th.FGHighlightBG)
-			if focus.Focused {
+			if ctl.focus.Focused {
 				st = st.FGColor(th.Primary).Bold()
 			}
 		}
 		if p.RenderNode != nil {
 			var lead Node
 			if hasConnectors && r.depth > 0 {
-				lead = RichText(Props{Style: NewStyle().H(1).Fixed().NoWrapText()},
+				lead = RichText(Props{Style: NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapNone)},
 					S(" "+r.connectors, NewStyle().FGColor(th.Border)),
 					S(caret, NewStyle().FGColor(th.FGSecondary)),
 				)
 			} else {
-				lead = Text(strings.Repeat(" ", 1+2*r.depth)+caret, NewStyle().H(1).Fixed().NoWrapText().FGColor(th.FGSecondary))
+				lead = Text(strings.Repeat(" ", 1+2*r.depth)+caret, NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapNone).FGColor(th.FGSecondary))
 			}
-			rowSt := NewStyle().WPct(100).H(1).Fixed().Clip().FGColor(th.FG)
+			rowSt := NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).Clip().FGColor(th.FG)
 			if selected {
 				rowSt = rowSt.BGColor(th.FGHighlightBG)
-				if focus.Focused {
+				if ctl.focus.Focused {
 					rowSt = rowSt.FGColor(th.Primary).Bold()
 				}
 			}
-			rows[j] = Row(Props{Key: r.node.ID, Style: rowSt}, lead, p.RenderNode(r.node, selected, focus.Focused))
+			rows[j] = Row(Props{Key: r.node.ID, Style: rowSt}, lead, p.RenderNode(r.node, selected, ctl.focus.Focused))
 			continue
 		}
 		icon := r.node.Icon
@@ -2510,7 +1820,7 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		}
 		if hasConnectors && r.depth > 0 {
 			labelSt := NewStyle().FGColor(th.FG)
-			if selected && focus.Focused {
+			if selected && ctl.focus.Focused {
 				labelSt = NewStyle().FGColor(th.Primary).Bold()
 			}
 			rows[j] = RichText(Props{Key: r.node.ID, Style: st},
@@ -2521,13 +1831,14 @@ var treeComp = Component(func(c *Ctx, p TreeProps) Node {
 		}
 		rows[j] = Text(strings.Repeat(" ", 1+2*r.depth)+caret+icon+r.node.Label, st).Key(r.node.ID)
 	}
-	return Row(Props{Style: boxStyle, ID: focus.ID, Focusable: true, AutoFocus: p.AutoFocus, Ref: ref, OnWheel: view.wheel, OnKeyDown: keys},
-		rowBody(rows, view.click), useScrollbar(c, innerH, page, len(flat), view.start, view.scroll))
+	ctl.props.Style, ctl.props.Ref = boxStyle, ref
+	ctl.props.OnWheel, ctl.props.OnKeyDown = view.wheel, keys
+	return Row(ctl.props, rowBody(rows, view.click), view.bar)
 })
 
 var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 	th := UseTheme(c)
-	openMap, setOpenMap := UseUpdaterInit(c, func() map[string]bool {
+	openMap, setOpenMap := UseUpdater(c, nil, func() map[string]bool {
 		m := make(map[string]bool)
 		for _, it := range p.Items {
 			if it.Expanded {
@@ -2550,7 +1861,7 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 		hdr := Button(ButtonProps{
 			ID:      suffixID(p.ID, "acc-"+item.ID),
 			Variant: ButtonText,
-			Style:   NewStyle().WPct(100),
+			Style:   NewStyle().W(Pct(100)).Shrink(0),
 			OnClick: func() {
 				setOpenMap(func(prev map[string]bool) map[string]bool {
 					next := make(map[string]bool)
@@ -2561,16 +1872,17 @@ var accordionComp = Component(func(c *Ctx, p AccordionProps) Node {
 					return next
 				})
 			},
-		}, Row(Props{Style: NewStyle().WPct(100).Align(AlignCenter).GapAll(1)},
-			Text(item.Title, NewStyle().Grow(1).Truncate().Bold()),
-			Text(caret, NewStyle().FGColor(th.Primary).Fixed())))
+		}, Row(Props{Style: NewStyle().W(Pct(100)).Align(AlignCenter).GapAll(1)},
+			Text(item.Title, NewStyle().Grow(1).WrapMode(WrapTruncate).Bold()),
+			Text(caret, NewStyle().FGColor(th.Primary).Shrink(0))))
 		var body Node
 		if isOpen {
-			body = Box(Props{Style: NewStyle().WPct(100).PadTRBL(0, 1, 1, 2).FGColor(th.FGSecondary)}, item.Content)
+			// Where there is no room for all sections the bodies give way, not the headers after them.
+			body = Box(Props{Style: NewStyle().W(Pct(100)).Pad(TRBL(0, 1, 1, 2)).FGColor(th.FGSecondary).Clip()}, item.Content)
 		}
 		sections = append(sections, Surface(SurfaceProps{
 			Elevation: 1,
-			Style:     NewStyle().WPct(100).Col().PadXY(1, 0),
+			Style:     NewStyle().W(Pct(100)).Col().Pad(XY(1, 0)),
 		}, hdr, body).Key("acc-sec-"+item.ID))
 	}
 
@@ -2656,6 +1968,7 @@ func fitHelp(hints []helpHint, first, width int, separator string, compact bool)
 
 var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 	th := UseTheme(c)
+	words := UseWords(c)
 	ref, bounds := UseMeasure(c)
 	first, setFirst := UseState(c, 0)
 	hover, setHover := UseState(c, -1)
@@ -2671,8 +1984,7 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 				return
 			}
 		}
-		ev.StopPropagation()
-		ev.PreventDefault()
+		ev.consume()
 		setExpanded(!expanded)
 	})
 
@@ -2713,12 +2025,12 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		return pr
 	}
 
-	line := NewStyle().H(1).Fixed().NoWrapText()
+	line := NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapNone)
 	var children []Node
 	for i := start; i < end; i++ {
 		h := hints[i]
 		if i > start {
-			children = append(children, Text(separator, line.W(gap).FGColor(th.Border)))
+			children = append(children, Text(separator, line.W(Cells(gap)).FGColor(th.Border)))
 		}
 		fg, key, bg := th.FGSecondary, th.Primary, th.BGTinted
 		if hover == i && h.cmd.hasHandler() {
@@ -2727,9 +2039,9 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		var cap, label Node
 		w := h.width
 		if h.key != "" {
-			keyStyle := line.W(StringWidth(h.key) + 2*pad).Bold().FGColor(key).BGColor(bg)
+			keyStyle := line.W(Cells(StringWidth(h.key) + 2*pad)).Bold().FGColor(key).BGColor(bg)
 			if pad > 0 {
-				keyStyle = keyStyle.Pill().Borderless().PadXY(pad, 0)
+				keyStyle = keyStyle.Rounded(RadiusPill).Borderless().Pad(XY(pad, 0))
 			}
 			cap = Text(h.key, keyStyle)
 			w += 2 * pad
@@ -2740,10 +2052,10 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		var click func(*MouseEvent)
 		if h.cmd.hasHandler() {
 			click = func(ev *MouseEvent) {
-				h.cmd.invoke(&KeyEvent{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase})
+				h.cmd.invoke(&KeyEvent{Propagation: Propagation{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase}})
 			}
 		}
-		children = append(children, Row(hintProps(i, line.W(w).GapAll(1), click), cap, label).Key(strconv.Itoa(i)))
+		children = append(children, Row(hintProps(i, line.W(Cells(w)).GapAll(1), click), cap, label).Key(strconv.Itoa(i)))
 	}
 
 	var pager Node
@@ -2752,7 +2064,7 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		if hover == len(hints) {
 			fg, bg = contrastInk(th.Primary), th.Primary
 		}
-		style := line.W(StringWidth(more)).Bold().FGColor(fg).BGColor(bg)
+		style := line.W(Cells(StringWidth(more))).Bold().FGColor(fg).BGColor(bg)
 		pager = RichText(hintProps(len(hints), style, func(*MouseEvent) {
 			next := end
 			if next == len(hints) {
@@ -2770,7 +2082,7 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		if expanded || hover == toggleHoverIdx {
 			fg, bg = contrastInk(th.Primary), th.Primary
 		}
-		chipSt := line.W(toggleW).Bold().FGColor(fg).BGColor(bg).AlignText(TextCenter).Pill().Borderless()
+		chipSt := line.W(Cells(toggleW)).Bold().FGColor(fg).BGColor(bg).AlignText(TextCenter).Rounded(RadiusPill).Borderless()
 		toggleChip = RichText(hintProps(toggleHoverIdx, chipSt, func(*MouseEvent) {
 			setExpanded(!expanded)
 			setHover(-1)
@@ -2786,14 +2098,14 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 		st.Height = Cells(1)
 	}
 
-	body := NewStyle().H(1).Grow(1).Basis(Cells(0)).Clip()
+	body := NewStyle().H(Cells(1)).Grow(1).Basis(Cells(0)).Clip()
 	switch st.TextAlign {
 	case TextCenter:
 		body = body.Justify(JustifyCenter)
 	case TextRight:
 		body = body.Justify(JustifyEnd)
 	}
-	barRow := Row(Props{Ref: ref, Style: NewStyle().WPct(100).H(1).GapAll(1).Clip()},
+	barRow := Row(Props{Ref: ref, Style: NewStyle().W(Pct(100)).H(Cells(1)).GapAll(1).Clip()},
 		Row(Props{Style: body}, children...), pager, toggleChip)
 
 	if !showFull {
@@ -2805,7 +2117,7 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 	for i, h := range hints {
 		cat := h.cmd.Category
 		if cat == "" {
-			cat = "General"
+			cat = words.General
 		}
 		gi, ok := byName[cat]
 		if !ok {
@@ -2829,7 +2141,7 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 	groupNodes := make([]Node, 0, len(groups))
 	for _, g := range groups {
 		colItems := make([]Node, 0, 1+len(g.items))
-		colItems = append(colItems, Text(g.name, NewStyle().H(1).Fixed().FGColor(th.Primary).Bold().Truncate()))
+		colItems = append(colItems, Text(g.name, NewStyle().H(Cells(1)).Shrink(0).FGColor(th.Primary).Bold().WrapMode(WrapTruncate)))
 		for _, idx := range g.items {
 			h := hints[idx]
 			hIdx := len(hints) + 2 + idx
@@ -2839,23 +2151,23 @@ var helpBarComp = Component(func(c *Ctx, bag helpBarBag) Node {
 			}
 			var capNode, descNode Node
 			if h.key != "" {
-				capNode = Text(h.key, NewStyle().H(1).Fixed().NoWrapText().PadXY(1, 0).Bold().FGColor(keyFG).BGColor(bg))
+				capNode = Text(h.key, NewStyle().H(Cells(1)).Shrink(0).WrapMode(WrapNone).Pad(XY(1, 0)).Bold().FGColor(keyFG).BGColor(bg))
 			}
 			if h.desc != "" {
-				descNode = Text(h.desc, NewStyle().H(1).Grow(1).Truncate().FGColor(fg))
+				descNode = Text(h.desc, NewStyle().H(Cells(1)).Grow(1).WrapMode(WrapTruncate).FGColor(fg))
 			}
 			var click func(*MouseEvent)
 			if h.cmd.hasHandler() {
 				click = func(ev *MouseEvent) {
-					h.cmd.invoke(&KeyEvent{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase})
+					h.cmd.invoke(&KeyEvent{Propagation: Propagation{Target: ev.Target, CurrentTarget: ev.CurrentTarget, TimeStamp: ev.TimeStamp, Phase: ev.Phase}})
 				}
 			}
-			colItems = append(colItems, Row(hintProps(hIdx, NewStyle().WPct(100).H(1).Fixed().GapAll(1).Clip(), click), capNode, descNode).Key("full-"+strconv.Itoa(idx)))
+			colItems = append(colItems, Row(hintProps(hIdx, NewStyle().W(Pct(100)).H(Cells(1)).Shrink(0).GapAll(1).Clip(), click), capNode, descNode).Key("full-"+strconv.Itoa(idx)))
 		}
-		groupNodes = append(groupNodes, Col(Props{Key: "cat-" + g.name, Style: NewStyle().WPct(100).Clip()}, colItems...))
+		groupNodes = append(groupNodes, Col(Props{Key: "cat-" + g.name, Style: NewStyle().W(Pct(100)).Clip()}, colItems...))
 	}
 
-	panel := Grid(Props{Style: NewStyle().WPct(100).Grid(tracks...).GapXY(2, 1).PadXY(1, 0).BGColor(th.BGSecondary)}, groupNodes...)
+	panel := Grid(Props{Style: NewStyle().W(Pct(100)).Grid(tracks...).GapXY(2, 1).Pad(XY(1, 0)).BGColor(th.BGSecondary)}, groupNodes...)
 	st.FlexDirection = FlexColumn
 	return Col(Props{Style: st}, barRow, Divider(), panel)
 })

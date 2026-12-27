@@ -29,6 +29,7 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG 
 	if root == nil {
 		buf.clear(baseBG)
 		paintOverlays(nil, portals, buf, baseFG, &res)
+		buf.settleImages()
 		return res
 	}
 
@@ -75,6 +76,7 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG, baseFG 
 		paintFull(root, overlays, buf, baseBG, baseFG, &res)
 	}
 
+	buf.settleImages()
 	fr.buf, fr.w, fr.h, fr.baseBG, fr.baseFG, fr.caps = buf, buf.Width, buf.Height, baseBG, baseFG, buf.Caps
 	fr.cursor, fr.cursorRequests = res.Cursor, res.cursorRequests
 	kept := len(fr.overlays)
@@ -172,7 +174,8 @@ func paintRootLayerSurface(root *HostNode, buf *Buffer, res *paintResult, baseBG
 		root.layerBaseBG == baseBG && root.layerFG == baseFG
 
 	if valid && !buf.externalDirty && root.lastCompositeBuf == buf && len(root.layerBuf.images) == 0 &&
-		len(buf.links) <= maxRetainedLinks && root.layerBuf.opaque {
+		len(buf.links) <= maxRetainedLinks {
+		buf.backed = append(buf.backed[:0], root.layerBuf.backed...)
 		for _, r := range root.lastOverlayRects {
 			buf.blitRect(root.layerBuf, r)
 		}
@@ -183,7 +186,26 @@ func paintRootLayerSurface(root *HostNode, buf *Buffer, res *paintResult, baseBG
 		return
 	}
 
-	paintLayerSurface(root, buf, res, true, baseBG, baseFG)
+	if !valid {
+		if root.layerBuf == nil {
+			root.layerBuf = newBuffer(root.rect.W, root.rect.H)
+		} else if root.layerBuf.Width != root.rect.W || root.layerBuf.Height != root.rect.H {
+			root.layerBuf.resize(root.rect.W, root.rect.H)
+		}
+		root.layerBuf.Caps = buf.Caps
+		root.layerBuf.clear(baseBG)
+		var layerRes paintResult
+		paintNode(root, root.layerBuf, &layerRes, true, baseFG)
+		root.layerW, root.layerH = root.rect.W, root.rect.H
+		root.layerBaseBG, root.layerFG = baseBG, baseFG
+		root.layerCursor = layerRes.Cursor
+		root.paintDirty = false
+	}
+	copyRootLayerToBuf(buf, root.layerBuf)
+	if root.layerCursor.Visible && buf.clipRect().Contains(root.layerCursor.X, root.layerCursor.Y) {
+		res.Cursor = root.layerCursor
+		res.cursorRequests++
+	}
 	buf.externalDirty = false
 	root.lastCompositeBuf = buf
 }
@@ -200,10 +222,10 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 		switch {
 		case n.style.Morph:
 			own, opaqueFill := morphOcclusionRect(buf, n.rect, n.style, n.theme)
-			buf.occludeProtocolImagesMasked(extVis, opaqueFill.Intersect(vis), GraphicsSixel)
+			buf.occludeImagesMasked(extVis, opaqueFill.Intersect(vis), GraphicsSixel)
 			if !vis.Empty() {
 				if own = own.Intersect(vis); !own.Empty() {
-					buf.occludeProtocolImagesMasked(own, opaqueFill.Intersect(own), GraphicsKitty)
+					buf.occludeImagesMasked(own, opaqueFill.Intersect(own), GraphicsKitty)
 				}
 			}
 		case !vis.Empty() && opaqueBG:
@@ -211,7 +233,9 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 		case !vis.Empty() && (n.kind == kindPixels || (n.kind == kindText && (n.text != "" || len(n.spans) > 0))):
 			buf.occludeImagesInRect(vis)
 		case !vis.Empty() && !n.style.Border.IsZero():
-			occludeBorderEdges(buf, n.rect, n.style.BorderSides, vis)
+			for _, edge := range frameStrips(n.rect, n.rect.Inset(n.style.borderInsets())) {
+				buf.occludeImagesInRect(edge.Intersect(vis))
+			}
 		}
 	}
 	for _, ch := range n.children {
@@ -219,149 +243,61 @@ func occludeOverlayTree(buf *Buffer, n *HostNode) {
 	}
 }
 
-func occludeBorderEdges(buf *Buffer, r Rect, sides BorderSides, clip Rect) {
-	if buf == nil || len(buf.images) == 0 || r.Empty() {
+// paintLayer paints n as [paintNode] does, clipped to its rect, or repeats what that did the last
+// time if nothing it depends on has changed.
+func paintLayer(n *HostNode, buf *Buffer, res *paintResult, inheritedFG Color) {
+	if n.rect.Empty() || paintExtent(n).Intersect(buf.clipRect()).Empty() {
 		return
 	}
-	cut := func(e Rect) {
-		if e = e.Intersect(clip); !e.Empty() {
-			buf.occludeImagesInRect(e)
-		}
-	}
-	x1, y1 := r.X+r.W-1, r.Y+r.H-1
-	startY, endY := r.Y, y1
-	if sides.HasTop() {
-		cut(Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
-		startY++
-	}
-	if sides.HasBottom() {
-		if y1 > r.Y {
-			cut(Rect{X: r.X, Y: y1, W: r.W, H: 1})
-		}
-		endY--
-	}
-	if endY < startY {
-		return
-	}
-	if sides.HasLeft() {
-		cut(Rect{X: r.X, Y: startY, W: 1, H: endY - startY + 1})
-	}
-	if sides.HasRight() && x1 > r.X {
-		cut(Rect{X: x1, Y: startY, W: 1, H: endY - startY + 1})
-	}
-}
-
-func paintLayerSurface(n *HostNode, buf *Buffer, res *paintResult, isRoot bool, baseBG, inheritedFG Color) {
-	if n == nil || n.rect.Empty() {
-		return
-	}
-	if !isRoot && paintExtent(n).Intersect(buf.clipRect()).Empty() {
-		return
-	}
-
-	if !isRoot && n.style.Shadow && !n.style.Morph {
+	if n.style.Shadow && !n.style.Morph {
 		paintClassicShadow(n, buf)
 	}
-
-	if !isRoot {
-		// A layer's cells blend with what lies under it, so painting it reads
-		// all of that; a repaint region grows to cover it. Until it does, the
-		// cells outside the region are last frame's, so wait for the retry.
+	if !buf.layering {
+		// A repaint region grows to cover the whole layer, so that all of it can be kept. Until
+		// it does, the cells outside the region are last frame's, so wait for the retry.
 		buf.notePlacement(n.rect)
 		if vis := n.rect.Intersect(Rect{W: buf.Width, H: buf.Height}); buf.regionActive && vis.Intersect(buf.region) != vis {
 			return
 		}
 	}
-	valid := !n.paintDirty &&
-		n.layerBuf != nil &&
-		n.layerW == n.rect.W &&
-		n.layerH == n.rect.H &&
-		n.layerBuf.Caps == buf.Caps &&
-		n.layerFG == inheritedFG && (!isRoot || n.layerBaseBG == baseBG) &&
-		(isRoot || n.layerBuf.paintedOver(buf, n.rect))
-
-	if !valid {
-		if n.layerBuf == nil {
-			n.layerBuf = newBuffer(n.rect.W, n.rect.H)
-		} else if n.layerBuf.Width != n.rect.W || n.layerBuf.Height != n.rect.H {
-			n.layerBuf.resize(n.rect.W, n.rect.H)
-		}
-		n.layerBuf.Caps = buf.Caps
-		if isRoot {
-			n.layerBuf.clear(baseBG)
-		} else {
-			n.layerBuf.paintOver(buf, n.rect)
-		}
-
-		ox, oy := n.rect.X, n.rect.Y
-		if ox != 0 || oy != 0 {
-			offsetSubtreeGeometry(n, -ox, -oy)
-		}
+	if n.rect.Intersect(buf.clipRect()).Empty() {
+		return
+	}
+	if n.layer == nil {
+		n.layer, n.paintDirty = &layerCache{}, true
+	}
+	if n.paintDirty || !n.layer.holds(buf, n.rect, inheritedFG) {
 		var layerRes paintResult
-		paintNode(n, n.layerBuf, &layerRes, true, inheritedFG)
-		if ox != 0 || oy != 0 {
-			offsetSubtreeGeometry(n, ox, oy)
-		}
-		if !isRoot {
-			n.layerBuf.keepPainted()
-		}
-
-		n.layerW = n.rect.W
-		n.layerH = n.rect.H
-		n.layerBaseBG, n.layerFG = baseBG, inheritedFG
-		n.layerCursor = layerRes.Cursor
+		n.layer.begin(buf, n.rect, inheritedFG)
+		paintNode(n, buf, &layerRes, true, inheritedFG)
+		n.layer.end(buf, layerRes.Cursor)
 		n.paintDirty = false
-	}
-
-	if isRoot {
-		copyRootLayerToBuf(buf, n.layerBuf, n.rect.X, n.rect.Y, baseBG)
 	} else {
-		buf.blit(n.layerBuf, n.rect.X, n.rect.Y)
-		buf.restoreContinuations(n.layerBuf, n.rect.X, n.rect.Y)
+		n.layer.replay(buf, n.rect)
 	}
 
-	if n.layerCursor.Visible {
-		cx := n.layerCursor.X + n.rect.X
-		cy := n.layerCursor.Y + n.rect.Y
-		if buf.clipRect().Contains(cx, cy) {
-			c := n.layerCursor
-			c.X, c.Y = cx, cy
+	if c := n.layer.cursor; c.Visible {
+		c.X, c.Y = c.X+n.rect.X, c.Y+n.rect.Y
+		if buf.clipRect().Contains(c.X, c.Y) {
 			res.Cursor = c
 			res.cursorRequests++
 		}
 	}
 }
 
-func copyRootLayerToBuf(buf, src *Buffer, dstX, dstY int, baseBG Color) {
-	if src == nil {
-		buf.clear(baseBG)
-		return
-	}
-	if dstX == 0 && dstY == 0 && src.Width == buf.Width && src.Height == buf.Height {
-		buf.resetFrame()
-		copy(buf.Cells, src.Cells)
-		buf.opaque = src.opaque
-		if len(src.links) > 0 {
-			for i := range buf.Cells {
-				if id := buf.Cells[i].linkID; id != 0 {
-					buf.Cells[i].linkID = buf.internLink(src.linkURL(id))
-				}
+// copyRootLayerToBuf makes buf a copy of src, the layer of a root that fills it.
+func copyRootLayerToBuf(buf, src *Buffer) {
+	buf.resetFrame()
+	copy(buf.Cells, src.Cells)
+	if len(src.links) > 0 {
+		for i := range buf.Cells {
+			if id := buf.Cells[i].linkID; id != 0 {
+				buf.Cells[i].linkID = buf.internLink(src.linkURL(id))
 			}
 		}
-		if len(src.images) > 0 {
-			buf.images = append(buf.images[:0], src.images...)
-		}
-		return
 	}
-	buf.clear(baseBG)
-	if !src.opaque {
-		vis := Rect{X: dstX, Y: dstY, W: src.Width, H: src.Height}.Intersect(buf.clip)
-		for y := vis.Y; y < vis.Y+vis.H; y++ {
-			rowBase := y * buf.Width
-			fillCells(buf.Cells[rowBase+vis.X:rowBase+vis.X+vis.W], transparentCell())
-		}
-	}
-	buf.blit(src, dstX, dstY)
+	buf.images = append(buf.images, src.images...)
+	buf.backed = append(buf.backed, src.backed...)
 }
 
 func paintExtent(n *HostNode) Rect {
@@ -395,21 +331,6 @@ func updateChildOverflow(n *HostNode) {
 	}
 }
 
-func offsetSubtreeGeometry(n *HostNode, dx, dy int) {
-	if n == nil {
-		return
-	}
-	n.rect.X += dx
-	n.rect.Y += dy
-	n.contentRect.X += dx
-	n.contentRect.Y += dy
-	n.clipRect.X += dx
-	n.clipRect.Y += dy
-	for _, ch := range n.children {
-		offsetSubtreeGeometry(ch, dx, dy)
-	}
-}
-
 func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inheritedFG Color) {
 	if n == nil {
 		return
@@ -418,7 +339,7 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 		return
 	}
 	if !skipLayer && isLayer(n) {
-		paintLayerSurface(n, buf, res, false, NoColor, inheritedFG)
+		paintLayer(n, buf, res, inheritedFG)
 		return
 	}
 	if paintExtent(n).Intersect(buf.clipRect()).Empty() && !n.childOverflow {
@@ -452,19 +373,24 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 				asymRight = rightGap == leftGap+1
 			}
 		}
-		paintMorphSurface(buf, n.rect, n.style, n.theme, asymRight)
-		if !n.style.FG.IsSet() {
-			fg = surfaceTextColor(morphVisualFromStyle(n.style, n.theme), &n.theme)
+		st := n.style.drawnWith(buf.Caps.defaultColors())
+		paintMorphSurface(buf, n.rect, n.clipRect, st, n.theme, asymRight)
+		if !st.FG.IsSet() {
+			fg = surfaceTextColor(morphVisualFromStyle(st, n.theme), n.theme)
 		}
 	} else {
 		if n.style.Shadow && !skipLayer {
 			paintClassicShadow(n, buf)
 		}
-		if n.style.BG.IsSet() {
+		fill := n.rect
+		if !n.style.Border.IsZero() {
+			fill = classicBorderFillRect(n.rect, n.style.Border, n.style.BorderSides)
+		}
+		if n.style.BG.IsSet() && !fill.Empty() {
 			if !n.style.BG.IsOpaque() {
-				buf.fillRect(n.rect, n.style.BG, 0)
+				buf.fillRect(fill, n.style.BG, 0)
 			} else {
-				buf.fillRect(n.rect, n.style.BG, ' ')
+				buf.fillRect(fill, n.style.BG, ' ')
 			}
 		}
 		if !n.style.Border.IsZero() {
@@ -472,40 +398,21 @@ func paintNode(n *HostNode, buf *Buffer, res *paintResult, skipLayer bool, inher
 			if !bfg.IsSet() {
 				bfg = DefaultColor
 			}
-			titleFG := n.style.FG
-			if !titleFG.IsSet() {
-				if n.style.BorderColors[0].IsSet() {
-					titleFG = n.style.BorderColors[0]
-				} else {
-					titleFG = bfg
-				}
-			}
-			buf.drawBorder(n.rect, borderSpec{
-				border:     n.style.Border,
-				sides:      n.style.BorderSides,
-				fg:         bfg,
-				sideColors: n.style.BorderColors,
-				gradient:   n.style.BorderGradient,
-				gradOffset: n.style.BorderGradientOffset,
-				title:      n.style.BorderTitle,
-				titleAlign: n.style.BorderTitleAlign,
-				titleDir:   n.style.Direction,
-				titleFG:    titleFG,
-			})
+			buf.drawBoxBorder(n.rect, &n.style, bfg)
 		}
 	}
 
-	if n.cursor.Active {
-		cx := n.contentRect.X + n.cursor.X
-		cy := n.contentRect.Y + n.cursor.Y
+	if n.props.Cursor.Active {
+		cx := n.contentRect.X + n.props.Cursor.X
+		cy := n.contentRect.Y + n.props.Cursor.Y
 		if buf.clipRect().Contains(cx, cy) && n.contentRect.Contains(cx, cy) {
 			res.Cursor = cursorState{
 				X:       cx,
 				Y:       cy,
 				Visible: true,
-				Shape:   n.cursor.Shape,
-				Blink:   n.cursor.Blink,
-				Color:   n.cursor.Color,
+				Shape:   n.props.Cursor.Shape,
+				Blink:   n.props.Cursor.Blink,
+				Color:   n.props.Cursor.Color,
 			}
 			res.cursorRequests++
 		}
@@ -544,7 +451,7 @@ type nativeGraphic interface {
 
 func graphic(data cellGraphic, props Props) *Element {
 	return &Element{tag: tagHostPixels, key: props.Key, typeID: "graphic", name: "Graphic",
-		props: hostPixelsPayload{props: props, data: data}}
+		props: &hostPixelsPayload{props: props, data: data}}
 }
 
 func paintPixels(n *HostNode, buf *Buffer) {
@@ -563,7 +470,7 @@ func paintPixels(n *HostNode, buf *Buffer) {
 		resolved, supported = isNativePixelProto(n.theme.RenderMode, buf.Caps)
 		native, _ = art.(nativeGraphic)
 		if !supported || native == nil {
-			art.paintCells(buf, cr, &n.theme)
+			art.paintCells(buf, cr, n.theme)
 			return
 		}
 		// Native controls include their backing color in the raster. Repaint
@@ -588,7 +495,7 @@ func paintPixels(n *HostNode, buf *Buffer) {
 			n.pixelsFB.Resize(fbW, fbH)
 		}
 		if native != nil {
-			th := n.theme
+			th := *n.theme
 			th.BG = n.pixelsBG
 			native.paintNative(n.pixelsFB, &th, buf.Caps)
 		} else {
@@ -599,7 +506,7 @@ func paintPixels(n *HostNode, buf *Buffer) {
 	}
 	placementID := sanitizePlacementID(uint32(n.id*16777619) ^ 0x504958)
 	prevImages := len(buf.images)
-	buf.drawImage(placementID, cr, n.pixelsFB, n.pixelsHash, n.pixelsOpaque, resolved)
+	buf.drawImage(placementID, cr, n.pixelsFB, n.pixelsHash, n.pixelsOpaque, resolved, false)
 	if native != nil && len(buf.images) > prevImages {
 		buf.images[len(buf.images)-1].control = n
 	}
@@ -638,178 +545,66 @@ func paintText(n *HostNode, buf *Buffer, inheritedFG Color) {
 		fg = DefaultColor
 	}
 
-	lineX := func(width int, resolved TextDirection) int {
-		free := max(0, cr.W-width)
-		switch n.style.TextAlign {
-		case TextCenter:
-			return cr.X + free/2
-		case TextRight:
-			return cr.X + free
-		case TextLeft:
-			return cr.X
-		default:
-			if resolved == DirRTL {
-				return cr.X + free
-			}
-			return cr.X
+	dir, wrap := n.style.Direction, n.style.TextWrap
+	if n.singleLineSpans && dir != DirRTL && len(n.levels) == 0 && !containsRTL(n.text) {
+		n.truncated = n.spanWidth > cr.W
+		if n.truncated && wrap == WrapTruncate {
+			buf.drawTruncatedNarrowSpans(cr.X, cr.Y, cr.W, n.spans, &n.style, fg, "…")
+			return
 		}
+		ln := textLine{width: n.spanWidth}
+		buf.drawSpansLine(cr.X+ln.indent(cr.W, n.style.TextAlign), cr.Y, 0, min(ln.width, cr.W), n.spans, &n.style, fg)
+		return
 	}
-	if len(n.spans) > 0 {
-		if n.singleLineSpans {
-			n.truncated = n.spanWidth > cr.W
-			if n.truncated && n.style.TextWrap == WrapTruncate {
-				if n.style.Direction == DirRTL {
-					lines := wrapStyledSpans(n.spans, n.style, cr.W, WrapTruncate)
-					if len(lines) > 0 {
-						vis, resolved := ReorderBidiSpans(lines[0].spans, lines[0].dir)
-						buf.drawSpansLine(lineX(lines[0].width, resolved), cr.Y, cr.W, vis, nil, fg, NoColor)
-					}
-					return
+	var few [2]textLine
+	lines := few[:0]
+	switch {
+	case len(n.spans) > 0:
+		lines = n.textLines()
+	case n.text != "":
+		for para, rest, more := "", n.displayText(), true; more && len(lines) <= cr.H; {
+			para, rest, more = strings.Cut(rest, "\n")
+			width := StringWidth(para)
+			switch {
+			case dir == DirRTL || width < len(para) && containsRTL(para): // ASCII is as wide as it is long.
+				lines = append(lines, wrapSpans([]Span{{Text: para}}, dir, cr.W, wrap, false)...)
+			case width <= cr.W || wrap == WrapNone:
+				lines = append(lines, textLine{text: para, width: width})
+			default:
+				for _, text := range WrapText(para, cr.W, wrap) {
+					lines = append(lines, textLine{text: text, width: StringWidth(text), cut: wrap == WrapTruncate})
 				}
-				buf.drawTruncatedNarrowSpans(cr.X, cr.Y, cr.W, n.spans, &n.style, fg, "…")
-				return
 			}
-			vis, resolved := ReorderBidiSpans(n.spans, n.style.Direction)
-			buf.drawSpansLine(lineX(n.spanWidth, resolved), cr.Y, cr.W, vis, &n.style, fg, NoColor)
-			return
 		}
-		lines := wrapStyledSpans(n.spans, n.style, cr.W, n.style.TextWrap)
-		if len(lines) > cr.H {
-			n.truncated = true
-		}
-		for i, ln := range lines {
-			y := cr.Y + i
-			if y >= cr.Y+cr.H {
-				break
-			}
-			if ln.width > cr.W {
-				n.truncated = true
-			}
-			vis, resolved := ReorderBidiSpans(ln.spans, ln.dir)
-			buf.drawSpansLine(lineX(ln.width, resolved), y, cr.W, vis, nil, fg, NoColor)
-		}
-		return
 	}
 
-	if n.text == "" {
-		return
+	n.truncated = len(lines) > cr.H
+	if n.truncated {
+		lines = lines[:cr.H]
+		if wrap != WrapNone {
+			lines[cr.H-1].ellipsize(cr.W)
+		}
 	}
-	text := n.displayText()
-	hasGrad := n.style.GradientFrom.IsSet() && n.style.GradientTo.IsSet()
-	dir := n.style.Direction
-
-	drawLine := func(y int, line string, lw int, lineDir TextDirection) {
-		visual, resolved := ReorderBidi(line, lineDir)
-		x := lineX(lw, resolved)
-		if hasGrad {
-			buf.drawGradientText(x, y, cr.W, visual, n.style.GradientFrom, n.style.GradientTo, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
+	pen := textPen{
+		fg:        &fg,
+		bg:        &NoColor,
+		underline: &n.style.UnderlineColor,
+		from:      &n.style.GradientFrom,
+		to:        &n.style.GradientTo,
+		attrs:     n.style.Attrs,
+		linkID:    buf.internLink(n.style.LinkURL),
+	}
+	for i := range lines {
+		ln := &lines[i]
+		n.truncated = n.truncated || ln.cut || ln.width > cr.W
+		x, width := cr.X+ln.indent(cr.W, n.style.TextAlign), min(ln.width, cr.W)
+		if ln.toks != nil {
+			buf.drawSpansLine(x, cr.Y+i, 0, width, ln.visual(), &n.style, fg)
 		} else {
-			buf.drawText(x, y, cr.W, visual, fg, NoColor, n.style.UnderlineColor, n.style.Attrs, n.style.LinkURL)
+			pen.fadeW = width
+			buf.drawText(x, cr.Y+i, width, ln.text, &pen)
 		}
 	}
-
-	if !strings.ContainsRune(text, '\n') {
-		paraDir := dir
-		if paraDir == DirAuto {
-			paraDir = DetectDirection(text)
-		}
-		tw := StringWidth(text)
-		if tw <= cr.W {
-			drawLine(cr.Y, text, tw, paraDir)
-			return
-		}
-		if n.style.TextWrap == WrapNone {
-			n.truncated = true
-			drawLine(cr.Y, text, tw, paraDir)
-			return
-		}
-		if n.style.TextWrap == WrapTruncate {
-			n.truncated = true
-			line := Truncate(text, cr.W, "…")
-			drawLine(cr.Y, line, StringWidth(line), paraDir)
-			return
-		}
-		lines := WrapText(text, cr.W, n.style.TextWrap)
-		vertClipped := len(lines) > cr.H
-		if vertClipped {
-			n.truncated = true
-		}
-		for i, line := range lines {
-			y := cr.Y + i
-			if y >= cr.Y+cr.H {
-				break
-			}
-			if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
-				line = appendEllipsis(line, cr.W)
-			}
-			drawLine(y, line, StringWidth(line), paraDir)
-		}
-		return
-	}
-
-	if (n.style.TextWrap == WrapNone || n.style.TextWrap == WrapTruncate) && widestLine(text) > cr.W {
-		n.truncated = true
-	}
-
-	if dir == DirAuto {
-		type directedLine struct {
-			text string
-			dir  TextDirection
-		}
-		rawParas := strings.Split(text, "\n")
-		var dlines []directedLine
-		for _, rp := range rawParas {
-			pDir := DetectDirection(rp)
-			for _, wl := range WrapText(rp, cr.W, n.style.TextWrap) {
-				dlines = append(dlines, directedLine{text: wl, dir: pDir})
-			}
-		}
-		vertClipped := len(dlines) > cr.H
-		if vertClipped {
-			n.truncated = true
-		}
-		for i, dl := range dlines {
-			y := cr.Y + i
-			if y >= cr.Y+cr.H {
-				break
-			}
-			line := dl.text
-			if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
-				line = appendEllipsis(line, cr.W)
-			}
-			drawLine(y, line, StringWidth(line), dl.dir)
-		}
-		return
-	}
-
-	lines := WrapText(text, cr.W, n.style.TextWrap)
-	vertClipped := len(lines) > cr.H
-	if vertClipped {
-		n.truncated = true
-	}
-	for i, line := range lines {
-		y := cr.Y + i
-		if y >= cr.Y+cr.H {
-			break
-		}
-		if vertClipped && i == cr.H-1 && n.style.TextWrap != WrapNone {
-			line = appendEllipsis(line, cr.W)
-		}
-		drawLine(y, line, StringWidth(line), dir)
-	}
-}
-
-func appendEllipsis(line string, maxW int) string {
-	if maxW <= 0 {
-		return ""
-	}
-	if maxW == 1 {
-		return "…"
-	}
-	if StringWidth(line)+1 <= maxW {
-		return line + "…"
-	}
-	return Truncate(line, maxW-1, "") + "…"
 }
 
 func paintChildren(parent *HostNode, buf *Buffer, res *paintResult, inheritedFG Color) {
@@ -870,4 +665,25 @@ func compareStackOrder(a, b *HostNode) int {
 		sb = 1
 	}
 	return sa - sb
+}
+
+// classicBorderFillRect returns the area filled by a classic box's BG color.
+// Flush top/bottom edge blocks (▁/▔) and open horizontal rules (BorderTop/BorderBottom
+// without enclosing left+right edges) stay on the parent background so the interior
+// fill never bleeds above or below the hairline, while flush vertical bars (▎/▕) and
+// four-sided classic frames retain the box background.
+func classicBorderFillRect(r Rect, b Border, sides BorderSides) Rect {
+	hasTop := sides.HasTop()
+	hasBot := sides.HasBottom()
+	hasLeft := sides.HasLeft()
+	hasRight := sides.HasRight()
+	horizOnly := !(hasLeft && hasRight)
+	var inset Edges
+	if hasTop && (b.Top == '▁' || b.Top == '▄' || horizOnly) {
+		inset.Top = 1
+	}
+	if hasBot && (b.Bottom == '▔' || b.Bottom == '▀' || horizOnly) {
+		inset.Bottom = 1
+	}
+	return r.Inset(inset)
 }

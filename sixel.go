@@ -194,6 +194,11 @@ func (sc *sixelQuantScratch) release() {
 	sixelScratchPool.Put(sc)
 }
 
+// sixelBucket is the histogram bucket of a color: its top five bits per channel.
+func sixelBucket(r, g, b uint8) uint16 {
+	return uint16(r>>3)<<10 | uint16(g>>3)<<5 | uint16(b>>3)
+}
+
 func (sc *sixelQuantScratch) quantize(pb *Framebuffer) ([][3]uint8, []int16) {
 	total := pb.Width * pb.Height
 	if cap(sc.indices) < total {
@@ -252,7 +257,7 @@ func (sc *sixelQuantScratch) quantize(pb *Framebuffer) ([][3]uint8, []int16) {
 			continue
 		}
 		r, g, b := pix[off+0], pix[off+1], pix[off+2]
-		k := (uint16(r>>3) << 10) | (uint16(g>>3) << 5) | uint16(b>>3)
+		k := sixelBucket(r, g, b)
 		if hist[k].count == 0 {
 			sc.touched = append(sc.touched, k)
 		}
@@ -329,9 +334,12 @@ func (sc *sixelQuantScratch) quantize(pb *Framebuffer) ([][3]uint8, []int16) {
 			slices.SortFunc(sub, func(a, b sixelHistBucket) int { return int(a.b5) - int(b.b5) })
 		}
 
+		// When the last bucket alone outweighs the rest, the cut falls right before it. Cutting
+		// after the first instead peels one dark bucket per split and spends the whole palette
+		// without ever dividing the colors that matter.
 		half := bx.totalCount / 2
 		var acc uint64
-		mid := bx.start + 1
+		mid := bx.end - 1
 		for i := bx.start; i < bx.end-1; i++ {
 			acc += buckets[i].count
 			if acc >= half {
@@ -370,8 +378,7 @@ func (sc *sixelQuantScratch) quantize(pb *Framebuffer) ([][3]uint8, []int16) {
 			indices[i] = -1
 			continue
 		}
-		k := (uint16(pix[off+0]>>3) << 10) | (uint16(pix[off+1]>>3) << 5) | uint16(pix[off+2]>>3)
-		indices[i] = bucketToPal[k]
+		indices[i] = bucketToPal[sixelBucket(pix[off+0], pix[off+1], pix[off+2])]
 	}
 	return palette, indices
 }

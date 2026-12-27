@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"net/url"
@@ -25,12 +26,14 @@ type MarkdownProps struct {
 	ID              string                        // Optional element identifier on the root container.
 }
 
-// Markdown renders CommonMark and GitHub Flavored Markdown directly into native
-// Matrix [Node] elements (headings, paragraphs with nested inline styles and
-// OSC 8 links, blockquotes, nested & task lists, dividers, CSS [Grid] tables,
-// syntax-highlighted fenced code blocks, and images). It subscribes to
-// [UseTheme] so live Dark/Light theme changes update automatically and works
-// identically in static [RenderString].
+// Markdown renders the commonly written part of CommonMark and GitHub Flavored
+// Markdown directly into native Matrix [Node] elements (headings, paragraphs
+// with nested inline styles and OSC 8 links, blockquotes, nested & task lists,
+// dividers, CSS [Grid] tables, syntax-highlighted fenced code blocks, and
+// images). Link reference definitions, raw HTML and character entities are not
+// interpreted and show as written. It subscribes to [UseTheme] so live
+// Dark/Light theme changes update automatically and works identically in
+// static [RenderString].
 func Markdown(props MarkdownProps) *Element {
 	return markdownComp(props)
 }
@@ -67,20 +70,25 @@ type mdRenderCacheKey struct {
 	softWrapCode    bool
 	imageLoaderPtr  unsafe.Pointer
 	hasOnLinkClick  bool
+	imageWord       string
 }
 
+// mdDocCache keeps the parsed blocks of a document and the node rendered for each, so that a
+// document that only grows, as a streamed reply does, is parsed and rendered from its last
+// sealed block on.
 type mdDocCache struct {
-	norm              string
-	blocks            []mdBlock
-	nodes             []Node
-	renderedStreaming []bool
-	renderKey         mdRenderCacheKey
-	valid             bool
-	lastReusedBlocks  int
-	lastRendered      int
-	lastHighlights    int
+	norm      string
+	blocks    []mdBlock
+	nodes     []Node
+	streamed  []bool // Per block: rendered as the still-growing tail.
+	renderKey mdRenderCacheKey
+	valid     bool
 }
 
+// update returns one node per top-level block of src. It parses only what follows the last
+// block that the previous source sealed, and renders only the blocks that are new, that were
+// rendered under another key, or whose place as the streaming tail changed. When nothing
+// changed it returns the previous slice itself.
 func (dc *mdDocCache) update(
 	src string,
 	streaming bool,
@@ -89,198 +97,61 @@ func (dc *mdDocCache) update(
 	onLinkClick func(string),
 ) []Node {
 	norm := normalizeNewlines(src)
-	keyChanged := !dc.valid || dc.renderKey != key
-
-	if dc.valid && norm == dc.norm {
-		if !keyChanged {
-			dc.lastReusedBlocks = len(dc.blocks)
-			dc.lastRendered = 0
-			dc.lastHighlights = 0
-			dc.refreshStreamingFlags(streaming, key, imageLoader, onLinkClick)
-			return dc.nodes
-		}
-		highlights := 0
-		dc.renderKey = key
-		dc.nodes, dc.renderedStreaming = renderTopLevelBlocks(dc.blocks, streaming, key, imageLoader, onLinkClick, &highlights)
-		dc.lastReusedBlocks = 0
-		dc.lastRendered = len(dc.blocks)
-		dc.lastHighlights = highlights
-		return dc.nodes
+	if strings.IndexByte(norm, 0x1b) >= 0 {
+		norm = stripLines(norm)
 	}
-
-	keep := 0
-	if dc.valid && len(dc.blocks) > 0 {
-		prefix := commonPrefixBytes(dc.norm, norm)
-		for k := len(dc.blocks) - 1; k >= 0; k-- {
-			if isBlockSealed(dc.norm, dc.blocks, k, prefix) {
-				keep = k + 1
-				break
+	blocks, keep := dc.blocks, len(dc.blocks)
+	if !dc.valid || norm != dc.norm {
+		keep = 0
+		if dc.valid {
+			prefix := commonPrefixBytes(dc.norm, norm)
+			for k := len(dc.blocks) - 1; k >= 0; k-- {
+				if isBlockSealed(dc.norm, dc.blocks, k, prefix) {
+					keep = k + 1
+					break
+				}
 			}
 		}
+		resume := 0
+		if keep > 0 {
+			resume = dc.blocks[keep-1].endByte
+		}
+		blocks = append(dc.blocks[:keep:keep], parseMarkdownNormalized(norm[resume:], resume)...)
 	}
-
-	var tailBlocks []mdBlock
-	if keep == 0 {
-		tailBlocks = parseMarkdownNormalized(norm, 0, 0)
-	} else {
-		resumeByte := dc.blocks[keep-1].endByte
-		resumeLine := dc.blocks[keep-1].endLine
-		tailBlocks = parseMarkdownNormalized(norm[resumeByte:], resumeByte, resumeLine)
+	if !dc.valid || dc.renderKey != key {
+		keep = 0
 	}
-
-	blocks := make([]mdBlock, keep+len(tailBlocks))
-	copy(blocks, dc.blocks[:keep])
-	copy(blocks[keep:], tailBlocks)
-
-	if keyChanged || keep == 0 {
-		highlights := 0
-		nodes, flags := renderTopLevelBlocks(blocks, streaming, key, imageLoader, onLinkClick, &highlights)
-		dc.norm = norm
-		dc.blocks = blocks
-		dc.nodes = nodes
-		dc.renderedStreaming = flags
-		dc.renderKey = key
-		dc.valid = true
-		dc.lastReusedBlocks = 0
-		dc.lastRendered = len(blocks)
-		dc.lastHighlights = highlights
+	last := len(blocks) - 1
+	stale := func(i int) bool { return i >= keep || dc.streamed[i] != (streaming && i == last) }
+	fresh := len(blocks) == len(dc.blocks)
+	for i := 0; fresh && i < len(blocks); i++ {
+		fresh = !stale(i)
+	}
+	dc.norm, dc.blocks, dc.renderKey, dc.valid = norm, blocks, key, true
+	if fresh {
 		return dc.nodes
 	}
 
-	nodes := make([]Node, len(blocks))
-	flags := make([]bool, len(blocks))
-	copy(nodes, dc.nodes[:keep])
-	copy(flags, dc.renderedStreaming[:keep])
-
-	reused := keep
-	rendered := 0
-	highlights := 0
-	rcBase := mdRenderCtx{
+	rc := mdRenderCtx{
 		th:              key.th,
 		baseURL:         key.baseURL,
 		showLineNumbers: key.showLineNumbers,
 		softWrapCode:    key.softWrapCode,
 		imageLoader:     imageLoader,
 		onLinkClick:     onLinkClick,
-		highlightCount:  &highlights,
+		imageWord:       key.imageWord,
 	}
-	for i := 0; i < keep; i++ {
-		wantStream := streaming && i == len(blocks)-1
-		if flags[i] != wantStream {
-			rc := rcBase
-			rc.streaming = wantStream
-			nodes[i] = renderTopLevelBlock(rc, blocks[i], i)
-			flags[i] = wantStream
-			reused--
-			rendered++
-		}
-	}
-	for j, blk := range tailBlocks {
-		idx := keep + j
-		wantStream := streaming && idx == len(blocks)-1
-		rc := rcBase
-		rc.streaming = wantStream
-		nodes[idx] = renderTopLevelBlock(rc, blk, idx)
-		flags[idx] = wantStream
-		rendered++
-	}
-
-	dc.norm = norm
-	dc.blocks = blocks
-	dc.nodes = nodes
-	dc.renderedStreaming = flags
-	dc.renderKey = key
-	dc.valid = true
-	dc.lastReusedBlocks = reused
-	dc.lastRendered = rendered
-	dc.lastHighlights = highlights
-	return dc.nodes
-}
-
-func (dc *mdDocCache) refreshStreamingFlags(
-	streaming bool,
-	key mdRenderCacheKey,
-	imageLoader func(string) *Framebuffer,
-	onLinkClick func(string),
-) {
-	n := len(dc.blocks)
-	if n == 0 {
-		return
-	}
-	changed := false
-	for i := 0; i < n; i++ {
-		wantStream := streaming && i == n-1
-		if dc.renderedStreaming[i] != wantStream {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		return
-	}
-	nodes := make([]Node, n)
-	flags := make([]bool, n)
-	copy(nodes, dc.nodes)
-	copy(flags, dc.renderedStreaming)
-
-	highlights := 0
-	rendered := 0
-	rcBase := mdRenderCtx{
-		th:              key.th,
-		baseURL:         key.baseURL,
-		showLineNumbers: key.showLineNumbers,
-		softWrapCode:    key.softWrapCode,
-		imageLoader:     imageLoader,
-		onLinkClick:     onLinkClick,
-		highlightCount:  &highlights,
-	}
-	for i := 0; i < n; i++ {
-		wantStream := streaming && i == n-1
-		if flags[i] != wantStream {
-			rc := rcBase
-			rc.streaming = wantStream
-			nodes[i] = renderTopLevelBlock(rc, dc.blocks[i], i)
-			flags[i] = wantStream
-			rendered++
-		}
-	}
-	dc.nodes = nodes
-	dc.renderedStreaming = flags
-	dc.lastReusedBlocks = n - rendered
-	dc.lastRendered = rendered
-	dc.lastHighlights = highlights
-}
-
-func renderTopLevelBlocks(
-	blocks []mdBlock,
-	streaming bool,
-	key mdRenderCacheKey,
-	imageLoader func(string) *Framebuffer,
-	onLinkClick func(string),
-	highlightCount *int,
-) ([]Node, []bool) {
-	if len(blocks) == 0 {
-		return nil, nil
-	}
-	rcBase := mdRenderCtx{
-		th:              key.th,
-		baseURL:         key.baseURL,
-		showLineNumbers: key.showLineNumbers,
-		softWrapCode:    key.softWrapCode,
-		imageLoader:     imageLoader,
-		onLinkClick:     onLinkClick,
-		highlightCount:  highlightCount,
-	}
-	nodes := make([]Node, len(blocks))
-	flags := make([]bool, len(blocks))
+	nodes, streamed := make([]Node, len(blocks)), make([]bool, len(blocks))
 	for i, blk := range blocks {
-		wantStream := streaming && i == len(blocks)-1
-		rc := rcBase
-		rc.streaming = wantStream
-		nodes[i] = renderTopLevelBlock(rc, blk, i)
-		flags[i] = wantStream
+		if stale(i) {
+			rc.streaming = streaming && i == last
+			nodes[i], streamed[i] = renderTopLevelBlock(rc, blk, i), rc.streaming
+		} else {
+			nodes[i], streamed[i] = dc.nodes[i], dc.streamed[i]
+		}
 	}
-	return nodes, flags
+	dc.nodes, dc.streamed = nodes, streamed
+	return dc.nodes
 }
 
 func renderTopLevelBlock(rc mdRenderCtx, blk mdBlock, idx int) Node {
@@ -385,10 +256,7 @@ func nextBlockTerminates(norm string, blocks []mdBlock, k, commonPrefix int) boo
 var markdownComp = Memo(func(c *Ctx, p MarkdownProps) Node {
 	th := UseTheme(c)
 	onLinkClick := useEventWrapper(c, p.OnLinkClick, eventWithArg[string])
-	cacheRef := UseRef(c, (*mdDocCache)(nil))
-	if cacheRef.Current == nil {
-		cacheRef.Current = &mdDocCache{}
-	}
+	cache := useOnce(c, func() *mdDocCache { return &mdDocCache{} })
 	var imgPtr unsafe.Pointer
 	if p.ImageLoader != nil {
 		imgPtr = funcIdentity(p.ImageLoader)
@@ -404,12 +272,13 @@ var markdownComp = Memo(func(c *Ctx, p MarkdownProps) Node {
 		softWrapCode:    p.SoftWrapCode,
 		imageLoaderPtr:  imgPtr,
 		hasOnLinkClick:  p.OnLinkClick != nil,
+		imageWord:       UseWords(c).Image,
 	}
-	children := cacheRef.Current.update(p.Content, p.Streaming, key, p.ImageLoader, linkHandler)
+	children := cache.update(p.Content, p.Streaming, key, p.ImageLoader, linkHandler)
 
-	st := NewStyle().WPct(100).Col().GapAll(1)
+	st := NewStyle().W(Pct(100)).Col().GapAll(1)
 	if p.MaxWidth > 0 {
-		st = st.MaxW(p.MaxWidth)
+		st = st.MaxW(Cells(p.MaxWidth))
 	}
 	st = st.Merge(p.Style)
 	return Col(Props{ID: p.ID, Style: st}, children...)
@@ -470,12 +339,9 @@ func expandLineSpanTabs(spans []Span) []Span {
 	return out
 }
 
-func renderCodeBlock(code, lang string, showLineNumbers, softWrap bool, header Node, th Theme, extra Style, id string, highlightCount *int) Node {
+func renderCodeBlock(code, lang string, showLineNumbers, softWrap bool, header Node, th Theme, extra Style, id string) Node {
 	rth := resolveMarkdownTheme(th)
 	trimmed := strings.TrimSuffix(normalizeNewlines(code), "\n")
-	if highlightCount != nil {
-		*highlightCount++
-	}
 	highlighted := Highlight(trimmed, lang, rth)
 	return buildCodeBlockNode(highlighted, lang, showLineNumbers, softWrap, header, th, extra, id)
 }
@@ -485,16 +351,16 @@ func buildCodeBlockNode(highlighted [][]Span, lang string, showLineNumbers, soft
 
 	children := make([]Node, 0, len(highlighted)+1)
 	if header != nil {
-		children = append(children, Box(Props{Key: "hdr", Style: NewStyle().WPct(100)}, header))
+		children = append(children, Box(Props{Key: "hdr", Style: NewStyle().W(Pct(100)).Shrink(0)}, header))
 	} else if label := strings.TrimSpace(lang); label != "" {
-		children = append(children, Text(label, NewStyle().FGColor(th.Primary).Dim().NoWrapText()).Key("lang"))
+		children = append(children, Text(label, NewStyle().FGColor(th.Primary).Dim().WrapMode(WrapNone).Shrink(0)).Key("lang"))
 	}
 
 	gutterW := len(strconv.Itoa(max(1, len(highlighted))))
 	gutterStyle := NewStyle().FGColor(th.FGSecondary).Dim()
 	gutterBorderColor := th.Border.BlendOver(th.BGInset)
-	lineStyle := NewStyle().WPct(100).NoWrapText()
-	wrapLineStyle := NewStyle().WPct(100).WrapMode(WrapChar)
+	lineStyle := NewStyle().W(Pct(100)).WrapMode(WrapNone).Shrink(0)
+	wrapLineStyle := NewStyle().W(Pct(100)).WrapMode(WrapChar).Shrink(0)
 
 	for i, spans := range highlighted {
 		spans = expandLineSpanTabs(spans)
@@ -515,19 +381,19 @@ func buildCodeBlockNode(highlighted [][]Span, lang string, showLineNumbers, soft
 		}
 		// Keep wrapped continuation rows aligned to the code column with a continuous gutter rail.
 		gutterBox := Box(Props{
-			Style: NewStyle().W(gutterW+2).Fixed().PadTRBL(0, 1, 0, 0).
+			Style: NewStyle().W(Cells(gutterW+2)).Shrink(0).Pad(TRBL(0, 1, 0, 0)).
 				WithBorder(BorderSingle, BorderRight).WithBorderColor(gutterBorderColor),
-		}, Text(fmt.Sprintf("%*d", gutterW, i+1), gutterStyle.NoWrapText()))
+		}, Text(fmt.Sprintf("%*d", gutterW, i+1), gutterStyle.WrapMode(WrapNone)))
 		codeNode := RichText(Props{
-			Style: NewStyle().Grow(1).Basis(Cells(0)).PadTRBL(0, 0, 0, 1).WrapMode(WrapChar),
+			Style: NewStyle().Grow(1).Basis(Cells(0)).Pad(TRBL(0, 0, 0, 1)).WrapMode(WrapChar),
 		}, spans...)
 		children = append(children, Row(Props{
 			Key:   strconv.Itoa(i),
-			Style: NewStyle().WPct(100).Align(AlignStretch),
+			Style: NewStyle().W(Pct(100)).Align(AlignStretch).Shrink(0),
 		}, gutterBox, codeNode))
 	}
 
-	st := NewStyle().WPct(100).Col().PadXY(1, 0).Clip().Merge(extra)
+	st := NewStyle().W(Pct(100)).Col().Pad(XY(2, 0)).Clip().Merge(extra)
 	if extra.Border != BorderNone {
 		if !st.BG.IsSet() {
 			st.BG = th.BGInset
@@ -590,13 +456,11 @@ type mdBlock struct {
 	headers   []string     // table headers
 	aligns    []TextAlign  // table column alignments
 	rows      [][]string   // table body rows
-	startLine int          // 0-based inclusive start line in normalized source (top-level)
-	endLine   int          // 0-based exclusive end line in normalized source (top-level)
 	startByte int          // inclusive byte offset in normalized source (top-level)
 	endByte   int          // exclusive byte offset in normalized source (top-level)
 }
 
-func parseMarkdownNormalized(norm string, baseByte, baseLine int) []mdBlock {
+func parseMarkdownNormalized(norm string, baseByte int) []mdBlock {
 	if strings.TrimSpace(norm) == "" {
 		return nil
 	}
@@ -611,19 +475,17 @@ func parseMarkdownNormalized(norm string, baseByte, baseLine int) []mdBlock {
 		}
 	}
 	lineStarts[len(lines)] = baseByte + len(norm)
-	return parseMarkdownLinesAt(lines, nil, 0, lineStarts, baseLine)
+	return parseMarkdownLinesAt(lines, nil, 0, lineStarts)
 }
 
 func parseMarkdownLines(lines []string, lazy []bool, depth int) []mdBlock {
-	return parseMarkdownLinesAt(lines, lazy, depth, nil, 0)
+	return parseMarkdownLinesAt(lines, lazy, depth, nil)
 }
 
-func parseMarkdownLinesAt(lines []string, lazy []bool, depth int, lineStarts []int, baseLine int) []mdBlock {
+func parseMarkdownLinesAt(lines []string, lazy []bool, depth int, lineStarts []int) []mdBlock {
 	var blocks []mdBlock
 	appendBlock := func(blk mdBlock, startIdx, endIdx int) {
 		if depth == 0 && len(lineStarts) > endIdx {
-			blk.startLine = baseLine + startIdx
-			blk.endLine = baseLine + endIdx
 			blk.startByte = lineStarts[startIdx]
 			blk.endByte = lineStarts[endIdx]
 		}
@@ -2241,7 +2103,7 @@ func parseInlineOpts(src string, base Style, th Theme, baseURL string, streaming
 				}
 				if streaming {
 					if alt, ok := parseStreamingUnclosedLinkLabel(s, i+1); ok {
-						ib.appendSpan(imageFallbackLabel(unescapeMarkdown(alt), ""), cur)
+						ib.appendImage(unescapeMarkdown(alt), "", cur)
 						i = n
 						continue
 					}
@@ -3023,7 +2885,7 @@ type mdRenderCtx struct {
 	streaming       bool
 	imageLoader     func(src string) *Framebuffer
 	onLinkClick     func(url string)
-	highlightCount  *int
+	imageWord       string
 }
 
 func (rc mdRenderCtx) renderBlocks(blocks []mdBlock, quoteDepth, listDepth int) []Node {
@@ -3074,11 +2936,11 @@ func (rc mdRenderCtx) renderBlock(blk mdBlock, quoteDepth, listDepth int) Node {
 		switch blk.level {
 		case 1:
 			return Box(Props{
-				Style: NewStyle().WPct(100).WithBorder(BorderHeavy, BorderBottom).WithBorderColor(th.Primary),
+				Style: NewStyle().W(Pct(100)).Shrink(0).WithBorder(BorderSingle, BorderBottom).WithBorderColor(th.Primary),
 			}, content)
 		case 2:
 			return Box(Props{
-				Style: NewStyle().WPct(100).WithBorder(BorderSingle, BorderBottom).WithBorderColor(borderColor),
+				Style: NewStyle().W(Pct(100)).Shrink(0).WithBorder(BorderSingle, BorderBottom).WithBorderColor(borderColor),
 			}, content)
 		default:
 			return content
@@ -3096,7 +2958,7 @@ func (rc mdRenderCtx) renderBlock(blk mdBlock, quoteDepth, listDepth int) Node {
 		if rc.streaming && blk.unclosed {
 			code = trimStreamingPartialFence(code, blk.fenceChar, blk.fenceLen)
 		}
-		return renderCodeBlock(code, blk.lang, rc.showLineNumbers, rc.softWrapCode, nil, th, Style{}, "", rc.highlightCount)
+		return renderCodeBlock(code, blk.lang, rc.showLineNumbers, rc.softWrapCode, nil, th, NewStyle().Shrink(0), "")
 
 	case mdBlockHR:
 		return Divider()
@@ -3111,9 +2973,9 @@ func (rc mdRenderCtx) renderBlock(blk mdBlock, quoteDepth, listDepth int) Node {
 		}
 		children := rc.renderBlocks(blk.children, quoteDepth+1, listDepth)
 		return Box(Props{
-			Style: NewStyle().WPct(100).Col().GapAll(1).
+			Style: NewStyle().W(Pct(100)).Col().GapAll(1).
 				WithBorder(BorderHeavy, BorderLeft).WithBorderColor(accent).
-				PadTRBL(0, 0, 0, 2),
+				Pad(TRBL(0, 0, 0, 2)),
 		}, children...)
 
 	case mdBlockList:
@@ -3161,15 +3023,15 @@ func (rc mdRenderCtx) renderList(blk mdBlock, quoteDepth, listDepth int) Node {
 	rows := make([]Node, 0, len(blk.items))
 	for i, item := range blk.items {
 		var marker string
-		markerStyle := NewStyle().FGColor(th.Primary).Bold().NoWrapText().Fixed()
+		markerStyle := NewStyle().FGColor(th.Primary).Bold().WrapMode(WrapNone).Shrink(0)
 
 		switch item.task {
 		case mdTaskChecked:
 			marker = "☑"
-			markerStyle = NewStyle().FGColor(th.Success).Bold().NoWrapText().Fixed()
+			markerStyle = NewStyle().FGColor(th.Success).Bold().WrapMode(WrapNone).Shrink(0)
 		case mdTaskUnchecked:
 			marker = "☐"
-			markerStyle = NewStyle().FGColor(th.FGSecondary).NoWrapText().Fixed()
+			markerStyle = NewStyle().FGColor(th.FGSecondary).WrapMode(WrapNone).Shrink(0)
 		default:
 			if blk.ordered {
 				marker = fmt.Sprintf("%*d.", numW, blk.start+i)
@@ -3184,7 +3046,7 @@ func (rc mdRenderCtx) renderList(blk mdBlock, quoteDepth, listDepth int) Node {
 		}
 		bodyNodes := itemRC.renderBlocks(item.children, quoteDepth, listDepth+1)
 		if len(bodyNodes) == 0 {
-			bodyNodes = []Node{Text("", NewStyle().WPct(100))}
+			bodyNodes = []Node{Text("", NewStyle().W(Pct(100)))}
 		}
 		itemGap := 0
 		if blk.loose {
@@ -3192,13 +3054,13 @@ func (rc mdRenderCtx) renderList(blk mdBlock, quoteDepth, listDepth int) Node {
 		}
 		rows = append(rows, Row(Props{
 			Key:   strconv.Itoa(i),
-			Style: NewStyle().WPct(100).GapAll(1).Align(AlignStart),
+			Style: NewStyle().W(Pct(100)).GapAll(1).Align(AlignStart).Shrink(0),
 		},
 			Text(marker, markerStyle),
 			Col(Props{Style: NewStyle().Grow(1).Basis(Cells(0)).Clip().GapAll(itemGap)}, bodyNodes...),
 		))
 	}
-	return Col(Props{Style: NewStyle().WPct(100).GapAll(listGap)}, rows...)
+	return Col(Props{Style: NewStyle().W(Pct(100)).GapAll(listGap)}, rows...)
 }
 
 func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
@@ -3217,7 +3079,7 @@ func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
 	for c := 0; c < cols; c++ {
 		if c < len(blk.headers) {
 			parsedHeaders[c] = parseInline(blk.headers[c], hdrText, th, rc.baseURL)
-			colW[c] = max(colW[c], inlineDisplayWidth(parsedHeaders[c]))
+			colW[c] = max(colW[c], inlineDisplayWidth(parsedHeaders[c], rc.imageWord))
 		}
 	}
 	parsedRows := make([][][]mdInline, len(blk.rows))
@@ -3227,7 +3089,7 @@ func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
 			if c < len(row) {
 				streamCell := rc.streaming && r == len(blk.rows)-1 && c == cols-1
 				parsedRows[r][c] = parseInlineOpts(row[c], bodyText, th, rc.baseURL, streamCell)
-				colW[c] = max(colW[c], inlineDisplayWidth(parsedRows[r][c]))
+				colW[c] = max(colW[c], inlineDisplayWidth(parsedRows[r][c], rc.imageWord))
 			}
 		}
 	}
@@ -3247,18 +3109,15 @@ func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
 	}
 	items := make([]Node, 0, cellCount)
 
-	makeCell := func(key string, inlines []mdInline, col int, align TextAlign, cellBG Style) Node {
-		boxSt := cellBG.PadXY(1, 0)
-		if col > 0 {
-			boxSt = boxSt.WithBorder(BorderSingle, BorderLeft).WithBorderColor(borderColor)
-		}
+	makeCell := func(key string, inlines []mdInline, align TextAlign, cellBG Style) Node {
+		boxSt := cellBG.Pad(XY(1, 0))
 		return Box(Props{Key: key, Style: boxSt}, rc.renderParsedInlines(inlines, align))
 	}
 
 	// Header row.
 	hdrBG := NewStyle().BGColor(th.BGSecondary)
 	for c := 0; c < cols; c++ {
-		items = append(items, makeCell(fmt.Sprintf("h-%d", c), parsedHeaders[c], c, blk.aligns[c], hdrBG))
+		items = append(items, makeCell(fmt.Sprintf("h-%d", c), parsedHeaders[c], blk.aligns[c], hdrBG))
 	}
 
 	// Header separator spanning all columns.
@@ -3266,42 +3125,45 @@ func (rc mdRenderCtx) renderTable(blk mdBlock) Node {
 		items = append(items, Divider(DividerProps{Style: NewStyle().Span(cols, 1)}).Key("sep"))
 	}
 
-	// Body rows with subtle alternating row tint.
+	// Body rows with uniform clean background.
 	for r := range parsedRows {
-		var rowBG Style
-		if r%2 == 1 {
-			rowBG = NewStyle().BGColor(th.BGTinted)
-		}
 		for c := 0; c < cols; c++ {
-			items = append(items, makeCell(fmt.Sprintf("r-%d-%d", r, c), parsedRows[r][c], c, blk.aligns[c], rowBG))
+			items = append(items, makeCell(fmt.Sprintf("r-%d-%d", r, c), parsedRows[r][c], blk.aligns[c], Style{}))
 		}
 	}
 
+	tableBorder := BorderRounded
+	if th.RenderMode == RenderText {
+		tableBorder = BorderSingle
+	}
 	return Grid(Props{
-		Style: NewStyle().WPct(100).Grid(tracks...).WithBorder(BorderRounded).WithBorderColor(borderColor).Clip(),
+		Style: NewStyle().W(Pct(100)).Shrink(0).Grid(tracks...).WithBorder(tableBorder).WithBorderColor(borderColor).Clip(),
 	}, items...)
 }
 
-func inlineDisplayWidth(items []mdInline) int {
+func inlineDisplayWidth(items []mdInline, imageWord string) int {
 	w := 0
 	for _, it := range items {
 		if it.kind == mdInlineSpan {
 			w += StringWidth(it.span.Text)
 		} else {
-			w += StringWidth(imageFallbackLabel(it.alt, it.src))
+			w += StringWidth(imageFallbackLabel(imageWord, it.alt, it.src))
 		}
 	}
 	return w
 }
 
-func imageFallbackLabel(alt, src string) string {
+func imageFallbackLabel(word, alt, src string) string {
+	if word == "" {
+		word = DefaultWords().Image
+	}
 	if alt != "" {
-		return "[image: " + alt + "]"
+		return "[" + word + ": " + alt + "]"
 	}
 	if src != "" {
-		return "[image: " + src + "]"
+		return "[" + word + ": " + src + "]"
 	}
-	return "[image]"
+	return "[" + word + "]"
 }
 
 func (rc mdRenderCtx) renderInlineNodes(src string, base Style, align TextAlign) Node {
@@ -3309,7 +3171,7 @@ func (rc mdRenderCtx) renderInlineNodes(src string, base Style, align TextAlign)
 }
 
 func (rc mdRenderCtx) renderParsedInlines(items []mdInline, align TextAlign) Node {
-	textStyle := NewStyle().WPct(100).WrapMode(WrapWord)
+	textStyle := NewStyle().W(Pct(100)).WrapMode(WrapWord)
 	if align != TextAuto {
 		textStyle = textStyle.AlignText(align)
 	}
@@ -3351,22 +3213,22 @@ func (rc mdRenderCtx) renderParsedInlines(items []mdInline, align TextAlign) Nod
 			curSpans = append(curSpans, it.span)
 			continue
 		}
-		if rc.imageLoader != nil {
+		if rc.imageLoader != nil && it.src != "" {
 			if fb := rc.imageLoader(it.src); fb != nil {
 				flushSpans()
 				w, h := imageCellSize(fb)
-				nodes = append(nodes, Image(fb, GraphicsAuto, Props{Style: NewStyle().W(w).H(h)}))
+				nodes = append(nodes, stretchedImage(fb, GraphicsAuto, Props{Style: NewStyle().W(Cells(w)).H(Cells(h)).Shrink(0)}))
 				continue
 			}
 		}
-		curSpans = append(curSpans, Span{Text: imageFallbackLabel(it.alt, it.src), Style: it.span.Style.Merge(fallbackStyle)})
+		curSpans = append(curSpans, Span{Text: imageFallbackLabel(rc.imageWord, it.alt, it.src), Style: it.span.Style.Merge(fallbackStyle)})
 	}
 	flushSpans()
 
 	if len(nodes) == 1 {
 		return nodes[0]
 	}
-	return Col(Props{Style: NewStyle().WPct(100).GapAll(0)}, nodes...)
+	return Col(Props{Style: NewStyle().W(Pct(100)).GapAll(0)}, nodes...)
 }
 
 func spansContainLink(spans []Span) bool {
@@ -3400,41 +3262,16 @@ func spanLinkAt(n *HostNode, localX, localY int) string {
 	if cr.Empty() || localX >= cr.W || localY >= cr.H {
 		return ""
 	}
-	lineOffset := func(width int) int {
-		free := max(0, cr.W-width)
-		switch n.style.TextAlign {
-		case TextCenter:
-			return free / 2
-		case TextRight:
-			return free
-		default:
-			return 0
-		}
+	lines := n.textLines()
+	if localY >= len(lines) {
+		return ""
 	}
-	var lineSpans []Span
-	var lineW int
-	if n.singleLineSpans {
-		if localY != 0 {
-			return ""
-		}
-		lineSpans = n.spans
-		lineW = n.spanWidth
-	} else {
-		lines := wrapStyledSpans(n.spans, n.style, cr.W, n.style.TextWrap)
-		if localY >= len(lines) {
-			return ""
-		}
-		lineSpans = lines[localY].spans
-		lineW = lines[localY].width
-	}
-	col := lineOffset(lineW)
-	for _, sp := range lineSpans {
+	ln := &lines[localY]
+	col := ln.indent(cr.W, n.style.TextAlign)
+	for _, sp := range ln.visual() {
 		w := StringWidth(sp.Text)
 		if localX >= col && localX < col+w {
-			if sp.Style.LinkURL != "" {
-				return sp.Style.LinkURL
-			}
-			return n.style.LinkURL
+			return cmp.Or(sp.Style.LinkURL, n.style.LinkURL)
 		}
 		col += w
 	}

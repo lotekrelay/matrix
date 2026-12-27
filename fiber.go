@@ -74,6 +74,7 @@ const (
 	flagInsertion     fiberFlags = 1 << 9
 	flagRef           fiberFlags = 1 << 10
 	flagRaster        fiberFlags = 1 << 11
+	flagAutoFocus     fiberFlags = 1 << 12
 
 	flagStaticMask fiberFlags = flagPortalStatic | flagWindowStatic
 )
@@ -139,6 +140,7 @@ type fiber struct {
 	Deletions []*fiber
 
 	CapturedError error
+	fallbackShown bool // An error boundary rendered its fallback in place of its children.
 	CapturedStack string
 	Suspended     bool
 	forceFallback bool
@@ -227,6 +229,7 @@ func createWorkInProgress(current *fiber, pendingProps any) *fiber {
 	wip.ChildLanes = current.ChildLanes
 	wip.CapturedError = current.CapturedError
 	wip.CapturedStack = current.CapturedStack
+	wip.fallbackShown = current.fallbackShown
 	wip.Suspended = current.Suspended
 	wip.forceFallback = current.forceFallback
 	wip.Hidden = current.Hidden
@@ -235,153 +238,53 @@ func createWorkInProgress(current *fiber, pendingProps any) *fiber {
 	return wip
 }
 
-// reconcileChildFibers implements React's two-pass keyed child reconciliation algorithm.
-func reconcileChildFibers(returnFiber, currentFirstChild *fiber, newChildren []Node, lanes laneMask) *fiber {
-	if len(newChildren) == 0 {
-		deleteRemainingChildren(returnFiber, currentFirstChild)
-		return nil
-	}
-
+// reconcileChildFibers matches newChildren with the old siblings that start at oldFiber: pairwise
+// while the keys agree, then by key, or by position for a child without one. It returns the first
+// new child and records the old ones that matched nothing as deletions of returnFiber.
+func reconcileChildFibers(returnFiber, oldFiber *fiber, newChildren []Node, lanes laneMask) *fiber {
 	if len(newChildren) == 1 {
-		if el := nodeAsElement(newChildren[0]); el != nil {
-			child := reconcileSingleElement(returnFiber, currentFirstChild, el, lanes)
-			if child != nil {
-				child.Return = returnFiber
-				child.Index = 0
-			}
-			return child
-		}
-		deleteRemainingChildren(returnFiber, currentFirstChild)
-		return nil
-	}
-
-	return reconcileChildrenArray(returnFiber, currentFirstChild, newChildren, lanes)
-}
-
-func nodeAsElement(n Node) *Element {
-	switch v := n.(type) {
-	case *Element:
-		return v
-	case Stack:
-		return v.element()
-	default:
-		return nil
-	}
-}
-
-func reconcileSingleElement(returnFiber, currentFirstChild *fiber, el *Element, lanes laneMask) *fiber {
-	key := el.key
-	child := currentFirstChild
-	for child != nil {
-		if child.Key == key {
-			if sameElementType(child, el) {
-				deleteRemainingChildren(returnFiber, child.Sibling)
-				existing := useFiber(child, el)
-				existing.Return = returnFiber
-				inheritMode(existing, returnFiber)
-				return existing
-			}
-			deleteRemainingChildren(returnFiber, child)
-			break
-		}
-		deleteChild(returnFiber, child)
-		child = child.Sibling
-	}
-
-	created := createFiberFromElement(el, lanes)
-	created.Return = returnFiber
-	inheritMode(created, returnFiber)
-	created.Flags |= flagPlacement
-	return created
-}
-
-func reconcileChildrenArray(returnFiber, currentFirstChild *fiber, newChildren []Node, lanes laneMask) *fiber {
-	var resultingFirstChild *fiber
-	var previousNewFiber *fiber
-	appendChild := func(nf *fiber) {
-		if previousNewFiber == nil {
-			resultingFirstChild = nf
-		} else {
-			previousNewFiber.Sibling = nf
-		}
-		previousNewFiber = nf
-	}
-
-	oldFiber := currentFirstChild
-	lastPlacedIndex := 0
-	newIdx := 0
-	var nextOldFiber *fiber
-
-	for ; oldFiber != nil && newIdx < len(newChildren); newIdx++ {
-		if oldFiber.Index > newIdx {
-			nextOldFiber = oldFiber
-			oldFiber = nil
-		} else {
-			nextOldFiber = oldFiber.Sibling
-		}
-
-		el := nodeAsElement(newChildren[newIdx])
-		nf := updateSlot(returnFiber, oldFiber, el, lanes)
-		if nf == nil {
-			if oldFiber == nil {
-				oldFiber = nextOldFiber
-			}
-			break
-		}
-		if oldFiber != nil && nf.Alternate == nil {
+		// A lone child keeps its state wherever its match stood among the old siblings.
+		for oldFiber != nil && oldFiber.Key != newChildren[0].(*Element).key {
 			deleteChild(returnFiber, oldFiber)
-		}
-		lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-		appendChild(nf)
-		oldFiber = nextOldFiber
-	}
-
-	if newIdx == len(newChildren) {
-		deleteRemainingChildren(returnFiber, oldFiber)
-		return resultingFirstChild
-	}
-
-	if oldFiber == nil {
-		for ; newIdx < len(newChildren); newIdx++ {
-			el := nodeAsElement(newChildren[newIdx])
-			if el == nil {
-				continue
-			}
-			nf := createFiberFromElement(el, lanes)
-			nf.Return = returnFiber
-			inheritMode(nf, returnFiber)
-			lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-			appendChild(nf)
-		}
-		return resultingFirstChild
-	}
-
-	remainingOld := oldFiber
-	existingChildren := mapRemainingChildren(returnFiber, remainingOld)
-	for ; newIdx < len(newChildren); newIdx++ {
-		el := nodeAsElement(newChildren[newIdx])
-		if el == nil {
-			continue
-		}
-		nf := updateFromMap(existingChildren, returnFiber, newIdx, el, lanes)
-		if nf != nil {
-			if nf.Alternate != nil {
-				delete(existingChildren, elementMapKey(el, newIdx))
-			}
-			lastPlacedIndex = placeChild(nf, lastPlacedIndex, newIdx)
-			appendChild(nf)
+			oldFiber = oldFiber.Sibling
 		}
 	}
-
-	if len(existingChildren) > 0 {
-		for ch := remainingOld; ch != nil; ch = ch.Sibling {
-			if existingChildren[childMapKey(ch)] == ch {
-				deleteChild(returnFiber, ch)
-			}
+	var first, last, unmatched *fiber
+	var existing map[any]*fiber
+	lastPlacedIndex := 0
+	for i, node := range newChildren {
+		el := node.(*Element)
+		if oldFiber != nil && oldFiber.Key != el.key {
+			existing = mapRemainingChildren(returnFiber, oldFiber)
+			unmatched, oldFiber = oldFiber, nil
+		}
+		old := oldFiber
+		if old != nil {
+			oldFiber = old.Sibling
+		} else if len(existing) > 0 {
+			key := elementMapKey(el, i)
+			old = existing[key]
+			delete(existing, key)
+		}
+		nf := updateElement(returnFiber, old, el, lanes)
+		if old != nil && nf.Alternate == nil {
+			deleteChild(returnFiber, old)
+		}
+		lastPlacedIndex = placeChild(nf, lastPlacedIndex, i)
+		if last == nil {
+			first = nf
+		} else {
+			last.Sibling = nf
+		}
+		last = nf
+	}
+	deleteRemainingChildren(returnFiber, oldFiber)
+	for ch := unmatched; ch != nil && len(existing) > 0; ch = ch.Sibling {
+		if existing[childMapKey(ch)] == ch {
+			deleteChild(returnFiber, ch)
 		}
 	}
-
-	return resultingFirstChild
+	return first
 }
 
 func elementMapKey(el *Element, idx int) any {
@@ -391,35 +294,18 @@ func elementMapKey(el *Element, idx int) any {
 	return idx
 }
 
-func updateSlot(returnFiber, oldFiber *fiber, el *Element, lanes laneMask) *fiber {
-	if el == nil {
-		return nil
-	}
-	var key string
-	if oldFiber != nil {
-		key = oldFiber.Key
-	}
-	if el.key != key {
-		return nil
-	}
-	return updateElement(returnFiber, oldFiber, el, lanes)
-}
-
-func updateFromMap(existing map[any]*fiber, returnFiber *fiber, newIdx int, el *Element, lanes laneMask) *fiber {
-	return updateElement(returnFiber, existing[elementMapKey(el, newIdx)], el, lanes)
-}
-
+// updateElement gives el a fiber under returnFiber: the work in progress of current when el is of
+// its type, or a new one.
 func updateElement(returnFiber, current *fiber, el *Element, lanes laneMask) *fiber {
-	if current != nil && sameElementType(current, el) {
-		existing := useFiber(current, el)
-		existing.Return = returnFiber
-		inheritMode(existing, returnFiber)
-		return existing
+	var f *fiber
+	if sameElementType(current, el) {
+		f = useFiber(current, el)
+	} else {
+		f = createFiberFromElement(el, lanes)
 	}
-	created := createFiberFromElement(el, lanes)
-	created.Return = returnFiber
-	inheritMode(created, returnFiber)
-	return created
+	f.Return = returnFiber
+	inheritMode(f, returnFiber)
+	return f
 }
 
 func useFiber(current *fiber, el *Element) *fiber {

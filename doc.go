@@ -10,13 +10,13 @@
 // [Fprint]. The runtime reconciles changed subtrees and tracks layout, paint
 // and pixel updates separately.
 //
-// Start with [VStack], [HStack], [Text] and [Button]. Configure the root theme
+// Start with [Col], [Row], [Text] and [Button]. Configure the root theme
 // with [WithTheme] or [WithAutoTheme] and read or adjust it anywhere via
 // [UseTheme] and [UseThemeControls]; use [ThemeProvider] for independently
 // themed subtrees. [Pixels] and [Plot] negotiate native graphics when available
 // and use Unicode blocks on text terminals.
 //
-// Render CommonMark and GitHub Flavored Markdown with [Markdown], standalone
+// Render everyday CommonMark and GitHub Flavored Markdown with [Markdown], standalone
 // syntax-highlighted code panels with [CodeBlock], or tokenize source code
 // directly into styled [Span] lines with [Highlight] and [DetectLanguage].
 package matrix

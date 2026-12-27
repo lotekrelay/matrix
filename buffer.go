@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"cmp"
+	"math/bits"
 	"slices"
 	"strings"
 	"unicode"
@@ -1049,6 +1050,48 @@ func (b *Buffer) bgOr(x, y int, fallback Color) Color {
 		return bg
 	}
 	return fallback
+}
+
+// blockQuadrants returns the quadrants of a cell that r fills: 1 top left, 2 top right, 4 bottom left and 8
+// bottom right.
+func blockQuadrants(r rune) uint8 {
+	switch r {
+	case '▘':
+		return 1
+	case '▝':
+		return 2
+	case '▀':
+		return 1 | 2
+	case '▖':
+		return 4
+	case '▌':
+		return 1 | 4
+	case '▗':
+		return 8
+	case '▐':
+		return 2 | 8
+	case '▄':
+		return 4 | 8
+	}
+	return 0
+}
+
+// besideBlock returns the color that the cell at x, y shows where glyph, a block about to be drawn over it,
+// leaves it uncovered. A cell has room for one such color. Where the edge of a surface below crosses that
+// part, it is the surface rather than its shadow, which would else reach past the edge.
+func (b *Buffer) besideBlock(x, y int, glyph rune, fallback Color) Color {
+	bg := b.bgOr(x, y, fallback)
+	c := b.At(x, y)
+	block := blockQuadrants(c.Rune)
+	if block == 0 || c.Grapheme != "" || !c.FG.IsSet() || c.FG.IsDefault() {
+		return bg
+	}
+	open := ^blockQuadrants(glyph) & 15
+	inFG, inBG := bits.OnesCount8(open&block), bits.OnesCount8(open&^block)
+	if inFG > inBG || inFG == inBG && bg.Luminance() < fallback.Luminance() {
+		return c.FG
+	}
+	return bg
 }
 
 func (b *Buffer) notePlacement(r Rect) {

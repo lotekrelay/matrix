@@ -133,7 +133,7 @@ type ToastVariant uint8
 // ToastVariant constants configure [ToastProps.Variant] and [ToastProviderProps.Variant].
 // ToastFramed is the default.
 const (
-	// ToastFramed draws the card inside a rounded box-drawing frame in the color of its level.
+	// ToastFramed draws the card inside a rounded box-drawing frame. Its icon shows the level.
 	ToastFramed ToastVariant = iota
 	// ToastSurface draws the card as a raised Neo [Surface] without box lines, like a [Dialog] or a [CommandPalette], tinted
 	// with the color of its level.
@@ -771,27 +771,13 @@ func toastAppearance(level ToastLevel, roleOverride ColorRole, iconOverride stri
 	return role, icon
 }
 
-func toastColors(th Theme, level ToastLevel, accent Color, selected bool) (bg, border Color) {
-	if th.Mode == ModeLight {
-		bg = Mix(th.BG, NeoWhite, 0.78).Alpha(1)
-	} else {
-		bg = Mix(th.BG, th.ShadowLight, 0.42).Alpha(1)
-	}
-	neutral := Mix(bg, th.FG, 0.22)
+// toastColors returns the background and border of a toast on ground. The background is that of ground, as a
+// box-drawing line runs through the middle of its cells: any other would show outside of it.
+func toastColors(th *Theme, ground, accent Color, selected bool) (bg, border Color) {
 	if selected {
-		return Mix(bg, accent, 0.08), accent
+		return ground, accent
 	}
-	switch level {
-	case ToastError:
-		border = Mix(neutral, accent, 0.55)
-	case ToastWarning:
-		border = Mix(neutral, accent, 0.48)
-	case ToastSuccess:
-		border = Mix(neutral, accent, 0.36)
-	default:
-		border = neutral
-	}
-	return bg, border
+	return ground, Mix(ground, th.FG, 0.22)
 }
 
 // toastWidth is the width that a card got which asked for another.
@@ -807,7 +793,9 @@ var toastComp = Component(func(c *Ctx, p ToastProps) Node {
 
 	role, icon := toastAppearance(p.Level, p.Role, p.Icon)
 	accent := th.RoleColor(role)
-	bg, borderCol := toastColors(th, p.Level, accent, p.Selected)
+	var around morphVisual
+	around.Elevation = Use(c, surfaceDepthContext)
+	bg, borderCol := toastColors(&th, surfaceInteriorBG(around, &th), accent, p.Selected)
 	ink, soft := th.FG, th.FGSecondary
 	if p.Style.FG.IsSet() {
 		ink, soft = p.Style.FG, p.Style.FG
@@ -1637,7 +1625,7 @@ var toastStack = Component(func(c *Ctx, p toastStackProps) Node {
 		}, node))
 	}
 	if first > 0 && more > 0 {
-		moreBG, moreBorder := toastColors(th, ToastInfo, th.Primary, false)
+		moreBG, moreBorder := toastColors(&th, th.BG, th.Primary, false)
 		items = append(items, Box(Props{
 			Key: "toast-overflow",
 			Style: NewStyle().

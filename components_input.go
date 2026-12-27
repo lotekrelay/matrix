@@ -2196,32 +2196,28 @@ func (d checkboxGraphic) paintNative(fb *Framebuffer, th *Theme, _ Capabilities)
 func (d checkboxGraphic) paintCells(buf *Buffer, r Rect, th *Theme) {
 	accent := th.accentOr(d.Role, th.Primary)
 	selected := d.Checked || d.Indeterminate
-	if !selected {
-		fg := th.FGSecondary
-		if d.Focused {
-			fg = accent
-		}
-		if d.Disabled {
-			fg = th.disabledInk()
-		}
-		cx := r.X + r.W/2
-		buf.setRune(cx, r.Y, '□', fg, NoColor)
+	if !selected && buf.Caps.ColorProfile >= ProfileNone {
+		buf.setRune(r.X+r.W/2, r.Y, '□', NoColor, NoColor) // An empty tile needs color to show.
 		return
 	}
-
-	tile := accent
+	tile, glyph := accent, '✓'
+	switch {
+	case d.Indeterminate:
+		glyph = '−'
+	case !selected:
+		tile, glyph = Mix(th.BGSecondary, th.FG, .22), ' '
+		if d.Focused {
+			tile = Mix(tile, accent, .35)
+		}
+	}
 	if d.Disabled {
 		tile = Mix(tile, th.BGSecondary, .55)
-	}
-	glyph := '✓'
-	if d.Indeterminate {
-		glyph = '−'
 	}
 	ink := contrastInk(tile)
 	if d.Disabled {
 		ink = th.disabledInk()
 	}
-	if d.Focused && !d.Disabled {
+	if d.Focused && selected && !d.Disabled {
 		tile = Mix(tile, th.ShadowLight, .18)
 	}
 	attrs := AttrBold

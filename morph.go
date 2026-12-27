@@ -1760,38 +1760,11 @@ func paintCellPerimeter(buf *Buffer, body, visible Rect, cfg morphVisual, bg Col
 		litSides = BorderBottom | BorderLeft
 	}
 	shadowSides := litSides ^ (BorderTop | BorderRight | BorderBottom | BorderLeft)
-	if cfg.Elevation < 0 {
-		litSides = shadowSides
-	}
 
 	// Flat outlined cards (where interior matches the backdrop) use a curved 1px outline
 	// with zero floating gap; every elevated, recessed, shadowed, glass, filled, tinted,
 	// or focused surface renders as a continuous half-block surface contour with flush shadow.
 	if !isFlatOutline {
-		// Subtle directional micro-shading preserves light-source cues without creating
-		// chunky half-cell stripes.
-		microLit, microDark := 0.055, 0.055
-		if cfg.Filled && !cfg.Glass {
-			microLit, microDark = 0.07, 0.09
-		} else if cfg.Skeleton || cfg.Elevation == 0 {
-			microLit, microDark = 0.0, 0.0
-		}
-		shadeEdge := func(base Color, litEdge bool) Color {
-			out := base
-			if microLit > 0 {
-				if litEdge {
-					out = Mix(out, th.ShadowLight, microLit)
-				} else {
-					out = Mix(out, th.ShadowDark, microDark)
-				}
-			}
-			if cfg.Wave > 0 {
-				_, alpha := wavePulse(cfg.Wave)
-				out = Mix(out, th.Primary, alpha*0.45)
-			}
-			return out
-		}
-
 		shadowAlpha := 0.0
 		if cfg.Shadow && cfg.Elevation >= 0 && !cfg.Skeleton {
 			elevNorm := clamp01(float64(max(1, cfg.Elevation)) / float64(MaxElevation))
@@ -1807,17 +1780,18 @@ func paintCellPerimeter(buf *Buffer, body, visible Rect, cfg morphVisual, bg Col
 		}
 
 		focusRail := cfg.Focused && !cfg.Filled && !cfg.Skeleton
+		wave := 0.0
+		if cfg.Wave > 0 {
+			_, wave = wavePulse(cfg.Wave)
+		}
 		glyphs := BorderInnerHalfBlock.glyphs()
 		eachEdge(body, clip, func(x, y int, side BorderSides) {
-			outer := outerBGAt(x, y)
+			outer := buf.besideBlock(x, y, glyphs[side], th.BG)
 			fg, cellBG := fillAt(outer), outer
-			switch {
-			case focusRail && side&BorderLeft != 0:
+			if focusRail && side&BorderLeft != 0 {
 				fg = accent
-			case side&litSides == side:
-				fg = shadeEdge(fg, true)
-			case side&litSides == 0:
-				fg = shadeEdge(fg, false)
+			} else if wave > 0 {
+				fg = Mix(fg, th.Primary, wave*0.45)
 			}
 			if side&shadowSides == side && shadowAlpha > 0 {
 				cellBG = Mix(outer, th.ShadowDark, shadowAlpha)

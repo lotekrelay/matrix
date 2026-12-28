@@ -642,6 +642,8 @@ func Select[T comparable](props SelectProps[T]) *Element {
 				render: p.RenderOption,
 				commit: commit,
 			})
+			menuStyle := anchoredStyle(menu).Col().Clip()
+			menuStyle.surfaceFloats = true
 			popup = Portal(PortalProps{ZIndex: overlayLevel(c, zLayerSelect, 0)},
 				Box(Props{
 					Style:   NewStyle().W(Pct(100)).H(Pct(100)),
@@ -655,7 +657,7 @@ func Select[T comparable](props SelectProps[T]) *Element {
 						Elevation: 3,
 						Opaque:    true,
 						Rounded:   RadiusLG,
-						Style:     anchoredStyle(menu).Col().Clip(),
+						Style:     menuStyle,
 						OnClick:   stopClick,
 					}, filterBar, Fragment(rows...)),
 				),

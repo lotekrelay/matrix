@@ -16,6 +16,12 @@ import (
 	"unicode/utf8"
 )
 
+// drawsInsetCorners reports whether the terminal is known to draw the corners of [borderInset] itself, since
+// few fonts have them.
+func (c Capabilities) drawsInsetCorners() bool {
+	return c.ColorKeyedGlyphs || c.KittyGraphics || c.Sixel
+}
+
 // ColorProfile specifies a terminal's supported ANSI/TrueColor output fidelity.
 type ColorProfile uint8
 

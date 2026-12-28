@@ -1076,6 +1076,11 @@ func blockQuadrants(r rune) uint8 {
 	return 0
 }
 
+// blockGlyph returns the block that fills quadrants.
+func blockGlyph(quadrants uint8) rune {
+	return [16]rune{' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'}[quadrants&15]
+}
+
 // besideBlock returns the color that the cell at x, y shows where glyph, a block about to be drawn over it,
 // leaves it uncovered. A cell has room for one such color. Where the edge of a surface below crosses that
 // part, it is the surface rather than its shadow, which would else reach past the edge.
@@ -1683,6 +1688,10 @@ func (b Border) glyphs() [13]rune {
 // cells keep their background; those without one get under.
 func (b *Buffer) drawBorder(r Rect, g Border, sides BorderSides, under Color, ink func(x, y int, side BorderSides) Color) {
 	glyphs := g.glyphs()
+	if g == borderInset && !b.Caps.drawsInsetCorners() {
+		g.TopLeft, g.BottomLeft, g.TopRight, g.BottomRight = g.Left, g.Left, g.Right, g.Right
+		glyphs = g.glyphs()
+	}
 	eachEdge(r, b.clip, func(x, y int, side BorderSides) {
 		if sides != BorderAll {
 			side &= sides

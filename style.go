@@ -117,6 +117,9 @@ var (
 	// BorderHairline draws flush 1/8th-cell edge hairlines (▁ top, ▔ bottom, ▏ left, ▕ right)
 	// that frame a filled surface with zero outer background halo and zero inner crack.
 	BorderHairline = Border{'▁', '▁', '▁', '▏', '▕', '▔', '▔', '▔'}
+	// borderInset draws hairlines on the inner side of the outermost cells, which all have the background of the
+	// box. So none of them shows what is beneath, for which a cell has only one color.
+	borderInset    = Border{'\U0001FB7D', '▔', '\U0001FB7E', '▏', '▕', '\U0001FB7C', '▁', '\U0001FB7F'}
 	BorderHidden   = Border{' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}
 	BorderASCII    = Border{'+', '-', '+', '|', '|', '+', '-', '+'}
 	BorderMarkdown = Border{'|', '-', '|', '|', '|', '|', '-', '|'}
@@ -636,6 +639,7 @@ type Style struct {
 	surfaceWave         float64
 	surfaceWaveElev     int
 	surfaceWaveCoalesce bool
+	surfaceFloats       bool // It lies over other content, whose edges it has to cover in whole cells.
 	surfaceTween        surfaceTweenFrom
 	surfaceTweenT       float64
 
@@ -1244,6 +1248,9 @@ func (s Style) Merge(over Style) Style {
 	}
 	if over.surfaceWaveElev != 0 {
 		s.surfaceWaveElev = over.surfaceWaveElev
+	}
+	if over.surfaceFloats {
+		s.surfaceFloats = true
 	}
 	if over.surfaceWaveCoalesce {
 		s.surfaceWaveCoalesce = true

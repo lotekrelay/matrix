@@ -133,7 +133,7 @@ type ToastVariant uint8
 // ToastVariant constants configure [ToastProps.Variant] and [ToastProviderProps.Variant].
 // ToastFramed is the default.
 const (
-	// ToastFramed draws the card inside a rounded box-drawing frame. Its icon shows the level.
+	// ToastFramed draws the card inside a thin frame on the very edge of its background. Its icon shows the level.
 	ToastFramed ToastVariant = iota
 	// ToastSurface draws the card as a raised Neo [Surface] without box lines, like a [Dialog] or a [CommandPalette], tinted
 	// with the color of its level.
@@ -566,6 +566,7 @@ var popoverComp = Component(func(c *Ctx, p PopoverProps) Node {
 		r := anchorPanel(win, anchor, w, h, p.Above, false)
 		// The width stays automatic, for the content to be measured without the limit of the last one.
 		surfSt := anchoredStyle(r).W(Auto()).MaxW(Cells(limit.W)).Clip()
+		surfSt.surfaceFloats = true
 		if limit.W >= 16 {
 			surfSt = surfSt.Pad(XY(1, 0))
 		}
@@ -609,7 +610,7 @@ var dialogComp = Component(func(c *Ctx, p DialogProps) Node {
 	} else if st.Width.IsAuto() {
 		st.Width = Cells(min(max(24, win.W-6), 60))
 	}
-	st.SurfaceShadow = true
+	st.SurfaceShadow, st.surfaceFloats = true, true
 	p.Rounded = cmp.Or(p.Rounded, st.SurfaceRadius, RadiusLG)
 	backdrop := Style{Width: Pct(100), Height: Pct(100), JustifyContent: JustifyCenter, AlignItems: AlignCenter}
 	if !p.NoBackdrop {
@@ -649,6 +650,7 @@ var drawerComp = Component(func(c *Ctx, p DrawerProps) Node {
 		return nil
 	}
 	*along = Cells(size)
+	st.surfaceFloats = true
 	if across.IsAuto() {
 		*across = Pct(100)
 	}
@@ -713,7 +715,8 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 		for _, line := range lines {
 			w = max(w, StringWidth(line))
 		}
-		tip := anchorPanel(win, anchor, w+4, len(lines)+2, true, true)
+		tipStyle := anchoredStyle(anchorPanel(win, anchor, w+4, len(lines)+2, true, true))
+		tipStyle.surfaceFloats = true
 		bubble = Portal(PortalProps{ZIndex: overlayLevel(c, zLayerTooltip, 0), inert: true},
 			Surface(SurfaceProps{
 				Elevation: 3,
@@ -722,7 +725,7 @@ var tooltipComp = Component(func(c *Ctx, bag tooltipBag) Node {
 				Shadow:    true,
 				Rounded:   RadiusLG,
 				Role:      p.Role,
-				Style: anchoredStyle(tip).Pad(XY(1, 0)).
+				Style: tipStyle.Pad(XY(1, 0)).
 					Row().
 					Align(AlignCenter),
 			}, Text(p.Text)),
@@ -771,13 +774,17 @@ func toastAppearance(level ToastLevel, roleOverride ColorRole, iconOverride stri
 	return role, icon
 }
 
-// toastColors returns the background and border of a toast on ground. The background is that of ground, as a
-// box-drawing line runs through the middle of its cells: any other would show outside of it.
-func toastColors(th *Theme, ground, accent Color, selected bool) (bg, border Color) {
-	if selected {
-		return ground, accent
+// toastColors returns the background and border of a toast. All levels have the same.
+func toastColors(th *Theme, accent Color, selected bool) (bg, border Color) {
+	if th.Mode == ModeLight {
+		bg = Mix(th.BG, NeoWhite, 0.78).Alpha(1)
+	} else {
+		bg = Mix(th.BG, th.ShadowLight, 0.42).Alpha(1)
 	}
-	return ground, Mix(ground, th.FG, 0.22)
+	if selected {
+		return bg, insetLineInk(accent, bg)
+	}
+	return bg, insetLineInk(Mix(bg, th.FG, 0.22), bg)
 }
 
 // toastWidth is the width that a card got which asked for another.
@@ -793,9 +800,7 @@ var toastComp = Component(func(c *Ctx, p ToastProps) Node {
 
 	role, icon := toastAppearance(p.Level, p.Role, p.Icon)
 	accent := th.RoleColor(role)
-	var around morphVisual
-	around.Elevation = Use(c, surfaceDepthContext)
-	bg, borderCol := toastColors(&th, surfaceInteriorBG(around, &th), accent, p.Selected)
+	bg, borderCol := toastColors(&th, accent, p.Selected)
 	ink, soft := th.FG, th.FGSecondary
 	if p.Style.FG.IsSet() {
 		ink, soft = p.Style.FG, p.Style.FG
@@ -811,14 +816,15 @@ var toastComp = Component(func(c *Ctx, p ToastProps) Node {
 		st.MaxWidth = Cells(p.MaxWidth)
 	}
 	if st.Padding == (Edges{}) {
-		st.Padding = XY(1, 0)
+		st.Padding = XY(2, 0)
 	}
 	st.Overflow, st.FlexDirection = OverflowHidden, FlexColumn
 	if p.Variant == ToastSurface {
 		st = st.Surface()
+		st.surfaceFloats = true
 	} else {
 		if st.Border.IsZero() {
-			st.Border = BorderRounded
+			st.Border = borderInset
 		}
 		if !st.BG.IsSet() || !st.BG.IsOpaque() {
 			st.BG = bg
@@ -1625,7 +1631,7 @@ var toastStack = Component(func(c *Ctx, p toastStackProps) Node {
 		}, node))
 	}
 	if first > 0 && more > 0 {
-		moreBG, moreBorder := toastColors(&th, th.BG, th.Primary, false)
+		moreBG, moreBorder := toastColors(&th, th.Primary, false)
 		items = append(items, Box(Props{
 			Key: "toast-overflow",
 			Style: NewStyle().
@@ -2241,6 +2247,8 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		}
 	}
 
+	cardStyle := NewStyle().W(Cells(w)).Col().Pad(XY(2, padY)).GapAll(gap).Clip()
+	cardStyle.surfaceFloats = true
 	paletteCard := Surface(SurfaceProps{
 		ID:        p.ID,
 		Elevation: 4,
@@ -2248,7 +2256,7 @@ var commandPaletteComp = Component(func(c *Ctx, p CommandPaletteProps) Node {
 		Glass:     p.Glass,
 		Shadow:    true,
 		Rounded:   rad,
-		Style:     NewStyle().W(Cells(w)).Col().Pad(XY(2, padY)).GapAll(gap).Clip(),
+		Style:     cardStyle,
 		OnClick:   stopClick,
 	},
 		searchRow,

@@ -71,6 +71,7 @@ type morphVisual struct {
 	Wave         float64
 	WaveElev     int
 	WaveCoalesce bool
+	Floats       bool
 	RenderMode   SurfaceRenderMode
 	CustomFG     Color
 	Tween        surfaceTweenFrom
@@ -101,6 +102,7 @@ func morphVisualFromStyle(s Style, th *Theme) morphVisual {
 		Wave:         s.surfaceWave,
 		WaveElev:     s.surfaceWaveElev,
 		WaveCoalesce: s.surfaceWaveCoalesce,
+		Floats:       s.surfaceFloats,
 		RenderMode:   th.RenderMode,
 		CustomFG:     s.FG,
 		Tween:        s.surfaceTween,
@@ -319,6 +321,17 @@ func surfaceTextColor(vis morphVisual, th *Theme) Color {
 func readableInk(ink, bg Color) Color {
 	out := ink
 	for a := .38; a < 1.06 && contrastRatio(out.BlendOver(bg), bg) < 4.5; a += .06 {
+		out = Mix(ink, contrastInk(bg), min(a, 1))
+	}
+	return out
+}
+
+// insetLineInk returns ink as the color of a [borderInset] on the opaque bg. Terminals such as VS Code raise the
+// contrast of text to 4.5:1, corners included, but not that of the straight lines between them. So the ink
+// has that much from the start, for all of the frame to stay in one color.
+func insetLineInk(ink, bg Color) Color {
+	out := ink
+	for a := .04; a < 1.02 && contrastRatio(out, bg) < 4.6; a += .04 {
 		out = Mix(ink, contrastInk(bg), min(a, 1))
 	}
 	return out
@@ -1733,6 +1746,14 @@ func paintCellPerimeter(buf *Buffer, body, visible Rect, cfg morphVisual, bg Col
 			leftGlyph = '▎'
 			leftCol = accent
 		}
+		if cfg.Floats {
+			for _, edge := range frameStrips(body, body.InsetAll(1)) {
+				buf.fillRect(edge, bg, ' ')
+			}
+			lineCol := insetLineInk(edgeCol, bg.BlendOver(th.BG))
+			buf.drawBorder(body, borderInset, BorderAll, th.BG, func(int, int, BorderSides) Color { return lineCol })
+			return
+		}
 		eachEdge(body, clip, func(x, y int, side BorderSides) {
 			outer := outerBGAt(x, y)
 			c := Cell{Rune: '▁', Width: 1, FG: edgeCol, BG: outer}
@@ -1786,7 +1807,27 @@ func paintCellPerimeter(buf *Buffer, body, visible Rect, cfg morphVisual, bg Col
 		}
 		glyphs := BorderInnerHalfBlock.glyphs()
 		eachEdge(body, clip, func(x, y int, side BorderSides) {
-			outer := buf.besideBlock(x, y, glyphs[side], th.BG)
+			glyph := glyphs[side]
+			if cfg.Floats && !focusRail {
+				// Only its shadow takes part of a cell.
+				filled := uint8(15)
+				if shadowAlpha > 0 {
+					switch side & shadowSides & (BorderTop | BorderBottom) {
+					case BorderTop:
+						filled &^= 1 | 2
+					case BorderBottom:
+						filled &^= 4 | 8
+					}
+					switch side & shadowSides & (BorderLeft | BorderRight) {
+					case BorderLeft:
+						filled &^= 1 | 4
+					case BorderRight:
+						filled &^= 2 | 8
+					}
+				}
+				glyph = blockGlyph(filled)
+			}
+			outer := buf.besideBlock(x, y, glyph, th.BG)
 			fg, cellBG := fillAt(outer), outer
 			if focusRail && side&BorderLeft != 0 {
 				fg = accent
@@ -1795,8 +1836,15 @@ func paintCellPerimeter(buf *Buffer, body, visible Rect, cfg morphVisual, bg Col
 			}
 			if side&shadowSides == side && shadowAlpha > 0 {
 				cellBG = Mix(outer, th.ShadowDark, shadowAlpha)
+				// The shadow is one color across all that lies beneath, unless a backdrop darkens that.
+				if even := Mix(th.BG, th.ShadowDark, shadowAlpha); cfg.Floats && outer.Luminance() >= even.Luminance() {
+					cellBG = even
+				}
 			}
-			buf.setCell(x, y, Cell{Rune: glyphs[side], Width: 1, FG: fg, BG: cellBG})
+			if glyph == '█' {
+				glyph, cellBG = ' ', fg
+			}
+			buf.setCell(x, y, Cell{Rune: glyph, Width: 1, FG: fg, BG: cellBG})
 		})
 		return
 	}

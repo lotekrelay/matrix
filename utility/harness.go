@@ -1,264 +1,307 @@
 package utility
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/lotekrelay/matrix/app"
 	"github.com/lotekrelay/matrix/element"
 	"github.com/lotekrelay/matrix/event"
 	"github.com/lotekrelay/matrix/graphics"
+	"github.com/lotekrelay/matrix/internal/sim/harness"
+	emulator "github.com/lotekrelay/matrix/internal/sim/vt"
+	"github.com/lotekrelay/matrix/style"
 )
 
-// TB is the minimal testing interface satisfied by [*testing.T], [*testing.B], and [*testing.F].
+// TB is what this package needs of a [*testing.T], a [*testing.B] or a [*testing.F].
 type TB interface {
 	Helper()
 	Fatalf(format string, args ...any)
 	Cleanup(func())
 }
 
-// Option configures [Render], [Run], and [NewStage].
-type Option func(*harnessConfig)
-
-// WithSize sets the initial simulated viewport size in cells.
-func WithSize(w, h int) Option {
-	panic("not implemented")
+// Options configures [Render], [Run] and [NewStage]. It has all that a program can be given. A nil *Options is a
+// terminal of 80 by 24 cells that can do everything but show images.
+type Options struct {
+	app.Options
+	Terminal *Terminal // Terminal to run on; nil is one of its own.
+	Clock    *Clock    // Clock to run on; nil is one of its own.
+	Probe    bool      // Has the program ask the terminal what it can do.
 }
 
-// WithTerminal injects a preconfigured mock [Terminal].
-func WithTerminal(term *Terminal) Option {
-	panic("not implemented")
+// Query describes an element to look for. Fields that are not set do not matter.
+type Query struct {
+	ID    string      // Its ID.
+	Role  string      // What it is, as an ARIA role.
+	Label string      // What it is called.
+	Text  string      // Text that it contains.
+	State style.State // States that it is in, among others.
 }
 
-// WithClock injects a deterministic virtual [Clock].
-func WithClock(clk *Clock) Option {
-	panic("not implemented")
+// Harness is a tree that is mounted without a terminal. What it is told to do is done and drawn when the call returns,
+// except for work on other goroutines, such as that of a state.Action. For that there is [Harness.WaitFor].
+type Harness struct{ h *harness.Harness }
+
+// Render mounts node until the end of the test.
+func Render(tb TB, node element.Node, opts *Options) *Harness {
+	tb.Helper()
+	o := cmp.Or(opts, new(Options))
+	return &Harness{harness.Render(tb, node, harness.Options{
+		App: o.Options, Terminal: cmp.Or(o.Terminal, new(Terminal)).t,
+		Clock: cmp.Or(o.Clock, NewClock(time.Time{})).c, Probe: o.Probe,
+	})}
 }
 
-// WithCapabilities overrides the simulated terminal's [app.Capabilities].
-func WithCapabilities(caps app.Capabilities) Option {
-	panic("not implemented")
-}
-
-// WithProbe enables startup terminal capability probing in [Run].
-func WithProbe() Option {
-	panic("not implemented")
-}
-
-// WithRootOptions appends [app.Option] values forwarded to [app.CreateRoot].
-func WithRootOptions(opts ...app.Option) Option {
-	panic("not implemented")
-}
-
-// Harness drives a mounted [app.Root] synchronously with a mock [Terminal] and virtual [Clock].
-type Harness struct{}
-
-// Render mounts el in a headless [app.Root], flushes the initial frame, and registers unmount cleanup.
-func Render(tb TB, el element.Node, opts ...Option) *Harness {
-	panic("not implemented")
-}
-
-// Root returns the underlying [app.Root].
+// Root returns the root that the tree is mounted in.
 func (h *Harness) Root() *app.Root {
-	panic("not implemented")
+	return h.h.Root()
 }
 
-// Clock returns the harness's virtual [Clock].
+// Clock returns the clock that the tree runs on.
 func (h *Harness) Clock() *Clock {
-	panic("not implemented")
+	return &Clock{h.h.Clock()}
 }
 
-// Terminal returns the harness's mock [Terminal].
+// Terminal returns the terminal that the tree is drawn to.
 func (h *Harness) Terminal() *Terminal {
-	panic("not implemented")
+	return &Terminal{h.h.Terminal()}
 }
 
-// Screen returns the committed front [app.Buffer].
-func (h *Harness) Screen() *app.Buffer {
-	panic("not implemented")
+// Screen returns what is on the screen.
+func (h *Harness) Screen() *graphics.Buffer {
+	return h.h.Screen()
 }
 
-// PlainText returns the visible plain text of the current screen buffer.
-func (h *Harness) PlainText() string {
-	panic("not implemented")
+// Get returns the element that q describes. It fails the test if there is none, or more than one.
+func (h *Harness) Get(q Query) *element.Host {
+	h.h.Helper()
+	return h.h.Get(harness.Query(q))
 }
 
-// Contains reports whether PlainText contains substr.
-func (h *Harness) Contains(substr string) bool {
-	panic("not implemented")
+// Find returns all elements that q describes, in the order of the tree.
+func (h *Harness) Find(q Query) []*element.Host {
+	h.h.Helper()
+	return h.h.Find(harness.Query(q))
 }
 
-// ExpectText fails the test if PlainText does not contain substr.
-func (h *Harness) ExpectText(substr string) {
-	panic("not implemented")
+// ExpectText fails the test if want is not on the screen.
+func (h *Harness) ExpectText(want string) {
+	h.h.Helper()
+	h.h.ExpectText(want)
 }
 
-// ReRender replaces the root element with el and flushes synchronously.
-func (h *Harness) ReRender(el element.Node) {
-	panic("not implemented")
+// Render shows node in place of what was mounted.
+func (h *Harness) Render(node element.Node) {
+	h.h.Helper()
+	h.h.Render(node)
 }
 
-// Flush synchronously reconciles, lays out, paints, and runs pending effects.
-func (h *Harness) Flush() {
-	panic("not implemented")
+// Act runs fn and draws what comes of it, for changes that do not come from input. It is React's act.
+func (h *Harness) Act(fn func()) {
+	h.h.Helper()
+	h.h.Act(fn)
 }
 
-// Dispatch delivers ev synchronously to the mounted root.
+// Dispatch sends ev through the tree.
 func (h *Harness) Dispatch(ev event.Event) {
-	panic("not implemented")
+	h.h.Helper()
+	h.h.Dispatch(ev)
 }
 
-// Type dispatches one [event.KeyEvent] per rune in text.
+// Type presses and releases the key for each character of text.
 func (h *Harness) Type(text string) {
-	panic("not implemented")
+	h.h.Helper()
+	h.h.Type(text)
 }
 
-// Press parses shortcut (such as "ctrl+c" or "shift+tab") and dispatches its key event.
-func (h *Harness) Press(shortcut string) {
-	panic("not implemented")
+// Press presses the key that pattern describes, as [event.KeyEvent.Matches] has it.
+func (h *Harness) Press(pattern string) {
+	h.h.Helper()
+	h.h.Press(pattern)
 }
 
-// PressKey dispatches a key-down [event.KeyEvent] for k with optional modifiers.
-func (h *Harness) PressKey(k event.Key, mods ...event.ModMask) {
-	panic("not implemented")
+// Release lets go of the key that pattern describes.
+func (h *Harness) Release(pattern string) {
+	h.h.Helper()
+	h.h.Release(pattern)
 }
 
-// ReleaseKey dispatches a key-up [event.KeyEvent] for k with optional modifiers.
-func (h *Harness) ReleaseKey(k event.Key, mods ...event.ModMask) {
-	panic("not implemented")
+// Click clicks in the middle of host.
+func (h *Harness) Click(host *element.Host) {
+	h.h.Helper()
+	h.h.Click(host)
 }
 
-// Click dispatches a left mouse press and release at (x, y).
-func (h *Harness) Click(x, y int) {
-	panic("not implemented")
+// ClickAt clicks on a cell.
+func (h *Harness) ClickAt(at style.Point) {
+	h.h.Helper()
+	h.h.ClickAt(at)
 }
 
-// MoveMouse dispatches a pointer move event at (x, y).
-func (h *Harness) MoveMouse(x, y int) {
-	panic("not implemented")
+// MoveMouse moves the mouse to a cell.
+func (h *Harness) MoveMouse(to style.Point) {
+	h.h.Helper()
+	h.h.MoveMouse(to)
 }
 
-// Wheel dispatches a mouse wheel action at (x, y).
-func (h *Harness) Wheel(x, y int, action event.MouseAction) {
-	panic("not implemented")
+// Drag moves the mouse from one cell to another with the left button held.
+func (h *Harness) Drag(from, to style.Point) {
+	h.h.Helper()
+	h.h.Drag(from, to)
 }
 
-// Paste dispatches a bracketed [event.PasteEvent] containing text.
+// Drop drops files from outside on a cell.
+func (h *Harness) Drop(at style.Point, files ...event.File) {
+	h.h.Helper()
+	h.h.Drop(at, files...)
+}
+
+// Wheel turns the wheel over a cell, to scroll by delta.
+func (h *Harness) Wheel(at, delta style.Point) {
+	h.h.Helper()
+	h.h.Wheel(at, delta)
+}
+
+// Paste pastes text.
 func (h *Harness) Paste(text string) {
-	panic("not implemented")
+	h.h.Helper()
+	h.h.Paste(text)
 }
 
-// Resize updates the mock terminal dimensions and dispatches a [event.ResizeEvent].
-func (h *Harness) Resize(w, height int) {
-	panic("not implemented")
+// Resize gives the terminal another size.
+func (h *Harness) Resize(size style.Size) {
+	h.h.Helper()
+	h.h.Resize(size)
 }
 
-// Advance steps the virtual clock forward by d in frame slices, flushing after each step.
+// Advance moves the clock on by d, frame by frame.
 func (h *Harness) Advance(d time.Duration) {
-	panic("not implemented")
+	h.h.Helper()
+	h.h.Advance(d)
 }
 
-// WaitFor repeatedly flushes until pred returns true or timeout expires.
-func (h *Harness) WaitFor(pred func() bool, timeout time.Duration) {
-	panic("not implemented")
+// WaitFor waits for work on other goroutines until ok returns true. It fails the test if that takes longer than timeout.
+func (h *Harness) WaitFor(ok func() bool, timeout time.Duration) {
+	h.h.Helper()
+	h.h.WaitFor(ok, timeout)
 }
 
-// Unmount tears down the mounted [app.Root].
+// Unmount unmounts the tree before the test is over.
 func (h *Harness) Unmount() {
-	panic("not implemented")
+	h.h.Helper()
+	h.h.Unmount()
 }
 
-// Stage pairs a [Harness] with a [VT] emulator to check rendered terminal output and cursor state.
-type Stage struct {
-	Harness     *Harness              // Underlying headless harness, created on first Frame call.
-	VT          *VT                   // Terminal emulator receiving rendered ANSI output.
-	Element     element.Node          // Element rendered inside the stage wrapper when non-nil.
-	Framebuffer *graphics.Framebuffer // Fallback framebuffer rendered when Element is nil.
-	Mode        graphics.Mode         // Graphics mode used for Framebuffer rendering.
-	Height      int                   // Stage wrapper height in rows.
-	Cursor      element.Cursor        // Hardware cursor configuration asserted by Mismatch.
+// Live is a program that runs on goroutines of its own, reading and writing bytes as it does in a terminal.
+type Live struct {
+	l  *harness.Live
+	vt *VT
 }
 
-// NewStage constructs an unmounted [Stage] paired with vt.
-func NewStage(tb TB, vt *VT, opts ...Option) *Stage {
-	panic("not implemented")
+// Run runs node until the end of the test.
+func Run(tb TB, node element.Node, opts *Options) *Live {
+	tb.Helper()
+	o, screen := cmp.Or(opts, new(Options)), NewVT(style.Size{})
+	return &Live{harness.Run(tb, node, harness.Options{
+		App: o.Options, Terminal: cmp.Or(o.Terminal, new(Terminal)).t,
+		Clock: cmp.Or(o.Clock, new(Clock)).c, Probe: o.Probe,
+	}, screen.m), screen}
 }
 
-// Frame mounts or re-renders the stage, feeds new ANSI output into VT, and returns the raw output.
-func (s *Stage) Frame() string {
-	panic("not implemented")
-}
-
-// Redraw forces a full repaint and feeds the resulting ANSI output into VT.
-func (s *Stage) Redraw() string {
-	panic("not implemented")
-}
-
-// Sync drains unread output from the mock terminal into VT and returns the raw string.
-func (s *Stage) Sync() string {
-	panic("not implemented")
-}
-
-// Mismatch verifies VT cells, control characters, and hardware cursor against the stage, returning "" on match.
-func (s *Stage) Mismatch(top int) string {
-	panic("not implemented")
-}
-
-// ShowsCursor reports whether Cursor is active and lies within visible stage bounds.
-func (s *Stage) ShowsCursor() bool {
-	panic("not implemented")
-}
-
-// Live runs [app.Root.Run] asynchronously on a background goroutine backed by a mock [Terminal] and [VT].
-type Live struct{}
-
-// Run mounts el, starts [app.Root.Run] in a goroutine, and registers [Live.Stop] cleanup on tb.
-func Run(tb TB, el element.Node, opts ...Option) *Live {
-	panic("not implemented")
-}
-
-// Root returns the running [app.Root].
+// Root returns the root of the program.
 func (l *Live) Root() *app.Root {
-	panic("not implemented")
+	return l.l.Root()
 }
 
-// Terminal returns the underlying mock [Terminal].
+// Terminal returns the terminal that the program runs on.
 func (l *Live) Terminal() *Terminal {
-	panic("not implemented")
+	return &Terminal{l.l.Terminal()}
 }
 
-// Input writes raw terminal input bytes into the mock terminal.
+// Input sends bytes to the program as if the terminal did.
 func (l *Live) Input(data string) {
-	panic("not implemented")
+	l.l.Input(data)
 }
 
-// Screen feeds unread terminal output into the internal [VT] and returns it.
+// Screen returns what the terminal shows by now.
 func (l *Live) Screen() *VT {
-	panic("not implemented")
+	l.l.Show()
+	return l.vt
 }
 
-// Resize resizes both the internal [VT] and mock [Terminal].
-func (l *Live) Resize(w, h int) {
-	panic("not implemented")
+// Resize gives the terminal another size.
+func (l *Live) Resize(size style.Size) {
+	l.l.Resize(size)
 }
 
-// WaitFor polls pred until it returns true or timeout expires.
-func (l *Live) WaitFor(pred func() bool, timeout time.Duration) {
-	panic("not implemented")
+// WaitFor waits until ok returns true, and fails the test if that takes longer than timeout.
+func (l *Live) WaitFor(ok func() bool, timeout time.Duration) {
+	l.l.Helper()
+	l.l.WaitFor(ok, timeout)
 }
 
-// WaitText waits until Screen().Text() contains substr.
-func (l *Live) WaitText(substr string) {
-	panic("not implemented")
+// WaitText waits until want is on the screen.
+func (l *Live) WaitText(want string) {
+	l.l.Helper()
+	l.l.WaitText(want)
 }
 
-// Wait blocks up to timeout for [app.Root.Run] to exit naturally and returns its error.
+// Wait waits for the program to end by itself, and returns its error.
 func (l *Live) Wait(timeout time.Duration) error {
-	panic("not implemented")
+	l.l.Helper()
+	return l.l.Wait(timeout)
 }
 
-// Stop cancels the run context, waits for shutdown, and returns the error from [app.Root.Run].
+// Stop ends the program and returns its error.
 func (l *Live) Stop() error {
-	panic("not implemented")
+	l.l.Helper()
+	return l.l.Stop()
 }
 
-type harnessConfig struct{}
+// Stage checks that what a terminal shows after a frame is what was drawn. It has a [Harness] draw to a [VT].
+type Stage struct {
+	Harness *Harness     // The harness, from the first frame on.
+	VT      *VT          // The terminal.
+	Node    element.Node // What to draw.
+	Height  int          // Rows to draw it in.
+	CaretAt *style.Point // Where the caret has to be; nil is nowhere.
+	Caret   style.Caret  // How it has to look.
+
+	s *harness.Stage
+}
+
+// NewStage returns a stage on vt with nothing on it.
+func NewStage(tb TB, vt *VT, opts *Options) *Stage {
+	o, s := cmp.Or(opts, new(Options)), &Stage{VT: vt, Height: vt.H}
+	s.s = harness.NewStage(tb, harness.Options{
+		App: o.Options, Terminal: cmp.Or(o.Terminal, new(Terminal)).t,
+		Clock: cmp.Or(o.Clock, NewClock(time.Time{})).c, Probe: o.Probe,
+	}, harness.Scene{
+		VT:   func() *emulator.Machine { return s.VT.m },
+		Node: &s.Node, Height: &s.Height, CaretAt: &s.CaretAt, Caret: &s.Caret,
+		Mounted: func(h *harness.Harness) { s.Harness = &Harness{h} },
+	})
+	return s
+}
+
+// Frame draws Node, and returns the output that the terminal got for it.
+func (s *Stage) Frame() string {
+	s.s.Helper()
+	return s.s.Frame()
+}
+
+// Redraw draws everything again, and returns the output for that.
+func (s *Stage) Redraw() string {
+	s.s.Helper()
+	return s.s.Redraw()
+}
+
+// Sync hands the terminal output that did not come from a frame, and returns it.
+func (s *Stage) Sync() string {
+	return s.s.Sync()
+}
+
+// Mismatch returns how the terminal differs from what was drawn, with the stage from row top on, or "" if it does not.
+func (s *Stage) Mismatch(top int) string {
+	return s.s.Mismatch(top)
+}

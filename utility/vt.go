@@ -1,119 +1,81 @@
 package utility
 
 import (
-	"github.com/lotekrelay/matrix/app"
+	"github.com/lotekrelay/matrix/graphics"
+	"github.com/lotekrelay/matrix/internal/sim/vt"
 	"github.com/lotekrelay/matrix/style"
 )
 
-// VTColor stores a resolved terminal cell color inside [VT].
-type VTColor struct {
-	Kind uint8 // 0 for default, 1 for 24-bit RGB, 2 for palette index.
-	R    uint8 // Red channel when Kind is 1.
-	G    uint8 // Green channel when Kind is 1.
-	B    uint8 // Blue channel when Kind is 1.
-	Idx  uint8 // Palette index when Kind is 2.
-}
-
-// VTCell stores one emulated cell inside [VT].
-type VTCell struct {
-	Str   string         // Grapheme cluster, or empty for wide-character continuations.
-	W     int            // Cell width: 0, 1, or 2.
-	FG    VTColor        // Foreground color.
-	BG    VTColor        // Background color.
-	UL    VTColor        // Underline color.
-	Attrs style.TextAttr // SGR text attribute flags.
-	Link  string         // Active OSC 8 hyperlink URL.
-}
-
-// VT emulates an ANSI/CSI/SGR/OSC terminal screen and scrollback buffer for tests.
+// VT is a terminal that shows what is written to it. The [graphics.Buffer] in it is its screen.
 type VT struct {
-	W             int      // Screen width in columns.
-	H             int      // Screen height in rows.
-	Cells         []VTCell // Row-major cell grid of length W*H.
-	X             int      // 0-based cursor column.
-	Y             int      // 0-based cursor row.
-	WrapPending   bool     // Deferred right-margin wrap flag.
-	Pen           VTCell   // Active SGR and link pen state.
-	CursorVisible bool     // Hardware cursor visibility (DECTCEM).
-	CursorShape   int      // DECSCUSR cursor shape code, or -1 when unset.
-	MarginTop     int      // 0-based top row of DECSTBM scroll region.
-	MarginBottom  int      // 0-based bottom row of DECSTBM scroll region.
-	Controls      []rune   // Unexpected control runes observed in the stream.
-	OSCs          []string // Raw payloads of received OSC sequences.
-	Title         string   // Window title set by OSC 0 or OSC 2.
-	Scrolled      int      // Total rows scrolled off the top of the screen.
-	History       []string // Lines scrolled off the top of the screen.
-	UsedCUP       bool     // True if absolute cursor positioning was observed.
-	UsedAlt       bool     // True if alternate screen mode was entered.
-	KeepBottom    bool     // Keep bottom rows instead of top rows during Resize.
+	graphics.Buffer
+	Cursor        style.Point // Cell that the cursor is in.
+	CursorVisible bool        // Whether it shows.
+	CursorShape   int         // Its shape as it was asked for, or -1.
+	WrapPending   bool        // Whether the next character goes to a new line.
+	Pen           style.Ink   // Ink that the next character is written in.
+	MarginTop     int         // First row that scrolls.
+	MarginBottom  int         // Last row that scrolls.
+	Title         string      // Title of the window.
+	History       []string    // Lines that have scrolled away, the oldest first.
+	Controls      []rune      // Control characters that a terminal would not expect.
+	OSCs          []string    // Every OSC sequence, without its frame.
+	UsedCUP       bool        // Whether the cursor was sent to an absolute position.
+	UsedAlt       bool        // Whether the alternate screen was entered.
+	KeepBottom    bool        // Whether a smaller size keeps the rows at the bottom.
+
+	m *vt.Machine
 }
 
-// NewVT allocates a blank w by h terminal emulator.
-func NewVT(w, h int) *VT {
-	panic("not implemented")
+// NewVT returns a blank terminal.
+func NewVT(size style.Size) *VT {
+	v := new(VT)
+	v.m = vt.New(size, vt.Screen{
+		Buffer:        &v.Buffer,
+		Cursor:        &v.Cursor,
+		CursorVisible: &v.CursorVisible,
+		CursorShape:   &v.CursorShape,
+		WrapPending:   &v.WrapPending,
+		Pen:           &v.Pen,
+		MarginTop:     &v.MarginTop,
+		MarginBottom:  &v.MarginBottom,
+		Title:         &v.Title,
+		History:       &v.History,
+		Controls:      &v.Controls,
+		OSCs:          &v.OSCs,
+		UsedCUP:       &v.UsedCUP,
+		UsedAlt:       &v.UsedAlt,
+		KeepBottom:    &v.KeepBottom,
+	})
+	return v
 }
 
-// Feed parses raw VT escape sequences and text, updating the screen and damage rect.
+// Feed has v show raw.
 func (v *VT) Feed(raw string) {
-	panic("not implemented")
+	v.m.Feed(raw)
 }
 
-// TypeLine feeds s followed by CRLF to simulate prior shell output.
+// TypeLine has v show a line that a shell has written before.
 func (v *VT) TypeLine(s string) {
-	panic("not implemented")
+	v.m.TypeLine(s)
 }
 
-// Resize changes the emulated screen dimensions according to KeepBottom.
-func (v *VT) Resize(w, h int) {
-	panic("not implemented")
+// Resize gives v another size.
+func (v *VT) Resize(size style.Size) {
+	v.m.Resize(size)
 }
 
-// At returns the [VTCell] at (x, y).
-func (v *VT) At(x, y int) VTCell {
-	panic("not implemented")
+// Diff returns how v differs from want, laid on it from row top on, or "" if it does not.
+func (v *VT) Diff(want *graphics.Buffer, top int) string {
+	return v.m.Diff(want, top)
 }
 
-// RowText returns row y as plain text with trailing spaces trimmed.
-func (v *VT) RowText(y int) string {
-	panic("not implemented")
+// Damage returns the smallest box around everything that has changed since the last call.
+func (v *VT) Damage() style.Rect {
+	return v.m.Damage()
 }
 
-// Text returns all H screen rows terminated by newlines.
-func (v *VT) Text() string {
-	panic("not implemented")
-}
-
-// Diff compares buf placed at row top against v, returning an empty string on match.
-func (v *VT) Diff(buf *app.Buffer, top int) string {
-	panic("not implemented")
-}
-
-// DamageRect returns the bounding rectangle of cells modified since creation or [VT.ResetDamage].
-func (v *VT) DamageRect() style.Rect {
-	panic("not implemented")
-}
-
-// ResetDamage clears the accumulated damage rectangle.
-func (v *VT) ResetDamage() {
-	panic("not implemented")
-}
-
-// Scrollback returns a copy of lines scrolled off the top of the screen, oldest first.
-func (v *VT) Scrollback() []string {
-	panic("not implemented")
-}
-
-// VTColorOf converts c into its [VTColor] representation.
-func VTColorOf(c style.Color) VTColor {
-	panic("not implemented")
-}
-
-// CellGlyph returns the visible string for c (its grapheme, rune, or a space when zero).
-func CellGlyph(c app.Cell) string {
-	panic("not implemented")
-}
-
-// DiffBuffers compares got and want cell by cell, returning an empty string on match.
-func DiffBuffers(got, want *app.Buffer) string {
-	panic("not implemented")
+// DiffBuffers returns how got differs from want, or "" if it does not.
+func DiffBuffers(got, want *graphics.Buffer) string {
+	return vt.DiffBuffers(got, want)
 }

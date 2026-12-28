@@ -1,134 +1,118 @@
 package style
 
-// Rect is an axis-aligned rectangle in terminal cell coordinates.
+import "github.com/lotekrelay/matrix/internal/pack"
+
+// Point is a position or an offset in terminal cells.
+type Point struct {
+	X int // Columns to the right.
+	Y int // Rows down.
+}
+
+// Add returns p moved by o.
+func (p Point) Add(o Point) Point {
+	return Point{X: p.X + o.X, Y: p.Y + o.Y}
+}
+
+// Size is an extent in terminal cells.
+type Size struct {
+	W int // Columns.
+	H int // Rows.
+}
+
+// Empty reports whether s covers no cells.
+func (s Size) Empty() bool {
+	return s.W <= 0 || s.H <= 0
+}
+
+// Rect is a box of terminal cells: its top-left corner and its extent.
 type Rect struct {
-	X int // Left column.
-	Y int // Top row.
-	W int // Width in cells.
-	H int // Height in cells.
+	Point
+	Size
 }
 
-// Empty reports whether r has zero or negative width or height.
-func (r Rect) Empty() bool {
-	panic("not implemented")
-}
-
-// Right returns the exclusive right edge of r.
+// Right returns the column just past r.
 func (r Rect) Right() int {
-	panic("not implemented")
+	return r.X + r.W
 }
 
-// Bottom returns the exclusive bottom edge of r.
+// Bottom returns the row just past r.
 func (r Rect) Bottom() int {
-	panic("not implemented")
+	return r.Y + r.H
 }
 
-// Contains reports whether (x, y) lies inside r.
-func (r Rect) Contains(x, y int) bool {
-	panic("not implemented")
+// Add returns r moved by o.
+func (r Rect) Add(o Point) Rect {
+	return Rect{Point: r.Point.Add(o), Size: r.Size}
 }
 
-// Intersect returns the overlap between r and o, or a zero Rect if disjoint.
+// Contains reports whether p lies inside r.
+func (r Rect) Contains(p Point) bool {
+	return p.X >= r.X && p.X < r.Right() && p.Y >= r.Y && p.Y < r.Bottom()
+}
+
+// Intersect returns the overlap of r and o, or the zero Rect if there is none.
 func (r Rect) Intersect(o Rect) Rect {
-	panic("not implemented")
+	x, y := max(r.X, o.X), max(r.Y, o.Y)
+	overlap := Size{W: min(r.Right(), o.Right()) - x, H: min(r.Bottom(), o.Bottom()) - y}
+	if overlap.Empty() {
+		return Rect{}
+	}
+	return Rect{Point: Point{X: x, Y: y}, Size: overlap}
 }
 
-// Union returns the smallest Rect containing both r and o.
+// Union returns the smallest Rect around both r and o. An empty one does not count.
 func (r Rect) Union(o Rect) Rect {
-	panic("not implemented")
+	if r.Empty() {
+		return o
+	}
+	if o.Empty() {
+		return r
+	}
+	x, y := min(r.X, o.X), min(r.Y, o.Y)
+	around := Size{W: max(r.Right(), o.Right()) - x, H: max(r.Bottom(), o.Bottom()) - y}
+	return Rect{Point: Point{X: x, Y: y}, Size: around}
 }
 
-// Inset shrinks r inward by e, clamping width and height to zero.
+// Inset returns r with e taken off its sides.
 func (r Rect) Inset(e Edges) Rect {
-	panic("not implemented")
+	r.X, r.Y, r.W, r.H = pack.Inset(r.X, r.Y, r.W, r.H, int64(e.Top), int64(e.Right), int64(e.Bottom), int64(e.Left))
+	return r
 }
 
-// InsetAll shrinks r uniformly by n cells on all four sides.
-func (r Rect) InsetAll(n int) Rect {
-	panic("not implemented")
-}
-
-// Edges holds four-sided cell spacing for padding, margin, and insets.
+// Edges is a length for each side of a box. A side that is not set is left to the component, so Edges{Top: 1} changes
+// the top alone.
 type Edges struct {
-	Top    int // Top edge spacing.
-	Right  int // Right edge spacing.
-	Bottom int // Bottom edge spacing.
-	Left   int // Left edge spacing.
+	Top    Dimension
+	Right  Dimension
+	Bottom Dimension
+	Left   Dimension
 }
 
-// All returns Edges with n on all four sides.
+// All returns Edges of n cells on every side. All(0) is no space at all, not Edges that are not set.
 func All(n int) Edges {
-	panic("not implemented")
+	return XY(n, n)
 }
 
-// XY returns symmetric horizontal and vertical Edges.
+// XY returns Edges of x cells left and right and y cells above and below, also where they are 0.
 func XY(x, y int) Edges {
-	panic("not implemented")
+	return Edges{Top: Cells(y), Right: Cells(x), Bottom: Cells(y), Left: Cells(x)}
 }
 
-// TRBL returns Edges with explicit top, right, bottom, and left values.
-func TRBL(t, r, b, l int) Edges {
-	panic("not implemented")
-}
+// Side is one or more sides of a box, combined with |. Two sides that meet name the corner between them.
+//
+// It is the one vocabulary for direction: the sides of a border, the side a dialog slides in from, the corner toasts
+// gather in, the corner light falls from, and where the focus moves.
+type Side uint8
 
-// Horizontal returns the sum of Left and Right.
-func (e Edges) Horizontal() int {
-	panic("not implemented")
-}
+// Sides of a box.
+const (
+	Top Side = 1 << iota
+	Right
+	Bottom
+	Left
+)
 
-// Vertical returns the sum of Top and Bottom.
-func (e Edges) Vertical() int {
-	panic("not implemented")
-}
-
-// Dimension represents an auto, fixed-cell, percentage, or clamped layout length.
-type Dimension struct{}
-
-// Auto returns an unconstrained automatic Dimension.
-func Auto() Dimension {
-	panic("not implemented")
-}
-
-// Cells returns a fixed-cell Dimension clamped to zero or greater.
-func Cells(n int) Dimension {
-	panic("not implemented")
-}
-
-// Pct returns a parent-relative percentage Dimension.
-func Pct(p float64) Dimension {
-	panic("not implemented")
-}
-
-// Clamp returns a Dimension bounded between minDim and maxDim around preferred.
-func Clamp(minDim, preferred, maxDim Dimension) Dimension {
-	panic("not implemented")
-}
-
-// IsAuto reports whether d is unconstrained.
-func (d Dimension) IsAuto() bool {
-	panic("not implemented")
-}
-
-// Resolve computes d in whole cells against parent, returning false when auto.
-func (d Dimension) Resolve(parent int) (int, bool) {
-	panic("not implemented")
-}
-
-// Opt holds an optional value that distinguishes an explicit zero from unset.
-type Opt[T any] struct {
-	Val T    // Stored value when Set is true.
-	Set bool // Reports whether Val was explicitly assigned.
-}
-
-// Some returns an Opt with Val set to v.
-func Some[T any](v T) Opt[T] {
-	panic("not implemented")
-}
-
-// OptInt is an optional integer value.
-type OptInt = Opt[int]
-
-// Int returns an OptInt set to v.
-func Int(v int) OptInt {
-	panic("not implemented")
+// Has reports whether s includes every side in o.
+func (s Side) Has(o Side) bool {
+	return s&o == o
 }

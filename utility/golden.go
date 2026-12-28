@@ -1,23 +1,20 @@
 package utility
 
-import "github.com/lotekrelay/matrix/graphics"
+import (
+	"image"
 
-// AssertGoldenText compares got against the text snapshot at path, or updates it when UPDATE_GOLDEN is set.
+	"github.com/lotekrelay/matrix/internal/sim/golden"
+)
+
+// AssertGoldenText fails the test if got is not the text in the file at path. With UPDATE_GOLDEN set in the environment
+// it writes the file.
 func AssertGoldenText(tb TB, path string, got string) {
-	panic("not implemented")
+	tb.Helper()
+	golden.Text(tb, path, got)
 }
 
-// AssertGoldenPNG compares fb pixel by pixel against the PNG at path, or updates it when UPDATE_GOLDEN is set.
-func AssertGoldenPNG(tb TB, path string, fb *graphics.Framebuffer) {
-	panic("not implemented")
-}
-
-// AssertGolden compares h.PlainText() against the golden text snapshot at path.
-func (h *Harness) AssertGolden(path string) {
-	panic("not implemented")
-}
-
-// AssertGoldenPNG renders h's framebuffer and compares it against the golden PNG at path.
-func (h *Harness) AssertGoldenPNG(path string, cellW, cellH int) {
-	panic("not implemented")
+// AssertGoldenPNG fails the test if got is not the image in the file at path, under the terms of [AssertGoldenText].
+func AssertGoldenPNG(tb TB, path string, got image.Image) {
+	tb.Helper()
+	golden.PNG(tb, path, got)
 }

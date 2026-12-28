@@ -1,39 +1,30 @@
 package event
 
-// KeyPhase selects which keyboard dispatch phase a listener subscribes to.
-type KeyPhase uint8
+import "github.com/lotekrelay/matrix/internal/keys"
 
-// Keyboard listener phases.
-const (
-	KeyPhaseBubble  KeyPhase = iota // Key presses not stopped by the focused subtree.
-	KeyPhaseCapture                 // Key presses intercepted before the focused element.
-	KeyPhaseRelease                 // Key release events not stopped by the focused subtree.
-)
-
-// ModMask is a bitmask of active keyboard or mouse modifier keys.
+// ModMask is a set of modifier keys.
 type ModMask uint8
 
-// Modifier key flags.
+// Modifier keys.
 const (
-	ModNone  ModMask = 0
-	ModShift ModMask = 1 << iota // Shift key.
-	ModAlt                       // Alt or Option key.
-	ModCtrl                      // Control key.
-	ModSuper                     // Super, Command, or Windows key.
+	ModShift ModMask = 1 << iota
+	ModAlt           // Alt, or Option.
+	ModCtrl
+	ModSuper // Super, Command, or Windows.
 )
 
-// Has reports whether every modifier bit in flag is set in m.
-func (m ModMask) Has(flag ModMask) bool {
-	panic("not implemented")
+// Has reports whether m includes every key in o.
+func (m ModMask) Has(o ModMask) bool {
+	return m&o == o
 }
 
-// Key identifies a logical keyboard key.
+// Key is a key by what it does.
 type Key uint16
 
-// Logical key constants.
+// Keys.
 const (
 	KeyUnknown Key = iota
-	KeyRune
+	KeyRune        // A key for a character, which is in KeyEvent.Rune.
 	KeyEnter
 	KeyTab
 	KeyBackTab
@@ -50,6 +41,7 @@ const (
 	KeyPageDown
 	KeyInsert
 	KeyDelete
+	KeyMenu // The key for a context menu.
 	KeyF1
 	KeyF2
 	KeyF3
@@ -76,27 +68,29 @@ const (
 	KeyF24
 )
 
-// KeyEvent reports a keyboard press, repeat, or release.
+// KeyEvent is a key going down, repeating or coming up.
 type KeyEvent struct {
-	Key         Key     // Logical key constant.
-	Rune        rune    // Printable character when Key is KeyRune.
-	ShiftedRune rune    // Shifted alternate character when reported by the terminal.
-	BaseRune    rune    // Unshifted base-layout character when reported by the terminal.
-	Text        string  // Associated UTF-8 text when reported by the terminal.
-	Mod         ModMask // Active modifier flags.
-	Repeat      bool    // True for key auto-repeat events.
-	Release     bool    // True for key release events.
+	Key         Key     // The key.
+	Rune        rune    // Character of a [KeyRune].
+	ShiftedRune rune    // Character it has with Shift, where the terminal tells.
+	BaseRune    rune    // Character it has in the standard layout, where the terminal tells.
+	Text        string  // Text it enters, where the terminal tells.
+	Mod         ModMask // Modifier keys that are held.
+	Repeat      bool    // Whether it repeats because it is held.
+	Release     bool    // Whether it came up.
 	Propagation
 }
 
-// String formats k in canonical "+"-joined shortcut form such as "ctrl+shift+k".
-func (k KeyEvent) String() string {
-	panic("not implemented")
+// Matches reports whether k is the key that pattern stands for, such as "ctrl+k", "shift+tab" or "?".
+func (k *KeyEvent) Matches(pattern string) bool {
+	return keys.Matches(pattern, keys.Key{
+		Code: uint16(k.Key), Rune: k.Rune, Shifted: k.ShiftedRune, Base: k.BaseRune, Text: k.Text, Mod: uint8(k.Mod),
+	})
 }
 
-// Matches reports whether k matches the canonical shortcut pattern.
-func (k KeyEvent) Matches(pattern string) bool {
-	panic("not implemented")
+// String returns the pattern that stands for k.
+func (k *KeyEvent) String() string {
+	return keys.Format(keys.Key{
+		Code: uint16(k.Key), Rune: k.Rune, Shifted: k.ShiftedRune, Text: k.Text, Mod: uint8(k.Mod),
+	})
 }
-
-func (KeyEvent) isInputEvent() {}

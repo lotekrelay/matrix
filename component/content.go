@@ -1,133 +1,136 @@
 package component
 
 import (
+	"context"
+	"image"
+
 	"github.com/lotekrelay/matrix/element"
-	"github.com/lotekrelay/matrix/graphics"
-	"github.com/lotekrelay/matrix/style"
+	"github.com/lotekrelay/matrix/internal/widget"
+	"github.com/lotekrelay/matrix/internal/widget/content"
+	"github.com/lotekrelay/matrix/internal/widget/list"
+	"github.com/lotekrelay/matrix/state"
+	"github.com/lotekrelay/matrix/text"
 )
 
-// DiffMode selects unified or side-by-side display in [DiffView].
-type DiffMode uint8
-
-// Diff layout modes.
-const (
-	DiffUnified DiffMode = iota // Single-column unified diff.
-	DiffSplit                   // Side-by-side diff collapsing to unified when narrow.
-)
-
-// String returns "unified" or "split".
-func (m DiffMode) String() string {
-	panic("not implemented")
+// Lines is how a component that shows text line by line annotates the lines.
+type Lines struct {
+	LineNumbers bool                                        // Shows line numbers, from 1.
+	Gutter      func(line int) element.Node                 // Draws what stands before a line, by its index.
+	Highlights  func(line int, content string) []text.Range // Returns the parts of a line to highlight.
 }
 
-// DiffViewProps configures a [DiffView].
-type DiffViewProps struct {
-	Unified       string      // Unified diff patch text; takes precedence over Old and New.
-	Old           string      // Original text diffed against New when Unified is empty.
-	New           string      // Updated text diffed against Old when Unified is empty.
-	FileName      string      // Header filename and syntax-highlighting hint.
-	Mode          DiffMode    // Unified or side-by-side layout.
-	SplitMinWidth int         // Minimum column width required for DiffSplit.
-	WordDiff      bool        // Highlight intraline token-level changes.
-	ShowGutter    *bool       // Show line-number gutters; nil defaults to true.
-	Collapsible   bool        // Allow collapsing individual diff hunks.
-	ContextLines  int         // Context lines around edits when diffing Old and New.
-	ID            string      // Container identifier.
-	Style         style.Style // Outer container style overrides.
-}
-
-// DiffView renders a syntax-highlighted unified or side-by-side diff.
-func DiffView(props DiffViewProps) *element.Element {
-	panic("not implemented")
-}
-
-// FilePickerProps configures a filesystem [FilePicker].
-type FilePickerProps struct {
-	Dir               string       // Semi-controlled directory path.
-	DefaultDir        string       // Initial directory when Dir is empty.
-	AllowedExtensions []string     // Case-insensitive extension allowlist for selectable files.
-	ShowHidden        bool         // Include hidden dotfiles and OS-hidden entries.
-	ShowSize          bool         // Show formatted file sizes on file rows.
-	ShowPermissions   bool         // Show file mode strings on each row.
-	FileAllowed       bool         // Allow selecting files.
-	DirAllowed        bool         // Allow selecting directories directly.
-	Height            int          // Container height in rows when Style.Height is auto.
-	ID                string       // Focus and element identifier.
-	AutoFocus         bool         // Claim focus automatically on mount.
-	Style             style.Style  // Outer surface style overrides.
-	OnSelect          func(string) // Called with the chosen path on activation.
-	OnHighlight       func(string) // Called with the highlighted entry path on cursor movement.
-}
-
-// FilePicker renders an interactive filesystem browser with filtering and hidden-file toggle.
-func FilePicker(props FilePickerProps) *element.Element {
-	panic("not implemented")
-}
-
-// InspectorProps configures a reflection-based [Inspector] tree viewer.
-type InspectorProps struct {
-	Value     any            // Go value inspected via reflection.
-	Label     string         // Root tree node label.
-	MaxDepth  int            // Maximum recursion depth before truncating.
-	MaxItems  int            // Maximum total reflected nodes generated.
-	ID        string         // Focus and element identifier.
-	AutoFocus bool           // Claim focus automatically on mount.
-	Style     style.Style    // Tree container style overrides.
-	OnSelect  func(TreeNode) // Called when tree selection changes.
-}
-
-// Inspector reflects Value into a navigable [Tree].
-func Inspector(props InspectorProps) *element.Element {
-	panic("not implemented")
-}
-
-// MarkdownProps configures a [Markdown] document viewer.
-type MarkdownProps struct {
-	Content         string                                 // CommonMark/GFM source text.
-	BaseURL         string                                 // Base URL used to resolve relative links.
-	MaxWidth        int                                    // Maximum line width in cells.
-	ShowLineNumbers bool                                   // Show line-number gutters in code blocks.
-	SoftWrapCode    bool                                   // Soft-wrap long lines inside code blocks.
-	Streaming       bool                                   // Render incomplete trailing blocks smoothly while streaming.
-	OnLinkClick     func(url string)                       // Called when a rendered link is clicked.
-	ImageLoader     func(src string) *graphics.Framebuffer // Optional loader resolving image sources to framebuffers.
-	Style           style.Style                            // Root column style overrides.
-	ID              string                                 // Root element identifier.
-}
-
-// Markdown incrementally parses and renders CommonMark and GFM content.
-func Markdown(props MarkdownProps) *element.Element {
-	panic("not implemented")
-}
-
-// CodeBlockProps configures a standalone [CodeBlock].
+// CodeBlockProps are the props of a [CodeBlock].
 type CodeBlockProps struct {
-	Code            string       // Source code text to highlight.
-	Lang            string       // Language name or filename hint.
-	ShowLineNumbers bool         // Show a 1-based line-number gutter.
-	SoftWrap        bool         // Wrap long lines instead of clipping.
-	Header          element.Node // Custom header node replacing the default language label.
-	Style           style.Style  // Container style overrides.
-	ID              string       // Container identifier.
+	Props
+	Lines
+	Code     string       // The code.
+	Language string       // Name of its language, or of a file in it.
+	Header   element.Node // Shown above the code; nil names the language.
 }
 
-// CodeBlock renders syntax-highlighted source code with optional line numbers and wrapping.
+// CodeBlock shows code with syntax highlighting. Lines that do not fit are cut off unless its TextWrap wraps them.
 func CodeBlock(props CodeBlockProps) *element.Element {
-	panic("not implemented")
+	return content.CodeBlock(content.CodeBlockProps{
+		Props: widget.Props(props.Props), Lines: widget.Lines(props.Lines), Code: props.Code, Language: props.Language,
+		Header: props.Header,
+	})
 }
 
-// SelectableProps configures a [Selectable] text-selection wrapper.
+// MarkdownProps are the props of a [Markdown].
+type MarkdownProps struct {
+	Props
+	Content     string                                                     // The document, in CommonMark or GitHub Flavored Markdown.
+	BaseURL     string                                                     // URL that relative links and images start from.
+	Streaming   bool                                                       // Content is still being written, so what is unfinished at its end is shown as it is going to be.
+	LineNumbers bool                                                       // Shows line numbers in code blocks.
+	WrapCode    bool                                                       // Wraps long lines in code blocks.
+	OnLinkClick func(url string)                                           // Called on a click on a link, in place of opening it.
+	LoadImage   func(ctx context.Context, src string) (image.Image, error) // Loads an image; nil shows its description instead.
+}
+
+// Markdown shows a formatted document.
+func Markdown(props MarkdownProps) *element.Element {
+	return content.Markdown(content.MarkdownProps{
+		Props: widget.Props(props.Props), Content: props.Content, BaseURL: props.BaseURL, Streaming: props.Streaming,
+		LineNumbers: props.LineNumbers, WrapCode: props.WrapCode, OnLinkClick: props.OnLinkClick,
+		LoadImage: props.LoadImage,
+	})
+}
+
+// DiffViewProps are the props of a [DiffView].
+type DiffViewProps struct {
+	Props
+	Patch         string // The changes as a unified diff. It goes before Old and New.
+	Old           string // Text before the changes.
+	New           string // Text after the changes.
+	FileName      string // Name of the file, for the heading and the syntax highlighting.
+	Split         bool   // Shows the old text beside the new, not above it, where there is room.
+	SplitMinWidth int    // Fewest columns that Split needs.
+	WordDiff      bool   // Highlights what differs within a line.
+	Collapsible   bool   // Lets the user hide single changes.
+	ContextLines  int    // Unchanged lines to show around a change of Old to New.
+	NoGutter      bool   // Leaves out the line numbers.
+}
+
+// DiffView shows the changes from one text to another.
+func DiffView(props DiffViewProps) *element.Element {
+	return content.DiffView(content.DiffViewProps{
+		Props: widget.Props(props.Props), Patch: props.Patch, Old: props.Old, New: props.New, FileName: props.FileName,
+		Split: props.Split, SplitMinWidth: props.SplitMinWidth, WordDiff: props.WordDiff, Collapsible: props.Collapsible,
+		ContextLines: props.ContextLines, NoGutter: props.NoGutter,
+	})
+}
+
+// LineRange is the lines of a text from Start up to End, counted from 0.
+type LineRange struct {
+	Start int // First line.
+	End   int // Line after the last.
+}
+
+// StreamProps are the props of a [Stream].
+type StreamProps struct {
+	Props
+	Lines
+	Content  []string              // The lines. Add to the end and drop from the front to keep what is known of the others.
+	ANSI     bool                  // Reads colors and links from the escape sequences in the lines.
+	Search   Filter                // Search field for the lines. It moves from match to match and hides none.
+	Selected state.Prop[LineRange] // Lines that are selected. The key y copies them.
+}
+
+// Stream shows a log. It stays at the end while lines are added, unless the user has scrolled up.
+func Stream(props StreamProps) *element.Element {
+	return content.Stream(content.StreamProps[LineRange]{
+		Props: widget.Props(props.Props), Lines: widget.Lines(props.Lines), Content: props.Content, ANSI: props.ANSI,
+		Search: widget.Filter(props.Search), Selected: props.Selected,
+	})
+}
+
+// SelectableProps are the props of a [Selectable].
 type SelectableProps struct {
-	ID            string                       // Focus and element identifier.
-	Focusable     bool                         // Enable keyboard caret navigation and selection.
-	AutoFocus     bool                         // Claim focus automatically when Focusable is true.
-	CopyOnRelease bool                         // Copy selected text automatically on mouse release.
-	OnSelect      func(string)                 // Called whenever the selected text changes.
-	OnCopy        func(text string, err error) // Called after copying selected text to the clipboard.
-	Style         style.Style                  // Wrapper layout overrides.
+	Props
+	CopyOnRelease bool              // Copies the selection when the mouse button is released.
+	OnSelect      func(text string) // Called when the selection has changed.
 }
 
-// Selectable enables drag and keyboard text selection over read-only child elements.
+// Selectable lets the user select text in children with the mouse, and with the keys if it is Focusable. OnCopy can
+// change what is copied.
 func Selectable(props SelectableProps, children ...element.Node) *element.Element {
-	panic("not implemented")
+	return content.Selectable(content.SelectableProps{
+		Props: widget.Props(props.Props), CopyOnRelease: props.CopyOnRelease, OnSelect: props.OnSelect,
+	}, children...)
+}
+
+// InspectorProps are the props of an [Inspector].
+type InspectorProps struct {
+	Props
+	Value    any // The value to show.
+	MaxDepth int // Most levels to go into it.
+	MaxItems int // Most values to show.
+}
+
+// Inspector shows any Go value as a [Tree] of its parts.
+func Inspector(props InspectorProps) *element.Element {
+	return list.Inspector(list.InspectorProps{
+		Props: widget.Props(props.Props), Value: props.Value, MaxDepth: props.MaxDepth, MaxItems: props.MaxItems,
+	})
 }

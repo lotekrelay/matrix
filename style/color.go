@@ -1,131 +1,121 @@
 package style
 
-// Sentinel colors for unset, terminal-default, and transparent slots.
-var (
-	NoColor      Color // Unset color; inherits from parent or terminal defaults.
-	DefaultColor Color // Terminal default foreground or background (SGR 39/49).
-	Transparent  Color // Fully transparent color.
+import (
+	"image/color"
+
+	"github.com/lotekrelay/matrix/internal/chroma"
+	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// Default seed palette colors used to derive built-in themes.
-var (
-	NeoWhite       Color // Pure white seed.
-	NeoWhiteSoft   Color // Soft off-white seed.
-	NeoBlack       Color // Pure black seed.
-	NeoGrey        Color // Base grey seed.
-	NeoGreyDark    Color // Secondary grey seed.
-	NeoBlue        Color // Primary blue seed.
-	NeoBlueDark    Color // Dark-surface blue seed.
-	NeoPurple      Color // Base purple seed.
-	NeoPurpleLight Color // Lightened purple seed.
-	NeoRed         Color // Base red seed.
-	NeoRedLight    Color // Lightened red seed.
-	NeoOrange      Color // Base orange seed.
-	NeoOrangeLight Color // Lightened orange seed.
-	NeoGreen       Color // Base green seed.
-	NeoGreenLight  Color // Lightened green seed.
+// Color is one of the terminal's own colors, or any sRGB or OKLCH color with alpha.
+//
+// A plain number is an RGB color, so FG: 0x7AA2F7 needs no constructor. Zero is [NoColor], so black is written
+// [Black]. A Color is a [color.Color], and reads and writes as text, so images and config files take it as it is.
+type Color uint64
+
+var _ color.Color = NoColor
+
+// Named colors. The top byte of a Color tells its kind; without one it is plain RGB.
+const (
+	NoColor      Color = 0        // Not set: inherited, or left to the component.
+	Black        Color = 1 << 56  // Black, where a plain 0 would be NoColor.
+	White        Color = 0xFFFFFF // White.
+	DefaultColor Color = 2 << 56  // The terminal's own foreground or background.
+	Transparent  Color = 3 << 56  // Nothing: what is behind shows through.
 )
 
-// Color represents a terminal color in sRGB, ANSI palette, or OKLCH form.
-type Color struct {
-	R     uint8 // Red channel.
-	G     uint8 // Green channel.
-	B     uint8 // Blue channel.
-	A     uint8 // Alpha channel in [0, 255].
-	Index uint8 // Palette index for ANSI16 or ANSI256 colors.
-}
-
-// RGB returns an opaque 24-bit sRGB Color.
+// RGB returns an opaque color from its sRGB channels.
 func RGB(r, g, b uint8) Color {
-	panic("not implemented")
+	return Color(pack.RGB(r, g, b))
 }
 
-// RGBA returns a 32-bit sRGB Color with alpha a.
-func RGBA(r, g, b, a uint8) Color {
-	panic("not implemented")
-}
-
-// ANSI16 returns a 4-bit ANSI palette Color for idx in [0, 15].
-func ANSI16(idx uint8) Color {
-	panic("not implemented")
-}
-
-// ANSI256 returns an 8-bit xterm-256 palette Color for idx.
-func ANSI256(idx uint8) Color {
-	panic("not implemented")
-}
-
-// Hex parses a #RGB, #RGBA, #RRGGBB, or #RRGGBBAA string, returning NoColor on invalid input.
-func Hex(s string) Color {
-	panic("not implemented")
-}
-
-// OKLCH returns an opaque Color from OKLCH lightness, chroma, and hue degrees.
+// OKLCH returns an opaque color from its perceptual lightness in [0, 1], chroma, and hue in degrees.
 func OKLCH(l, c, h float64) Color {
-	panic("not implemented")
+	return Color(chroma.OKLCH(l, c, h))
 }
 
-// OKLCHA returns a Color from OKLCH coordinates and alpha in [0, 1].
-func OKLCHA(l, c, h, a float64) Color {
-	panic("not implemented")
+// ANSI returns a color of the terminal's palette: its 16 own colors, then the fixed ones from 16 on.
+func ANSI(index uint8) Color {
+	return Color(pack.ANSI(index))
 }
 
-// IsSet reports whether c is configured rather than NoColor.
-func (c Color) IsSet() bool {
-	panic("not implemented")
+// LightDark returns a color that turns into light under a [Light] theme and into dark under a [Dark] one, like CSS
+// light-dark().
+func LightDark(light, dark Color) Color {
+	return Color(pack.LightDark(uint64(light), uint64(dark)))
 }
 
-// IsDefault reports whether c represents the opaque terminal default color.
-func (c Color) IsDefault() bool {
-	panic("not implemented")
+// ParseColor reads a color in the notation of [Color.String], or as #rgb, #rgba, #rrggbb or #rrggbbaa.
+func ParseColor(s string) (Color, error) {
+	c, err := chroma.Parse(s)
+	return Color(c), err
 }
 
-// IsOpaque reports whether c has full alpha (255).
-func (c Color) IsOpaque() bool {
-	panic("not implemented")
+// Mix returns the color a share t in [0, 1] of the way from a to b.
+func Mix(a, b Color, t float64) Color {
+	return Color(chroma.Mix(uint64(a), uint64(b), t))
 }
 
-// ToOKLCH converts c to OKLCH lightness, chroma, hue degrees, and alpha.
-func (c Color) ToOKLCH() (l, ch, h, a float64) {
-	panic("not implemented")
-}
-
-// DeltaL returns c with its OKLCH lightness shifted by dl.
-func (c Color) DeltaL(dl float64) Color {
-	panic("not implemented")
-}
-
-// Alpha returns a copy of c with alpha clamped to [0, 1].
-func (c Color) Alpha(a float64) Color {
-	panic("not implemented")
-}
-
-// Luminance returns the WCAG relative linear sRGB luminance of c.
-func (c Color) Luminance() float64 {
-	panic("not implemented")
-}
-
-// BlendOver composites c over dst using straight-alpha source-over blending.
-func (c Color) BlendOver(dst Color) Color {
-	panic("not implemented")
-}
-
-// HexString formats the RGB channels of c as lowercase #rrggbb.
-func (c Color) HexString() string {
-	panic("not implemented")
-}
-
-// String returns a human-readable representation of c.
-func (c Color) String() string {
-	panic("not implemented")
-}
-
-// Mix interpolates a toward b by ratio in [0, 1].
-func Mix(a, b Color, ratio float64) Color {
-	panic("not implemented")
-}
-
-// Gradient evaluates an evenly spaced multi-stop gradient at t in [0, 1].
+// Gradient returns the color at t in [0, 1] along evenly spaced stops.
 func Gradient(t float64, stops ...Color) Color {
-	panic("not implemented")
+	return Color(chroma.Gradient(t, stops))
+}
+
+// RGBA returns the premultiplied 16-bit channels of c, as [color.Color] has them.
+func (c Color) RGBA() (r, g, b, a uint32) {
+	return c.NRGBA().RGBA()
+}
+
+// NRGBA returns the 8-bit sRGB channels of c.
+func (c Color) NRGBA() color.NRGBA {
+	return chroma.NRGBA(uint64(c))
+}
+
+// ToOKLCH returns the perceptual lightness, chroma, hue in degrees, and alpha of c.
+func (c Color) ToOKLCH() (l, ch, h, a float64) {
+	return chroma.ToOKLCH(uint64(c))
+}
+
+// Alpha returns c with alpha a in [0, 1].
+func (c Color) Alpha(a float64) Color {
+	return Color(chroma.Alpha(uint64(c), a))
+}
+
+// DeltaL returns c with its perceptual lightness moved by dl.
+func (c Color) DeltaL(dl float64) Color {
+	return Color(chroma.DeltaL(uint64(c), dl))
+}
+
+// Luminance returns the relative luminance of c as WCAG contrast is computed from.
+func (c Color) Luminance() float64 {
+	return chroma.Luminance(uint64(c))
+}
+
+// BlendOver returns c laid over dst.
+func (c Color) BlendOver(dst Color) Color {
+	return Color(chroma.BlendOver(uint64(c), uint64(dst)))
+}
+
+// Hex returns the sRGB channels of c as #rrggbb.
+func (c Color) Hex() string {
+	return chroma.Hex(uint64(c))
+}
+
+// String returns c in the notation it was made in, such as "#7aa2f7", "oklch(0.7 0.1 260)" or "ansi(4)".
+func (c Color) String() string {
+	return chroma.String(uint64(c))
+}
+
+// MarshalText writes c as [Color.String] does.
+func (c Color) MarshalText() ([]byte, error) {
+	return []byte(c.String()), nil
+}
+
+// UnmarshalText reads c as [ParseColor] does.
+func (c *Color) UnmarshalText(text []byte) error {
+	parsed, err := ParseColor(string(text))
+	if err == nil {
+		*c = parsed
+	}
+	return err
 }

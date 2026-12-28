@@ -1,44 +1,56 @@
 package utility
 
-import "os"
+import (
+	"image"
+	"os"
 
-// PTY wraps an OS pseudo-terminal for testing live TTY backends.
+	"github.com/lotekrelay/matrix/internal/sim/pty"
+	"github.com/lotekrelay/matrix/style"
+)
+
+// PTY is a pseudo-terminal of the operating system.
 type PTY struct {
-	Slave *os.File // Slave TTY descriptor on Unix; nil on platforms without a slave file.
+	Slave *os.File // The end that a program runs on; nil where it is not a file.
+
+	p *pty.PTY
 }
 
-// OpenPTY opens a platform PTY, starts reading output, and registers [PTY.Close] on tb.
-// It returns (nil, false) when PTY support is unavailable on the current platform.
+// OpenPTY opens a PTY until the end of the test. It returns false where the system has none.
 func OpenPTY(tb TB) (*PTY, bool) {
-	panic("not implemented")
+	tb.Helper()
+	p, ok := pty.Open(tb)
+	if !ok {
+		return nil, false
+	}
+	return &PTY{Slave: p.Slave, p: p}, true
 }
 
-// Close stops output capture and closes the PTY handles.
+// Close closes p before the test is over.
 func (p *PTY) Close() error {
-	panic("not implemented")
+	return p.p.Close()
 }
 
-// SetSize updates the PTY cell and pixel dimensions.
-func (p *PTY) SetSize(cols, rows, widthPx, heightPx int) {
-	panic("not implemented")
+// SetSize gives p another size, with cells of the given size in pixels.
+func (p *PTY) SetSize(size style.Size, cell image.Point) {
+	p.p.SetSize(size, cell)
 }
 
-// Type writes raw input bytes to the host side of the PTY.
+// Type sends input to the program.
 func (p *PTY) Type(input string) {
-	panic("not implemented")
+	p.p.Type(input)
 }
 
-// Output returns all raw output bytes captured from the PTY so far.
+// Output returns everything the program has written.
 func (p *PTY) Output() string {
-	panic("not implemented")
+	return p.p.Output()
 }
 
-// WaitOutput polls Output until substr appears or a timeout fails the test.
-func (p *PTY) WaitOutput(substr string) {
-	panic("not implemented")
+// WaitOutput waits until the program has written want.
+func (p *PTY) WaitOutput(want string) {
+	p.p.WaitOutput(want)
 }
 
-// Raw reports whether the PTY is currently in raw mode.
+// Raw reports whether p is in raw mode.
 func (p *PTY) Raw() bool {
-	panic("not implemented")
+	return p.p.Raw()
 }

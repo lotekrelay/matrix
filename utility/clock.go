@@ -1,44 +1,52 @@
 package utility
 
-import "time"
+import (
+	"time"
 
-// DefaultEpoch is the starting timestamp used by [NewClock] when passed a zero [time.Time].
+	"github.com/lotekrelay/matrix/app"
+	"github.com/lotekrelay/matrix/internal/sim/clock"
+	"github.com/lotekrelay/matrix/state"
+)
+
+// DefaultEpoch is the time a [Clock] starts at if it is given none.
 var DefaultEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// Clock is a deterministic virtual [app.Clock] driven by [Clock.Advance].
-type Clock struct{}
+// Clock is a clock that moves only when it is told to.
+type Clock struct{ c *clock.Clock }
 
-// NewClock returns a virtual [Clock] starting at start, or [DefaultEpoch] if start is zero.
+var _ app.Clock = (*Clock)(nil)
+
+// NewClock returns a clock that shows start, or [DefaultEpoch] if start is zero.
 func NewClock(start time.Time) *Clock {
-	panic("not implemented")
+	return &Clock{clock.New(start, DefaultEpoch)}
 }
 
-// Now returns the current virtual timestamp.
+// Now returns the time that c shows.
 func (c *Clock) Now() time.Time {
-	panic("not implemented")
+	return c.c.Now()
 }
 
-// AfterFunc schedules fn once at Now() + d and returns a cancel function.
-func (c *Clock) AfterFunc(d time.Duration, fn func()) func() {
-	panic("not implemented")
+// AfterFunc calls fn once c has moved on by d.
+func (c *Clock) AfterFunc(d time.Duration, fn func()) state.Cleanup {
+	return c.c.AfterFunc(d, fn)
 }
 
-// Every schedules fn repeatedly every d and returns a cancel function.
-func (c *Clock) Every(d time.Duration, fn func()) func() {
-	panic("not implemented")
+// Every calls fn each time c has moved on by d.
+func (c *Clock) Every(d time.Duration, fn func()) state.Cleanup {
+	return c.c.Every(d, fn)
 }
 
-// Advance moves virtual time forward by d, firing all due timers in chronological order.
+// Advance moves c on by d and calls what comes due on the way, in order.
 func (c *Clock) Advance(d time.Duration) {
-	panic("not implemented")
+	c.c.Advance(d)
 }
 
-// NextDeadline returns the earliest pending timer deadline, or false if none are scheduled.
+// NextDeadline returns when something is due next, or false if nothing is.
 func (c *Clock) NextDeadline() (time.Time, bool) {
-	panic("not implemented")
+	return c.c.NextDeadline()
 }
 
-// PendingCount returns the number of active pending timers and intervals.
+// PendingCount returns how many calls are waiting.
 func (c *Clock) PendingCount() int {
-	panic("not implemented")
+	return c.c.PendingCount()
 }

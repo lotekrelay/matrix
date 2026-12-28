@@ -3,101 +3,84 @@ package event
 import (
 	"time"
 
+	"github.com/lotekrelay/matrix/element"
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Event is an input event dispatched through the runtime event loop.
+// Event is any event of this package. They are always passed as pointers.
 type Event interface {
-	isInputEvent()
+	StopPropagation()
+	PropagationStopped() bool
+	PreventDefault()
+	DefaultPrevented() bool
+	event()
 }
 
-// Phase identifies the current stage of event propagation.
+// Phase is how far an event is on its way through the tree.
 type Phase uint8
 
-// Event propagation phases.
+// Phases.
 const (
-	PhaseNone    Phase = iota // Event is not being propagated.
-	PhaseCapture              // Top-down traversal toward Target.
-	PhaseTarget               // Handler execution on Target itself.
-	PhaseBubble               // Bottom-up traversal from Target to root.
+	PhaseNone    Phase = iota // Not on its way.
+	PhaseCapture              // On its way down to the target.
+	PhaseTarget               // At the target.
+	PhaseBubble               // On its way back up.
 )
 
-// Target describes a mounted element referenced by an event's propagation fields.
-type Target interface {
-	ID() string
-	Tag() string
-	Bounds() style.Rect
-}
-
-// Propagation holds dispatch metadata and flow-control state shared across input events.
+// Propagation is what all events have in common: the elements they are about, and their way through the tree.
 type Propagation struct {
-	Target        Target    // Deepest element targeted by the event.
-	CurrentTarget Target    // Element whose handler is currently running.
-	Phase         Phase     // Active propagation phase.
-	TimeStamp     time.Time // Dispatch timestamp recorded by the runtime.
+	Target        *element.Host // Element that the event is for.
+	CurrentTarget *element.Host // Element whose handler is running.
+	RelatedTarget *element.Host // Element that the focus, the mouse or what is dragged has come from or goes to, if there is one.
+	Phase         Phase         // How far the event is.
+	TimeStamp     time.Time     // When it happened.
+
+	stopped   bool
+	prevented bool
 }
 
-// StopPropagation halts delivery to remaining handlers and root subscribers.
+// StopPropagation keeps the event from all handlers that are still to come.
 func (p *Propagation) StopPropagation() {
-	panic("not implemented")
+	p.stopped = true
 }
 
-// PropagationStopped reports whether StopPropagation has been called.
+// PropagationStopped reports whether StopPropagation was called.
 func (p *Propagation) PropagationStopped() bool {
-	panic("not implemented")
+	return p.stopped
 }
 
-// PreventDefault suppresses the runtime's default action for the event.
+// PreventDefault keeps Matrix from doing what it does after the handlers, such as to move the focus on Tab.
 func (p *Propagation) PreventDefault() {
-	panic("not implemented")
+	p.prevented = true
 }
 
-// DefaultPrevented reports whether PreventDefault has been called.
+// DefaultPrevented reports whether PreventDefault was called.
 func (p *Propagation) DefaultPrevented() bool {
-	panic("not implemented")
+	return p.prevented
 }
 
-// FocusDirection selects a cardinal direction for spatial focus movement.
-type FocusDirection uint8
+func (*Propagation) event() {}
 
-// Spatial focus directions.
-const (
-	FocusUp FocusDirection = iota
-	FocusDown
-	FocusLeft
-	FocusRight
-)
-
-// FocusEvent reports that an element gained or lost keyboard focus.
+// FocusEvent is an element getting or losing the focus.
 type FocusEvent struct {
-	RelatedTarget Target // Element losing or gaining focus alongside Target.
 	Propagation
 }
 
-// PasteEvent carries text received from a bracketed paste sequence.
-type PasteEvent struct {
-	Text string // Raw pasted text.
+// ClipboardEvent is text on its way to or from the clipboard.
+type ClipboardEvent struct {
+	Text string // The text. A handler for copy or cut can put another one in its place.
 	Propagation
 }
 
-func (PasteEvent) isInputEvent() {}
+// TransitionEvent is the end of a movement that [style.Style.Transition] has caused.
+type TransitionEvent struct {
+	Elapsed time.Duration // Time that it took.
+	Propagation
+}
 
-// ResizeEvent reports a change in terminal viewport dimensions.
+// ResizeEvent is the terminal getting another size.
 type ResizeEvent struct {
-	Width   int  // New viewport width in cells.
-	Height  int  // New viewport height in cells.
-	Resumed bool // True when emitted upon terminal resume from suspend or exec.
-}
-
-func (ResizeEvent) isInputEvent() {}
-
-// DroppedPath represents an existing filesystem path parsed from dropped paste text.
-type DroppedPath struct {
-	Path  string // Cleaned path on disk.
-	IsDir bool   // Reports whether Path is a directory.
-}
-
-// ParseDroppedPaths extracts existing file and directory paths from pasted drop text.
-func ParseDroppedPaths(text string) []DroppedPath {
-	panic("not implemented")
+	style.Size      // The new size.
+	Resumed    bool // The program has just got the terminal back, which may have changed meanwhile.
+	Propagation
 }

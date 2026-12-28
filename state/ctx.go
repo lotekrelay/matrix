@@ -1,49 +1,37 @@
 package state
 
-import "github.com/lotekrelay/matrix/element"
+import "github.com/lotekrelay/matrix/internal/fiber"
 
-// OnMount is a dependency sentinel that runs an effect or memo only on mount.
-var OnMount any = onMountKey{}
+// Ctx is one render of one component. Hooks take it first. It must not be used once the component has returned.
+type Ctx struct {
+	r *fiber.Render
+}
 
-// Cleanup is a teardown or unsubscribe callback returned by effects, timers, and stores.
+func init() { fiber.NewCtx = func(r *fiber.Render) any { return &Ctx{r} } }
+
+// Cleanup undoes what an effect, a subscription or a ref has set up. It may be nil.
 type Cleanup = func()
 
-// Ref stores a mutable value across renders without triggering re-renders.
-type Ref[T any] struct {
-	Current T // Mutable value preserved across renders.
+// CaptureOwnerStack returns the components that created the one that is rendering, or the one that the effect or event
+// handler belongs to, from the innermost out. It is empty anywhere else.
+func CaptureOwnerStack() string {
+	return fiber.CaptureOwnerStack()
 }
 
-// Ctx carries render-phase hook state passed to functional components.
-type Ctx struct{}
-
-// Children returns the normalized child nodes passed to the current component.
-func (c *Ctx) Children() []element.Node {
-	panic("not implemented")
+// Deps decides when an effect runs again, and when something that is remembered is computed again.
+type Deps struct {
+	mounted bool // They have an end: values, or none at all.
+	values  []any
 }
 
-// FlushSync executes fn on the urgent update lane without waiting for paint.
-func FlushSync(c *Ctx, fn func()) {
-	panic("not implemented")
-}
+// Deps without values.
+var (
+	OnCommit Deps                  // After every commit. It is the zero Deps.
+	OnMount  = Deps{mounted: true} // Once, when the component mounts.
+)
 
-// Component registers a component identity for fn and returns a typed element constructor.
-func Component[P any](fn func(c *Ctx, props P) element.Node) func(props P, children ...element.Node) *element.Element {
-	panic("not implemented")
+// On returns Deps for whenever one of values has changed. Values are compared by their content, except for pointers,
+// channels and functions, which are compared by identity.
+func On(values ...any) Deps {
+	return Deps{mounted: true, values: values}
 }
-
-// View registers a props-free component for fn and returns an element constructor.
-func View(fn func(c *Ctx) element.Node) func(children ...element.Node) *element.Element {
-	panic("not implemented")
-}
-
-// Memo registers a component that skips re-renders when props and children are equal.
-func Memo[P any](fn func(c *Ctx, props P) element.Node, compare ...func(prev, next P) bool) func(props P, children ...element.Node) *element.Element {
-	panic("not implemented")
-}
-
-// Generic creates a functional component element for generic helpers keyed by P's type.
-func Generic[P any](props P, fn func(c *Ctx, props P) element.Node, children ...element.Node) *element.Element {
-	panic("not implemented")
-}
-
-type onMountKey struct{}

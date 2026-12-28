@@ -3,143 +3,121 @@ package utility
 import (
 	"github.com/lotekrelay/matrix/app"
 	"github.com/lotekrelay/matrix/event"
+	"github.com/lotekrelay/matrix/internal/sim/term"
+	"github.com/lotekrelay/matrix/style"
 )
 
-// Terminal is an in-memory mock implementing [app.Terminal], [app.CapabilityNegotiator],
-// [app.ModeSetter], and [app.ClipboardReader].
-type Terminal struct{}
+// Terminal is a terminal in memory. It records what it is told, and has everything that an [app.Terminal] can have.
+type Terminal struct{ t *term.Terminal }
 
-// NewTerminal returns a mock [Terminal] with initial size w by h (defaulting to 80x24).
-func NewTerminal(w, h int) *Terminal {
-	panic("not implemented")
+var (
+	_ app.Terminal             = (*Terminal)(nil)
+	_ app.CapabilityNegotiator = (*Terminal)(nil)
+	_ app.ModeSetter           = (*Terminal)(nil)
+	_ app.ClipboardAccess      = (*Terminal)(nil)
+)
+
+// NewTerminal returns a terminal of the given size, or of 80 by 24 cells if it is empty.
+func NewTerminal(size style.Size) *Terminal {
+	return &Terminal{term.New(size)}
 }
 
-// EnterRaw records that the terminal entered raw mode.
+// EnterRaw puts t in raw mode.
 func (t *Terminal) EnterRaw() error {
-	panic("not implemented")
+	return t.t.EnterRaw()
 }
 
-// Restore records that the terminal exited raw mode.
+// Restore takes t out of raw mode.
 func (t *Terminal) Restore() error {
-	panic("not implemented")
+	return t.t.Restore()
 }
 
-// RawMode reports whether raw mode is currently active.
-func (t *Terminal) RawMode() bool {
-	panic("not implemented")
+// Raw reports whether t is in raw mode.
+func (t *Terminal) Raw() bool {
+	return t.t.Raw()
 }
 
-// SetModes records the active terminal modes from [app.ModeSetter].
-func (t *Terminal) SetModes(modes app.TerminalModes) {
-	panic("not implemented")
+// SetModes puts t in modes.
+func (t *Terminal) SetModes(modes app.Modes) {
+	t.t.SetModes(modes)
 }
 
-// AltScreen reports whether alternate screen mode is recorded as active.
-func (t *Terminal) AltScreen() bool {
-	panic("not implemented")
+// Modes returns the modes that t is in.
+func (t *Terminal) Modes() app.Modes {
+	return t.t.Modes()
 }
 
-// Size returns the simulated viewport width and height in cells.
-func (t *Terminal) Size() (int, int, error) {
-	panic("not implemented")
+// Size returns the number of cells.
+func (t *Terminal) Size() (style.Size, error) {
+	return t.t.Size()
 }
 
-// SetSize updates the simulated dimensions and queues an [event.ResizeEvent].
-func (t *Terminal) SetSize(w, h int) {
-	panic("not implemented")
+// SetSize gives t another size and reports it.
+func (t *Terminal) SetSize(size style.Size) {
+	t.t.SetSize(size)
 }
 
-// PushInput queues raw input bytes to be returned by [Terminal.Read].
-func (t *Terminal) PushInput(data []byte) {
-	panic("not implemented")
-}
-
-// Read copies queued input bytes into p, returning [io.EOF] once closed and drained.
-func (t *Terminal) Read(p []byte) (int, error) {
-	panic("not implemented")
-}
-
-// Write appends p to the captured output buffer and pushes any [Terminal.Respond] reply into input.
-func (t *Terminal) Write(p []byte) (int, error) {
-	panic("not implemented")
-}
-
-// Respond registers a write observer that returns simulated terminal replies for written bytes.
-func (t *Terminal) Respond(fn func(written []byte) []byte) {
-	panic("not implemented")
-}
-
-// Output returns all output bytes written since creation or the last reset.
-func (t *Terminal) Output() string {
-	panic("not implemented")
-}
-
-// OutputLen returns the byte length of the captured output buffer.
-func (t *Terminal) OutputLen() int {
-	panic("not implemented")
-}
-
-// TakeOutput returns all captured output bytes and clears the output buffer.
-func (t *Terminal) TakeOutput() string {
-	panic("not implemented")
-}
-
-// ResetOutput clears the captured output buffer.
-func (t *Terminal) ResetOutput() {
-	panic("not implemented")
-}
-
-// ResizeCh returns the channel delivering simulated resize events.
+// ResizeCh delivers every new size.
 func (t *Terminal) ResizeCh() <-chan event.ResizeEvent {
-	panic("not implemented")
+	return t.t.ResizeCh()
 }
 
-// ColorProfile returns the simulated [app.ColorProfile].
-func (t *Terminal) ColorProfile() app.ColorProfile {
-	panic("not implemented")
-}
-
-// Capabilities returns the simulated [app.Capabilities].
+// Capabilities returns what t can do.
 func (t *Terminal) Capabilities() app.Capabilities {
-	panic("not implemented")
+	return t.t.Capabilities()
 }
 
-// SetCapabilities replaces the simulated capabilities and color profile.
-func (t *Terminal) SetCapabilities(caps app.Capabilities) {
-	panic("not implemented")
-}
-
-// ApplyCapabilities implements [app.CapabilityNegotiator] by applying caps.
+// ApplyCapabilities has t be able to do what caps says.
 func (t *Terminal) ApplyCapabilities(caps app.Capabilities) {
-	panic("not implemented")
+	t.t.ApplyCapabilities(caps)
 }
 
-// SetTitle records the terminal window title.
-func (t *Terminal) SetTitle(title string) error {
-	panic("not implemented")
+// PushInput has data be read next.
+func (t *Terminal) PushInput(data []byte) {
+	t.t.PushInput(data)
 }
 
-// Title returns the most recent title passed to [Terminal.SetTitle].
+// Read reads what was pushed. It returns [io.EOF] when t is closed and nothing is left.
+func (t *Terminal) Read(p []byte) (int, error) {
+	return t.t.Read(p)
+}
+
+// Write records p, and pushes what the function given to [Terminal.Respond] answers.
+func (t *Terminal) Write(p []byte) (int, error) {
+	return t.t.Write(p)
+}
+
+// Respond has fn answer everything that is written.
+func (t *Terminal) Respond(fn func(written []byte) []byte) {
+	t.t.Respond(fn)
+}
+
+// Output returns everything that was written since the last [Terminal.TakeOutput].
+func (t *Terminal) Output() string {
+	return t.t.Output()
+}
+
+// TakeOutput returns what [Terminal.Output] does and forgets it.
+func (t *Terminal) TakeOutput() string {
+	return t.t.TakeOutput()
+}
+
+// Title returns the title of the window.
 func (t *Terminal) Title() string {
-	panic("not implemented")
+	return t.t.Title()
 }
 
-// CopyClipboard stores text in the simulated clipboard.
-func (t *Terminal) CopyClipboard(text string) error {
-	panic("not implemented")
-}
-
-// Clipboard returns the simulated clipboard contents.
-func (t *Terminal) Clipboard() string {
-	panic("not implemented")
-}
-
-// ReadClipboard implements [app.ClipboardReader], returning the stored clipboard text.
+// ReadClipboard returns the text on the clipboard.
 func (t *Terminal) ReadClipboard() (string, error) {
-	panic("not implemented")
+	return t.t.ReadClipboard()
 }
 
-// Close closes the input stream so pending and future reads return [io.EOF].
+// WriteClipboard puts text on the clipboard.
+func (t *Terminal) WriteClipboard(text string) error {
+	return t.t.WriteClipboard(text)
+}
+
+// Close ends the input of t.
 func (t *Terminal) Close() error {
-	panic("not implemented")
+	return t.t.Close()
 }

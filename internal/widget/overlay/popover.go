@@ -13,7 +13,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// PopoverProps are the props of a component.Popover.
+// PopoverProps holds the properties for component.Popover.
 type PopoverProps struct {
 	widget.Props
 	Open     state.Prop[bool]
@@ -23,8 +23,9 @@ type PopoverProps struct {
 	NonModal bool
 }
 
-// Popover is component.Popover. Its content scrolls if there is no room for all of it. The Side can be a corner: that
-// is above or below, with the panel flush with the other end of the trigger.
+// Popover implements component.Popover. Content scrolls when it exceeds the
+// available space. Side may specify a corner to place the panel above or below
+// the trigger, aligned to its matching horizontal edge.
 func Popover(p PopoverProps, trigger element.Node) *element.Element {
 	return widget.Render("Popover", p.Key, renderPopover, p, trigger)
 }
@@ -49,21 +50,20 @@ func renderPopover(c *state.Ctx, p PopoverProps) element.Node {
 			PopoverProps: p, trigger: trigger, close: func() { binding.Set(false) },
 		})
 	}
-	// The panel is not in the fragment, whose clicks are those of the trigger.
+	// Keep the panel outside the trigger fragment so panel clicks do not toggle the trigger.
 	return element.Fragment(element.FragmentWithRef(trigger, element.Children(c)...), panel)
 }
 
-// popup is the props of a popover that is on the screen.
 type popup struct {
 	PopoverProps
 	trigger *state.RefObject[element.FragmentHandle]
 	close   func()
 }
 
-// extent is what a popover has been laid out to.
+// extent records the measured viewport and unconstrained panel dimensions.
 type extent struct {
-	area  style.Size // The screen.
-	panel style.Size // The panel, as large as it would be if it had all the room it can get.
+	area  style.Size // Viewport size from the backdrop host.
+	panel style.Size // Natural panel size including vertical scroll overflow.
 }
 
 func renderPopoverPanel(c *state.Ctx, p popup) element.Node {
@@ -100,14 +100,14 @@ func renderPopoverPanel(c *state.Ctx, p popup) element.Node {
 	props := p.Props
 	body, props = useBody(c, props, content, box.Padding, false, measure)
 	if anchor == (style.Rect{}) {
-		return nil // The trigger has no place yet.
+		return nil // Wait for the trigger's initial layout measurement.
 	}
 
 	area := laid.area
 	if area.Empty() {
 		area = screen
 	}
-	// More than its own style lets it have is not what it needs.
+	// Respect explicit style size bounds when computing placement.
 	size := laid.panel
 	size.W = min(size.W, cellsOf(box.MaxWidth, area.W, size.W))
 	size.H = min(size.H, cellsOf(box.MaxHeight, area.H, size.H), cellsOf(box.Height, area.H, size.H))
@@ -138,8 +138,8 @@ func renderPopoverPanel(c *state.Ctx, p popup) element.Node {
 		widget.Host("Popover", props.As("dialog"), widget.OnSurface(th, &props.Style, body.element(p.Content))))
 }
 
-// keepFocus leaves the focus where it is on a press in the panel, unless that is on something that is
-// there to have it.
+// keepFocus prevents a mouse press inside a non-modal popover from stealing
+// focus unless the target (or an ancestor inside panel) is focusable.
 func keepFocus(ev *event.MouseEvent, panel *state.RefObject[*element.Host]) {
 	outer := handle.NodeOf(panel.Current)
 	for n := handle.NodeOf(ev.Target); n != nil && n != outer; n = n.LogicalParent() {
@@ -150,14 +150,14 @@ func keepFocus(ev *event.MouseEvent, panel *state.RefObject[*element.Host]) {
 	ev.PreventDefault()
 }
 
-// useDismissal closes a popover that does not keep the focus. Its keys and the clicks beside it go to something else,
-// so it listens for them ahead of everything.
+// useDismissal installs root capture listeners to close a non-modal popover on
+// Escape or outside mouse presses, since it does not trap focus or pointer events.
 func (p *popup) useDismissal(c *state.Ctx, panel *state.RefObject[*element.Host]) {
 	var l event.Listeners
 	if p.NonModal {
 		l.Capture.OnKeyDown = func(ev *event.KeyEvent) {
 			at := handle.NodeOf(panel.Current)
-			// In the panel the key comes by on its way up, after what is inside has had its turn.
+			// Ignore Escape originating inside the panel so inner handlers and layer bubbling handle it first.
 			if at != nil && widget.IsKey(ev, event.KeyEscape) && !isCovered(at) &&
 				!widget.IsWithin(handle.NodeOf(ev.Target), at) {
 				closeBy(ev, p.close)
@@ -172,7 +172,7 @@ func (p *popup) useDismissal(c *state.Ctx, panel *state.RefObject[*element.Host]
 	app.UseEvents(c, l)
 }
 
-// owns reports whether target is in the panel or in the trigger, which closes the popover by itself.
+// owns reports whether target is inside the popover panel or its trigger (which handles toggling itself).
 func (p *popup) owns(target, panel *element.Host) bool {
 	n := handle.NodeOf(target)
 	if n == nil {
@@ -182,7 +182,8 @@ func (p *popup) owns(target, panel *element.Host) bool {
 		func(h *element.Host) bool { return widget.IsWithin(n, handle.NodeOf(h)) })
 }
 
-// leave closes a popover from inside. Where the focus is not returned by itself, it goes back to the trigger.
+// leave closes the popover and restores focus to the trigger when a non-modal
+// popover currently holds focus.
 func (p *popup) leave(panel *element.Host) {
 	if p.NonModal && panel.State().Has(style.FocusWithin) {
 		p.trigger.Current.Focus()

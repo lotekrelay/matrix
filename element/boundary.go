@@ -9,23 +9,25 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// PortalProps are the props of a [Portal].
+// PortalProps configures a [Portal].
 type PortalProps struct {
-	Into      *state.RefObject[*Host] // Element to show the children in, as soon as it is mounted. Nil is a layer above everything.
-	ZIndex    int                     // Place among such layers.
-	FocusTrap bool                    // Keeps the focus inside while the portal is mounted.
+	Into      *state.RefObject[*Host] // Target host element to render into once mounted; nil renders in a top-level overlay layer.
+	ZIndex    int                     // Stacking order among overlay layers.
+	FocusTrap bool                    // Constrains keyboard focus inside the portal while mounted.
 }
 
-// Portal shows children somewhere else on the screen. In the tree they stay where they are: contexts reach them, and
-// their events go on to what is around the portal.
+// Portal renders children into a different visual container while preserving
+// their logical position in the component tree, so contexts and event bubbling
+// still flow through the portal's parent.
 func Portal(props PortalProps, children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{Kind: fiber.KindPortal, Name: "Portal", Props: props}, children, Node.node)
 	return e
 }
 
-// Suspense shows fallback in place of children as long as one of them waits for a [state.Resource] or a lazy component.
-// If children are on the screen already and a transition makes one of them wait, they stay.
+// Suspense displays fallback while any descendant suspends on a
+// [state.Resource] or lazy component. If children are already mounted and a
+// transition causes a suspension, the existing content stays visible.
 func Suspense(fallback Node, children ...Node) *Element {
 	shown := fiber.ElemOf(fallback, Node.node)
 	e := new(Element)
@@ -33,17 +35,19 @@ func Suspense(fallback Node, children ...Node) *Element {
 	return e
 }
 
-// RevealOrder is the order in which a [SuspenseList] lets its children show.
+// RevealOrder controls the order in which a [SuspenseList] reveals its child
+// [Suspense] boundaries.
 type RevealOrder uint8
 
-// Reveal orders.
+// Reveal orders for [SuspenseList].
 const (
-	RevealTogether  RevealOrder = iota // All at once, when the last one is ready.
-	RevealForwards                     // From the first to the last.
-	RevealBackwards                    // From the last to the first.
+	RevealTogether  RevealOrder = iota // Reveal all boundaries together once every boundary is ready.
+	RevealForwards                     // Reveal boundaries in order from first to last.
+	RevealBackwards                    // Reveal boundaries in reverse order from last to first.
 )
 
-// SuspenseList decides in which order the [Suspense] boundaries directly below it show their children.
+// SuspenseList coordinates the reveal order of direct child [Suspense]
+// boundaries.
 func SuspenseList(order RevealOrder, children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{
@@ -52,39 +56,42 @@ func SuspenseList(order RevealOrder, children ...Node) *Element {
 	return e
 }
 
-// Activity shows children, or hides them if visible is false.
+// Activity renders children when visible is true, or hides them when false.
 //
-// Hidden children keep their state, and render when nothing else is to be done. To everything outside they are
-// unmounted: their effects are cleaned up, and events, commands, timers, portals and windows in them do nothing until
-// they show again.
+// Hidden children retain their component state and pre-render at low priority
+// when the runtime is idle. Externally they behave as unmounted: effects are
+// cleaned up, and their events, commands, timers, portals, and windows stay
+// inactive until visible becomes true again.
 func Activity(visible bool, children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{Kind: fiber.KindActivity, Name: "Activity", Props: visible}, children, Node.node)
 	return e
 }
 
-// ErrorInfo tells where in the tree an error comes from.
+// ErrorInfo provides diagnostic stack traces for an error caught in the tree.
 type ErrorInfo struct {
-	ComponentStack string // Components around the one that failed, from the innermost out, with the lines that define them.
-	OwnerStack     string // Components that created it, as [state.CaptureOwnerStack] has them.
-	Stack          string // Stack of the goroutine that has panicked. An error that was returned has none.
+	ComponentStack string // Enclosing components from innermost to outermost, with source locations.
+	OwnerStack     string // Component creation chain, as captured by [state.CaptureOwnerStack].
+	Stack          string // Goroutine stack trace for panics; empty for returned errors.
 }
 
-// ErrorBoundaryProps are the props of an [ErrorBoundary].
+// ErrorBoundaryProps configures an [ErrorBoundary].
 type ErrorBoundaryProps struct {
-	// Fallback returns what to show in place of children. Calling reset mounts them again, and reloads the
-	// [state.Resource] if it was one that failed.
+	// Fallback returns the replacement UI to render after an error. Calling
+	// reset remounts children and reloads any failed [state.Resource].
 	Fallback func(err error, info ErrorInfo, reset func()) Node
 
-	// OnError is called once for every error.
+	// OnError is called once for each caught error.
 	OnError func(err error, info ErrorInfo)
 }
 
-// ErrorBoundary catches what goes wrong in children: panics while rendering and in effects, refs and timers, and both
-// panics and errors of a [state.Action], a [state.Resource] and a lazy component. A form keeps the errors of its action
-// to itself. What goes wrong in Fallback goes to the next boundary up.
+// ErrorBoundary catches failures in its descendants: panics during render,
+// effects, refs, and timers, as well as panics and errors from [state.Action],
+// [state.Resource], and lazy components. Form actions keep their errors within
+// the form. Errors raised inside Fallback propagate to the next enclosing
+// ErrorBoundary.
 //
-// It does not catch a panic in an event handler, which ends the program.
+// Panics inside event handlers are not caught and terminate the application.
 func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 	caught := fiber.NewBoundary(props.Fallback, props.OnError, Node.node)
 	e := new(Element)
@@ -94,37 +101,38 @@ func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 	return e
 }
 
-// Animations are how a view moves in a transition, by what happens to it.
+// Animations configures per-lifecycle animations for a [ViewTransition].
 type Animations struct {
-	Enter   style.Animation // It appears, and nothing around it does.
-	Exit    style.Animation // It goes, and nothing around it does.
-	Update  style.Animation // Something in it changes that is in no other view, or its place or size does.
-	Share   style.Animation // It goes while another of the same name appears, and turns into that. This comes before Enter and Exit.
-	Default style.Animation // Any of these that is not set.
+	Enter   style.Animation // Played when the view mounts alone.
+	Exit    style.Animation // Played when the view unmounts alone.
+	Update  style.Animation // Played when the view's own content, position, or size changes.
+	Share   style.Animation // Played when this view morphs into another view with the same Name; takes precedence over Enter and Exit.
+	Default style.Animation // Fallback animation for any unset field above.
 }
 
-// ViewTransitionProps are the props of a [ViewTransition].
+// ViewTransitionProps configures a [ViewTransition].
 type ViewTransitionProps struct {
-	Name string // Name that a view elsewhere has as well, for one to turn into the other.
+	Name string // Shared element identifier matching another ViewTransition for morphing.
 	Animations
-	ByType map[string]Animations // Animations in transitions with a type, as [state.AddTransitionType] names it. EffectNone wins over others.
+	ByType map[string]Animations // Overrides Animations for transitions tagged with [state.AddTransitionType]; EffectNone overrides other effects.
 
-	// Draw draws the animation by hand, from pictures of the view before and after it: at progress 0 it shows old,
-	// and at 1 new. It takes the place of every Effect except EffectNone.
+	// Draw renders a custom transition frame from snapshots captured before
+	// (old) and after (new) the change, where progress ranges from 0 to 1.
+	// Draw overrides any built-in effect except EffectNone.
 	Draw func(out, old, new *graphics.Buffer, progress float64)
 
-	// One of these is called when an animation starts, with the types of the transition. Its Cleanup is called when
-	// the animation has ended.
+	// Lifecycle callbacks invoked when an animation begins with the active
+	// transition types. The returned [state.Cleanup] runs when the animation ends.
 
-	OnEnter  func(types []string) state.Cleanup
-	OnExit   func(types []string) state.Cleanup
-	OnUpdate func(types []string) state.Cleanup
-	OnShare  func(types []string) state.Cleanup
+	OnEnter  func(types []string) state.Cleanup // Called when an enter animation starts; returned cleanup runs on end.
+	OnExit   func(types []string) state.Cleanup // Called when an exit animation starts; returned cleanup runs on end.
+	OnUpdate func(types []string) state.Cleanup // Called when an update animation starts; returned cleanup runs on end.
+	OnShare  func(types []string) state.Cleanup // Called when a shared-element animation starts; returned cleanup runs on end.
 }
 
-// ViewTransition animates what a transition does to children, and so do the reveal of a [Suspense] and a deferred
-// value. Changes that are urgent do not animate. To have an element glide with every change there is
-// [style.Style.Transition].
+// ViewTransition animates changes to children triggered by transitions,
+// [Suspense] reveals, or deferred values. Urgent updates do not animate. For
+// continuous property animations on every update, use [style.Style.Transition].
 func ViewTransition(props ViewTransitionProps, children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{
@@ -133,41 +141,42 @@ func ViewTransition(props ViewTransitionProps, children ...Node) *Element {
 	return e
 }
 
-// StrictMode renders children twice and sets their effects up twice, which brings out those that are not pure or do
-// not clean up after themselves. It is for development.
+// StrictMode double-renders children and double-invokes their effects to help
+// catch impure renders and missing effect cleanups during development.
 func StrictMode(children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{Kind: fiber.KindStrictMode, Name: "StrictMode"}, children, Node.node)
 	return e
 }
 
-// RenderPhase is what has made the tree in a [Profiler] render.
+// RenderPhase identifies why a subtree rendered inside a [Profiler].
 type RenderPhase uint8
 
-// Render phases.
+// Profiler render phases.
 const (
-	PhaseMount        RenderPhase = iota // It has mounted.
-	PhaseUpdate                          // Its props or its state have changed.
-	PhaseNestedUpdate                    // A layout effect has changed its state.
+	PhaseMount        RenderPhase = iota // Initial mount.
+	PhaseUpdate                          // Props or state changed.
+	PhaseNestedUpdate                    // Re-render triggered by a layout effect.
 )
 
-// Profile is what a [Profiler] has measured of one render.
+// Profile records timing metrics for a single render measured by a [Profiler].
 type Profile struct {
-	ID         string        // ID of the profiler.
-	Phase      RenderPhase   // What has made it render.
-	Actual     time.Duration // Time that this render took.
-	Base       time.Duration // Time that it would take with nothing memoized.
-	StartTime  time.Time     // When the render started.
-	CommitTime time.Time     // When it was committed.
+	ID         string        // Profiler identifier.
+	Phase      RenderPhase   // Reason for the render.
+	Actual     time.Duration // Actual duration of this render.
+	Base       time.Duration // Estimated unmemoized render duration.
+	StartTime  time.Time     // When rendering began.
+	CommitTime time.Time     // When the render committed.
 }
 
-// ProfilerProps are the props of a [Profiler].
+// ProfilerProps configures a [Profiler].
 type ProfilerProps struct {
-	ID       string        // Name of what is measured.
-	OnRender func(Profile) // Called whenever something in children has rendered.
+	ID       string        // Identifier passed to [Profile.ID].
+	OnRender func(Profile) // Called after any descendant commits a render.
 }
 
-// Profiler measures how long children take to render.
+// Profiler measures render timings for its children and reports them via
+// [ProfilerProps.OnRender].
 func Profiler(props ProfilerProps, children ...Node) *Element {
 	measured := fiber.NewProfiler(props.ID, props.OnRender)
 	e := new(Element)

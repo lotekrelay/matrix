@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	areaRows   = 3    // Rows that a text area has if nothing is said about it.
-	activeWash = 0.08 // How much of the accent is laid over the line of the caret.
-	leastText  = 12   // Cells for the text below which there are no line numbers.
+	areaRows   = 3    // Default visible rows when Rows is unset.
+	activeWash = 0.08 // Accent alpha tint applied to the active line background.
+	leastText  = 12   // Minimum text column width required to display the line-number gutter.
 )
 
-// TextAreaProps are the props of a component.TextArea.
+// TextAreaProps holds the props for component.TextArea.
 type TextAreaProps struct {
 	TextProps
 	widget.Lines
@@ -31,12 +31,13 @@ type TextAreaProps struct {
 	OnEditorError  func(error)
 }
 
-// TextArea is component.TextArea.
+// TextArea renders a component.TextArea.
 func TextArea(p TextAreaProps) *element.Element {
 	return widget.Render("TextArea", p.Key, renderTextArea, p)
 }
 
-// shown returns how many rows of a text of all rows are to be shown.
+// shown returns the number of visible rows to display for a document with all
+// wrapped rows, clamped by Rows and MaxRows.
 func (p *TextAreaProps) shown(all int) int {
 	least := p.Rows
 	if least <= 0 {
@@ -54,7 +55,8 @@ func renderTextArea(c *state.Ctx, p TextAreaProps) element.Node {
 	k.Ref = state.JoinRefs[*element.Host](k.Ref, p.Handle)
 
 	var f *field
-	// Which key submits is up to the props, so what a form does with Enter has no place here.
+	// Handle keys directly instead of using k.Keys so form-level Enter
+	// submission does not override SubmitOnEnter.
 	k.OnKeyDown = widget.Then(p.OnKeyDown, func(ev *event.KeyEvent) { f.press(ev) })
 	f = useEditor(c, options{
 		props: k.Props, theme: k.Theme, value: k.Value.Get(), placeholder: p.Placeholder,
@@ -83,7 +85,9 @@ func renderTextArea(c *state.Ctx, p TextAreaProps) element.Node {
 	return k.Frame(f.area(&p))
 }
 
-// submits reports whether ev is the key that submits. Most terminals cannot tell Ctrl+Enter from Enter, but Alt+Enter.
+// submits reports whether ev should submit the text area. When SubmitOnEnter is
+// false, both Ctrl+Enter and Alt+Enter submit because many terminals cannot
+// distinguish Ctrl+Enter from plain Enter.
 func (p *TextAreaProps) submits(ev *event.KeyEvent) bool {
 	if p.SubmitOnEnter {
 		return ev.Key == event.KeyEnter && ev.Mod == 0
@@ -91,12 +95,12 @@ func (p *TextAreaProps) submits(ev *event.KeyEvent) bool {
 	return ev.Key == event.KeyEnter && (ev.Mod == event.ModCtrl || ev.Mod == event.ModAlt)
 }
 
-// breaks reports whether ev, which does not submit, is a key that breaks the line. Ctrl+J is what some terminals send
-// for Shift+Enter.
+// breaks reports whether a non-submitting key inserts a newline. Ctrl+J is
+// included because some terminals emit it for Shift+Enter.
 func breaks(ev *event.KeyEvent) bool { return ev.Key == event.KeyEnter || ev.Matches("ctrl+j") }
 
-// submit has the key ev submit value to the function of the user, or else the form around k if there is one. It reports
-// whether there is either.
+// submit dispatches value to OnSubmit or submits the enclosing form, reporting
+// whether either target exists.
 func (p *TextAreaProps) submit(ev *event.KeyEvent, k *widget.Control[string], value string) bool {
 	switch {
 	case p.OnSubmit == nil && !k.InForm():
@@ -110,14 +114,14 @@ func (p *TextAreaProps) submit(ev *event.KeyEvent, k *widget.Control[string], va
 	return true
 }
 
-// area returns the element of a field with several rows.
+// area renders a multi-line text area element with optional gutter and scrolling.
 func (f *field) area(p *TextAreaProps) *element.Element {
 	th := f.theme
 	framed := th.Density != style.Compact
 	look := widget.WellStyle(th, f.props.Surface, framed)
 	look.Height, look.FlexDirection, look.AlignItems = style.Auto, style.Column, style.Stretch
 	if _, fixed := f.props.Height.Resolve(0); !fixed {
-		look.FlexGrow = 1 // Whatever gives the field more room gives it to the text.
+		look.FlexGrow = 1 // Give extra vertical space to the text viewport when height is not fixed.
 	}
 
 	accent := widget.Accent(th, f.props.Tone, style.Primary)
@@ -162,8 +166,8 @@ func (f *field) area(p *TextAreaProps) *element.Element {
 	return f.element("TextArea", look, widget.Host("Content", widget.Props{Style: content}, gutter, view))
 }
 
-// before returns what stands before a row: the number of its line, in as many cells as the last one takes, and what the
-// user has for the line.
+// before renders the gutter cells for r: a right-aligned line number padded to
+// width and any custom gutter marker.
 func (f *field) before(r *edit.Row, p *TextAreaProps, width int, ground style.Color) *element.Element {
 	var number, mark element.Node
 	if p.LineNumbers {
@@ -187,7 +191,7 @@ func (f *field) before(r *edit.Row, p *TextAreaProps, width int, ground style.Co
 		if r.First {
 			content = p.Gutter(r.Line)
 		}
-		// Lines without a mark leave the room for one, so that the text stays where it is while it scrolls.
+		// Reserve a minimum width on unmarked lines so text does not shift horizontally when scrolling.
 		mark = widget.Host("Mark", widget.Props{Style: style.Style{MinWidth: 1, FlexShrink: style.Off}}, content)
 	}
 	return widget.Host("Before", widget.Props{Key: strconv.Itoa(r.Index), Style: style.Style{

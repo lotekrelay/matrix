@@ -5,17 +5,17 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Bits of the number that a report of the mouse begins with. The lowest two are the button.
+// Flag bits in the mouse event button code; the low two bits encode the button.
 const (
 	mouseShift = 1 << 2
 	mouseAlt   = 1 << 3
 	mouseCtrl  = 1 << 4
 	mouseMoved = 1 << 5
 	mouseWheel = 1 << 6
-	mouseExtra = 1 << 7 // Buttons past the wheel.
+	mouseExtra = 1 << 7 // Extra buttons (Button4, Button5).
 )
 
-// parseSGRMouse parses the "code;column;row" of a report in mode 1006.
+// parseSGRMouse parses an SGR (mode 1006) mouse report ("code;column;row").
 func parseSGRMouse(params string, release bool) any {
 	v, ok := numbers(params, 3)
 	if !ok {
@@ -25,13 +25,13 @@ func parseSGRMouse(params string, release bool) any {
 	return mouse(v[0], v[1]-1, v[2]-1, button, release)
 }
 
-// x10Mouse returns a report in the original form, which does not tell what button was released.
+// x10Mouse decodes an X10 mouse report, which encodes releases as button 3 without identifying the released button.
 func x10Mouse(code, x, y int) any {
 	button := [...]event.MouseButton{event.MouseLeft, event.MouseMiddle, event.MouseRight, event.MouseNone}[code&3]
 	return mouse(code, x, y, button, button == event.MouseNone)
 }
 
-// mouse returns the event for a report, or nil if it is none.
+// mouse builds a MouseEvent or WheelEvent from decoded coordinates and flags, returning nil if invalid.
 func mouse(code, x, y int, button event.MouseButton, release bool) any {
 	if code < 0 || code&(mouseWheel|mouseExtra) == mouseWheel|mouseExtra {
 		return nil
@@ -49,7 +49,7 @@ func mouse(code, x, y int, button event.MouseButton, release bool) any {
 	switch {
 	case code&mouseWheel != 0:
 		if release {
-			return nil // A notch is over as soon as it is reported.
+			return nil // Ignore wheel release reports; each notch is discrete.
 		}
 		at.Button = event.MouseNone
 		return &event.WheelEvent{Pointer: at, Delta: [...]style.Point{{Y: -1}, {Y: 1}, {X: -1}, {X: 1}}[code&3]}

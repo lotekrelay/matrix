@@ -11,11 +11,12 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Collection is component.Collection[T], with component.Entry[T] as E. What comes after OnRange is for components that
-// have a list inside.
+// Collection holds shared properties for [List], [Table], and [Tree], matching
+// component.Collection[T] with component.Entry[T] as E. Fields after OnRange
+// are internal options for composite widgets that embed a list.
 type Collection[T any, E widget.EntryShape[T]] struct {
 	widget.Props
-	Handle       state.Ref[*element.Host] // The Ref for a component.ListHandle, as of [widget.HandleRef].
+	Handle       state.Ref[*element.Host] // Ref for component.ListHandle, set via [widget.HandleRef].
 	Items        []T
 	ItemKey      func(item T) string
 	ItemText     func(item T) string
@@ -28,13 +29,13 @@ type Collection[T any, E widget.EntryShape[T]] struct {
 	OnActivate   func(E)
 	OnRange      func(start, end int)
 
-	Idle    func(item T) bool // Reports whether an item cannot be selected. Nil is none.
-	Passive bool              // Never has the focus. Its keys come through [Key], and are always on some item.
-	Wrap    bool              // Goes on from the other end after the last item.
-	Dense   bool              // Rows have no space above and below, whatever the theme leaves.
+	Idle    func(item T) bool // Reports whether an item is unselectable; nil means all items are selectable.
+	Passive bool              // Disables focus; key events arrive via [Key] and keep an active row.
+	Wrap    bool              // Wraps navigation from the last item to the first and vice versa.
+	Dense   bool              // Omits vertical row padding regardless of theme density.
 }
 
-// pane returns the pane for p, without what depends on the rows.
+// pane builds the base [pane] configuration for p before row data is attached.
 func (p *Collection[T, E]) pane(c *state.Ctx, tag string) *pane {
 	query := state.UseBinding(c, p.Filter.Query)
 	v := &pane{
@@ -44,14 +45,14 @@ func (p *Collection[T, E]) pane(c *state.Ctx, tag string) *pane {
 		passive: p.Passive, wrap: p.Wrap, mem: useMemory(c),
 	}
 	if !p.Filter.Manual {
-		v.search = strings.TrimSpace(query.Get()) // White space around it is no part of what is looked for.
+		v.search = strings.TrimSpace(query.Get())
 	}
 	return v
 }
 
-// rowPad returns the lines of space that a row has beside those of what is in it. A row on a page has space above and
-// below its text. Here that is half a line on each side: two rows next to each other share the line between them, so
-// it comes to one line a row. Where space is short there is none.
+// rowPad returns the vertical padding lines added per row. Non-compact rows use
+// half a line above and below their text; adjacent rows overlap on the shared
+// boundary line, adding one line per row. Dense lists and compact density use 0.
 func rowPad(th *style.Theme, dense bool) int {
 	if dense || th.Density == style.Compact {
 		return 0
@@ -59,23 +60,24 @@ func rowPad(th *style.Theme, dense bool) int {
 	return 1
 }
 
-// Lines returns how many lines a list has for rows of one line each, in a number of groups of which some have a
-// heading. Something that is as high as its list, or that has room for so many rows, sizes itself by it.
+// Lines returns the total height in lines of a list with single-line rows,
+// group headings, and inter-group gaps under th. Callers use it to size
+// containers to fit a specific number of rows.
 func Lines(th *style.Theme, rows, headings, groups int) int {
 	pad := rowPad(th, false)
 	return rows*(1+pad) + pad + headings + max(groups-1, 0)*groupGap(th, pad)
 }
 
-// groupGap returns the lines between two groups of a list whose rows have pad lines of space.
+// groupGap returns the spacing in lines between adjacent groups.
 func groupGap(th *style.Theme, pad int) int { return widget.Spaced(th, 0, 1, 1) + pad }
 
-// arrangement is what the rows of a [pane] come from. Another one has other rows.
+// arrangement identifies a row source by slice identity and ordering for cache invalidation.
 type arrangement[T any] struct {
 	items identity[T]
 	order *order
 }
 
-// arrange has the rows of v be the items in the order o. It returns a function for the entry of a row in a state.
+// arrange binds the items in order o to v and returns a builder for row entries.
 func (p *Collection[T, E]) arrange(v *pane, f *finder[T], o *order) func(row int, s style.State) widget.Entry[T] {
 	v.rows = o.rows(len(p.Items))
 	v.found = v.rows
@@ -97,7 +99,7 @@ func (p *Collection[T, E]) arrange(v *pane, f *finder[T], o *order) func(row int
 	return entry
 }
 
-// entry returns an item in a state, with what the query has found in it.
+// entry constructs a [widget.Entry] for item with any fuzzy match ranges highlighted.
 func (p *Collection[T, E]) entry(v *pane, item T, key string, i, depth int, s style.State) widget.Entry[T] {
 	e := widget.Entry[T]{Item: item, Key: key, Index: i, Depth: depth, State: s}
 	if v.search != "" {
@@ -109,7 +111,7 @@ func (p *Collection[T, E]) entry(v *pane, item T, key string, i, depth int, s st
 	return e
 }
 
-// tell has v call the handlers of p.
+// tell wires p's item text and selection/activation callbacks into v.
 func (p *Collection[T, E]) tell(v *pane, entry func(row int, s style.State) widget.Entry[T]) {
 	v.name = func(row int) string { return textIn(p.ItemText, entry(row, 0).Item) }
 	v.chosen = func(row int) {
@@ -122,7 +124,7 @@ func (p *Collection[T, E]) tell(v *pane, entry func(row int, s style.State) widg
 	}
 }
 
-// label returns the text of an entry in a single line.
+// label renders an entry's text on a single truncated line with match highlights.
 func (p *Collection[T, E]) label(e *widget.Entry[T]) *element.Element {
 	ink := style.Ink{}
 	if e.State.Has(style.Selected) {

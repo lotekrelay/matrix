@@ -12,26 +12,28 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Image is an image over or under the cells of a frame.
+// Image describes a pixel image placed over or under a frame's cell grid.
 type Image struct {
 	Pixels *graphics.Framebuffer
-	// Hash is that of the pixels, as [Digest] returns it. Pixels with the same hash and size are sent once. If it is 0
-	// the writer computes it for every frame.
+	// Hash identifies Pixels as returned by [Digest]. Images with the same Hash and
+	// pixel dimensions are uploaded once. If zero, [Writer.Encode] hashes Pixels on each frame.
 	Hash   uint64
-	Opaque bool            // Whether every pixel is opaque.
-	Rect   style.Rect      // The cells that it covers. It is stretched to them.
-	Source image.Rectangle // The part of it that shows, in pixels from its top left corner. Empty for all of it.
-	// Under puts it under the text, but over the backgrounds. Only GraphicsKitty can; elsewhere it does not show.
+	Opaque bool            // True if every pixel is fully opaque.
+	Rect   style.Rect      // Destination cell rectangle; Pixels is stretched to fit.
+	Source image.Rectangle // Source crop in pixels from top-left; empty uses the full image.
+	// Under places the image below cell text and above cell backgrounds.
+	// Supported only with [GraphicsKitty]; ignored on other protocols.
 	Under bool
-	// Cells says that the cells under it show the same in their way, and are to be seen where the image cannot be.
-	// Otherwise it is drawn there with half blocks.
+	// Cells indicates that the underlying cells already render equivalent content
+	// when the image cannot be displayed natively. When false, the writer renders
+	// the image into cells using half-block characters.
 	Cells bool
 }
 
 var hashSeed = maphash.MakeSeed()
 
-// Digest returns a hash of the pixels of fb and whether all of them are opaque. The hash is not the same in another
-// process.
+// Digest computes a process-local hash of fb's pixels and reports whether every
+// pixel is fully opaque. It returns 0, false if fb is nil or empty.
 func Digest(fb *graphics.Framebuffer) (hash uint64, opaque bool) {
 	if !hasPixels(fb) {
 		return 0, false
@@ -55,7 +57,7 @@ func hasPixels(fb *graphics.Framebuffer) bool {
 		len(fb.Pix) >= (fb.Rect.Dy()-1)*fb.Stride+fb.Rect.Dx()*4
 }
 
-// source returns the part of img that shows, also where that is all of it.
+// source returns the effective source pixel rectangle within img.Pixels.
 func (img *Image) source() image.Rectangle {
 	whole := image.Rectangle{Max: img.Pixels.Rect.Size()}
 	if part := img.Source.Intersect(whole); !part.Empty() {
@@ -64,7 +66,8 @@ func (img *Image) source() image.Rectangle {
 	return whole
 }
 
-// Clip returns the part of img inside of r, or false if there is none.
+// Clip returns the portion of img intersecting r, adjusting Source to match,
+// or false if the intersection is empty or img has no pixels.
 func (img Image) Clip(r style.Rect) (Image, bool) {
 	inside := img.Rect.Intersect(r)
 	if inside.Empty() || !hasPixels(img.Pixels) {
@@ -79,15 +82,16 @@ func (img Image) Clip(r style.Rect) (Image, bool) {
 	return img, true
 }
 
-// cutAxis returns which of the size pixels from start on belong to the n cells after the first skip of all. It is
-// always at least one.
+// cutAxis maps cell range [skip, skip+n) out of all cells onto a non-empty pixel
+// subrange within [start, start+size).
 func cutAxis(start, size, skip, n, all int) (from, to int) {
 	from = min(skip*size/all, size-1)
 	to = max((skip+n)*size/all, from+1)
 	return start + from, start + to
 }
 
-// Without appends the parts of img that hole leaves to dst, which are up to four.
+// Without subtracts hole from img and appends the remaining rectangular pieces
+// (at most four) to dst.
 func (img Image) Without(dst []Image, hole style.Rect) []Image {
 	hole = hole.Intersect(img.Rect)
 	if hole.Empty() {
@@ -110,7 +114,7 @@ func (img Image) Without(dst []Image, hole style.Rect) []Image {
 	return dst
 }
 
-// crop returns the pixels of img that show.
+// crop returns a framebuffer view of img's active source rectangle.
 func (img *Image) crop() *graphics.Framebuffer {
 	from := img.source()
 	if from.Size() == img.Pixels.Rect.Size() {
@@ -120,21 +124,22 @@ func (img *Image) crop() *graphics.Framebuffer {
 	return &graphics.Framebuffer{NRGBA: *part}
 }
 
-// place is an image that the terminal is to show.
+// place is a clipped, z-ordered image scheduled for native terminal display.
 type place struct {
 	Image
-	z int32 // Order among images. Below 0 it is under the text.
+	z int32 // Stacking order; negative values render below text.
 }
 
-// underZ is the lowest order of an image that is under text. The Kitty graphics protocol has those from -1<<30 on over
-// backgrounds.
+// underZ is the base z-index for images rendered under text. In the Kitty graphics
+// protocol, z-indices in [-1<<30, 0) draw above cell backgrounds and below text.
 const underZ int32 = -1 << 20
 
-// arrange sets back to the cells of f, and places to its images that the terminal can show. The others are drawn with
-// cells.
+// arrange populates w.back from f.Cells and w.places from images the terminal can
+// display natively. Images that cannot be displayed natively are composited into
+// w.back using half-block cells.
 func (w *Writer) arrange(f *Frame, now time.Time) {
 	w.back = *f.Cells
-	mine := false // Whether back is a copy.
+	mine := false // True once w.back points to w.composed rather than f.Cells.
 	compose := func() {
 		if !mine {
 			mine = true
@@ -184,12 +189,13 @@ func (w *Writer) arrange(f *Frame, now time.Time) {
 	}
 	w.stack()
 	if mine {
-		w.composed = w.back // It may have grown.
+		w.composed = w.back // Save slice header in case Cells grew.
 	}
 }
 
-// stack gives each place the lowest order that is over those before it that it overlaps. It does not depend on images
-// elsewhere, so that these can come and go without anything to be sent for the others.
+// stack assigns each place the lowest z-index above all earlier overlapping places
+// in the same layer. Non-overlapping images do not affect each other's z-index, so
+// adding or removing unrelated images does not trigger re-placement.
 func (w *Writer) stack() {
 	if len(w.places) == 0 {
 		return
@@ -215,7 +221,8 @@ func (w *Writer) stack() {
 	}
 }
 
-// drawHalves draws img into back with half blocks. What is transparent leaves the cell as it is.
+// drawHalves renders img into w.back using half-block characters, leaving
+// fully transparent pixels untouched.
 func (w *Writer) drawHalves(img *Image) {
 	r := img.Rect
 	w.pixels.Resize(r.W, 2*r.H)

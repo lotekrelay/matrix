@@ -15,13 +15,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// changed reports whether a and b are different values, as [state.On] compares them.
+// changed reports whether a and b differ according to [fiber.Equal].
 func changed(a, b any) bool { return !fiber.Equal(a, b) }
 
-// scope is what a form tells the components in it.
+// scope is the context value provided by [Form] to its descendants.
 type scope struct {
 	form     *form
-	host     *element.Host // Nil until it is mounted.
+	host     *element.Host // Nil until mounted.
 	readOnly bool
 	pending  bool
 	invalid  bool
@@ -30,46 +30,46 @@ type scope struct {
 
 var formScope = state.NewContext(scope{})
 
-// formLink is the part of a scope that controls depend on.
+// formLink selects the subset of scope fields that form controls subscribe to.
 type formLink struct {
 	form     *form
 	readOnly bool
 }
 
-// entry is a control in a form, as of the last commit.
+// entry tracks a registered control's state as of the last commit.
 type entry struct {
 	host     *element.Host
-	wrong    error // What is wrong with the value, whether or not it shows yet.
-	disabled bool  // It does not count.
+	wrong    error // Current validation error, even if not yet revealed.
+	disabled bool  // Disabled controls are excluded from form validation.
 	show     func()
 	reset    func()
 }
 
-// form is a mounted [Form]. A nil one is no form, and does nothing.
+// form holds the runtime state for a mounted [Form]. Methods on a nil *form are no-ops.
 type form struct {
 	root  *runtime.Root
 	owner *fiber.Fiber
 
-	mu      sync.Mutex // Guards the entries, as an action resets them.
+	mu      sync.Mutex // Protects entries, which may be read from action goroutines during reset.
 	entries []*entry
-	invalid func(bool) // Tells the component whether anything is wrong.
+	invalid func(bool) // Updates the form's invalid state.
 
-	// These belong to the goroutine of the root. They are those of the last commit.
+	// Fields below are accessed only on the root's goroutine and reflect the last commit.
 
 	host      *element.Host
-	wrong     error // What is wrong with the value as a whole.
+	wrong     error // Form-level validation error.
 	show      func()
-	action    state.Action // Nil if there is none.
+	action    state.Action
 	start     state.Start
 	setErr    func(error)
 	setEnded  func(int)
-	restore   func() // Has the value start over. Nil if the form does not have it.
+	restore   func() // Resets uncontrolled form value to its initial value; nil if controlled.
 	runs      int
 	running   bool
-	resetNext bool // It is to be reset once the action has ended.
+	resetNext bool // Defers reset until the in-flight action completes.
 }
 
-// add registers e until it is removed.
+// add registers e with the form and returns a cleanup function to unregister it.
 func (f *form) add(e *entry) (remove func()) {
 	if f == nil {
 		return nil
@@ -80,7 +80,7 @@ func (f *form) add(e *entry) (remove func()) {
 	}
 }
 
-// update runs change, which changes an entry or which ones there are.
+// update runs change under mu and recomputes the form's invalid flag.
 func (f *form) update(change func()) {
 	if f == nil {
 		change()
@@ -99,12 +99,12 @@ func (f *form) all() []*entry {
 	return slices.Clone(f.entries)
 }
 
-// later runs fn once what the current event has changed is in the tree, so that it finds the latest values.
+// later schedules fn after pending event updates commit so it reads up-to-date values.
 func (f *form) later(fn func()) {
 	f.root.Do(func() { f.root.Post(func() { f.root.Fibers().Discrete(f.owner, fn) }) })
 }
 
-// submit submits the form, with action in place of its own unless that is nil.
+// submit validates and submits the form, overriding f.action when action is non-nil.
 func (f *form) submit(action state.Action) {
 	if f == nil {
 		return
@@ -134,7 +134,7 @@ func (f *form) submit(action state.Action) {
 	})
 }
 
-// firstWrong returns the node of the first control on the screen that something is wrong with, or nil.
+// firstWrong returns the first enabled invalid control in DOM order, or nil if all controls are valid.
 func (f *form) firstWrong() (first *dom.Node) {
 	wrong := make(map[*dom.Node]bool)
 	for _, e := range f.all() {
@@ -144,7 +144,7 @@ func (f *form) firstWrong() (first *dom.Node) {
 		}
 		wrong[n] = true
 		if first == nil {
-			first = n // For what is in a layer of its own.
+			first = n // Retain the first match for controls mounted in a separate layer.
 		}
 	}
 	if len(wrong) < 2 {
@@ -169,7 +169,7 @@ func (f *form) run(action state.Action) {
 	run, setErr, setEnded, restore := f.runs, f.setErr, f.setEnded, f.restore
 	setErr(nil)
 	f.start.Go(func(ctx context.Context) error {
-		// All of this is part of the transition, so it shows together with what the action has set.
+		// Run error and reset updates inside the transition so they commit atomically with the action's state changes.
 		defer setEnded(run)
 		err := action(ctx)
 		if err == nil && restore != nil {
@@ -187,7 +187,7 @@ func (f *form) resetEntries() {
 	}
 }
 
-// reset has the form start over, now or once its action has ended.
+// reset restores the form immediately, or defers reset until the active action finishes.
 func (f *form) reset() {
 	if f == nil {
 		return
@@ -209,7 +209,7 @@ func (f *form) resetNow() {
 	}
 }
 
-// ended is called when what the last run has set is in the tree.
+// ended clears the running flag once the last submission's state commits and flushes any deferred reset.
 func (f *form) ended() {
 	f.running = false
 	if f.resetNext {
@@ -218,15 +218,15 @@ func (f *form) ended() {
 	}
 }
 
-// FormProps are the props of a component.Form.
+// FormProps holds the props for component.Form.
 type FormProps[T any] struct {
 	Field[T]
-	Handle state.Ref[*element.Host] // The Ref for a component.FormHandle, as of [HandleRef].
+	Handle state.Ref[*element.Host] // Ref for component.FormHandle, adapted via [HandleRef].
 	Action func(ctx context.Context, value T) error
 	Render func(value state.Binding[T]) element.Node
 }
 
-// Form is component.Form.
+// Form implements component.Form.
 func Form[T any](p FormProps[T]) *element.Element {
 	return Render("Form", p.Key, renderForm[T], p)
 }
@@ -239,7 +239,7 @@ func renderForm[T any](c *state.Ctx, p FormProps[T]) element.Node {
 	invalid, setInvalid := state.UseState(c, false)
 	ended, setEnded := state.UseState(c, 0)
 	host, setHost := state.UseState[*element.Host](c, nil)
-	f.invalid = setInvalid // The same in every render.
+	f.invalid = setInvalid // Stable state setter across renders.
 
 	value := state.UseBinding(c, p.Value)
 	initial := state.UseRef(c, value.Get())
@@ -276,7 +276,7 @@ func renderForm[T any](c *state.Ctx, p FormProps[T]) element.Node {
 		return nil
 	}, state.On(ended))
 
-	// What the form only tells its content does not need to render all of it again.
+	// Memoize rendered content so form-status updates do not re-render unaffected children.
 	content := state.UseMemo(c, func() element.Node {
 		if p.Render == nil {
 			return nil
@@ -287,8 +287,8 @@ func renderForm[T any](c *state.Ctx, p FormProps[T]) element.Node {
 	props := k.Props.As("form")
 	props.State |= style.Busy.If(pending)
 	props.Ref = state.JoinRefs[*element.Host](k.Ref, p.Handle, mount)
-	// The controls of a form are a row apart at any density. They are not the parts of one thing, and with nothing
-	// between them the hint of one would read as the label of the next, and a button be up against the field above it.
+	// Keep a 1-row gap between form controls regardless of theme density so field
+	// hints do not run into the next label or collide with submit buttons.
 	props.Style = Dress(style.Style{Gap: 1}, props.Style)
 	var label element.Node
 	if p.Label != "" {
@@ -299,25 +299,25 @@ func renderForm[T any](c *state.Ctx, p FormProps[T]) element.Node {
 	}, Host("Form", props, label, content, k.message()))
 }
 
-// Apart returns children outside of the form around them: a control among them is not one of the form's, so that the
-// form does not check or reset it, and Enter in it submits nothing. It is for a control that belongs to a component and
-// not to what the user fills in, such as the field to search a list with.
+// Apart isolates children from any enclosing [Form] so controls inside them are
+// not validated, reset, or submitted by that form. Use it for internal UI controls
+// such as list filter inputs.
 func Apart(children ...element.Node) *element.Element {
 	return element.Provide(formScope, scope{}, children...)
 }
 
-// SubmitForm submits the form that h is the element of. A nil h does nothing.
+// SubmitForm submits the [Form] associated with host element h. It is a no-op if h is nil.
 func SubmitForm(h *element.Host) { h.Read(formScope).form.submit(nil) }
 
-// ResetForm resets the form that h is the element of. A nil h does nothing.
+// ResetForm resets the [Form] associated with host element h. It is a no-op if h is nil.
 func ResetForm(h *element.Host) { h.Read(formScope).form.reset() }
 
-// FormStatus returns the source for component.FormStatus. The function of makes a component.FormState, which is an S.
+// FormStatus returns a [state.Usable] for component.FormStatus, constructing the state value with of.
 func FormStatus[S any](of func(host *element.Host, pending, invalid bool, err error) S) state.Usable[S] {
 	return state.Select(formScope, func(s scope) S { return of(s.host, s.pending, s.invalid, s.err) })
 }
 
-// handleRef gives a ref to a handle what the element of its component is.
+// handleRef wraps a handle ref so it receives the component's *[element.Host].
 type handleRef[H ~struct{ *element.Host }] struct{ ref state.Ref[H] }
 
 // Attach implements [state.Ref].
@@ -325,8 +325,8 @@ func (r handleRef[H]) Attach(h *element.Host) state.Cleanup {
 	return r.ref.Attach(H(struct{ *element.Host }{h}))
 }
 
-// HandleRef returns ref, which wants a handle such as component.FormHandle, as one for the element of the component. It
-// is nil if ref is.
+// HandleRef adapts a handle ref (such as component.FormHandle) to a
+// [state.Ref] for *[element.Host]. It returns nil if ref is nil.
 func HandleRef[H ~struct{ *element.Host }](ref state.Ref[H]) state.Ref[*element.Host] {
 	if ref == nil {
 		return nil

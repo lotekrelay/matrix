@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	paletteRows   = 8  // Commands that show at the most,
-	groupedExtra  = 4  // and lines for their headings if the palette is grouped.
-	leastNameCell = 12 // Cells for the names of commands, where their descriptions are beside them.
-	mostNameCell  = 28
+	paletteRows   = 8  // Default maximum visible command rows.
+	groupedExtra  = 4  // Extra lines reserved for group headings when Grouped is true.
+	leastNameCell = 12 // Minimum command name column width in grouped single-line layout.
+	mostNameCell  = 28 // Maximum command name column width in grouped single-line layout.
 )
 
-// CommandPaletteProps are the props of a component.CommandPalette.
+// CommandPaletteProps holds the props for component.CommandPalette.
 type CommandPaletteProps struct {
 	widget.Props
 	Open     state.Prop[bool]
@@ -31,7 +31,7 @@ type CommandPaletteProps struct {
 	MaxRows  int
 }
 
-// CommandPalette is component.CommandPalette.
+// CommandPalette renders a component.CommandPalette.
 func CommandPalette(p CommandPaletteProps) *element.Element {
 	return widget.Render("CommandPalette", p.Key, renderCommandPalette, p)
 }
@@ -43,11 +43,11 @@ func renderCommandPalette(c *state.Ctx, p CommandPaletteProps) element.Node {
 	if dialog.Width == style.Auto {
 		dialog.Width = style.Clamp(24, style.Full-6, 72)
 	}
-	// What is inside mounts when the dialog opens, so it starts over each time.
+	// Render the inner palette only while open so search state resets on each open.
 	return overlay.Dialog(dialog, widget.Render("Commands", "", renderPalette, palette{p, open}))
 }
 
-// palette is the props of what is in a palette that is open.
+// palette holds props for the mounted inner command palette view.
 type palette struct {
 	CommandPaletteProps
 	open state.Binding[bool]
@@ -72,7 +72,7 @@ func renderPalette(c *state.Ctx, p palette) element.Node {
 		if !k.Runs() {
 			return
 		}
-		// The palette is gone before the command runs, so that it finds the focus where the user had it.
+		// Close and flush synchronously before running so focus returns to the previous element first.
 		state.FlushSync(func() { p.open.Set(false) })
 		k.Run()
 	}
@@ -133,7 +133,8 @@ func renderPalette(c *state.Ctx, p palette) element.Node {
 	}.Element(th, words), shown)
 }
 
-// lines returns how many lines the rows get. They keep them while the user types, so that nothing jumps.
+// lines computes the fixed row-area height from the full command list so the
+// dialog does not resize while filtering.
 func (p *palette) lines(th *style.Theme, r *rows, height func(i int) int, general string) int {
 	most := cmp.Or(max(p.MaxRows, 0), paletteRows)
 	if p.Grouped {
@@ -141,14 +142,14 @@ func (p *palette) lines(th *style.Theme, r *rows, height func(i int) int, genera
 		if general != "" {
 			for i := range r.count {
 				if r.item(i).Group == "" {
-					n++ // They have a heading as well.
+					n++ // Account for the fallback heading on ungrouped commands.
 					break
 				}
 			}
 		}
 		return min(max(n, 1), list.Lines(th, most, 0, 1)+groupedExtra)
 	}
-	// A row may have a second line, and each has the space of a row.
+	// Account for two-line rows when commands include descriptions.
 	shown, more := min(r.count, most), 0
 	for i := range shown {
 		more += height(i) - 1
@@ -156,7 +157,7 @@ func (p *palette) lines(th *style.Theme, r *rows, height func(i int) int, genera
 	return max(list.Lines(th, shown, 0, 1)+more, 1)
 }
 
-// line returns the row of a command, with its key at the end.
+// line renders a single command row with its shortcut aligned at the end.
 func (p *palette) line(th *style.Theme, r *rows, k *widget.Command, f list.Ranked, names int) element.Node {
 	quiet := widget.QuietIn(th, k.Disabled)
 	var icon, badge, key, description, group element.Node
@@ -176,7 +177,7 @@ func (p *palette) line(th *style.Theme, r *rows, k *widget.Command, f list.Ranke
 	}
 	if p.Grouped {
 		if k.Description != "" {
-			name.Width = style.Cells(names) // The descriptions line up.
+			name.Width = style.Cells(names) // Align descriptions across rows.
 			description = widget.Text(k.Description, style.Style{
 				Ink: quiet, TextWrap: style.WrapTruncate, FlexGrow: 1, FlexBasis: style.Zero, MinWidth: style.Zero,
 			})

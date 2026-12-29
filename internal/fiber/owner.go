@@ -10,28 +10,29 @@ import (
 	"sync/atomic"
 )
 
-// Owner is a component as the maker of elements. It stays valid when the component is gone.
+// Owner identifies the component that created an element. It remains valid
+// after the owning component unmounts.
 type Owner struct {
 	name   string
 	pc     uintptr
-	parent *Owner // Component that made this one.
+	parent *Owner // Owner of the component that created this component.
 }
 
-// ErrorInfo tells where in the tree an error comes from.
+// ErrorInfo records diagnostic stack traces for a component error.
 type ErrorInfo struct {
-	ComponentStack string // The component that failed and those around it, from the innermost out.
-	OwnerStack     string // Components that created it.
-	Stack          string // Stack of the goroutine that has panicked, or "" for an error that was returned.
+	ComponentStack string // Failing component and its ancestors, from innermost to outermost.
+	OwnerStack     string // Chain of owner components that created the failing component.
+	Stack          string // Goroutine stack trace for a panic, or empty for a returned error.
 }
 
-// rendering tells what component is rendering, without having to ask which goroutine that is on. Only when several
-// roots render at the same time does that have to be found out.
+// rendering tracks the active owner in a fast path that avoids reading the
+// goroutine ID when only one root is rendering.
 var rendering struct {
 	roots atomic.Int32
 	owner atomic.Pointer[Owner]
 }
 
-// CurrentOwner returns the component that is rendering, or nil. Every element is made with it.
+// CurrentOwner returns the [Owner] of the currently rendering component, or nil outside a render.
 func CurrentOwner() *Owner {
 	switch rendering.roots.Load() {
 	case 0:
@@ -45,8 +46,8 @@ func CurrentOwner() *Owner {
 	return nil
 }
 
-// CaptureOwnerStack returns the components that made the one that is rendering, or whose effect or event handler runs,
-// on this goroutine.
+// CaptureOwnerStack returns the owner stack for the component currently rendering
+// or running an effect or event handler on this goroutine.
 func CaptureOwnerStack() string {
 	for s := currentScope(); s != nil; s = s.outer {
 		if s.owner != nil {
@@ -77,17 +78,18 @@ func writeFrame(b *strings.Builder, name string, pc uintptr) {
 	}
 }
 
-// FuncPC returns the code pointer of fn, which must be a function. All closures of a function literal share it.
+// FuncPC returns the entry PC of fn, which must be a function value. All
+// closures created from the same function literal share the same PC.
 func FuncPC(fn any) uintptr {
 	return reflect.ValueOf(fn).Pointer()
 }
 
 type function struct {
 	name     string
-	position string // The file and line that define it.
+	position string // Source file and line number.
 }
 
-var functions sync.Map // Has a function for every PC that was asked for.
+var functions sync.Map // map[uintptr]function
 
 func funcInfo(pc uintptr) function {
 	if known, ok := functions.Load(pc); ok {
@@ -103,8 +105,8 @@ func funcInfo(pc uintptr) function {
 	return info
 }
 
-// shortName returns the name of a function as its author knows it: without the package, type arguments, and the numbers
-// of function literals in it.
+// shortName strips package paths, generic type arguments, method-value suffixes,
+// and anonymous closure suffixes from a runtime function name.
 func shortName(full string) string {
 	name := path.Base(strings.ReplaceAll(full, "[...]", ""))
 	if _, after, ok := strings.Cut(name, "."); ok {
@@ -124,7 +126,7 @@ func shortName(full string) string {
 		name = name[:i]
 	}
 	if name == "" || name == "init" || name == "glob." {
-		// A function literal in a package variable. Its position has to tell.
+		// Anonymous function literal in a package-level var; rely on file:line for identification.
 		return "Component"
 	}
 	return name

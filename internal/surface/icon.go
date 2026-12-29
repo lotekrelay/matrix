@@ -8,20 +8,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// iconShare is the part of the shorter side of an image that an icon takes up.
+// iconShare is the fraction of the framebuffer's shorter dimension occupied by an icon.
 const iconShare = 0.65
 
-// iconGrid is the size of the grid that icons are drawn on, whose origin is in the middle.
+// iconGrid is the width and height of the centered coordinate grid for icon SDFs.
 const iconGrid = 16
 
-// Half the width of the lines of icons, on their grid.
+// Half-stroke widths in iconGrid units for regular and bold icons.
 const (
 	iconLine     = 0.85
 	iconLineBold = 1.02
 )
 
-// icons are the built-in icons by the names that they have in package component. Each function returns how far a point
-// is outside of the icon, or inside of it if that is negative. half is half the width of its lines.
+// icons maps built-in icon names (matching package component) to signed distance
+// functions on the iconGrid, where negative values lie inside the shape and
+// half is the half-stroke width.
 var icons = map[string]func(x, y, half float64) float64{
 	":plus:": func(x, y, half float64) float64 {
 		return min(line(x, y, -4.5, 0, 4.5, 0), line(x, y, 0, -4.5, 0, 4.5)) - half
@@ -49,7 +50,7 @@ var icons = map[string]func(x, y, half float64) float64{
 		return min(math.Abs(math.Hypot(x+1.2, y+1.2)-3.8), line(x, y, 1.5, 1.5, 5.2, 5.2)) - half
 	},
 	":play:": func(x, y, _ float64) float64 {
-		// A triangle with slightly round corners, from its left side to the tip at 4.6.
+		// Right-pointing triangle with rounded corners, extending to x = 4.6.
 		slanted := (4.5*x + 7.8*math.Abs(y) - 20.7) / math.Hypot(4.5, 7.8)
 		return max(-x-3.2, slanted) - 0.55
 	},
@@ -68,8 +69,9 @@ var icons = map[string]func(x, y, half float64) float64{
 	},
 }
 
-// DrawIcon lays the built-in icon with a name such as ":plus:" over the middle of fb in the color c, with thicker lines
-// if it is bold. It reports false for a name that is not one of them.
+// DrawIcon composites the named built-in icon (such as ":plus:") centered in fb
+// using color c, with heavier strokes when bold is true. It reports false if
+// name is not a built-in icon.
 func DrawIcon(fb *graphics.Framebuffer, name string, c style.Color, bold bool) bool {
 	distance, ok := icons[name]
 	if !ok {
@@ -110,19 +112,20 @@ func DrawIcon(fb *graphics.Framebuffer, name string, c style.Color, bold bool) b
 	return true
 }
 
-// chevron is one that points to the right.
+// chevron returns the signed distance to a right-pointing chevron.
 func chevron(x, y, half float64) float64 {
 	return line(x, math.Abs(y), 2.2, 0, -2.2, 4.2) - half
 }
 
-// line returns the distance of a point from the line between two others.
+// line returns the distance from (x, y) to the segment from (ax, ay) to (bx, by).
 func line(x, y, ax, ay, bx, by float64) float64 {
 	x, y, bx, by = x-ax, y-ay, bx-ax, by-ay
 	along := unit((x*bx + y*by) / (bx*bx + by*by))
 	return math.Hypot(x-bx*along, y-by*along)
 }
 
-// arc returns the distance of a point from the part of a circle around the origin between two angles.
+// arc returns the distance from (x, y) to the origin-centered circular arc
+// of the given radius from angle from to angle to (in radians).
 func arc(x, y, radius, from, to float64) float64 {
 	angle := math.Atan2(y, x)
 	if angle < from {

@@ -11,12 +11,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Animatable is what app.Animatable is.
+// Animatable constrains the types supported by [UseSpring]. It mirrors
+// app.Animatable.
 type Animatable interface {
 	~int | ~float64 | style.Color | style.Point | style.Size | style.Rect
 }
 
-// UseSpring returns a value that moves to target whenever that changes.
+// UseSpring animates a value smoothly toward target using motion whenever
+// target changes.
 func UseSpring[T Animatable](c *state.Ctx, target T, motion style.Motion) T {
 	r, owner := Of(c), usable.Render(c).Fiber()
 	theme := state.Use(c, Theme)
@@ -54,15 +56,15 @@ func UseSpring[T Animatable](c *state.Ctx, target T, motion style.Motion) T {
 	return shown
 }
 
-// springs move a value by its components.
+// springs animates a composite value by running one [glide] per numeric component.
 type springs[T Animatable] struct {
 	target T
 	parts  [4]glide
 	count  int
-	dark   bool // The scheme that colors are taken for.
+	dark   bool // Active color scheme used when resolving adaptive colors.
 }
 
-// jump puts s at target, at rest.
+// jump moves s immediately to target with zero velocity.
 func (s *springs[T]) jump(target T) {
 	s.target = target
 	parts, count, _ := s.split(target)
@@ -72,7 +74,8 @@ func (s *springs[T]) jump(target T) {
 	}
 }
 
-// head has s go to target from where it is. It reports false if there is no way between the two, or none to go.
+// head retargets s toward target from its current position. It returns false if
+// either endpoint cannot be interpolated or s is already at rest on target.
 func (s *springs[T]) head(target T) bool {
 	parts, count, ok := s.split(target)
 	if _, _, was := s.split(s.target); !ok || !was {
@@ -88,7 +91,8 @@ func (s *springs[T]) head(target T) bool {
 	return away
 }
 
-// step moves s on by dt. It returns where it is then, and whether that is the target.
+// step advances s by dt and returns the interpolated value and whether it has
+// reached target.
 func (s *springs[T]) step(m style.Motion, dt time.Duration) (value T, arrived bool) {
 	arrived = true
 	var at [4]float64
@@ -105,8 +109,8 @@ func (s *springs[T]) step(m style.Motion, dt time.Duration) (value T, arrived bo
 	return join[T](at), false
 }
 
-// split returns the components of value. It reports false for a color that there is no way to or from, such as the
-// terminal's own.
+// split decomposes value into up to four scalar components. It returns ok=false
+// for colors that cannot be interpolated, such as default or transparent colors.
 func (s *springs[T]) split(value T) (parts [4]float64, count int, ok bool) {
 	switch v := any(value).(type) {
 	case style.Color:
@@ -114,7 +118,7 @@ func (s *springs[T]) split(value T) (parts [4]float64, count int, ok bool) {
 		if kind := pack.KindOf(c); c == 0 || kind == pack.ColorDefault || kind == pack.ColorTransparent {
 			return parts, 4, false
 		}
-		// Hues go around in a circle, so a color moves on the plane that they are on.
+		// Interpolate chroma and hue in Cartesian (a, b) coordinates to avoid hue wraparound.
 		l, ch, h, a := style.Color(c).ToOKLCH()
 		sin, cos := math.Sincos(h * math.Pi / 180)
 		return [4]float64{l, ch * cos, ch * sin, a}, 4, true

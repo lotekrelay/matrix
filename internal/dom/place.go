@@ -4,31 +4,30 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// slot is the place that a parent gives to a node, and all else that its layout depends on from outside.
+// slot holds the parent-assigned geometry and inherited layout constraints for a node.
 type slot struct {
-	box   style.Rect // Where it goes, as the parent is scrolled.
-	room  style.Size // Most that the box could have had, which is more than it has if it is as large as its content.
-	offer style.Size // What the parent offers, for the conditions in styles.
-	clip  style.Rect // What everything around it leaves of the screen.
-	runs  bool       // Text in it that is too long for its box goes on outside, since it can be scrolled to there.
+	box   style.Rect // Target box in screen coordinates, accounting for parent scroll.
+	room  style.Size // Maximum size the box could have occupied (larger than box when content-sized).
+	offer style.Size // Container size offered by the parent for conditional styles.
+	clip  style.Rect // Intersection of ancestor clip rects.
+	runs  bool       // Allow unwrapped text to extend past its content box into a scrollable ancestor.
 }
 
-// pass is a layout on its way.
+// pass holds state for a single layout pass.
 type pass struct {
 	tree *Tree
 
-	// snap has everything go to its place at once, since the screen itself has another size.
+	// snap completes active position/size transitions immediately when the viewport changes.
 	snap bool
 
-	// all has every node laid out, since nodes have begun or ceased to be told more than their size.
+	// all forces every node to re-layout when container-size offers are enabled or disabled.
 	all bool
 
-	// following is how many nodes there are around the current one whose size is on its way to another. What is in them
-	// goes along instead of starting on its own.
+	// following counts resizing ancestors so descendants track them instead of starting independent transitions.
 	following int
 }
 
-// Layout lays out what has changed for a screen of the given size.
+// Layout lays out dirty parts of the tree for a viewport of the given size.
 func (t *Tree) Layout(viewport style.Size) {
 	if !t.dirty && t.viewport == viewport && !t.inline {
 		return
@@ -41,8 +40,9 @@ func (t *Tree) Layout(viewport style.Size) {
 	}
 }
 
-// LayoutInline lays out what has changed for a screen of which the tree takes up no more rows than it needs, and
-// returns how many those are, which is one at least. Layers have only these rows.
+// LayoutInline lays out dirty parts of the tree inline within screen, sizing
+// the height to the used rows (at least 1). Portal layers are constrained to
+// the returned row count.
 func (t *Tree) LayoutInline(screen style.Size) (rows int) {
 	if t.dirty || t.viewport != screen || !t.inline {
 		p := t.begin(screen, true)
@@ -55,7 +55,7 @@ func (t *Tree) LayoutInline(screen style.Size) (rows int) {
 	return t.inlineRows()
 }
 
-// inlineRows returns the rows down to the lowest child of the root.
+// inlineRows returns the row count required to cover the lowest child of root, clamped to [1, viewport.H].
 func (t *Tree) inlineRows() (rows int) {
 	for _, ch := range t.root.children {
 		if ch.laid {
@@ -65,8 +65,8 @@ func (t *Tree) inlineRows() (rows int) {
 	return max(1, min(rows, t.viewport.H))
 }
 
-// ContentHeight returns how many rows the tree likes to have at the given width, up to limit. It leaves out layers, and
-// lays nothing out.
+// ContentHeight measures the tree's preferred height in rows at the given
+// width, clamped to [1, limit]. It excludes portal layers and does not modify layout.
 func (t *Tree) ContentHeight(width, limit int) (rows int) {
 	t.generation++
 	h, _ := t.root.measureAt(width, limit, 0)
@@ -83,7 +83,7 @@ func (t *Tree) begin(viewport style.Size, inline bool) *pass {
 	return &pass{tree: t, snap: snap, all: all}
 }
 
-// settle lays out again what has changed since the last layout, if there has been one.
+// settle re-runs layout if the tree is dirty and has already been laid out.
 func (t *Tree) settle() {
 	switch {
 	case !t.dirty || !t.root.laid:
@@ -98,8 +98,7 @@ func (p *pass) placeRoot(n *Node, screen style.Rect) {
 	p.place(n, slot{box: screen, room: screen.Size, offer: screen.Size, clip: screen})
 }
 
-// put places ch in its parent n, at a box that counts from the corner of the content and could have been as large as
-// room.
+// put places ch inside parent n at content-relative rect at with maximum available room.
 func (p *pass) put(n, ch *Node, at style.Rect, room style.Size, clip style.Rect) {
 	s, b := ch.look.style, &ch.look.box
 	at = at.Add(n.content.Point).Add(s.Translate).Add(style.Point{X: -n.scroll.X, Y: -n.scroll.Y})
@@ -110,8 +109,8 @@ func (p *pass) put(n, ch *Node, at style.Rect, room style.Size, clip style.Rect)
 	p.place(ch, slot{box: at, room: room, offer: n.offered(), clip: clip, runs: n.letsRun()})
 }
 
-// letsRun reports whether text in the flow of n goes on outside of its box: what cuts it off first is something that
-// scrolls to it.
+// letsRun reports whether unwrapped text in n's flow may extend past its
+// content box because the nearest clipping ancestor scrolls.
 func (n *Node) letsRun() bool {
 	if b := &n.shown.box; b.clips {
 		return b.scrolls
@@ -119,7 +118,7 @@ func (n *Node) letsRun() bool {
 	return n.slot.runs
 }
 
-// shift returns how far the offsets move a box from its place in the flow.
+// shift returns the relative positioning offset along axis a.
 func (a *axis) shift(parent int) int {
 	if a.start == style.Auto {
 		return -signed(a.end, parent)
@@ -127,7 +126,7 @@ func (a *axis) shift(parent int) int {
 	return signed(a.start, parent)
 }
 
-// offered returns the room that n offers its children: its content box, or as large as that could have been.
+// offered returns the container size n offers to its children for conditional styles.
 func (n *Node) offered() style.Size {
 	if n.tree.roomy == 0 {
 		return n.content.Size
@@ -136,7 +135,7 @@ func (n *Node) offered() style.Size {
 	return style.Size{W: max(n.content.W, n.given.W-w), H: max(n.content.H, n.given.H-h)}
 }
 
-// place gives n a slot. It lays n out only if that is needed, and moves it otherwise.
+// place assigns slot s to n, re-laying out n only when its size or constraints changed and shifting it otherwise.
 func (p *pass) place(n *Node, s slot) {
 	if s.offer != n.fits || n.look != n.shown {
 		p.dress(n, s.offer)
@@ -170,7 +169,7 @@ func (p *pass) place(n *Node, s slot) {
 	n.report()
 }
 
-// dress gives n the look that it has if its parent offers room.
+// dress resolves and commits n's style for the offered container size room.
 func (p *pass) dress(n *Node, room style.Size) {
 	n.offer(room)
 	n.fits = room
@@ -183,12 +182,12 @@ func (p *pass) dress(n *Node, room style.Size) {
 	n.passOn(false)
 }
 
-// unstuck returns the bounds of n as they are without its being sticky.
+// unstuck returns n's bounds before sticky positioning offset is applied.
 func (n *Node) unstuck() style.Rect {
 	return n.bounds.Add(style.Point{X: -n.stuck.X, Y: -n.stuck.Y})
 }
 
-// layOut lays n out in box, which could have been as large as room.
+// layOut computes n's content rect, places its contents, and finalizes overflow and sticky state.
 func (p *pass) layOut(n *Node, box style.Rect, room style.Size) {
 	b := &n.shown.box
 	was, ran := n.content.Size, n.run
@@ -196,7 +195,7 @@ func (p *pass) layOut(n *Node, box style.Rect, room style.Size) {
 	n.laid, n.bounds, n.given, n.stuck = true, box, room, style.Point{}
 	n.visible = box.Intersect(n.slot.clip)
 
-	// Insets that are larger than the box leave empty content at its far end, not outside.
+	// Clamp content origin inside box when border and padding exceed box dimensions.
 	insetW, insetH := b.insets()
 	n.content = style.Rect{
 		Point: style.Point{
@@ -262,7 +261,7 @@ func (p *pass) placeChildren(n *Node) {
 	}
 }
 
-// childClip returns what n, and what is around it, leave of the screen for the children in its flow.
+// childClip returns the clip rect applied to n's in-flow children.
 func (n *Node) childClip() style.Rect {
 	if n.shown.box.clips {
 		return n.content.Intersect(n.slot.clip)
@@ -270,7 +269,7 @@ func (n *Node) childClip() style.Rect {
 	return n.slot.clip
 }
 
-// frame returns the box inside of the border of n. It is what absolute children are placed in, and what cuts them off.
+// frame returns n's padding box (inside its border), which bounds and clips absolutely positioned children.
 func (n *Node) frame() style.Rect {
 	b := &n.shown.box.border
 	return style.Rect{
@@ -279,8 +278,8 @@ func (n *Node) frame() style.Rect {
 	}
 }
 
-// absoluteSize returns the length of an absolute child in a box of length cells: its own, or the one between its two
-// offsets.
+// absoluteSize returns an absolute child's resolved size along an axis of length cells,
+// either from its explicit size or the span between its start and end offsets.
 func (a *axis) absoluteSize(length int) (int, bool) {
 	if v, ok := whole(a.size, length); ok {
 		return a.clamp(v, length), true
@@ -291,7 +290,7 @@ func (a *axis) absoluteSize(length int) (int, bool) {
 	return 0, false
 }
 
-// absoluteOffset returns where an absolute child of size cells goes in a box of length cells.
+// absoluteOffset returns an absolute child's position along an axis of length cells.
 func (a *axis) absoluteOffset(size, length int) int {
 	if a.start == style.Auto && a.end != style.Auto {
 		return length - size - signed(a.end, length) - a.after
@@ -299,7 +298,7 @@ func (a *axis) absoluteOffset(size, length int) int {
 	return signed(a.start, length) + a.before
 }
 
-// placeAbsolute places the absolute children of n against the sides of its frame. They do not scroll with the others.
+// placeAbsolute lays out n's absolutely positioned children relative to n's frame without applying scroll offsets.
 func (p *pass) placeAbsolute(n *Node) {
 	frame, clip := n.frame(), n.slot.clip
 	if n.shown.box.clips {
@@ -337,7 +336,7 @@ func (p *pass) placeAbsolute(n *Node) {
 	}
 }
 
-// refresh places again those children of n that have changed, while n itself stays as it is.
+// refresh updates scrolled or dirty children of n without re-laying out n itself.
 func (p *pass) refresh(n *Node) {
 	if b := &n.shown.box; b.scrolls {
 		p.scrollBy(n, style.Point{X: max(n.want.X, 0) - n.scroll.X, Y: max(n.want.Y, 0) - n.scroll.Y})
@@ -350,7 +349,7 @@ func (p *pass) refresh(n *Node) {
 	p.finish(n)
 }
 
-// scrollBy scrolls the children in the flow of n by the given cells.
+// scrollBy adds by to n's scroll offset and shifts its in-flow children.
 func (p *pass) scrollBy(n *Node, by style.Point) {
 	if by == (style.Point{}) {
 		return
@@ -366,8 +365,8 @@ func (p *pass) scrollBy(n *Node, by style.Point) {
 	}
 }
 
-// finish settles what the children of n decide once they have their place: how far it scrolls, where what is sticky
-// goes, and whether something sticks out.
+// finish finalizes child-dependent state on n: scrollable extent, clamped
+// scroll offset, sticky positioning, overflow, and text truncation.
 func (p *pass) finish(n *Node) {
 	b := &n.shown.box
 	n.full = n.flow
@@ -400,7 +399,7 @@ func (p *pass) finish(n *Node) {
 	}
 }
 
-// move moves n and all that is in it by the given cells, with clip as what is left of the screen for it.
+// move offsets n and its descendants by the given delta and updates their clip and visible rects.
 func (n *Node) move(by style.Point, clip style.Rect) {
 	n.bounds, n.content = n.bounds.Add(by), n.content.Add(by)
 	n.slot.clip = clip
@@ -428,8 +427,7 @@ func (n *Node) move(by style.Point, clip style.Rect) {
 	}
 }
 
-// addOverflow adds to what can be scrolled to in n that which sticks out of the lines or the tracks of its children, or
-// of the children themselves, in so far as it is in the flow and nothing in between cuts it off.
+// addOverflow expands n.full to include unclipped in-flow overflow from descendants.
 func (n *Node) addOverflow() {
 	origin := style.Point{X: n.content.X - n.scroll.X, Y: n.content.Y - n.scroll.Y}
 	for _, ch := range n.children {
@@ -443,12 +441,12 @@ func (n *Node) addOverflow() {
 	}
 }
 
-// mayReachOut reports whether something in n may stick out of it where it is without being sticky. What it is known to
-// overflow counts what is sticky where that is held.
+// mayReachOut reports whether n's unclipped descendants may extend beyond n's
+// bounds at their unstuck positions (n.overflows reflects sticky-shifted positions).
 func (n *Node) mayReachOut() bool { return !n.shown.box.clips && (n.overflows || n.tree.sticky) }
 
-// reach returns the box around n and what is in its flow and not cut off by it, all where they are without being
-// sticky. What is around n is moved by stuck for that already.
+// reach returns the bounding box of n and its unclipped in-flow descendants at
+// their unstuck positions, subtracting accumulated ancestor sticky offset stuck.
 func (n *Node) reach(stuck style.Point) style.Rect {
 	stuck = stuck.Add(n.stuck)
 	r := n.bounds.Union(n.running()).Add(style.Point{X: -stuck.X, Y: -stuck.Y})
@@ -463,7 +461,7 @@ func (n *Node) reach(stuck style.Point) style.Rect {
 	return r
 }
 
-// findOverflow finds out whether anything in n paints outside of its bounds.
+// findOverflow updates n.overflows to report whether n or any descendant paints outside n.bounds.
 func (n *Node) findOverflow() {
 	n.overflows = !n.run.Empty()
 	if n.shown.box.clips {
@@ -481,7 +479,7 @@ func (n *Node) findOverflow() {
 	}
 }
 
-// collapse takes n and all that is in it off the screen.
+// collapse clears layout state for n and its descendants and records orphaned paint rects.
 func (t *Tree) collapse(n *Node) {
 	if !n.laid && n.Paint.Own.Empty() {
 		return
@@ -497,8 +495,9 @@ func (t *Tree) collapse(n *Node) {
 	}
 }
 
-// origin returns the corner of the parent of n, as if that were not scrolled. Places that a transition moves n between
-// count from there, so that it does not follow what happens around it.
+// origin returns the parent reference point from which n's transition
+// coordinates are measured (unscrolled for in-flow nodes) so scrolling or
+// moving the parent does not trigger transitions on n.
 func (n *Node) origin() style.Point {
 	up := n.parent
 	if up == nil {

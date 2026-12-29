@@ -12,45 +12,51 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// App is the program that a component is part of: state.Use(c, app.Current).
+// App represents the running terminal application, retrieved inside components
+// via state.Use(c, app.Current).
 //
-// In what [RenderString], [Fprint] and [App.PrintAbove] draw, no program is running. The App there still tells its
-// Capabilities, but its other methods do nothing.
+// During static renders ([RenderString], [Fprint], and [App.PrintAbove]), no
+// live session is active: [App.Capabilities] still reports terminal
+// capabilities, and all other methods are no-ops.
 type App struct{ rt *runtime.Root }
 
-// Quit ends the program, unless a [UseBeforeQuit] prevents it.
+// Quit terminates the application unless a [UseBeforeQuit] hook cancels it.
 func (a *App) Quit() {
 	a.rt.Quit()
 }
 
-// Suspend stops the process and returns to the shell, as Ctrl+Z does. It returns when the process is continued, or with
-// [errors.ErrUnsupported] if there is no shell to return to.
+// Suspend pauses the process and returns control to the shell, like Ctrl+Z. It
+// returns once the process resumes, or [errors.ErrUnsupported] if job control
+// is unavailable.
 func (a *App) Suspend() error {
 	return a.rt.Suspend()
 }
 
-// Exec lends the terminal to cmd, such as an editor, and returns when that has ended.
+// Exec hands the terminal over to cmd (such as an external editor) and restores
+// the application once cmd exits.
 func (a *App) Exec(cmd *exec.Cmd) error {
 	return a.rt.Exec(cmd)
 }
 
-// PrintAbove prints nodes above a program that is drawn on [ScreenInline]. They stay in the scrollback.
+// PrintAbove renders nodes permanently into the scrollback buffer above a
+// [ScreenInline] application.
 func (a *App) PrintAbove(nodes ...element.Node) {
 	a.rt.PrintAbove(nodes...)
 }
 
-// Bell rings the terminal's bell.
+// Bell rings the terminal bell.
 func (a *App) Bell() {
 	a.rt.Bell()
 }
 
-// Notify shows a notification on the desktop, if the terminal supports it. Read [WindowFocused] first to leave alone a
-// user who is looking at the program anyway.
+// Notify sends a desktop notification if the terminal supports it. Check
+// [WindowFocused] first to avoid notifying a user who already has the terminal
+// focused.
 func (a *App) Notify(n Notification) {
 	a.rt.Notify(session.Notification(n))
 }
 
-// Open opens url in the browser, or in whatever program the user has for it.
+// Open launches url using the system default handler.
 func (a *App) Open(url string) error {
 	return a.rt.Open(url)
 }
@@ -60,63 +66,68 @@ func (a *App) Clipboard() *Clipboard {
 	return &Clipboard{runtime.Clipboard{Root: a.rt}}
 }
 
-// Selection returns the clipboard that has the text selected last, which the middle mouse button pastes. Not every
-// system has one.
+// Selection returns the primary selection clipboard (typically pasted with the
+// middle mouse button), if supported by the platform.
 func (a *App) Selection() *Clipboard {
 	return &Clipboard{runtime.Clipboard{Root: a.rt, Primary: true}}
 }
 
-// Find returns the element with an ID, or nil if none is on the screen.
+// Find returns the mounted host element with the given id, or nil if not found.
 func (a *App) Find(id string) *element.Host {
 	return a.rt.Find(id)
 }
 
-// MoveFocus moves the focus to the nearest element toward a side, and reports whether there is one.
+// MoveFocus moves focus to the nearest focusable element in the given direction
+// and reports whether focus moved.
 func (a *App) MoveFocus(toward style.Side) bool {
 	return a.rt.MoveFocus(toward)
 }
 
-// Read returns the value that source has at the root, for event handlers and for code outside of the tree. What is
-// provided further down can be read with [element.Host.Read].
+// Read returns the root-level value of source for use in event handlers or
+// external code. Use [element.Host.Read] to read values provided deeper in the
+// tree.
 func (a *App) Read[T any](source state.Usable[T]) T {
 	return runtime.Read(a.rt, source)
 }
 
-// Capabilities returns what the terminal can do.
+// Capabilities returns the detected capabilities of the active terminal.
 func (a *App) Capabilities() Capabilities {
 	return session.CapsAs[Capabilities](a.rt.Caps())
 }
 
-// Clock returns the clock that timers and animations run on.
+// Clock returns the [Clock] used by timers and animations.
 func (a *App) Clock() Clock {
 	return a.rt.Clock()
 }
 
-// Console returns a writer for output that is not part of the interface, which would otherwise end up in the middle of
-// it: log.SetOutput(app.Console()). A program on [ScreenInline] prints it above itself. On a screen of its own it is
-// kept, and printed once the program has ended. While no program runs it is the standard error.
+// Console returns an [io.Writer] for out-of-band logs (for example,
+// log.SetOutput(app.Console())) so output does not corrupt the UI. In
+// [ScreenInline] mode, writes print above the UI; in [ScreenAlt] mode, writes
+// are buffered and flushed when the application exits. When no application is
+// running, Console writes to standard error.
 func Console() io.Writer {
 	return runtime.Console()
 }
 
-// Notification is a message to the user, on the desktop or in a toast.
+// Notification describes a desktop or toast notification shown to the user.
 type Notification struct {
-	ID    string     // Identity of the message. It replaces an earlier one with the same ID.
-	Title string     // What it is about, in a few words.
-	Body  string     // What it says.
-	Tone  style.Tone // What it means. On the desktop, [style.Danger] is urgent.
+	ID    string     // Replaces any active notification with the same ID.
+	Title string     // Short notification heading.
+	Body  string     // Notification message body.
+	Tone  style.Tone // Semantic severity; [style.Danger] maps to urgent desktop notifications.
 }
 
-// Clipboard is text that programs share.
+// Clipboard provides read and write access to a system clipboard.
 type Clipboard struct{ c runtime.Clipboard }
 
-// Read returns the text on the clipboard. The terminal may have to ask the user first.
+// Read returns the current clipboard text. The terminal may prompt the user for
+// permission.
 func (b *Clipboard) Read(ctx context.Context) (string, error) {
 	return b.c.Read(ctx)
 }
 
-// Write puts text on the clipboard. If the terminal has no access to it, it returns [ErrNoClipboard], and only this
-// program can read the text back.
+// Write stores text on the clipboard. If the terminal denies clipboard access,
+// Write returns [ErrNoClipboard] and stores the text in-process only.
 func (b *Clipboard) Write(text string) error {
 	return b.c.Write(text)
 }

@@ -1,5 +1,5 @@
-// Package chroma computes with colors: it mixes them, reads and prints them, and tells how much contrast they have. A
-// color is the number that package pack makes of it.
+// Package chroma implements color mixing, parsing, formatting, and WCAG contrast
+// calculations for packed uint64 colors produced by package pack.
 package chroma
 
 import (
@@ -9,31 +9,31 @@ import (
 	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// DarkPage is the page of the built-in dark theme. The terminal's own color counts as it where math needs a value.
+// DarkPage is the default dark theme background color. It is used as the
+// concrete RGB value for the terminal default color during color math.
 const DarkPage uint64 = 0x282828
 
-// Colors without a value of their own.
 const (
 	terminals   = uint64(pack.ColorDefault) << 56
 	transparent = uint64(pack.ColorTransparent) << 56
 )
 
-// Black and white.
+// Black and White are opaque black and white packed sRGB colors.
 const (
 	Black uint64 = uint64(pack.ColorRGB) << 56
 	White uint64 = 0xFFFFFF
 )
 
-// OKLCH returns the opaque color with a lightness and a chroma in [0, 1] and a hue in degrees.
+// OKLCH returns an opaque packed color with lightness l and chroma ch in [0, 1] and hue h in degrees.
 func OKLCH(l, ch, h float64) uint64 {
 	h = turn(h)
-	if math.Round(h/360*channelSteps) == channelSteps { // It would round up to a whole turn, which is 0.
+	if math.Round(h/360*channelSteps) == channelSteps { // Wrap quantized hues that round up to 360 degrees.
 		h = 0
 	}
 	return pack.OKLCH(unit(l), unit(ch), h)
 }
 
-// NRGBA returns the 8-bit sRGB channels of c. One that depends on the scheme is taken for a dark one.
+// NRGBA converts c to 8-bit sRGB channels. Light-dark colors resolve to their dark variant.
 func NRGBA(c uint64) color.NRGBA {
 	c = pack.ForScheme(c, true)
 	if c == 0 {
@@ -54,7 +54,7 @@ func NRGBA(c uint64) color.NRGBA {
 	return n
 }
 
-// ToOKLCH returns the lightness, the chroma, the hue in degrees, and the alpha of c.
+// ToOKLCH returns the OKLCH lightness, chroma, hue in degrees, and alpha in [0, 1] of c.
 func ToOKLCH(c uint64) (l, ch, h, a float64) {
 	c = pack.ForScheme(c, true)
 	if c != 0 {
@@ -69,23 +69,23 @@ func ToOKLCH(c uint64) (l, ch, h, a float64) {
 	return p.l, ch, h, a
 }
 
-// Alpha returns c with the alpha a in [0, 1].
+// Alpha returns c with its opacity set to a, clamped to [0, 1].
 func Alpha(c uint64, a float64) uint64 {
 	return withOpacity(c, toByte(a))
 }
 
-// Opaque returns c without anything showing through.
+// Opaque returns c with full opacity.
 func Opaque(c uint64) uint64 {
 	return withOpacity(c, 255)
 }
 
-// Flat returns c as plain sRGB, which takes no more math to draw.
+// Flat resolves c to a direct sRGB packed color.
 func Flat(c uint64) uint64 {
 	n := NRGBA(c)
 	return withOpacity(pack.RGB(n.R, n.G, n.B), n.A)
 }
 
-// DeltaL returns c with its lightness moved by dl.
+// DeltaL shifts c's OKLCH lightness by dl while preserving its opacity.
 func DeltaL(c uint64, dl float64) uint64 {
 	switch {
 	case hasSides(c):
@@ -97,8 +97,8 @@ func DeltaL(c uint64, dl float64) uint64 {
 	return withOpacity(OKLCH(l+dl, ch, h), pack.Opacity(c))
 }
 
-// Mix returns the color a share t of the way from a to b in sRGB, as CSS color-mix() does. Channels are weighed by
-// alpha, so that a transparent color only gives its transparency.
+// Mix interpolates from a to b by t in [0, 1] in sRGB, matching CSS color-mix().
+// Channels are weighted by alpha so transparent colors do not bleed their RGB values.
 func Mix(a, b uint64, t float64) uint64 {
 	switch t = unit(t); {
 	case t == 0:
@@ -119,7 +119,8 @@ func Mix(a, b uint64, t float64) uint64 {
 	return withOpacity(pack.RGB(channel(x.R, y.R), channel(x.G, y.G), channel(x.B, y.B)), uint8(alpha))
 }
 
-// Gradient returns the color at t in [0, 1] along evenly spaced stops.
+// Gradient samples evenly spaced color stops at t in [0, 1], blending in OKLab.
+// It returns 0 if stops is empty.
 func Gradient[C ~uint64](t float64, stops []C) uint64 {
 	if len(stops) == 0 {
 		return 0
@@ -131,7 +132,7 @@ func Gradient[C ~uint64](t float64, stops []C) uint64 {
 	return blend(uint64(stops[int(at)]), uint64(stops[int(at)+1]), t)
 }
 
-// blend returns the color a share t of the way from a to b in OKLab, where equal steps look equal.
+// blend interpolates from a to b by t in [0, 1] in OKLab.
 func blend(a, b uint64, t float64) uint64 {
 	if hasSides(a) || hasSides(b) {
 		return bothSides(a, b, func(a, b uint64) uint64 { return blend(a, b, t) })
@@ -141,14 +142,14 @@ func blend(a, b uint64, t float64) uint64 {
 	if alpha == 0 {
 		return transparent
 	}
-	// A transparent stop has no color of its own to give, so a fade keeps its hue.
+	// Weight by alpha so fading to or from transparent preserves the opaque stop's hue.
 	t = alphaB / (alphaA + alphaB)
 	from, to := labOf(a), labOf(b)
 	mixed := oklab{l: lerp(from.l, to.l, t), a: lerp(from.a, to.a, t), b: lerp(from.b, to.b, t)}
 	return withOpacity(pack.RGB(mixed.srgb()), uint8(alpha))
 }
 
-// BlendOver returns c laid over dst.
+// BlendOver composites c over dst using standard source-over alpha blending.
 func BlendOver(c, dst uint64) uint64 {
 	switch {
 	case hasSides(c) || hasSides(dst):
@@ -166,8 +167,8 @@ func BlendOver(c, dst uint64) uint64 {
 	return withOpacity(pack.RGB(channel(s.R, d.R), channel(s.G, d.G), channel(s.B, d.B)), uint8((all+127)/255))
 }
 
-// withOpacity returns c with the alpha a from 0 to 255. An opaque RGB color is the plain number that it can be written
-// as, so that equal colors compare equal.
+// withOpacity sets c's alpha to a (0-255), normalizing opaque RGB colors to their
+// canonical representation so equal colors compare equal.
 func withOpacity(c uint64, a uint8) uint64 {
 	switch {
 	case a == 255 && pack.Opacity(c) == 255, pack.KindOf(c) == pack.ColorTransparent:
@@ -182,7 +183,7 @@ func hasSides(c uint64) bool {
 	return pack.KindOf(c) == pack.ColorLightDark
 }
 
-// bothSides computes a color from a and b for either scheme.
+// bothSides evaluates compute separately for light and dark schemes and repacks the result.
 func bothSides(a, b uint64, compute func(a, b uint64) uint64) uint64 {
 	light := compute(pack.ForScheme(a, false), pack.ForScheme(b, false))
 	dark := compute(pack.ForScheme(a, true), pack.ForScheme(b, true))

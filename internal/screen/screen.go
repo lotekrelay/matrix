@@ -1,8 +1,9 @@
-// Package screen turns painted frames into what a terminal has to be sent to show them.
+// Package screen encodes painted frames into terminal escape sequences and text.
 //
-// A [Writer] keeps a copy of what the terminal shows, and encodes each [Frame] as the difference to it: the cells that
-// have changed, the images, and the caret. It only draws. Entering and leaving the modes of the terminal, such as the
-// alternate screen, is up to the caller, who tells the writer with [Writer.SetInline].
+// A [Writer] tracks the terminal's current display state and diffs each [Frame]
+// against it, emitting only changed cells, image updates, and caret changes.
+// Managing terminal modes (such as entering or leaving the alternate screen) is
+// the caller's responsibility; inform the writer of mode changes via [Writer.SetInline].
 package screen
 
 import (
@@ -17,123 +18,126 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Profile is which colors a terminal can show. For any other it gets the nearest one.
+// Profile specifies the color capability of a terminal. Colors outside the
+// profile are mapped to the nearest supported color.
 type Profile uint8
 
-// Color profiles.
+// Color profiles ordered from richest to plain text.
 const (
-	ProfileTrueColor Profile = iota // All colors.
-	ProfileANSI256                  // The palette of 256 colors.
-	ProfileANSI16                   // The first 16 colors of it.
-	ProfileNone                     // No colors, but bold and the like.
-	ProfilePlain                    // Text without any escape sequences.
+	ProfileTrueColor Profile = iota // 24-bit RGB colors.
+	ProfileANSI256                  // 256-color ANSI palette.
+	ProfileANSI16                   // 16-color ANSI palette.
+	ProfileNone                     // Styling attributes only, no colors.
+	ProfilePlain                    // Plain text with no escape sequences.
 )
 
-// Graphics is how a terminal takes images.
+// Graphics specifies the image protocol supported by a terminal.
 type Graphics uint8
 
-// Graphics protocols.
+// Supported terminal graphics protocols.
 const (
-	GraphicsNone   Graphics = iota // It takes none.
-	GraphicsKitty                  // The Kitty graphics protocol.
-	GraphicsSixel                  // Sixel.
-	GraphicsITerm2                 // Inline images of iTerm2.
+	GraphicsNone   Graphics = iota // No native graphics protocol.
+	GraphicsKitty                  // Kitty graphics protocol.
+	GraphicsSixel                  // Sixel graphics.
+	GraphicsITerm2                 // iTerm2 inline images protocol.
 )
 
-// Terminal is what a terminal can do, and what is known about it.
+// Terminal describes the capabilities and environment of a target terminal.
 type Terminal struct {
 	Profile       Profile
 	Graphics      Graphics
-	Sync          bool        // Synchronized output, DEC mode 2026.
-	SyncHold      bool        // Needs synchronized output kept open between frames.
-	ScrollRegions bool        // Rows that have moved may be moved by scrolling a part of the screen.
-	Links         bool        // Hyperlinks, OSC 8.
-	Clusters      bool        // Draws a grapheme cluster as one character, as in DEC mode 2027.
-	Repeat        bool        // Repeats a character, REP.
-	KeyedGlyphs   bool        // Draws a glyph anew for every pair of colors.
-	Tmux          bool        // Is tmux, which passes graphics on to the terminal outside of it.
-	Screen        bool        // Is GNU Screen, which erases without a background color.
-	BG            style.Color // Its own background, if that is known.
-	Cell          image.Point // Size of a cell in pixels, if that is known.
+	Sync          bool        // Supports synchronized output (DEC mode 2026).
+	SyncHold      bool        // Requires synchronized output to stay open across frames.
+	ScrollRegions bool        // Supports scroll regions (DECSTBM) for vertical row shifts.
+	Links         bool        // Supports OSC 8 hyperlinks.
+	Clusters      bool        // Renders grapheme clusters as single glyphs (DEC mode 2027).
+	Repeat        bool        // Supports CSI REP character repetition.
+	KeyedGlyphs   bool        // Rasterizes glyphs per (glyph, FG, BG) pair (e.g. xterm.js).
+	Tmux          bool        // Running inside tmux; requires DCS passthrough for graphics.
+	Screen        bool        // Running inside GNU Screen; erases ignore active background color.
+	BG            style.Color // Known default terminal background color, or [style.NoColor].
+	Cell          image.Point // Known cell size in pixels, or zero if unknown.
 }
 
-// Frame is everything that the screen, or the part of it below the prompt, is to show. The writer only reads it, and
-// keeps the pixels of no image.
+// Frame holds the cells, images, and caret for a single screen or inline render.
+// [Writer] only reads Frame and does not retain references to image pixel buffers.
 type Frame struct {
-	// Cells are the cells below the images. Their colors have to be opaque, and not to depend on the scheme.
+	// Cells is the cell grid below Images. Cell colors must be opaque and resolved.
 	Cells  *graphics.Buffer
-	Images []Image // From the back to the front.
+	Images []Image // Ordered back to front.
 	Caret  Caret
-	// NoScroll says that no text has moved since the last frame, so that the writer does not mistake pictures drawn
-	// with characters for rows that have.
+	// NoScroll disables scroll-region detection for this frame, preventing
+	// character-drawn graphics from being mistaken for scrolled text rows.
 	NoScroll bool
 }
 
-// Caret is the text caret.
+// Caret describes the terminal text cursor state.
 type Caret struct {
-	Visible bool // Whether there is one. Outside of the frame there is not.
+	Visible bool // Whether the cursor is shown; hidden if At is outside the frame.
 	At      style.Point
 	Shape   style.CaretShape
 	Blink   bool
-	Color   style.Color // Not set, it is the terminal's own.
+	Color   style.Color // Cursor color, or [style.NoColor] for the terminal's default.
 }
 
-// Writer encodes frames for one terminal. Only one goroutine may use it, but for the methods that say otherwise.
+// Writer diffs and encodes frames for a single terminal. Unless documented
+// otherwise, Writer methods must be called from a single goroutine.
 type Writer struct {
 	term   Terminal
 	now    func() time.Time
 	inline bool
 
-	mu    sync.Mutex      // Held to change front, or to read it from elsewhere.
-	front graphics.Buffer // The cells that the terminal shows, as they were painted.
-	known bool            // Whether it does show them.
+	mu    sync.Mutex      // Guards writes to front and concurrent reads from Screen.
+	front graphics.Buffer // Last painted cells believed to be shown on the terminal.
+	known bool            // True if the terminal content matches front.
 
-	out      []byte      // The output so far, while there is some being encoded.
-	at       style.Point // Where the cursor is, each -1 if not known. Column W is that after the last character.
-	pen      style.Ink   // What characters are printed in, as the terminal was told.
-	penKnown bool        // Whether that is known, other than the link.
+	out      []byte      // Output buffer being assembled during Encode or Release.
+	at       style.Point // Tracked cursor position; -1 on an axis means unknown. X == W means past the last column.
+	pen      style.Ink   // Current terminal SGR and hyperlink state.
+	penKnown bool        // True if SGR state (excluding hyperlink) is synchronized with pen.
 	binds    uni.BindMemo
 	colors   colorMemo
 	pairs    map[pairKey]pairColors
 	glyphs   glyphBudget
 
-	back     graphics.Buffer // The cells to show.
-	composed graphics.Buffer // The memory for back if some images have to be drawn with cells.
+	back     graphics.Buffer // Target cells for the current frame.
+	composed graphics.Buffer // Scratch buffer used when compositing images into cells.
 	pixels   graphics.Framebuffer
-	dirty    []bool // By row, whether back differs from front.
+	dirty    []bool // Per-row flag indicating back differs from front.
 	votes    []uint8
 	costs    []int32
 
 	places    []place
-	layers    [][]int32 // By row, the places in it.
-	spans     [][]span  // By row, the columns of the images in this frame and in the last.
-	runs      []span    // Columns that were written to in rows with images, row by row.
-	runStart  []int     // By row, where its columns begin in runs.
+	layers    [][]int32 // Per-row indices into places for z-stacking.
+	spans     [][]span  // Per-row image column spans from the current and previous frames.
+	runs      []span    // Written column spans on rows containing images.
+	runStart  []int     // Starting index in runs for each row.
 	kitty     kittyStore
-	stamps    map[stamp]bool // Images that are in the cells of the terminal.
-	newStamps map[stamp]bool // Those that are to be there.
+	stamps    map[stamp]bool // Cell-resident images (Sixel/iTerm2) from the previous frame.
+	newStamps map[stamp]bool // Cell-resident images for the current frame.
 	restamp   bool
 	stamped   []style.Rect
 
-	caret      Caret // The caret as the terminal has it. Its shape and color stay when it is hidden.
-	caretKnown bool  // Whether the terminal has been told the shape.
-	held       bool  // Whether synchronized output is open between frames.
+	caret      Caret // Last emitted caret state; shape and color persist while hidden.
+	caretKnown bool  // True once cursor shape has been explicitly emitted.
+	held       bool  // True while synchronized output remains open across frames.
 
-	rows     int    // Rows below the prompt that the program has.
-	reserved bool   // Whether they are all sure to be there.
-	above    []byte // Encoded lines to print above them.
+	rows     int    // Height of the reserved inline region.
+	reserved bool   // True once rows have been allocated on the terminal.
+	above    []byte // Queued scrollback lines to flush above the inline region.
 
-	// What HandOver needs, which reads it from another goroutine.
+	// Atomic state read by HandOver from any goroutine.
 	shared struct {
 		term   atomic.Pointer[Terminal]
-		live   atomic.Bool // Something has been drawn.
-		inline atomic.Bool // It has been drawn below the prompt.
-		parked atomic.Bool // The terminal has saved the last row of it as the position of the cursor.
+		live   atomic.Bool // True once at least one frame has been encoded.
+		inline atomic.Bool // True when rendering in inline mode.
+		parked atomic.Bool // True when the terminal's saved cursor marks the last inline row.
 	}
 }
 
-// New returns a writer for term. It draws on the alternate screen, or below the prompt if inline is true. The time is
-// taken from now, or from the system if that is nil.
+// New returns a [Writer] configured for term. When inline is true, output renders
+// inline below the shell prompt rather than on the alternate screen. If now is nil,
+// [time.Now] is used.
 func New(term Terminal, inline bool, now func() time.Time) *Writer {
 	if now == nil {
 		now = time.Now
@@ -143,7 +147,8 @@ func New(term Terminal, inline bool, now func() time.Time) *Writer {
 	return w
 }
 
-// SetTerminal changes what the terminal can do.
+// SetTerminal updates the target terminal capabilities, invalidating cached state
+// as needed.
 func (w *Writer) SetTerminal(term Terminal) {
 	old := w.term
 	if term == old {
@@ -163,8 +168,9 @@ func (w *Writer) setTerminal(term Terminal) {
 	w.colors = colorMemo{}
 }
 
-// Graphics returns how images are shown at present. That is GraphicsNone below the prompt in tmux, where nobody knows
-// where on the outer terminal they would have to be.
+// Graphics returns the active image protocol. It returns [GraphicsNone] for
+// [ProfilePlain] and for non-Sixel protocols in inline tmux sessions, where the
+// outer terminal's cursor coordinates are unknown.
 func (w *Writer) Graphics() Graphics {
 	if w.term.Profile == ProfilePlain || w.inline && w.term.Tmux && w.term.Graphics != GraphicsSixel {
 		return GraphicsNone
@@ -172,22 +178,24 @@ func (w *Writer) Graphics() Graphics {
 	return w.term.Graphics
 }
 
-// ImageRows returns how many rows of a frame of height rows can have images, counted from the top. What images show
-// below is drawn with cells.
+// ImageRows returns the number of rows from the top of a height-row frame that can
+// display native images. Image portions below that row are rendered with cells.
 func (w *Writer) ImageRows(height int) int {
 	if w.Graphics() == GraphicsSixel {
-		return max(height-1, 0) // The cursor ends up below an image, which would scroll the screen.
+		return max(height-1, 0) // Sixel leaves the cursor below the image, which would scroll on the last row.
 	}
 	return height
 }
 
-// Repaint has the next frame drawn in full, at the same place. The images are taken to be still there.
+// Repaint forces the next frame to redraw all cells in place without re-uploading
+// cached images.
 func (w *Writer) Repaint() {
 	w.known = false
 }
 
-// Invalidate forgets everything about the terminal, such as after another program has had it. The next frame is drawn
-// in full with its images sent again, and below the prompt it begins in the row that the cursor is in.
+// Invalidate discards all tracked terminal state, such as after yielding the
+// terminal to another program. The next frame redraws all cells, re-uploads images,
+// and in inline mode starts at the current cursor row.
 func (w *Writer) Invalidate() {
 	w.known, w.reserved = false, false
 	w.rows, w.at = 0, style.Point{X: -1}
@@ -197,8 +205,9 @@ func (w *Writer) Invalidate() {
 	w.restamp = true
 }
 
-// Resized tells the writer that the terminal has another size, after which nobody knows what it shows. The next frame
-// is drawn in full with its images sent again. Below the prompt it takes the place of the last one.
+// Resized notifies the writer that the terminal dimensions changed. The next frame
+// redraws all cells and re-uploads images, reusing the existing inline region anchor
+// in inline mode.
 func (w *Writer) Resized() {
 	w.known, w.reserved = false, false
 	w.shared.parked.Store(false)
@@ -206,8 +215,9 @@ func (w *Writer) Resized() {
 	w.restamp = true
 }
 
-// SetInline has the writer draw below the prompt, or on the alternate screen. It is called when the terminal has
-// switched from one to the other, after [Writer.Release] and before the next frame.
+// SetInline switches between inline mode (true) and alternate-screen mode (false).
+// Call it after [Writer.Release] and before encoding the next frame when switching
+// screen modes.
 func (w *Writer) SetInline(inline bool) {
 	if inline != w.inline {
 		w.inline = inline
@@ -215,7 +225,8 @@ func (w *Writer) SetInline(inline bool) {
 	}
 }
 
-// Screen returns a copy of the cells that the terminal shows. Any goroutine can call it.
+// Screen returns a snapshot copy of the cells currently displayed on the terminal.
+// Screen is safe to call concurrently from any goroutine.
 func (w *Writer) Screen() *graphics.Buffer {
 	w.mu.Lock()
 	defer w.mu.Unlock()

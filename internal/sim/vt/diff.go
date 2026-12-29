@@ -9,10 +9,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// maxDiffCells is how many different cells a report lists.
+// maxDiffCells caps the number of per-cell differences included in a diff report.
 const maxDiffCells = 20
 
-// diffReport lists the cells that two screens differ in.
+// diffReport formats cell-level differences between two buffers.
 type diffReport struct {
 	sb    strings.Builder
 	cells int
@@ -22,14 +22,14 @@ func (r *diffReport) line(format string, args ...any) {
 	fmt.Fprintf(&r.sb, format+"\n", args...)
 }
 
-// cell lists a cell, unless there are too many already.
+// cell records a cell difference, omitting details beyond maxDiffCells.
 func (r *diffReport) cell(difference string) {
 	if r.cells++; r.cells <= maxDiffCells {
 		r.line("%s", difference)
 	}
 }
 
-// String ends the report and returns it.
+// String returns the formatted report, appending a summary line if differences were truncated.
 func (r *diffReport) String() string {
 	if more := r.cells - maxDiffCells; more > 0 {
 		r.line("and %d more cells", more)
@@ -37,7 +37,7 @@ func (r *diffReport) String() string {
 	return strings.TrimSuffix(r.sb.String(), "\n")
 }
 
-// DiffBuffers returns how got differs from want, or "" if it does not.
+// DiffBuffers compares got and want cell-by-cell, returning a human-readable diff or "" if equal.
 func DiffBuffers(got, want *graphics.Buffer) string {
 	if got.Size != want.Size {
 		return fmt.Sprintf("the size is %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
@@ -52,8 +52,8 @@ func DiffBuffers(got, want *graphics.Buffer) string {
 	return r.String()
 }
 
-// Diff returns how v differs from a terminal that shows want from row top on, or "" if it does not. What nobody can see
-// does not count, such as the foreground of a blank.
+// Diff compares v's screen starting at row top against want, returning a human-readable diff or "" if they match visually.
+// Invisible differences, such as the foreground color of a blank cell, are ignored.
 func (v *Machine) Diff(want *graphics.Buffer, top int) string {
 	got := v.Buffer
 	var r diffReport
@@ -64,7 +64,7 @@ func (v *Machine) Diff(want *graphics.Buffer, top int) string {
 	return r.String()
 }
 
-// rows compares the cells of want with those of got from row top on, after both went through normal.
+// rows compares want against got starting at row top, normalizing cells with normal and checking equality with same.
 func (r *diffReport) rows(
 	got, want *graphics.Buffer, top int, normal func(graphics.Cell) graphics.Cell, same func(got, want graphics.Cell) bool,
 ) {
@@ -86,7 +86,7 @@ func (r *diffReport) rows(
 				cells = append(cells, fmt.Sprintf("cell (%d,%d) %s", x, y, difference(g, w)))
 			}
 			if w.Width == 2 {
-				x++ // The right half looks like the left one.
+				x++ // Skip the continuation cell of the wide character.
 			}
 		}
 		if !sameText {
@@ -98,7 +98,7 @@ func (r *diffReport) rows(
 	}
 }
 
-// difference returns what is different about two cells.
+// difference formats the differing fields between got and want.
 func difference(got, want graphics.Cell) string {
 	var parts []string
 	add := func(name, got, want string) {
@@ -142,7 +142,7 @@ func underlineName(u style.Underline) string {
 	return fmt.Sprint(uint8(u))
 }
 
-// asShown returns c with one way to say each thing, and without what nobody can see.
+// asShown canonicalizes c and strips attributes that have no visible effect.
 func asShown(c graphics.Cell) graphics.Cell {
 	c.FG, c.BG = shownColor(c.FG), shownColor(c.BG)
 	c.Attrs &^= style.Regular
@@ -152,7 +152,7 @@ func asShown(c graphics.Cell) graphics.Cell {
 	case shownColor(c.UnderlineColor) == style.NoColor:
 		c.UnderlineColor = opaque(c.FG)
 	default:
-		// SGR 58 has no short form for the palette, so a palette color may as well arrive as its channels.
+		// SGR 58 has no short palette form, so normalize underline colors to RGB channels.
 		c.UnderlineColor = opaque(shownColor(c.UnderlineColor))
 	}
 	if c.Text == "" || c.Text == " " {
@@ -164,7 +164,7 @@ func asShown(c graphics.Cell) graphics.Cell {
 	return c
 }
 
-// shownColor returns c as a terminal gets it: a color of its palette, sRGB channels, or [style.NoColor] for its own.
+// shownColor normalizes c to a terminal color: an ANSI palette index, opaque sRGB, or [style.NoColor] for default.
 func shownColor(c style.Color) style.Color {
 	switch pack.KindOf(uint64(c)) {
 	case pack.ColorDefault, pack.ColorTransparent:
@@ -175,7 +175,7 @@ func shownColor(c style.Color) style.Color {
 	return opaque(c)
 }
 
-// opaque returns c by its sRGB channels alone.
+// opaque converts c to an opaque sRGB color, preserving [style.NoColor].
 func opaque(c style.Color) style.Color {
 	if c == style.NoColor {
 		return c
@@ -184,8 +184,8 @@ func opaque(c style.Color) style.Color {
 	return style.RGB(rgb.R, rgb.G, rgb.B)
 }
 
-// looksLike reports whether two cells that went through [asShown] look the same. Two pixels in one cell can be drawn
-// with the upper or the lower half in the foreground, or with none if they have the same color.
+// looksLike reports whether two [asShown]-normalized cells are visually identical.
+// It treats equivalent half-block encodings (blank, ▀, ▄, █) with the same top and bottom colors as equal.
 func looksLike(got, want graphics.Cell) bool {
 	if got == want {
 		return true
@@ -198,14 +198,14 @@ func looksLike(got, want graphics.Cell) bool {
 	return ok && gotTop == wantTop && gotBottom == wantBottom && got.Link == want.Link
 }
 
-// half is the look of the upper or the lower half of a cell.
+// half describes the rendered appearance of the upper or lower half of a half-block cell.
 type half struct {
 	color style.Color
-	fg    bool // Whether it is the terminal's own foreground, rather than its background.
+	fg    bool // True when color is the terminal's default foreground rather than default background.
 	attrs style.Attr
 }
 
-// halves returns the look of both halves of c, if it shows nothing but them.
+// halves decomposes a solid or half-block cell into its upper and lower halves.
 func halves(c graphics.Cell) (top, bottom half, ok bool) {
 	if c.Underline != style.UnderlineAuto || c.Attrs&(style.Reverse|style.Strikethrough) != 0 {
 		return half{}, half{}, false

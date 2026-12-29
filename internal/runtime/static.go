@@ -12,23 +12,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// maxPrintedRows is how many rows a tree can have that is printed, if nothing says how many there are.
+// maxPrintedRows caps the height of an unconstrained static render.
 const maxPrintedRows = 4096
 
-// stillCaps returns caps for text that nothing is drawn over again. Images need a program that takes care of them.
+// stillCaps disables interactive input and graphics protocols for static output,
+// since terminal image protocols require an active session to manage them.
 func stillCaps(caps session.Caps) session.Caps {
 	caps.KittyGraphics, caps.ITerm2Graphics, caps.Sixel = false, false, false
 	caps.NoInput = true
 	return caps
 }
 
-// RenderString draws node once, with the options of r, and returns it with its escape sequences. If something suspends
-// it waits for that until ctx ends. The root r itself is not involved, and need not run.
+// RenderString renders node once using r's options and returns the resulting
+// ANSI-encoded string. If rendering suspends, RenderString waits until it
+// resolves or ctx is canceled. It uses an isolated static root and does not
+// affect r.
 func (r *Root) RenderString(ctx context.Context, node element.Node) (string, error) {
 	return r.still(ctx, node, r.opts.detect())
 }
 
-// Fprint is RenderString for text that is written to w.
+// Fprint renders node once like [Root.RenderString] and writes the output to w,
+// detecting terminal capabilities from w when [Options.Capabilities] is nil.
 func (r *Root) Fprint(ctx context.Context, w io.Writer, node element.Node) error {
 	if w == nil {
 		return errors.New("matrix: nil writer")
@@ -55,7 +59,8 @@ func (r *Root) still(ctx context.Context, node element.Node, caps session.Caps) 
 	return string(screen.Render(nil, frame, terminalOf(caps, r.opts.Window.Modes.Without))), nil
 }
 
-// print renders node in r, which is a root for just that, and paints it. If it shows nothing, there is no frame.
+// print renders and paints node on a dedicated static root, returning nil if
+// the tree produces no visible content.
 func (r *Root) print(ctx context.Context, node element.Node) (*screen.Frame, error) {
 	fibers := r.mounted()
 	defer fibers.Unmount()
@@ -75,7 +80,7 @@ func (r *Root) print(ctx context.Context, node element.Node) (*screen.Frame, err
 	if r.failure != nil {
 		return nil, r.failure.err
 	}
-	r.layout() // A ref that a portal goes into may be there only now.
+	r.layout() // Lay out after commit so portal target refs are populated.
 	if len(r.tree.Root().Children()) == 0 && len(r.tree.Layers()) == 0 {
 		return nil, nil
 	}
@@ -83,14 +88,15 @@ func (r *Root) print(ctx context.Context, node element.Node) (*screen.Frame, err
 	return &frame, nil
 }
 
-// layoutStill lays out a tree that is drawn once: in all of a size that is given, or else in as many rows as it needs.
+// layoutStill computes layout for a static render, using the configured height
+// if set or shrinking vertically to fit content.
 func (r *Root) layoutStill() {
 	r.printed = r.viewport.Get()
 	if r.opts.Size.H > 0 {
 		r.tree.Layout(r.printed)
 		return
 	}
-	// It has the rows that it likes to have and no more, so that what grows finds no room to fill.
+	// Clamp height to natural content rows so flex-grow children do not expand to maxPrintedRows.
 	rows := r.tree.ContentHeight(r.printed.W, maxPrintedRows)
 	r.printed.H = r.tree.LayoutInline(style.Size{W: r.printed.W, H: rows})
 }

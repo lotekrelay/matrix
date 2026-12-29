@@ -1,18 +1,23 @@
-// Package list is the components of package component that show many of a kind: List, Table, Tree, Tabs, Accordion and
-// the Inspector.
+// Package list implements the multi-item UI widgets for package component:
+// [List], [Table], [Tree], [Tabs], [Accordion], and [Inspector].
 //
 // # Collections
 //
-// List, Table and Tree make rows of what they are given, and a [pane] shows them. It has all that they have in common:
-// the selection with its keys, the search field, headings that stay at the top, and that only the rows that show are
-// drawn. Those are laid out one below the other, between two boxes as high as all the rows before and after them. So
-// they are in their places whatever height they turn out to have, and only the scrollbar has to guess.
+// [List], [Table], and [Tree] convert items into rows and delegate rendering to
+// a [pane]. A [pane] provides shared selection, keyboard navigation, filtering,
+// sticky headers, and row virtualization. Visible rows are laid out vertically
+// with top and bottom padding matching the off-screen rows above and below them,
+// so visible rows stay aligned regardless of their measured heights while only
+// the scrollbar relies on estimated heights.
 //
-// Everything that takes the time to look at every item is remembered until there are other items: a [finder] has what
-// the query has found, in the order of a sort, and [heights] has the rows of each.
+// Full-slice operations are cached until the items slice changes: [finder]
+// caches filtered, sorted, and grouped row orders, and [heights] tracks row
+// heights in blocks.
 //
 // # Other components
 //
-// What has a list inside of it, such as a select box, embeds a [List] that is Passive. That leaves the focus where it
-// is, and takes the keys that [Key] passes on. To have the best matches first, it lists what [Rank] returns.
+// Composite widgets that embed a list, such as a select box, configure [List]
+// with Passive set to true. A passive list never claims focus and processes
+// forwarded key events through [Key]. Use [Rank] to order search matches by
+// relevance.
 package list

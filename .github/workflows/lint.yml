@@ -18,14 +18,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Lint library
+      - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15
-
-      - name: Lint examples
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.15
-          working-directory: examples
-          args: --config ../.golangci.yml

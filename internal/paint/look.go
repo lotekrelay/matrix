@@ -12,20 +12,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ringed are the states in which the edge of a surface is a ring that shows them.
+// ringed lists interaction states that draw a focus or highlight ring around a surface.
 const ringed = style.FocusVisible | style.Editing | style.DropTarget
 
-// showsImages reports whether what is under theme is drawn as images where it can be.
+// showsImages reports whether theme and terminal capabilities allow Pixel Mode images.
 func (b *brush) showsImages(theme *style.Theme) bool {
 	return b.kind != NoImages && theme != nil && theme.Render == style.PixelMode
 }
 
-// isPictured reports whether s is drawn as images. It has to have a fill, and a shape that goes with it: a box without
-// a material is no more than a background, unless its style gives it one.
+// isPictured reports whether s renders as Pixel Mode surface images.
+// A pictured surface requires a fill and either a material or an explicit shape
+// (shadow, corner radius, or ripple).
 //
-// A frame of plain lines around all of it is what the rim of the picture shows, so the rim takes its place. With any
-// other frame, or if the rim is turned off, the frame is made of characters. These only fit a surface that fills its
-// cells, which is then drawn as in Text Mode.
+// Standard full-perimeter border frames are replaced by the image's pixel rim.
+// Non-standard frames, partial borders, border gradients, per-side border colors,
+// or a disabled rim render in Text Mode so character borders align with the fill.
 func (b *brush) isPictured(s *surface) bool {
 	if !b.showsImages(s.theme) || s.fill == style.NoColor || s.bounds.Empty() {
 		return false
@@ -49,7 +50,8 @@ func (b *brush) isPictured(s *surface) bool {
 
 func isRippling(r style.Ripple) bool { return r == style.RippleOut || r == style.RippleIn }
 
-// radiusOf returns the rounding of s. Whatever has a material has round corners, those of a placeholder less so.
+// radiusOf resolves s's corner radius. Material surfaces default to rounded corners
+// (smaller for skeleton placeholders), while plain surfaces default to square.
 func radiusOf(s *surface) style.Radius {
 	switch r := s.style.Pixel.Radius; {
 	case r != style.RadiusAuto:
@@ -62,7 +64,7 @@ func radiusOf(s *surface) style.Radius {
 	return style.RadiusMD
 }
 
-// lookOf returns what the picture of s depends on.
+// lookOf builds the Pixel Mode surface specification for s.
 func (b *brush) lookOf(s *surface) pixel.Look {
 	st, theme := s.style, s.theme
 	page := s.ground
@@ -83,7 +85,7 @@ func (b *brush) lookOf(s *surface) pixel.Look {
 	look.Shadow, look.ShadowColor = st.Shadow == style.On, b.ground(s.cast, s.dark)
 	look.Light, look.ShadowIntensity = theme.Light, theme.ShadowIntensity
 
-	// The theme has its lights and shadows for the page. They are darker on what is darker, or they would glow there.
+	// Scale theme highlight and shadow tints down on darker backgrounds so they do not glow.
 	dim := 1.0
 	if base := b.ground(theme.BG, s.dark); isOpaque(base) && base != style.DefaultColor {
 		if lit := brightness(base); lit > 0 {
@@ -98,8 +100,8 @@ func (b *brush) lookOf(s *surface) pixel.Look {
 	return look
 }
 
-// hasRim reports whether there is a line around s. Without a border, a surface of two rows has none, since a line
-// takes up half of a row on each side.
+// hasRim reports whether the pictured surface draws a pixel rim. Borderless
+// 2-row surfaces omit the rim because it consumes half a row on each edge.
 func (s *surface) hasRim() bool {
 	framed := s.rim.sides != 0
 	switch {
@@ -108,20 +110,20 @@ func (s *surface) hasRim() bool {
 	case s.state&ringed != 0:
 		return true
 	}
-	return s.style.Pixel.Rim != style.Off && s.line != s.fill // The edge of a solid surface is a part of its fill.
+	return s.style.Pixel.Rim != style.Off && s.line != s.fill // Skip rim when its color matches the fill.
 }
 
-// brightness returns the sum of the channels of c.
+// brightness returns the sum of c's RGB channels.
 func brightness(c style.Color) float64 {
 	n := c.NRGBA()
 	return float64(n.R) + float64(n.G) + float64(n.B)
 }
 
-// reach is how many cells of a surface beyond those that show have a say in how these look.
+// reach is the cell margin around the clip rect that can affect corner rounding and shadows.
 const reach = 8
 
-// crop returns the part of a surface at bounds to draw a picture of if no more of it than clip shows. Its sides look
-// the same all along but near the corners, so a long one that is mostly out of sight can as well be shorter.
+// crop shrinks bounds along axes that extend far past clip, keeping a [reach]
+// margin around the visible portion so corners and shadows render identically.
 func crop(bounds, clip style.Rect) style.Rect {
 	along := func(at, size, from, to int) (int, int) {
 		before, after := max(from-reach-at, 0), max(at+size-to-reach, 0)
@@ -135,8 +137,8 @@ func crop(bounds, clip style.Rect) style.Rect {
 	return bounds
 }
 
-// drawPicturedSurface draws s as images around an inside of cells. It reports false if the terminal does not take
-// them, and has drawn nothing then.
+// drawPicturedSurface renders s using Pixel Mode edge images around a cell-filled
+// interior. It returns false without drawing if the terminal rejects any part.
 func (b *brush) drawPicturedSurface(s *surface) bool {
 	shows := s.clip.Intersect(b.whole())
 	if shows.Empty() {
@@ -148,7 +150,7 @@ func (b *brush) drawPicturedSurface(s *surface) bool {
 	area, fill := look.Bounds()
 	area, fill = area.Add(bounds.Point), fill.Add(bounds.Point)
 
-	// Of a surface whose edge shows outside of the region, it is known from before whether the terminal takes its picture.
+	// Reuse the previous rejection status when only the interior is being repainted.
 	was := s.data != nil && s.data.refused
 	refused := was && area != fill
 	unknown := b.rejected != nil && (s.data == nil || !hasMore(area.Intersect(shows), fill))
@@ -157,16 +159,16 @@ func (b *brush) drawPicturedSurface(s *surface) bool {
 		var behind *graphics.Buffer
 		var at style.Point
 		if b.kind == ImagesOver {
-			// The images take in what is behind them, all around.
+			// ImagesOver composites the backdrop into the image, so expand the region to cover it.
 			b.require(area.Intersect(shows))
 			behind, at = b.backgrounds(area, fill, shows), style.Point{X: bounds.X - area.X, Y: bounds.Y - area.Y}
 		}
 		parts = pixel.Draw(look, behind, at).Parts
 		refused = slices.ContainsFunc(parts, b.isRejected)
 	}
-	// Taken or not, it looks different everywhere. Of an overlay, it is not known which it was before.
+	// Switching between Pixel Mode and Text Mode changes the full footprint, including cell shadows.
 	if s.data == nil && b.rejected != nil || refused != was {
-		all := style.Rect{ // With the shadow that it has in cells.
+		all := style.Rect{ // Include the 1-cell shadow perimeter.
 			Point: style.Point{X: s.bounds.X - 1, Y: s.bounds.Y - 1}, Size: style.Size{W: s.bounds.W + 2, H: s.bounds.H + 2},
 		}
 		b.require(all.Intersect(shows))
@@ -197,11 +199,11 @@ func (b *brush) drawPicturedSurface(s *surface) bool {
 	return true
 }
 
-// hasMore reports whether any of r is outside of fill.
+// hasMore reports whether r extends outside fill.
 func hasMore(r, fill style.Rect) bool { return !r.Empty() && r.Intersect(fill) != r }
 
-// backgrounds returns a buffer in which the cells of area that are not in fill have the background that is there now. It
-// is good until the next call. What does not show has none.
+// backgrounds snapshots current canvas backgrounds for cells in area outside fill.
+// Off-screen cells remain empty. The returned buffer is reused on the next call.
 func (b *brush) backgrounds(area, fill, shows style.Rect) *graphics.Buffer {
 	resize(&b.behind, area.Size)
 	for y := range area.H {
@@ -234,32 +236,33 @@ func (b *brush) isRejected(part pixel.Part) bool {
 	return b.rejected(&b.probe)
 }
 
-// The waves of a ripple: how long one takes, and in how many steps.
+// Ripple animation cycle parameters.
 const (
 	rippleCycle = 6 * time.Second
 	rippleSteps = 48
 	rippleStep  = rippleCycle / rippleSteps
 )
 
-// rippleAt returns how far the waves have got at a time.
+// rippleAt returns the normalized ripple animation phase in [0, 1) at now.
 func rippleAt(now time.Duration) float64 {
 	_, phase := math.Modf(float64(now/rippleStep) / rippleSteps)
 	return phase
 }
 
-// untilRipple returns how long it takes until a ripple looks different.
+// untilRipple returns the duration until the next ripple animation step.
 func untilRipple(now time.Duration) time.Duration {
 	return rippleStep - (now%rippleStep+rippleStep)%rippleStep
 }
 
-// Pixels of a drawing at the most. Those of one that is drawn by hand are likely to change with every frame. The
-// terminal stretches an image that has fewer than its cells.
+// Pixel budgets for terminal images. Custom pixel drawings use a lower cap
+// because they may redraw every frame; terminals scale smaller images to fit.
 const (
 	maxDrawnPixels = 640_000
 	maxImagePixels = 2_560_000
 )
 
-// pixelsPerCell returns how many pixels a cell of a drawing of the given size has, if there may be limit of them.
+// pixelsPerCell scales cell pixel dimensions down uniformly so a drawing of size
+// stays within limit total pixels.
 func pixelsPerCell(size style.Size, cell image.Point, limit int) image.Point {
 	total := size.W * cell.X * size.H * cell.Y
 	if total <= limit {

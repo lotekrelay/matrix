@@ -1,65 +1,68 @@
-// Package edit is the model of a text field: a value with a caret, a selection and a history, what a user does to them,
-// and the part of it that is in view.
+// Package edit implements the state model for a text input or multiline text editor:
+// text content, caret, selection, undo/redo history, layout wrapping, and viewport scrolling.
 //
-// It knows nothing of keys, themes or components. A component maps keys and the mouse to the methods of an [Editor],
-// and shows what [Editor.Draw] returns.
+// Package edit has no dependency on key bindings, themes, or UI components. Callers translate
+// keyboard and mouse events into [Editor] methods and render the rows returned by [Editor.Draw].
 //
-// The value belongs to the component, or to its parent. An Editor changes ahead of it, and [Editor.Settle] brings the
-// two together in each render. A copy of an Editor is independent of it, so a render works on a copy, and does the same
-// to the Editor that the handlers have once it is committed:
+// The text value is owned by the calling component or its parent. [Editor] applies local edits
+// optimistically and reconciles them with the owner's value via [Editor.Settle] on each render.
+// Value copies of an [Editor] are independent, so a render pass can operate on a copy and apply
+// the same settlement to the live instance upon commit:
 //
-//	e := live                      // In a render.
+//	e := live                      // During render.
 //	e.Settle(value, rules)
 //	e.Fit(size)
 //	rows := e.Draw(look)
 //
-//	live.Settle(value, rules)      // When it is committed.
+//	live.Settle(value, rules)      // On commit.
 //	live.Fit(size)
 //
-//	before := live.Value()         // In a handler.
+//	before := live.Value()         // In an event handler.
 //	live.Move(edit.WordForward, shift)
 //	if live.Value() != before {
 //		onChange(live.Value())
 //	}
 //
-// Places in the value are byte offsets. One from outside that is inside of a character stands for the end of it.
+// Positions in the text are byte offsets. An externally supplied offset inside a grapheme
+// cluster snaps to the end of that cluster.
 package edit
 
-// Rules are what can be done to a value.
+// Rules configures constraints and display masking for an [Editor].
 type Rules struct {
-	MaxLength int  // Most characters, with line breaks. Zero is any number.
-	MaxLines  int  // Most lines. Zero is any number.
-	Single    bool // The value is one line whatever is in it.
-	ReadOnly  bool // The value cannot be changed, but text can be selected.
-	Mask      rune // Shown in place of each character. Zero shows the value, and a negative one nothing.
+	MaxLength int  // Maximum grapheme clusters, including line breaks; 0 means unlimited.
+	MaxLines  int  // Maximum lines; 0 means unlimited.
+	Single    bool // Restricts the value to a single line regardless of embedded line breaks.
+	ReadOnly  bool // Disallows edits while still permitting selection and navigation.
+	Mask      rune // Replacement rune per grapheme cluster; 0 disables masking, < 0 hides all text.
 }
 
-// Size is the room for the text.
+// Size specifies the viewport dimensions and wrapping mode for an [Editor].
 type Size struct {
-	Width  int  // Cells in a row. Zero is not known yet.
-	Height int  // Rows in view. Zero has all of them in view.
-	Wrap   bool // Wraps lines that are wider. One column stays free, for the caret after a full row.
+	Width  int  // Viewport width in terminal cells; 0 means unconstrained.
+	Height int  // Viewport height in rows; 0 displays all rows.
+	Wrap   bool // Wraps lines exceeding Width, reserving one column for a trailing caret.
 }
 
-// Editor is a value that is being edited. [New] returns one. It is not safe for concurrent use.
+// Editor manages an editable text value, selection, undo history, and viewport.
+// Create one with [New]. Editor is not safe for concurrent use.
 type Editor struct {
 	draft
 	rules   Rules
-	shown   draft  // What was settled last.
-	pending *draft // A change that the owner of the value has not taken yet.
+	shown   draft  // Draft state at the last Settle call.
+	pending *draft // Optimistic local draft not yet echoed back by the value owner.
 
-	goal   int  // The column that moves from row to row aim for,
-	aiming bool // if the last thing done was one.
-	run    run  // What the last change was, if the next can be part of the same step.
+	goal   int  // Target display column preserved across vertical caret moves.
+	aiming bool // Reports whether the last action was a vertical move using goal.
+	run    run  // Active edit-coalescing run for undo grouping.
 	hold   hold
 	pick   pick
 
 	view
-	viewed  view // The view when it was last moved to the caret, which takes reading the rows in it.
-	settled bool // Nothing was done since it was settled.
+	viewed  view // Cached view snapshot from the last follow() pass.
+	settled bool // Reports whether no local edits occurred since the last Settle.
 }
 
-// New returns an editor of value, with the caret at its end.
+// New returns an [Editor] initialized with value and rules, with the caret at the end.
 func New(value string, rules Rules) Editor {
 	end := selection{len(value), len(value)}
 	e := Editor{draft: draft{content: newContent(value, rules.Single), selection: end}, rules: rules, settled: true}
@@ -68,10 +71,11 @@ func New(value string, rules Rules) Editor {
 	return e
 }
 
-// Settle brings the editor in line with value, which is the one to show. The owner of it may have taken the last
-// change, not taken it yet, or made something else of it, and then the caret stays where it was in the text. Any other
-// value is a new text. The caret goes to its end, and Undo brings the old one back. Settling the same value again does
-// nothing.
+// Settle reconciles the editor with the owner's current value and rules.
+// If the owner accepted, deferred, or modified a recent local change, the caret tracks
+// its corresponding position in the text. If value represents an unrelated external replacement,
+// the caret moves to the end and the previous text is recorded on the undo stack.
+// Settling an unchanged value is a no-op.
 func (e *Editor) Settle(value string, rules Rules) {
 	changed := value != e.shown.value
 	if changed && e.settled {
@@ -86,14 +90,14 @@ func (e *Editor) Settle(value string, rules Rules) {
 		} else if e.pending != nil && value == e.pending.value {
 			e.draft = *e.pending
 		} else if e.value != e.shown.value {
-			// With changes in quick succession, the owner can still be at the one before the last.
+			// Under rapid edits, the owner may still hold an intermediate value before our latest draft.
 			ahead := e.draft
 			e.amend(value)
 			pending = &ahead
 		} else {
 			e.replace(value)
 			if e.resting {
-				e.top, e.left = 0, 0 // Another text, which nobody has scrolled.
+				e.top, e.left = 0, 0 // Reset scroll offset for a newly replaced value.
 			}
 		}
 		e.pending, e.run, e.aiming = pending, runNone, false
@@ -108,25 +112,25 @@ func (e *Editor) Settle(value string, rules Rules) {
 	e.show()
 }
 
-// Fit lays the text out for size. The view stays where it is as long as it has the caret in it and does not go beyond
-// the text.
+// Fit updates the viewport size and reflows the layout, keeping the scroll position
+// unchanged while the caret remains visible and within bounds.
 func (e *Editor) Fit(size Size) {
 	e.size = size
 	e.show()
 }
 
-// Value returns the value, with all changes.
+// Value returns the current text, including any unsettled local edits.
 func (e *Editor) Value() string { return e.value }
 
-// Caret is where the caret is in a value.
+// Caret describes the caret position and selection anchor within an [Editor].
 type Caret struct {
-	Line   int // Line that it is in, from 0.
-	Column int // Characters before it in the line.
-	Offset int // Bytes before it in the value.
-	Anchor int // Offset of the other end of the selection. It is Offset if nothing is selected.
+	Line   int // 0-based logical line index.
+	Column int // 0-based grapheme cluster column within Line.
+	Offset int // Byte offset of the caret in the value.
+	Anchor int // Byte offset of the selection anchor; equals Offset when nothing is selected.
 }
 
-// Caret returns where the caret is, and what is selected.
+// Caret returns the current caret position and selection anchor.
 func (e *Editor) Caret() Caret {
 	return Caret{
 		Line:   e.layout.rows[e.layout.find(e.caret)].line,
@@ -136,7 +140,8 @@ func (e *Editor) Caret() Caret {
 	}
 }
 
-// Selected returns the selected text, to copy it. It is empty for a value with a mask, which is not to be given away.
+// Selected returns the selected text normalized to LF line breaks (except in single-line mode).
+// It returns "" when masking is active so masked input cannot be copied.
 func (e *Editor) Selected() string {
 	if e.rules.Mask != 0 {
 		return ""
@@ -148,20 +153,20 @@ func (e *Editor) Selected() string {
 	return unixBreaks(e.value[from:to])
 }
 
-// HasSelection reports whether anything is selected.
+// HasSelection reports whether a non-empty range is selected.
 func (e *Editor) HasSelection() bool { return e.caret != e.anchor }
 
-// selected returns where the selection starts and ends.
+// selected returns the ordered [from, to) byte bounds of the selection.
 func (e *Editor) selected() (from, to int) {
 	return min(e.caret, e.anchor), max(e.caret, e.anchor)
 }
 
-// place moves both ends of the selection, and the view to the caret.
+// place updates the selection anchor and caret, resets transient edit state, and scrolls the caret into view.
 func (e *Editor) place(anchor, caret int) {
 	e.anchor, e.caret = anchor, caret
 	e.aiming, e.run = false, runNone
 	if e.value == e.shown.value {
-		e.shown.selection = e.selection // For when the owner does not take the next change.
+		e.shown.selection = e.selection // Preserve selection in case the owner rejects the next edit.
 	}
 	if e.settled {
 		e.origin, e.settled = e.top, false

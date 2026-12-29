@@ -9,7 +9,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Terminal is what a session runs on. It has the methods of app.Terminal.
+// Terminal is the terminal abstraction used by [Session]. Its method set matches app.Terminal.
 type Terminal interface {
 	io.ReadWriteCloser
 	EnterRaw() error
@@ -18,7 +18,7 @@ type Terminal interface {
 	ResizeCh() <-chan event.ResizeEvent
 }
 
-// The interfaces that a terminal can have as well: app.TerminalReleaser, app.EventReader and app.ClipboardAccess.
+// Optional terminal interfaces mirroring app.TerminalReleaser, app.EventReader, and app.ClipboardAccess.
 type (
 	releaser interface {
 		PauseInput()
@@ -34,14 +34,17 @@ type (
 	}
 )
 
-// TTY is the terminal of the operating system, or a pair of streams. Its methods speak the public types C and M, so
-// that it is an app.CapabilityNegotiator and an app.ModeSetter as well.
+// TTY wraps an OS terminal or stream pair as a [Terminal]. Parameterized by the
+// public capability type C and modes type M, it also satisfies
+// app.CapabilityNegotiator and app.ModeSetter.
 type TTY[C CapsShape[P], M ModesShape[S, Ms, K, F], P, S, Ms, K, F ~uint8] struct{ *device }
 
-// NewTTY returns a [TTY] that reads from in and writes to out. Its Read returns signaled once a signal has told the
-// process to end. With a nil in there is no input.
+// NewTTY creates a [TTY] reading from in and writing to out. Read returns
+// signaled after a termination signal. Passing a nil in disables input reading.
 //
-// It is called as NewTTY[Capabilities, Modes](in, out, ErrInputSignaled).
+// Callers instantiate it with public capability and mode types:
+//
+//	NewTTY[Capabilities, Modes](in, out, ErrInputSignaled)
 func NewTTY[C CapsShape[P], M ModesShape[S, Ms, K, F], P, S, Ms, K, F ~uint8](
 	in io.Reader, out io.Writer, signaled error,
 ) (Terminal, error) {
@@ -52,24 +55,24 @@ func NewTTY[C CapsShape[P], M ModesShape[S, Ms, K, F], P, S, Ms, K, F ~uint8](
 	return &TTY[C, M, P, S, Ms, K, F]{newDevice(t, out, signaled)}, nil
 }
 
-// Capabilities returns what the terminal can do, as far as that is known.
+// Capabilities returns the terminal's current capabilities.
 func (t *TTY[C, M, P, S, Ms, K, F]) Capabilities() C {
 	return CapsAs[C](t.capabilities())
 }
 
-// ApplyCapabilities sets what the terminal can do.
+// ApplyCapabilities updates the terminal's capabilities.
 func (t *TTY[C, M, P, S, Ms, K, F]) ApplyCapabilities(caps C) {
 	t.apply(CapsOf(caps))
 }
 
-// SetModes sets the modes that the terminal is in while it is raw.
+// SetModes configures the modes applied while the terminal is in raw mode.
 func (t *TTY[C, M, P, S, Ms, K, F]) SetModes(modes M) {
 	t.setModes(ModesOf(modes))
 }
 
 func (t *TTY[C, M, P, S, Ms, K, F]) base() *device { return t.device }
 
-// openDevice returns the terminal that the process was started from.
+// openDevice opens the process's controlling terminal.
 func openDevice(signaled error) (*device, error) {
 	t, err := tty.Open()
 	if err != nil {
@@ -79,7 +82,7 @@ func openDevice(signaled error) (*device, error) {
 	return newDevice(t, out, signaled), nil
 }
 
-// IsTerminal reports whether stream is a file that is open on a terminal.
+// IsTerminal reports whether stream is an [*os.File] connected to a terminal.
 func IsTerminal(stream any) bool {
 	f, ok := stream.(*os.File)
 	return ok && tty.IsTerminal(f)

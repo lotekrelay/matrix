@@ -18,36 +18,37 @@ import (
 )
 
 const (
-	pickerRows = 6  // Entries of a file picker where nothing says how high it is.
-	pickerMore = 3  // Lines around them: the folder, the search and what is chosen.
-	modeCells  = 10 // Cells of the permissions of a file.
+	pickerRows = 6  // Default visible rows when no height is configured.
+	pickerMore = 3  // Chrome lines around the list: header, search bar, and footer.
+	modeCells  = 10 // Column width for Unix file permission strings (e.g. "-rw-r--r--").
 )
 
-// What can be chosen in a file picker. They are the values of component.Pick.
+// File selection modes matching component.Pick.
 const (
 	pickFiles = iota
 	pickDirs
 	pickAny
 )
 
-// FilePickerProps are the props of a component.FilePicker.
+// FilePickerProps holds the props for component.FilePicker.
 type FilePickerProps struct {
 	widget.Field[string]
 	Dir             state.Prop[string]
 	Selected        state.Prop[string]
-	Pick            int // A component.Pick.
+	Pick            int // Selection mode from component.Pick.
 	Extensions      []string
 	ShowHidden      bool
 	ShowSize        bool
 	ShowPermissions bool
 }
 
-// FilePicker is component.FilePicker.
+// FilePicker renders a component.FilePicker.
 func FilePicker(p FilePickerProps) *element.Element {
 	return widget.Render("FilePicker", p.Key, renderFilePicker, p)
 }
 
-// hiding is whether hidden files show, and what the caller had said when the user decided that.
+// hiding tracks whether hidden files are shown alongside the ShowHidden prop
+// value at the time, so prop changes reset the user's local toggle.
 type hiding struct{ asked, shown bool }
 
 func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
@@ -61,7 +62,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	if hidden.asked != p.ShowHidden {
 		hidden = hiding{p.ShowHidden, p.ShowHidden}
 	}
-	tries, setTries := state.UseState(c, 0) // Starts the path over that is typed.
+	tries, setTries := state.UseState(c, 0) // Incremented to remount and reset the path input.
 	rowsRef, search := state.UseRef[*element.Host](c, nil), state.UseRef[*element.Host](c, nil)
 
 	resource := state.UseResource(c, func(ctx context.Context) (*folder, error) {
@@ -71,7 +72,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	last := state.UseRef(c, new(folder))
 	now, pending := load.Value, load.Pending || load.Value == nil
 	if pending {
-		now = last.Current // What was there stays until there is something else.
+		now = last.Current // Keep displaying the previous directory while the next one loads.
 	}
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		last.Current = now
@@ -89,7 +90,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	type listing struct {
 		files []file
 		items []widget.Item
-		usual int // The first entry, or -1 if there is none.
+		usual int // Index of the default entry (0), or -1 when empty.
 	}
 	seen := state.UseMemo(c, func() *listing {
 		l := &listing{usual: -1}
@@ -112,12 +113,13 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	marked := r.key(at)
 	state.UseEffect(c, func() state.Cleanup {
 		if marked != "" && marked != selected.Get() {
-			selected.Set(marked) // Nobody has gone there, but that is where the user is.
+			selected.Set(marked) // Sync external selection state to the resolved cursor row.
 		}
 		return nil
 	}, state.On(marked, selected.Get()))
 
-	// While a directory is read, the one before still shows, but the next step starts from where the user has gone.
+	// Keep showing the previous directory while loading, but resolve navigation
+	// relative to the requested target directory.
 	here := now.dir
 	if pending && filepath.IsAbs(dir.Get()) {
 		here = filepath.Clean(dir.Get())
@@ -147,7 +149,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 		rows: r, field: search, control: rowsRef, id: p.ID, tone: p.Tone,
 		query: state.Bind(query, func(next string) {
 			if setQuery(next); strings.TrimSpace(next) != "" {
-				selected.Set("") // The best match is where the user is now.
+				selected.Set("") // Clear selection so the cursor moves to the top match.
 			}
 		}),
 		move: func(ev *event.KeyEvent) { list.Key(rowsRef.Current, ev) },
@@ -173,17 +175,17 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 		case widget.IsKey(ev, event.KeyEnter) && k.InForm() && at >= 0 && marked == k.Value.Get():
 			widget.Take(ev)
 			if !ev.Repeat {
-				k.Submit() // There is nothing left to choose here.
+				k.Submit() // Current item is already chosen; submit the enclosing form.
 			}
 		}
 	}
 
-	// The panel is the control as a whole, which is what the user leaves. The list in it has the focus.
+	// Split outer panel chrome (blur/layout) from the focusable inner list.
 	panel, view := panelOf(&k.Props, th, grows)
 	if k.Height == style.Auto && k.MaxHeight == style.Auto && panel.FlexGrow == 0 {
 		panel.Height = style.Cells(list.Lines(th, pickerRows, 0, 1) + pickerMore + edges(th))
 	}
-	view.OnKeyDown = widget.Then(p.OnKeyDown, keys) // What the list does with Enter comes after that.
+	view.OnKeyDown = widget.Then(p.OnKeyDown, keys) // Run picker shortcuts before the list's default Enter handling.
 
 	path := input.InputProps{}
 	path.ID, path.Key = widget.SuffixID(p.ID, "path"), strconv.Itoa(tries)
@@ -209,7 +211,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 		spinner = widget.Spinner(widget.SpinnerProps{})
 	}
 	line := style.Style{FlexDirection: style.Row, Gap: 1, Height: 1, Padding: style.XY(1, 0), FlexShrink: style.Off}
-	// The directory around is not an entry of the list: the button before the path goes there, as in a file dialog.
+	// Parent navigation lives in a header button rather than a ".." list entry.
 	back := widget.ButtonProps{Icon: widget.IconUp, Name: words.ParentFolder, NoFocus: true}
 	back.ID = widget.SuffixID(p.ID, "up")
 	back.Style = style.Style{
@@ -221,7 +223,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 		Ink: style.Ink{FG: th.FGHighlight, Attrs: style.Bold},
 	})}, widget.Button(back), widget.Apart(input.Input(path)), spinner)
 
-	// What there is to say about the directory is in the space that its entries leave, so that nothing moves for it.
+	// Overlay status and error messages over the file list area to avoid layout shift.
 	var note element.Node
 	place := style.Style{Position: style.PositionAbsolute, Left: style.Zero, Right: 1}
 	if len(r.found) <= 1 {
@@ -270,7 +272,8 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	return k.Frame(widget.Host("FilePicker", panel, header, find.line(th, &words), middle, footer))
 }
 
-// line returns the row of a file. One that can neither be chosen nor opened is there only for orientation.
+// line renders a single directory entry row. Entries with able == false are
+// dimmed and shown for context only.
 func (p *FilePickerProps) line(
 	th *style.Theme, words *widget.Words, props widget.Props, f *file, matches []text.Range, chosen, able bool,
 ) element.Node {

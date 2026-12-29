@@ -1,5 +1,6 @@
-// Package span works on text in runs of one ink. Package text exports it, and cannot be imported from below, so what
-// takes or returns spans here is generic over the type that text has for them.
+// Package span implements styled text operations over runs of uniform [style.Ink].
+// Functions are generic over [Of] and [RangeOf] because the public text package
+// re-exports these operations and cannot be imported from internal packages.
 package span
 
 import (
@@ -10,7 +11,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Of is a type that is a span: text.Span.
+// Of constrains span types structurally compatible with text.Span.
 type Of interface {
 	~struct {
 		Text string
@@ -18,7 +19,7 @@ type Of interface {
 	}
 }
 
-// RangeOf is a type that is a part of a text by its bytes, and the ink for it: text.Range.
+// RangeOf constrains byte-range style overlays structurally compatible with text.Range.
 type RangeOf interface {
 	~struct {
 		Start int
@@ -27,7 +28,8 @@ type RangeOf interface {
 	}
 }
 
-// span and part are what an Of and a RangeOf convert to, to get at the fields.
+// span and part are concrete aliases used to access fields of generic [Of] and
+// [RangeOf] values.
 type (
 	span = struct {
 		Text string
@@ -40,11 +42,12 @@ type (
 	}
 )
 
-// joiner joins texts of the same ink in a row into spans. It copies text only if there is something to join.
+// joiner coalesces adjacent text pieces that share the same [style.Ink] into
+// spans, allocating a combined string only when multiple pieces merge.
 type joiner[S Of] struct {
 	spans []S
-	last  span            // The open span, or the start of it
-	sb    strings.Builder // if the rest is here.
+	last  span            // Pending span (or its initial slice when sb is active).
+	sb    strings.Builder // Accumulated text when merging multiple pieces into last.
 }
 
 func (j *joiner[S]) add(text string, ink style.Ink) {
@@ -75,7 +78,7 @@ func (j *joiner[S]) end() []S {
 	return j.spans
 }
 
-// overlay returns top laid over ink, as [style.Merge] does it.
+// overlay merges non-zero fields of top onto ink, matching [style.Merge].
 func overlay(ink, top style.Ink) style.Ink {
 	if top.FG != style.NoColor {
 		ink.FG = top.FG
@@ -99,13 +102,14 @@ func overlay(ink, top style.Ink) style.Ink {
 	return ink
 }
 
-// Mark returns s in base ink, with ranges laid over it in order. A range that ends inside of a grapheme covers all of
-// it.
+// Mark splits s into styled spans starting from base ink and applying ranges
+// in order. Range boundaries that fall inside a grapheme cluster expand to
+// cover the entire cluster.
 func Mark[S Of, R RangeOf](s string, base style.Ink, ranges []R) []S {
 	if s == "" {
 		return nil
 	}
-	// The ranges that cover anything, widened to whole clusters.
+	// Collect non-empty ranges expanded to grapheme cluster boundaries.
 	valid := make([]part, 0, len(ranges))
 	disjoint, last := true, 0
 	for _, given := range ranges {
@@ -121,7 +125,7 @@ func Mark[S Of, R RangeOf](s string, base style.Ink, ranges []R) []S {
 		valid = append(valid, r)
 	}
 
-	// Runs of one ink are gathered by their bytes, so that no text is copied.
+	// Slice runs directly from s by byte offset to avoid copying text.
 	var spans []S
 	start, end, open := 0, 0, base
 	add := func(to int, ink style.Ink) {

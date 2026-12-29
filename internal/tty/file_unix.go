@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fileSource reads a file. It waits for input on a pipe beside it, by which it can be stopped.
+// fileSource reads from an os.File while polling a wake pipe so blocked reads can be interrupted.
 type fileSource struct{ f, wakeR, wakeW *os.File }
 
 func newFileSource(f *os.File) (source, error) {
@@ -46,13 +46,13 @@ func (s *fileSource) wake() { _, _ = s.wakeW.Write([]byte{0}) }
 
 func (s *fileSource) close() { closeFiles([]*os.File{s.wakeR, s.wakeW}) }
 
-// readiness is which of two files can be read without waiting.
+// readiness reports which file descriptors are ready to read without blocking.
 type readiness struct {
 	in, wake bool
-	invalid  bool // The system cannot wait for in, so a read has to tell.
+	invalid  bool // Kernel refused to poll/select in; caller must probe with Read.
 }
 
-// pollReadable waits with poll until in or wake can be read.
+// pollReadable blocks in poll(2) until in or wake becomes readable.
 func pollReadable(in, wake int) (readiness, error) {
 	fds := []unix.PollFd{
 		{Fd: int32(in), Events: unix.POLLIN},

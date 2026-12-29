@@ -1,5 +1,5 @@
-// Package theme grows the colors of a theme from a few seeds, and computes what a surface looks like under it. A color
-// is the number that package pack makes of it.
+// Package theme derives theme color palettes from seed colors and computes
+// surface fill, text, and border colors for packed uint64 colors from package pack.
 package theme
 
 import (
@@ -7,7 +7,7 @@ import (
 	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// Indexes of the colors of a theme.
+// Palette slot indices in [Colors] and [Refs].
 const (
 	BG = iota
 	BGSecondary
@@ -25,17 +25,17 @@ const (
 	ShadowDark
 	Primary
 	Secondary
-	Success // From here on, colors tell how something went.
+	Success // Status colors start here (Success through Danger).
 	Warning
 	Danger
 
-	Count // Number of colors.
+	Count // Total number of palette slots.
 )
 
-// Colors are the colors of a theme.
+// Colors holds a theme's packed color palette indexed by the slot constants.
 type Colors [Count]uint64
 
-// Refs are where a theme keeps its colors.
+// Refs holds pointers to a caller's theme color fields indexed by the slot constants.
 type Refs[C ~uint64] [Count]*C
 
 func (r *Refs[C]) load() (c Colors) {
@@ -51,18 +51,19 @@ func (r *Refs[C]) store(c *Colors) {
 	}
 }
 
-// Look is the settings of a theme that its colors depend on.
+// Look configures the scheme and shadow depth used to derive a theme palette.
 type Look struct {
-	Light bool    // Whether the page is light.
-	Depth float64 // How far shadows stand out, as a change in lightness.
+	Light bool    // Enables light mode when true, dark mode when false.
+	Depth float64 // Shadow lightness offset; non-positive values use [DefaultDepth].
 }
 
-// Seed is the colors that a theme grows from. One that is zero is not set.
+// Seed holds the base colors used to generate a theme palette. Zero fields use
+// built-in scheme defaults.
 type Seed struct {
 	Page, Text, Primary, Secondary uint64
 }
 
-// Tones of a surface, numbered as in package style.
+// Surface tone identifiers matching style.Tone.
 const (
 	toneAuto uint8 = iota
 	toneNeutral
@@ -73,7 +74,7 @@ const (
 	toneDanger
 )
 
-// Tone returns the color of a style.Tone.
+// Tone returns the resolved palette color for the given style.Tone value.
 func Tone[C ~uint64](refs Refs[C], light bool, tone uint8) C {
 	colors := refs.load()
 	return C(colors.tone(light, tone))
@@ -96,18 +97,19 @@ func (c *Colors) tone(light bool, tone uint8) uint64 {
 	return c.at(i, light)
 }
 
-// at returns the color at i as it is under a light or a dark scheme.
+// at returns slot i resolved for the light or dark scheme.
 func (c *Colors) at(i int, light bool) uint64 {
 	return pack.ForScheme(c[i], !light)
 }
 
-// isTerminals reports whether c leaves the color to the terminal: its own one, or nothing drawn over it.
+// isTerminals reports whether c is the terminal default color or transparent.
 func isTerminals(c uint64) bool {
 	kind := pack.KindOf(c)
 	return kind == pack.ColorDefault || kind == pack.ColorTransparent
 }
 
-// drawnAs returns the opaque color to compute with for c, which is own where c leaves it to the terminal.
+// drawnAs returns c as an opaque color for math, substituting own when c is
+// terminal-default or transparent.
 func drawnAs(c, own uint64) uint64 {
 	if isTerminals(c) {
 		return own

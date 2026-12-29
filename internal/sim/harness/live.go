@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	patience  = 5 * time.Second  // How long what should happen right away may take.
-	stopGrace = 10 * time.Second // How long a program may take to end.
+	patience  = 5 * time.Second  // timeout for operations expected to complete promptly
+	stopGrace = 10 * time.Second // timeout for graceful shutdown
 )
 
-// Live is a program that runs on goroutines of its own, reading and writing bytes as it does in a terminal. Its methods
-// are for the goroutine of the test.
+// Live runs a Matrix application in a background goroutine over an in-memory byte stream.
+// Its methods must be called from the test goroutine.
 type Live struct {
 	sim.TB
 	root     *app.Root
@@ -32,15 +32,15 @@ type Live struct {
 	screen   *vt.Machine
 
 	cancel   context.CancelFunc
-	stopped  bool          // By Stop, rather than by itself.
-	expected bool          // The test takes care of errors that nothing catches.
-	told     bool          // The test has got the error.
-	done     chan struct{} // Closed when the program has ended, after which there are:
+	stopped  bool          // true if halted via Stop rather than natural exit
+	expected bool          // true when the test supplies OnUncaughtError
+	told     bool          // true once result has been delivered to the caller
+	done     chan struct{} // closed when root.Run returns; guards err and panicked
 	err      error
-	panicked any // What it has panicked with, if the options ask for that.
+	panicked any // recovered panic value from root.Run, if any
 }
 
-// Run runs node until the end of the test. It makes screen as large as the terminal and has it show the output.
+// Run starts node in a background goroutine, resizes screen to match the terminal, and registers cleanup to stop it when tb ends.
 func Run(tb sim.TB, node element.Node, opts Options, screen *vt.Machine) *Live {
 	tb.Helper()
 	terminal := &tapped{Terminal: opts.terminal()}
@@ -77,26 +77,26 @@ func Run(tb sim.TB, node element.Node, opts Options, screen *vt.Machine) *Live {
 	return l
 }
 
-// Root returns the root of the program.
+// Root returns the running [app.Root].
 func (l *Live) Root() *app.Root { return l.root }
 
-// Terminal returns the terminal that the program runs on.
+// Terminal returns the in-memory terminal backing l.
 func (l *Live) Terminal() *term.Terminal { return l.terminal.Terminal }
 
-// Input sends bytes to the program as if the terminal did.
+// Input pushes raw input bytes to the application's terminal.
 func (l *Live) Input(data string) { l.terminal.PushInput([]byte(data)) }
 
-// Show brings the screen up to date with what the program has written by now.
+// Show feeds any buffered terminal output into the virtual screen.
 func (l *Live) Show() { l.screen.Feed(l.terminal.take()) }
 
-// Resize gives the terminal another size.
+// Resize updates the virtual screen and terminal dimensions to size.
 func (l *Live) Resize(size style.Size) {
-	l.Show() // It was written for the old size.
+	l.Show() // flush output produced at the previous size before resizing
 	l.screen.Resize(size)
 	l.terminal.SetSize(size)
 }
 
-// WaitFor waits until ok returns true, and fails the test if that takes longer than timeout.
+// WaitFor polls ok until it returns true, or fails the test after timeout.
 func (l *Live) WaitFor(ok func() bool, timeout time.Duration) {
 	l.Helper()
 	if !wait(timeout, ok) {
@@ -104,8 +104,7 @@ func (l *Live) WaitFor(ok func() bool, timeout time.Duration) {
 	}
 }
 
-// WaitText waits until want is on the screen. It fails the test if that takes too long, or if the program has ended
-// without showing it.
+// WaitText waits until want appears on the screen, failing the test on timeout or if the application exits first.
 func (l *Live) WaitText(want string) {
 	l.Helper()
 	isShown := func() bool {
@@ -113,7 +112,7 @@ func (l *Live) WaitText(want string) {
 		return strings.Contains(l.screen.String(), want)
 	}
 	wait(patience, func() bool {
-		ended := l.ended() // What was written before that is all there is.
+		ended := l.ended() // sample exit state before draining output so final writes are not missed
 		return isShown() || ended
 	})
 	if !isShown() {
@@ -121,8 +120,7 @@ func (l *Live) WaitText(want string) {
 	}
 }
 
-// Wait waits for the program to end by itself, and returns its error. It fails the test if that takes longer than
-// timeout.
+// Wait blocks until the application exits and returns its error, failing the test if timeout elapses first.
 func (l *Live) Wait(timeout time.Duration) error {
 	l.Helper()
 	if !wait(timeout, l.ended) {
@@ -132,7 +130,7 @@ func (l *Live) Wait(timeout time.Duration) error {
 	return l.result()
 }
 
-// Stop ends the program and returns its error. That it was stopped is none.
+// Stop cancels the application, waits for it to exit, and returns its error (treating [context.Canceled] as nil).
 func (l *Live) Stop() error {
 	l.Helper()
 	if !l.halt() {
@@ -141,7 +139,7 @@ func (l *Live) Stop() error {
 	return l.result()
 }
 
-// halt ends the program. If that takes too long it fails the test, and returns false.
+// halt cancels the application and waits for shutdown, failing the test and returning false on timeout.
 func (l *Live) halt() bool {
 	l.Helper()
 	l.stopped = l.stopped || !l.ended()
@@ -153,7 +151,7 @@ func (l *Live) halt() bool {
 	return true
 }
 
-// end ends the program with the test, which fails if the program has failed and the test does not know.
+// end runs during test cleanup to stop the application and report any unhandled panic or error.
 func (l *Live) end() {
 	l.Helper()
 	switch {
@@ -165,8 +163,7 @@ func (l *Live) end() {
 	}
 }
 
-// result returns the error of the program, which has ended. If the program was to panic, that happens here, where the
-// test can deal with it.
+// result returns the exited application's error, re-panicking on the test goroutine if root.Run panicked.
 func (l *Live) result() error {
 	l.told = true
 	if l.panicked != nil {
@@ -178,7 +175,7 @@ func (l *Live) result() error {
 	return l.err
 }
 
-// ended reports whether the program has.
+// ended reports whether root.Run has returned.
 func (l *Live) ended() bool {
 	select {
 	case <-l.done:
@@ -188,7 +185,7 @@ func (l *Live) ended() bool {
 	}
 }
 
-// gone returns a remark for a failure if the program has ended, which may be the reason for it.
+// gone returns a failure-message suffix describing why the application exited, or "" if it is still running.
 func (l *Live) gone() string {
 	switch {
 	case !l.ended():
@@ -206,7 +203,7 @@ func (l *Live) shown() string {
 	return show(l.screen.Buffer)
 }
 
-// tapped is a terminal whose output is kept for a screen as well, whatever the test does with it.
+// tapped tees writes to a [term.Terminal] into a separate buffer for [Live.Show] so test reads of Output do not interfere.
 type tapped struct {
 	*term.Terminal
 	mu     sync.Mutex
@@ -220,7 +217,7 @@ func (t *tapped) Write(p []byte) (int, error) {
 	return t.Terminal.Write(p)
 }
 
-// take returns what was written since the last call.
+// take returns and clears all output captured since the previous call.
 func (t *tapped) take() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()

@@ -6,49 +6,50 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// shader computes the pixels of a surface that is higher than one row. Its lengths are in pixels from the top left
-// corner of the area that the surface shows in.
+// shader evaluates pixel colors for a multi-row surface in pixel coordinates
+// relative to the top-left corner of cut.area.
 type shader struct {
-	w, h           float64 // The area.
-	cx, cy         float64 // Center of the surface.
-	hx, hy, radius float64 // Half its size, and the radius of its corners.
-	padX, padY     float64 // Space between the edge of the area and that of the surface.
+	w, h           float64 // Area dimensions in pixels.
+	cx, cy         float64 // Surface center.
+	hx, hy, radius float64 // Surface half-extents and corner radius.
+	padX, padY     float64 // Margin between area boundary and surface edge.
 
-	fill      [4]float64 // Premultiplied, as is rim.
-	rim       [4]float64
+	fill      [4]float64 // Premultiplied RGBA fill color.
+	rim       [4]float64 // Premultiplied RGBA rim color.
 	rimWidth  float64
 	glint     bool
-	lightX    float64 // Direction that the light comes from: -1 or 1.
+	lightX    float64 // Light source direction per axis (-1 or 1).
 	lightY    float64
-	fillX0    float64 // The part that is cells.
+	fillX0    float64 // Pixel bounds of the interior cell region.
 	fillX1    float64
 	fillY0    float64
 	fillY1    float64
-	reach     float64       // How far the edge can be shaded without anything to see where the cells begin.
-	behind    [2][3]float64 // The darkest and the brightest that is behind it.
-	hasAround bool          // Whether there is anything to see outside of the surface.
+	reach     float64       // Maximum distance inner shading can extend without creating a seam at the fill cells.
+	behind    [2][3]float64 // Per-channel darkest and brightest background RGB values.
+	hasAround bool          // True when outer shadows or ripples exist.
 
 	inner   [2]inset
 	outer   [2]cast
 	ripples []ring
 
-	spread float64 // The furthest that any shadow gets from the edge of the surface.
+	spread float64 // Maximum reach of any shadow from the surface edge.
 }
 
-// inset is a layer that falls on the surface, from an edge of it.
+// inset is an inner shading layer cast onto the surface from its edge.
 type inset struct {
 	layer
 	dx, dy float64
-	fade   float64 // Pixels over which it fades in from the cells.
+	fade   float64 // Distance in pixels over which shading fades out toward the interior cells.
 }
 
-// ring is one of the waves of a ripple.
+// ring is one expanding or contracting wave of a ripple effect.
 type ring struct {
-	hx, hy, radius float64 // Its inner edge.
+	hx, hy, radius float64 // Inner boundary half-extents and corner radius.
 	casts          [2]cast
 }
 
-// newShader returns the shader of a look, on backgrounds whose channels are between those of darkest and brightest.
+// newShader builds a shader for l given the per-channel darkest and brightest
+// background RGB values behind the surface.
 func newShader(l *Look, c *cut, darkest, brightest [3]float64) *shader {
 	cellW, cellH := float64(l.Cell.X), float64(l.Cell.Y)
 	scale := cellH / referenceHeight
@@ -69,10 +70,10 @@ func newShader(l *Look, c *cut, darkest, brightest [3]float64) *shader {
 
 	ringX, ringY := float64(c.halo+1)*cellW, float64(c.halo+1)*cellH
 	s.fillX0, s.fillX1, s.fillY0, s.fillY1 = ringX, s.w-ringX, ringY, s.h-ringY
-	// The edge is in the middle of the outermost cells of the element.
+	// Place the surface edge along the center of the element's outermost cells.
 	s.padX, s.padY = math.Round((float64(c.halo)+0.5)*cellW), math.Round((float64(c.halo)+0.5)*cellH)
 	if c.halo == 0 && l.Size.H == 3 && l.Size.W >= 3 {
-		// A control with a single row of text looks better a bit wider, and just higher than that.
+		// Give 3-row single-line controls tighter vertical and wider horizontal padding.
 		s.padX, s.padY = math.Round(cellW*0.25), math.Round(cellH*0.54)
 	}
 	if s.padX*2 >= s.w-2 {
@@ -92,7 +93,7 @@ func newShader(l *Look, c *cut, darkest, brightest [3]float64) *shader {
 	return s
 }
 
-// radiusPixels returns the radius of corners of a surface whose shorter side is size pixels long.
+// radiusPixels returns the corner radius in pixels for a surface whose shorter side is size pixels.
 func radiusPixels(r style.Radius, size, scale float64) float64 {
 	var px float64
 	switch r {
@@ -111,16 +112,15 @@ func radiusPixels(r style.Radius, size, scale float64) float64 {
 	return min(px*scale, max(1, size*0.49))
 }
 
-// roundest returns the largest radius of a corner that still covers all of the pixel that is x and y away from its
-// sides.
+// roundest returns the largest corner radius that still fully covers a pixel
+// at distance (x, y) from the corner's edges.
 func roundest(x, y float64) float64 {
-	x, y = x+0.5, y+0.5 // The center of the pixel has to be half a pixel inside of the curve.
+	x, y = x+0.5, y+0.5 // Require the pixel center to sit at least 0.5 px inside the curve.
 	sum := x + y - 0.5
 	return sum + math.Sqrt(max(sum*sum-x*x-y*y+0.25, 0))
 }
 
-// toward returns the direction in which the layer i of a pair is moved: the first toward the light, the second away
-// from it.
+// toward returns the offset direction for layer i: toward the light for 0, away for 1.
 func (s *shader) toward(i int) (dx, dy float64) {
 	if i == 0 {
 		return s.lightX, s.lightY
@@ -151,8 +151,8 @@ func (s *shader) addLayers(l layers, scale float64) {
 	}
 }
 
-// strengths returns how far each of two layers takes what is behind the surface from its color at most, in steps of a
-// channel.
+// strengths returns the maximum 8-bit channel shift each layer can produce over
+// the darkest and brightest backgrounds in s.behind.
 func (s *shader) strengths(pair [2]layer) (most [2]float64) {
 	for _, behind := range s.behind {
 		for i, v := range strengths(pair, behind) {
@@ -166,7 +166,7 @@ func (s *shader) extend(l layer) {
 	s.spread = max(s.spread, l.offset+3.2*l.sigma+l.spread)
 }
 
-// addRipple adds two rings, half a phase apart. They look like the shadow of the surface, further out.
+// addRipple adds two out-of-phase ripple rings rendered as outward-shifted shadows.
 func (s *shader) addRipple(l *Look, scale float64) {
 	cast := l.castLayers(max(l.Elevation, 1), scale)
 	var grown, alpha [2]float64
@@ -204,7 +204,7 @@ func (s *shader) addRipple(l *Look, scale float64) {
 	s.spread = max(s.spread, max(travelX, travelY)+2*(cast[1].offset+3.2*cast[1].sigma))
 }
 
-// rippleOut returns how far a ring has got on its way outwards, and how much of it there is.
+// rippleOut returns the normalized radius progress and opacity of an outward ripple at phase in [0, 1).
 func rippleOut(phase float64) (grown, alpha float64) {
 	if phase < 0.25 {
 		return phase, phase / 0.25
@@ -212,7 +212,7 @@ func rippleOut(phase float64) (grown, alpha float64) {
 	return phase, (1 - phase) / 0.75
 }
 
-// rippleIn returns the same for a ring on its way to the surface.
+// rippleIn returns the normalized radius progress and opacity of an inward ripple at phase in [0, 1).
 func rippleIn(phase float64) (grown, alpha float64) {
 	grown = 1 - easeOut(phase)
 	if phase < 0.75 {
@@ -221,7 +221,7 @@ func rippleIn(phase float64) (grown, alpha float64) {
 	return grown, 1 - easeOut((phase-0.75)/0.25)
 }
 
-// easeOut is the curve that CSS calls ease-out, cubic-bezier(0, 0, 0.58, 1).
+// easeOut evaluates the CSS ease-out curve, cubic-bezier(0, 0, 0.58, 1).
 func easeOut(t float64) float64 {
 	if t <= 0 || t >= 1 {
 		return min(max(t, 0), 1)
@@ -239,7 +239,7 @@ func easeOut(t float64) float64 {
 	return 3*(1-m)*m*m + m*m*m
 }
 
-// ink is layers of color on top of each other: premultiplied, with how much of what is behind them shows through.
+// ink accumulates premultiplied RGB color and remaining background transmittance.
 type ink struct {
 	r, g, b, through float64
 }
@@ -250,14 +250,14 @@ func (k *ink) over(c [3]float64, alpha float64) {
 	k.through *= rest
 }
 
-// overPremultiplied lays a share of c over k.
+// overPremultiplied composites premultiplied RGBA color c, scaled by share, over k.
 func (k *ink) overPremultiplied(c *[4]float64, share float64) {
 	rest := 1 - c[3]*share
 	k.r, k.g, k.b = k.r*rest+c[0]*share, k.g*rest+c[1]*share, k.b*rest+c[2]*share
 	k.through *= rest
 }
 
-// put writes the pixel that k gives to px: over what is behind it, or with alpha if that is nil.
+// put writes k as an 8-bit NRGBA pixel to px, compositing over behind if non-nil.
 func (k *ink) put(px []uint8, behind *[3]float64) {
 	px = px[:4:4]
 	if behind != nil {
@@ -275,7 +275,7 @@ func (k *ink) put(px []uint8, behind *[3]float64) {
 	px[0], px[1], px[2], px[3] = toByte(k.r/a), toByte(k.g/a), toByte(k.b/a), toByte(a)
 }
 
-// at returns the ink of the surface at a point.
+// at evaluates the surface color at pixel coordinates (px, py).
 func (s *shader) at(px, py float64) ink {
 	x, y := px-s.cx, py-s.cy
 	d := s.distance(x, y)
@@ -299,9 +299,9 @@ func (s *shader) at(px, py float64) ink {
 	return out
 }
 
-// around adds the shadows outside of the surface.
+// around composites outer shadows and ripples outside the surface boundary.
 func (s *shader) around(k *ink, px, py float64) {
-	// They have to be gone at the edge of the area.
+	// Fade outer shadows to zero before the area boundary to avoid hard clipping.
 	ex, ey := min(px, s.w-px)-0.5, min(py, s.h-py)-0.5
 	if ex <= 0 || ey <= 0 {
 		return
@@ -327,7 +327,7 @@ func (s *shader) around(k *ink, px, py float64) {
 	}
 }
 
-// within adds the shading and the rim on the surface, at a point whose distance from the edge is d.
+// within composites inner shading and the rim onto k at signed edge distance d.
 func (s *shader) within(k *ink, px, py, d float64) {
 	x, y := px-s.cx, py-s.cy
 	beyondX := max(0, s.fillX0-px, px-s.fillX1)
@@ -350,14 +350,14 @@ func (s *shader) within(k *ink, px, py, d float64) {
 	}
 }
 
-// distance returns how far a point relative to the center is outside of the surface, or inside of it if that is
-// negative.
+// distance returns the signed distance from the surface boundary for a point
+// relative to the center (negative inside, positive outside).
 func (s *shader) distance(x, y float64) float64 {
 	return corner(math.Abs(x)-(s.hx-s.radius), math.Abs(y)-(s.hy-s.radius), s.radius)
 }
 
-// lit returns how much light falls on the edge next to a point: all of it or none on the sides, and something between
-// that in the corners where a lit side meets one that is not.
+// lit returns the rim illumination factor in [0, 1] at center-relative point (x, y):
+// 1 on lit edges, 0 on unlit edges, and smoothly blended around transitional corners.
 func (s *shader) lit(x, y float64) float64 {
 	const step = 0.25
 	nx := s.distance(x+step, y) - s.distance(x-step, y)
@@ -378,13 +378,13 @@ func (s *shader) lit(x, y float64) float64 {
 	return across + (down-across)*smooth(-0.12, 0.12, math.Abs(ny)-math.Abs(nx))
 }
 
-// corner returns the distance from a round corner of a point that is x and y beyond its center, on each axis away from
-// the middle of the shape.
+// corner returns the signed distance to a rounded corner of the given radius
+// for a point at (x, y) relative to the corner arc center.
 func corner(x, y, radius float64) float64 {
 	return math.Hypot(max(x, 0), max(y, 0)) + min(max(x, y), 0) - radius
 }
 
-// smooth returns how far x is on the way from one value to another, slower near both.
+// smooth evaluates the cubic Hermite smoothstep of x over [from, to].
 func smooth(from, to, x float64) float64 {
 	t := unit((x - from) / (to - from))
 	return t * t * (3 - 2*t)
@@ -398,7 +398,7 @@ func toByte(v float64) uint8 {
 	return uint8(unit(v)*255 + 0.5)
 }
 
-// channels returns the channels of c in [0, 1].
+// channels returns the normalized sRGB and alpha channels of c in [0, 1].
 func channels(c style.Color) (r, g, b, a float64) {
 	n := c.NRGBA()
 	return float64(n.R) / 255, float64(n.G) / 255, float64(n.B) / 255, float64(n.A) / 255

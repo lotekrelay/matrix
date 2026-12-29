@@ -4,8 +4,8 @@ import (
 	"strings"
 )
 
-// scanAngleLink returns the address between angle brackets that s starts with, and its length, which is 0 if there is
-// none.
+// scanAngleLink parses an angle-bracket autolink (<URI> or <email>) at the start of s.
+// It returns the display text, link address, and bytes consumed, or size 0 if none matches.
 func scanAngleLink(s string) (text, address string, size int) {
 	end := 1
 	for end < len(s) && s[end] != '>' {
@@ -27,7 +27,7 @@ func scanAngleLink(s string) (text, address string, size int) {
 	return "", "", 0
 }
 
-// hasScheme reports whether s starts with the scheme of a URL and a colon.
+// hasScheme reports whether s starts with a valid URI scheme followed by a colon.
 func hasScheme(s string) bool {
 	const minLength, maxLength = 2, 32
 	i := 0
@@ -63,8 +63,9 @@ func isMail(s string) bool {
 
 var bareSchemes = [...]string{"https://", "http://", "ftp://"}
 
-// scanBareLink returns the address at i that has nothing around it to mark it, and where it ends, which is 0 if there
-// is none. An address in brackets ends at the closing one.
+// scanBareLink scans a bare URL (scheme or "www.") starting at s[i].
+// It returns the URL and its end offset, or end 0 if no valid URL starts at i.
+// When inBrackets is true, an unmatched ']' terminates the URL.
 func scanBareLink(s string, i int, inBrackets bool) (address string, end int) {
 	if i > 0 && (isLetter(s[i-1]) || isDigit(s[i-1])) {
 		return "", 0
@@ -109,10 +110,10 @@ func scanBareLink(s string, i int, inBrackets bool) (address string, end int) {
 	return prefix + s[i:end], end
 }
 
-// scanDomain returns where the domain at i ends, which is i if it is not valid.
+// scanDomain returns the end offset of a valid domain starting at s[i], or i if invalid.
 func scanDomain(s string, i int) int {
 	end := i
-	underscores, last := 0, 0 // In the last label, and the one before it.
+	underscores, last := 0, 0 // Underscores in the previous and current labels (disallowed in the last two).
 	for ; end < len(s); end++ {
 		switch b := s[end]; {
 		case b == '.':
@@ -135,7 +136,7 @@ func scanDomain(s string, i int) int {
 	return end
 }
 
-// trimLinkEnd returns the address without the punctuation at its end that belongs to the text around it.
+// trimLinkEnd strips trailing sentence punctuation, unmatched closing brackets, and trailing entities from a bare URL.
 func trimLinkEnd(s string) string {
 	var open, closed [3]int
 	const opening, closing = "([{", ")]}"
@@ -170,8 +171,7 @@ func trimLinkEnd(s string) string {
 	return s
 }
 
-// scanMail returns where the first mail address in s that has nothing around it to mark it starts and ends, or 0 for
-// both if there is none.
+// scanMail finds the first bare email address in s and returns its [start, end) byte offsets, or (0, 0) if none exists.
 func scanMail(s string) (start, end int) {
 	from := 0
 	for {

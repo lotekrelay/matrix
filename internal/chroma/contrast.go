@@ -2,22 +2,23 @@ package chroma
 
 import "github.com/lotekrelay/matrix/internal/pack"
 
-// midLuminance is the luminance from which on black has more contrast than white.
+// midLuminance is the WCAG relative luminance threshold above which black has
+// higher contrast than white.
 const midLuminance = 0.179
 
-// Luminance returns the relative luminance of c by WCAG.
+// Luminance returns the WCAG relative luminance of c in [0, 1].
 func Luminance(c uint64) float64 {
 	n := NRGBA(c)
 	return 0.2126*linearLight[n.R] + 0.7152*linearLight[n.G] + 0.0722*linearLight[n.B]
 }
 
-// Contrast returns the WCAG contrast ratio of ink over the opaque ground, from 1 to 21.
+// Contrast returns the WCAG contrast ratio (1 to 21) of ink composited over opaque ground.
 func Contrast(ink, ground uint64) float64 {
 	a, b := Luminance(BlendOver(ink, ground)), Luminance(ground)
 	return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 }
 
-// InkOn returns black or white, whichever has more contrast over ground. It always is enough for text.
+// InkOn returns [Black] or [White], whichever has higher contrast over ground.
 func InkOn(ground uint64) uint64 {
 	if Luminance(ground) > midLuminance {
 		return Black
@@ -25,8 +26,8 @@ func InkOn(ground uint64) uint64 {
 	return White
 }
 
-// Legible returns ink with at least the given contrast over ground, which is opaque. It moves no further from its
-// lightness than that takes, and keeps its hue as long as it can.
+// Legible adjusts ink's OKLCH lightness until its contrast over opaque ground
+// reaches at least want, preserving hue or returning [Black] or [White] at the limit.
 func Legible(ink, ground uint64, want float64) uint64 {
 	if Contrast(ink, ground) >= want {
 		return ink

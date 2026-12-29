@@ -1,12 +1,13 @@
 package fiber
 
-// Ref is a state.Ref.
+// Ref receives a host or imperative handle when mounted and returns an optional
+// detach cleanup function. It mirrors state.Ref.
 type Ref[T any] interface {
 	Attach(handle T) (detach func())
 }
 
-// Attacher returns the Attach of an [Elem] with ref, which may be nil. The function handle makes what ref gets out of
-// the instance.
+// Attacher builds an [Elem] attach callback for ref, returning nil if ref is nil.
+// The handle function converts a host instance of type I into the handle passed to ref.
 func Attacher[I, T any](ref Ref[T], handle func(instance I) T) func(instance any) (detach func()) {
 	if ref == nil {
 		return nil
@@ -14,12 +15,14 @@ func Attacher[I, T any](ref Ref[T], handle func(instance I) T) func(instance any
 	return func(instance any) func() { return ref.Attach(handle(instance.(I))) }
 }
 
-// Holder keeps track of what a variable holds as a ref. The zero Holder is ready to use.
+// Holder tracks generations of ref attachments to a variable so stale detach
+// callbacks do not clear a newer value. The zero value is ready to use.
 type Holder struct {
 	turn int
 }
 
-// Hold puts handle into variable until detach is called, unless something else has been put there since.
+// Hold assigns handle to *variable and returns a detach function that resets
+// *variable to its zero value if no later Hold call has overwritten it.
 func Hold[T any](h *Holder, variable *T, handle T) (detach func()) {
 	h.turn++
 	turn := h.turn
@@ -32,7 +35,8 @@ func Hold[T any](h *Holder, variable *T, handle T) (detach func()) {
 	}
 }
 
-// joinedRefs attaches to several refs. Two of them are the same ref if [Equal] says so.
+// joinedRefs fans out Attach and detach across multiple refs. Equality is
+// compared via [Equal].
 type joinedRefs[T any, R Ref[T]] []R
 
 func (j joinedRefs[T, R]) Attach(handle T) (detach func()) {
@@ -49,7 +53,8 @@ func (j joinedRefs[T, R]) Attach(handle T) (detach func()) {
 	}
 }
 
-// JoinRefs returns a ref for all of refs that are not nil. The type R is state.Ref[T].
+// JoinRefs combines all non-nil entries in refs into a single ref of type R
+// (state.Ref[T]), returning the zero R if none are non-nil.
 func JoinRefs[T any, R Ref[T]](refs []R) R {
 	joined := make(joinedRefs[T, R], 0, len(refs))
 	for _, ref := range refs {

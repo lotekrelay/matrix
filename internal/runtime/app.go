@@ -17,9 +17,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// The methods in this file are what an app.App has. In a tree that is only drawn once they do nothing.
+// The methods in this file back app.App and are no-ops on static roots.
 
-// Quit ends the program, unless a UseBeforeQuit prevents it. Called from another goroutine it does not wait for that.
+// Quit stops the program unless a [UseBeforeQuit] guard vetoes it. When called
+// from outside the root's goroutine, Quit schedules the check asynchronously
+// and returns without waiting.
 func (r *Root) Quit() {
 	quit := func() {
 		if r.mayQuit() {
@@ -37,7 +39,8 @@ func (r *Root) Quit() {
 	}
 }
 
-// mayQuit asks everyone who can prevent the end of the program, the one that came last first.
+// mayQuit invokes registered [UseBeforeQuit] guards in reverse registration
+// order, returning false as soon as one vetoes quitting.
 func (r *Root) mayQuit() bool {
 	guards := r.guards.items
 	for i := len(guards) - 1; i >= 0; i-- {
@@ -48,7 +51,7 @@ func (r *Root) mayQuit() bool {
 	return true
 }
 
-// interrupt is Quit for Ctrl+C.
+// interrupt handles a Ctrl+C key event by quitting unless a guard vetoes it.
 func (r *Root) interrupt() {
 	if r.mayQuit() {
 		r.interrupted.Store(true)
@@ -56,7 +59,8 @@ func (r *Root) interrupt() {
 	}
 }
 
-// lend gives the terminal to another program with give, which gets the terminal and what takes this one off the screen.
+// lend temporarily hands the terminal to another process via give, passing the
+// active session and a callback that releases the screen.
 func (r *Root) lend(give func(s *session.Session, clear func() []byte) error) (err error) {
 	if r.static {
 		return errors.ErrUnsupported
@@ -74,9 +78,9 @@ func (r *Root) lend(give func(s *session.Session, clear func() []byte) error) (e
 		if r.output != nil {
 			r.output.wait(outputPatience)
 		}
-		r.events.WindowFocus(false) // Keys are let go of without the terminal telling.
+		r.events.WindowFocus(false) // Terminal will not deliver key-release events while suspended.
 		r.busySince.Store(0)
-		// Until the terminal is back, which a resize says that is Resumed, nothing is drawn.
+		// Suppress drawing until a Resumed resize event signals that the terminal is back.
 		err = give(s, func() []byte {
 			r.away = true
 			return r.writer.Release(nil, true)
@@ -85,15 +89,16 @@ func (r *Root) lend(give func(s *session.Session, clear func() []byte) error) (e
 	return err
 }
 
-// Suspend stops the process and returns when it is continued.
+// Suspend stops the process and blocks until it is resumed.
 func (r *Root) Suspend() error { return r.lend((*session.Session).Suspend) }
 
-// Exec lends the terminal to cmd and returns when that has ended.
+// Exec hands the terminal to cmd and waits until cmd exits.
 func (r *Root) Exec(cmd *exec.Cmd) error {
 	return r.lend(func(s *session.Session, clear func() []byte) error { return s.Exec(cmd, clear) })
 }
 
-// Release gives the terminal back until restore is called. The program goes on, but draws nothing.
+// Release temporarily returns the terminal until restore is called. The
+// program continues running without drawing while released.
 func (r *Root) Release() (restore func() error, err error) {
 	if err := r.lend((*session.Session).Release); err != nil {
 		return nil, err
@@ -104,7 +109,7 @@ func (r *Root) Release() (restore func() error, err error) {
 	}, nil
 }
 
-// PrintAbove draws nodes once, and prints them above a program that is drawn below the prompt.
+// PrintAbove renders nodes once and writes them above an inline program.
 func (r *Root) PrintAbove(nodes ...element.Node) {
 	s := r.device()
 	if r.static || s == nil || s.Modes().Screen != session.ScreenInline {
@@ -145,14 +150,14 @@ func (r *Root) Bell() {
 	}
 }
 
-// Notify shows a notification on the desktop.
+// Notify displays a desktop notification.
 func (r *Root) Notify(n session.Notification) {
 	if s := r.device(); s != nil {
 		s.Notify(n)
 	}
 }
 
-// Open opens url with the program that the user has for it.
+// Open opens url with the user's default handler.
 func (r *Root) Open(url string) error {
 	if r.static {
 		return nil
@@ -160,13 +165,14 @@ func (r *Root) Open(url string) error {
 	return session.Open(url)
 }
 
-// Clipboard is the clipboard of a root, or with Primary that of the text selected last.
+// Clipboard reads from and writes to the terminal clipboard for a [Root].
+// When Primary is true, it targets the primary selection instead.
 type Clipboard struct {
 	Root    *Root
 	Primary bool
 }
 
-// Read returns the text on it.
+// Read returns the current clipboard text.
 func (b Clipboard) Read(ctx context.Context) (string, error) {
 	s := b.Root.device()
 	if s == nil {
@@ -175,7 +181,7 @@ func (b Clipboard) Read(ctx context.Context) (string, error) {
 	return s.ReadClipboard(ctx, b.Primary)
 }
 
-// Write puts text on it.
+// Write copies text to the clipboard.
 func (b Clipboard) Write(text string) error {
 	s := b.Root.device()
 	if s == nil {
@@ -184,7 +190,7 @@ func (b Clipboard) Write(text string) error {
 	return s.WriteClipboard(text, b.Primary)
 }
 
-// Find returns the element with an ID, or nil.
+// Find returns the mounted host element with the given ID, or nil if none matches.
 func (r *Root) Find(id string) (found *element.Host) {
 	if r.static {
 		return nil
@@ -193,7 +199,7 @@ func (r *Root) Find(id string) (found *element.Host) {
 	return found
 }
 
-// hostOf returns the public form of n, which is nil for nil.
+// hostOf returns the *element.Host shell for n, or nil if n is nil.
 func hostOf(n *dom.Node) *element.Host {
 	if n == nil {
 		return nil
@@ -201,14 +207,14 @@ func hostOf(n *dom.Node) *element.Host {
 	return n.Shell().(*element.Host)
 }
 
-// Read returns the value that source has at the root of r.
+// Read returns the current value of source evaluated at the root of r.
 func Read[T any](r *Root, source state.Usable[T]) (value T) {
 	fibers := r.mounted()
 	r.Look(func() { value = usable.Read(fibers.Peek(r.host.inside), source) })
 	return value
 }
 
-// CursorPosition asks the terminal which cell its cursor is in.
+// CursorPosition queries the terminal for the cursor's current cell coordinates.
 func (r *Root) CursorPosition(ctx context.Context) (style.Point, error) {
 	s := r.device()
 	if s == nil {
@@ -217,7 +223,7 @@ func (r *Root) CursorPosition(ctx context.Context) (style.Point, error) {
 	return s.CursorPosition(ctx)
 }
 
-// CursorColor asks the terminal which color its cursor has.
+// CursorColor queries the terminal for the cursor's current color.
 func (r *Root) CursorColor(ctx context.Context) (style.Color, error) {
 	s := r.device()
 	if s == nil {
@@ -226,7 +232,8 @@ func (r *Root) CursorColor(ctx context.Context) (style.Color, error) {
 	return s.CursorColor(ctx)
 }
 
-// Image returns a picture of what the terminal shows.
+// Image renders the current terminal screen into a pixel framebuffer using the
+// given cell dimensions.
 func (r *Root) Image(cell image.Point) (fb *graphics.Framebuffer) {
 	r.Look(func() {
 		caps := r.shownCaps()

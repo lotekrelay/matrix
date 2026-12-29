@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-// interruptSignals are those that keys send to every program on the terminal.
+// interruptSignals are terminal-generated signals delivered to the foreground process group.
 var interruptSignals = []os.Signal{os.Interrupt}
 
 func open(string) error { return errors.ErrUnsupported }

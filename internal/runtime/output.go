@@ -6,21 +6,23 @@ import (
 	"github.com/lotekrelay/matrix/internal/session"
 )
 
-// outputPatience is how long to wait for the terminal to take a frame before going on without it.
+// outputPatience is the maximum time to wait for an in-flight frame write
+// before skipping a frame or lending the terminal.
 const outputPatience = 250 * time.Millisecond
 
-// keptOutput is up to how many bytes the memory of a frame is kept.
+// keptOutput is the maximum frame buffer capacity retained for reuse.
 const keptOutput = 8 << 20
 
-// output writes frames on a goroutine of its own, so that a terminal that is slow, or has stopped to read, does not
-// hold up the loop. There is one frame on its way at a time.
+// output writes encoded frames on a dedicated goroutine so a slow or blocked
+// terminal does not stall the main loop. At most one frame is in flight at a time.
 type output struct {
-	slot   chan []byte   // Has the memory for the next frame in it when none is on its way.
-	frames chan []byte   // The frame to write.
-	over   chan struct{} // Closed when the goroutine has ended.
+	slot   chan []byte   // Holds the reusable output buffer when idle.
+	frames chan []byte   // Carries the next encoded frame to the writer goroutine.
+	over   chan struct{} // Closed when the writer goroutine exits.
 }
 
-// startOutput starts to write to s. After every frame it calls done with what has come of it.
+// startOutput spawns a background frame writer for s, invoking done with the
+// write error after each frame completes.
 func startOutput(s *session.Session, done func(err error)) *output {
 	o := &output{slot: make(chan []byte, 1), frames: make(chan []byte, 1), over: make(chan struct{})}
 	o.slot <- nil
@@ -38,10 +40,11 @@ func startOutput(s *session.Session, done func(err error)) *output {
 	return o
 }
 
-// ready reports whether another frame can be sent.
+// ready reports whether the writer can accept a new frame without blocking.
 func (o *output) ready() bool { return o == nil || len(o.slot) > 0 }
 
-// wait waits until another frame can be sent, but no longer than patience, and reports whether it can.
+// wait blocks up to patience until the writer is idle and reports whether it
+// became ready.
 func (o *output) wait(patience time.Duration) bool {
 	if o.ready() {
 		return true
@@ -57,7 +60,8 @@ func (o *output) wait(patience time.Duration) bool {
 	}
 }
 
-// close ends the goroutine once the frame that is on its way is written, and waits for that for the time d.
+// close signals the writer goroutine to stop after any in-flight frame finishes
+// and waits up to d for it to exit.
 func (o *output) close(d time.Duration) {
 	close(o.frames)
 	timeout := time.NewTimer(d)
@@ -68,7 +72,7 @@ func (o *output) close(d time.Duration) {
 	}
 }
 
-// wrote takes in what has come of writing to the terminal. If that is gone, the program ends.
+// wrote records the first terminal write error and stops the program on failure.
 func (r *Root) wrote(err error) {
 	if err == nil {
 		return

@@ -11,30 +11,30 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// MatchInk returns the ink of what a query has found in a text.
+// MatchInk returns the highlight ink used for query match ranges.
 func MatchInk(th *style.Theme) style.Ink { return style.Ink{FG: th.Primary, Attrs: style.Bold} }
 
-// Ranked is an item that a query has found.
+// Ranked describes a search match returned by [Rank].
 type Ranked struct {
-	Index   int          // Index of the item.
-	Matches []text.Range // Parts of its label that match.
+	Index   int          // Index of the matched item.
+	Matches []text.Range // Highlighted match ranges within the item's label.
 
 	rank, score int
 }
 
-// Ranks of a match, the best one last.
+// Match tiers ordered from lowest to highest priority.
 const (
 	rankDescription = iota
-	rankKeyword     // A keyword, or the group.
+	rankKeyword     // Fuzzy match on a keyword or group name.
 	rankLabel
-	rankStart // The query is the start of the label or of a keyword,
-	rankWhole // or all of it.
+	rankStart // Prefix match on the label or a keyword.
+	rankWhole // Exact match on the label or a keyword.
 )
 
-// Rank returns the items that match query, the best first, for a component that is searched to choose from it. Those
-// that are as good as each other stay in order, and without a query all do. What the user has typed in full, or the
-// start of it, comes before characters that are only somewhere in a label. So to type the name of an item always finds
-// it first.
+// Rank filters and sorts count items by relevance to query, best matches first,
+// applying ink to matched label ranges. Equal-scoring items preserve their input
+// order; an empty query returns all items in order. Exact and prefix matches on
+// labels or keywords rank above fuzzy subsequence matches.
 func Rank(query string, ink style.Ink, count int, item func(i int) *widget.Item) []Ranked {
 	query = strings.TrimSpace(query)
 	found := make([]Ranked, 0, count)
@@ -84,11 +84,11 @@ func rank(query string, item *widget.Item) (best Ranked, ok bool) {
 		case name == typed:
 			take(rankWhole, bonus)
 		case strings.HasPrefix(name, typed):
-			take(rankStart, bonus-4*len(name)) // The shorter name is the closer one.
+			take(rankStart, bonus-4*len(name)) // Prefer shorter prefix matches.
 		}
 	}
 	named(folded)
-	// Whatever the item is found by, its label shows which of the characters are in it.
+	// Always compute label match ranges so matching characters highlight even if ranked by another field.
 	best.Matches = match(rankLabel, label)
 	for _, keyword := range item.Keywords {
 		named(strings.ToLower(keyword))

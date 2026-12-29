@@ -2,47 +2,48 @@ package state
 
 import "github.com/lotekrelay/matrix/internal/fiber"
 
-// Ref is anything that wants hold of what is mounted. A [*RefObject] keeps it, and a [RefFunc] is called with it.
+// Ref receives a mounted element or imperative handle. [*RefObject] stores the handle in a field; [RefFunc] invokes a
+// callback.
 type Ref[T any] interface {
-	// Attach is called with the handle on mount, and its Cleanup on unmount. When a later render passes another
-	// Ref, the Cleanup of the old one is called and the new one is attached.
+	// Attach receives handle on mount and returns a [Cleanup] invoked on unmount. If a subsequent render passes a
+	// different Ref, the previous Ref's Cleanup runs before the new Ref's Attach.
 	Attach(handle T) Cleanup
 }
 
-// RefObject is a variable that outlives renders and does not cause any. As a [Ref] it holds the handle while that is
-// mounted, and the zero value otherwise.
+// RefObject holds a mutable value that persists across renders without triggering re-renders. When used as a [Ref],
+// Current holds the mounted handle while attached and the zero value otherwise.
 type RefObject[T any] struct {
-	Current T // The value.
+	Current T
 	holder  fiber.Holder
 }
 
-// UseRef declares a [RefObject] that starts at initial.
+// UseRef allocates a [RefObject] initialized to initial and preserves it across renders.
 func UseRef[T any](c *Ctx, initial T) *RefObject[T] {
 	return fiber.UseOnce(c.r, func() *RefObject[T] { return &RefObject[T]{Current: initial} })
 }
 
-// Attach puts handle into Current until its Cleanup is called.
+// Attach stores handle in r.Current and returns a [Cleanup] that clears it.
 func (r *RefObject[T]) Attach(handle T) Cleanup {
 	return fiber.Hold(&r.holder, &r.Current, handle)
 }
 
-// RefFunc is a function as a [Ref]. One that is made while rendering is another Ref every time, unless [UseCallback]
-// keeps it.
+// RefFunc adapts a function to implement [Ref]. Creating a new closure during render produces a distinct Ref on every
+// render unless memoized with [UseCallback].
 type RefFunc[T any] func(handle T) Cleanup
 
-// Attach calls f.
+// Attach invokes f with handle.
 func (f RefFunc[T]) Attach(handle T) Cleanup {
 	return f(handle)
 }
 
-// JoinRefs returns a [Ref] that attaches to all of refs, for a component that wants hold of something its caller wants
-// hold of as well. It is the same Ref as long as refs are.
+// JoinRefs returns a [Ref] that attaches and cleans up every ref in refs. The returned Ref preserves identity as long
+// as the elements of refs remain unchanged.
 func JoinRefs[T any](refs ...Ref[T]) Ref[T] {
 	return fiber.JoinRefs[T](refs)
 }
 
-// UseImperativeHandle attaches ref to what create returns, in place of an element. It is created again when deps have
-// changed.
+// UseImperativeHandle attaches the value returned by create to ref instead of the underlying element, recreating it
+// whenever deps change.
 func UseImperativeHandle[T any](c *Ctx, ref Ref[T], create func() T, deps Deps) {
 	fiber.UseHandle(c.r, ref, create, fiber.Deps{Kept: deps.mounted, Values: deps.values})
 }

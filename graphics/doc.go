@@ -1,6 +1,7 @@
-// Package graphics has the surfaces that a component draws on by hand: a [Buffer] of cells for Text Mode, and a
-// [Framebuffer] of pixels for Pixel Mode.
+// Package graphics provides custom drawing surfaces: a cell [Buffer] for Text
+// Mode and a pixel [Framebuffer] for Pixel Mode.
 //
-// A Framebuffer is an [image.NRGBA], and a [style.Color] is a [image/color.Color], so the standard library's image
-// packages work on both.
+// [Framebuffer] embeds [image.NRGBA] and [style.Color] implements
+// [image/color.Color], so standard library image packages operate on them
+// directly.
 package graphics

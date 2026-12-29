@@ -5,31 +5,33 @@ import (
 	"time"
 )
 
-// The functions that make elements are given the element.Element to fill as a pair: its Elem and itself, as the shell.
-// The type N is element.Node, and elemOf leads from one to its Elem, or to nil if it shows nothing. It is not called
-// with a nil N.
+// Element constructors populate an element.Element via its underlying *Elem and
+// outer shell value. Type parameter N represents element.Node, and elemOf
+// extracts its *Elem (or nil for empty nodes); elemOf is never called with a nil N.
 
-// Builder is a value that says itself what element it is the props of. If the props given to element.New are one, the
-// render function does not matter. That is how packages above element make what it has no function for, such as
-// elements on the screen, which have [KindHost].
+// Builder produces an [Elem] directly when passed as props to [MakeComponent].
+// Higher-level packages implement Builder to construct specialized elements
+// such as [KindHost] nodes without needing dedicated element constructors.
 type Builder interface {
-	// Build returns the element. Children, Slots, Owner and Shell are filled in.
+	// Build returns the constructed element. [Make] populates Children, Slots,
+	// Owner, and Shell afterward.
 	Build() Elem
 }
 
-// Taker is a [Builder] for whoever has an element.Node and needs its Elem, such as to give it to [Root.Render]:
+// Taker is a [Builder] that captures the resulting [*Elem] from an element.Node
+// so it can be passed to [Root.Render]:
 //
 //	var t fiber.Taker
 //	element.New[*fiber.Taker](nil, &t, node)
 //	root.Render(t.Elem)
 type Taker struct {
-	Elem *Elem // A fragment with the children that element.New was called with.
+	Elem *Elem // Fragment containing the children passed to element.New.
 }
 
 // Build implements [Builder].
 func (*Taker) Build() Elem { return Elem{Kind: KindFragment} }
 
-// ElemOf returns the Elem of node, or nil if that shows nothing.
+// ElemOf extracts the [*Elem] from node using elemOf, returning nil if node is nil or empty.
 func ElemOf[N any](node N, elemOf func(N) *Elem) *Elem {
 	if any(node) == nil {
 		return nil
@@ -37,7 +39,7 @@ func ElemOf[N any](node N, elemOf func(N) *Elem) *Elem {
 	return elemOf(node)
 }
 
-// Make fills in with el and children.
+// Make initializes in with el, its shell wrapper, current owner, and unwrapped non-nil children.
 func Make[N any](in *Elem, shell any, el Elem, children []N, elemOf func(N) *Elem) {
 	*in = el
 	in.Shell, in.unwrap = shell, elemOf
@@ -69,8 +71,8 @@ func Make[N any](in *Elem, shell any, el Elem, children []N, elemOf func(N) *Ele
 	}
 }
 
-// MakeComponent fills in with an element of the component that render is, or with what props build. The type C is
-// *state.Ctx.
+// MakeComponent initializes in as a component element for render, or delegates
+// to props if it implements [Builder]. Type parameter C is *state.Ctx.
 func MakeComponent[C, P, N any](
 	in *Elem, shell any, render func(c C, props P) N, props P, children []N, elemOf func(N) *Elem,
 ) {
@@ -88,7 +90,7 @@ func MakeComponent[C, P, N any](
 	}, children, elemOf)
 }
 
-// MakeEach fills in with a fragment of what render returns for each item, with its key.
+// MakeEach initializes in as a fragment containing the rendered element for each item, keyed by key(item).
 func MakeEach[T, N any](
 	in *Elem, shell any, items []T, key func(item T) string, render func(i int, item T) N, elemOf func(N) *Elem,
 ) {
@@ -108,16 +110,16 @@ func MakeEach[T, N any](
 	}
 }
 
-// Func is a function as a [Component].
+// Func adapts a component render function to the [Component] interface.
 type Func[C, P, N any] func(c C, props P) N
 
-// Render implements [Component]. An element of it must have been filled by [Make].
+// Render implements [Component]. The element el must have been initialized by [Make].
 func (f Func[C, P, N]) Render(r *Render, el *Elem) *Elem {
 	props, _ := el.Props.(P)
 	return ElemOf(f(r.Ctx().(C), props), el.unwrap.(func(N) *Elem))
 }
 
-// Children returns the children that the component was given.
+// Children returns the child nodes passed to the currently rendering component.
 func Children[N any](r *Render) []N {
 	r.mustRender()
 	children := r.work.elem.Children
@@ -131,7 +133,7 @@ func Children[N any](r *Render) []N {
 	return nodes
 }
 
-// errorInfo is what element.ErrorInfo looks like.
+// errorInfo matches the structural layout of element.ErrorInfo.
 type errorInfo interface {
 	~struct {
 		ComponentStack string
@@ -140,7 +142,7 @@ type errorInfo interface {
 	}
 }
 
-// NewBoundary returns the props of an error boundary. Both functions may be nil.
+// NewBoundary returns [BoundaryProps] wrapping fallback and onError. Either function may be nil.
 func NewBoundary[N any, I errorInfo](
 	fallback func(err error, info I, reset func()) N, onError func(err error, info I), elemOf func(N) *Elem,
 ) *BoundaryProps {
@@ -156,7 +158,7 @@ func NewBoundary[N any, I errorInfo](
 	return props
 }
 
-// profile is what element.Profile looks like, with a phase of type P.
+// profile matches the structural layout of element.Profile with phase type P.
 type profile[P ~uint8] interface {
 	~struct {
 		ID         string
@@ -168,7 +170,7 @@ type profile[P ~uint8] interface {
 	}
 }
 
-// NewProfiler returns the props of a profiler. The function onRender may be nil.
+// NewProfiler returns [ProfilerProps] wrapping onRender, which may be nil.
 func NewProfiler[P ~uint8, T profile[P]](id string, onRender func(T)) *ProfilerProps {
 	if onRender == nil {
 		return &ProfilerProps{}

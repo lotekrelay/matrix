@@ -13,7 +13,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// PlotProps are the props of a component.Plot.
+// PlotProps configures [Plot].
 type PlotProps struct {
 	widget.Props
 	Values   []float64
@@ -23,7 +23,7 @@ type PlotProps struct {
 	Detail   graphics.Detail
 }
 
-// Plot is component.Plot.
+// Plot implements component.Plot.
 func Plot(p PlotProps) *element.Element { return widget.Render("Plot", p.Key, renderPlot, p) }
 
 func renderPlot(c *state.Ctx, p PlotProps) element.Node {
@@ -31,11 +31,11 @@ func renderPlot(c *state.Ctx, p PlotProps) element.Node {
 	s := useSeries(c, p.Values)
 	last := len(p.Values) - 1
 	selected := state.UseBinding(c, p.Selected)
-	at := min(selected.Get(), last) // One below zero is on no value, and hides the cursor.
+	at := min(selected.Get(), last) // Negative values hide the cursor.
 
 	disabled := p.Disabled || p.State.Has(style.Disabled)
 
-	// The cursor shows while it is of use, or if the caller has a say in where it is.
+	// Show the cursor when hovered or focused, or when the caller controls selection.
 	host := state.UseRef[*element.Host](c, nil)
 	active := state.Use(c, state.Select(element.WatchState(host), func(s style.State) bool {
 		return s.Has(style.FocusVisible) || s.Has(style.Hovered)
@@ -87,7 +87,8 @@ func renderPlot(c *state.Ctx, p PlotProps) element.Node {
 	}))
 }
 
-// useSeries returns the series of values, which is another one whenever they have changed, also in place.
+// useSeries caches a series for values, rebuilding it whenever the slice
+// contents change, including in-place mutations.
 func useSeries(c *state.Ctx, values []float64) *series {
 	kept := state.UseRef[*series](c, nil)
 	if kept.Current == nil || !kept.Current.has(values) {
@@ -96,8 +97,8 @@ func useSeries(c *state.Ctx, values []float64) *series {
 	return kept.Current
 }
 
-// plotKeys returns the handler that moves the cursor along the values up to last: by one of them, or with Shift by a
-// tenth of all.
+// plotKeys returns a key handler that moves the cursor across [0, last] by one
+// step, by 10% of the series when Shift is held, or to the ends on Home/End.
 func plotKeys(selected state.Binding[int], last int) func(ev *event.KeyEvent) {
 	return func(ev *event.KeyEvent) {
 		step := 1
@@ -122,10 +123,10 @@ func plotKeys(selected state.Binding[int], last int) func(ev *event.KeyEvent) {
 	}
 }
 
-// chartProps are the props of what is inside of a [Plot].
+// chartProps holds internal rendering state passed from [Plot] to its chart view.
 type chartProps struct {
 	series     *series
-	at         int // The value that the cursor is on, or a negative number.
+	at         int // Selected value index, or negative to hide the cursor.
 	active     bool
 	line, fill style.Color
 	detail     graphics.Detail
@@ -150,10 +151,11 @@ func renderChart(c *state.Ctx, p chartProps) element.Node {
 	})
 }
 
-// chartStyle has a chart take all the room in its plot.
 var chartStyle = style.Style{FlexGrow: 1}
 
-// renderLayers renders a chart whose line is made of pixels, with the axis next to it and the cursor over it.
+// renderLayers renders the chart line as pixels with separate sibling elements
+// for axis labels and cursor marks, so moving the cursor does not redraw the
+// line.
 func renderLayers(c *state.Ctx, p chartProps) element.Node {
 	th := widget.UseTheme(c)
 	host := state.UseRef[*element.Host](c, nil)
@@ -173,7 +175,7 @@ func renderLayers(c *state.Ctx, p chartProps) element.Node {
 	}, line, labels(&scale, &k), marks(c, &p, &scale, &k))
 }
 
-// labels returns the axis of c as elements.
+// labels renders the axis ticks of c as positioned text elements.
 func labels(c *scale, k *colors) element.Node {
 	return element.Each(c.ticks, func(t tick) string { return strconv.Itoa(t.row) }, func(_ int, t tick) element.Node {
 		at := style.Point{X: c.margin - 1 - len(t.label), Y: t.row}
@@ -181,7 +183,7 @@ func labels(c *scale, k *colors) element.Node {
 	})
 }
 
-// marks returns the cursor as elements.
+// marks renders the cursor guide, point marker, and value readout as overlaid elements.
 func marks(c *state.Ctx, p *chartProps, in *scale, k *colors) element.Node {
 	cur := p.series.cursorAt(p.at, in, widget.UseWords(c).Gap)
 	if !cur.shown {
@@ -199,7 +201,7 @@ func marks(c *state.Ctx, p *chartProps, in *scale, k *colors) element.Node {
 	return element.Fragment(over(style.Point{X: in.margin + cur.x}, guide, style.Ink{FG: k.guide}), point, label)
 }
 
-// over returns content on top of a chart. The mouse does not see it.
+// over positions a non-interactive text overlay at cell coordinates at.
 func over(at style.Point, content string, ink style.Ink) *element.Element {
 	return widget.Text(content, style.Style{
 		Position: style.PositionAbsolute, Left: style.Cells(at.X), Top: style.Cells(at.Y), Ink: ink,

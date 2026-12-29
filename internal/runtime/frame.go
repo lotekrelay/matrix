@@ -11,18 +11,19 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// maxPasses is how often in a row a frame renders what has come of laying out, before it is drawn as it is.
+// maxPasses limits consecutive render-and-layout iterations per frame to break
+// infinite update loops.
 const maxPasses = 8
 
-// pacing is when frames are drawn.
+// pacing tracks frame timing and animation scheduling.
 type pacing struct {
-	last   time.Time // When the last frame was made, on the clock.
-	moving bool      // Something was moving in the last frame.
-	pulse  func()    // Stops the timer for what changes by itself, or nil.
+	last   time.Time // Timestamp of the previous frame on r.clock.
+	moving bool      // True if any animation was active during the previous frame.
+	pulse  func()    // Cancels the scheduled timer for time-driven visuals, or nil.
 }
 
-// elapsed returns the time since the last frame for what moves, and begins the next one. After a rest that is the time
-// of one frame at the most.
+// elapsed returns the delta since the previous frame and advances pacing.last.
+// Coming out of an idle period, the delta is clamped to a single frame interval.
 func (r *Root) elapsed() time.Duration {
 	now := r.clock.Now()
 	dt := max(now.Sub(r.last), 0)
@@ -33,12 +34,14 @@ func (r *Root) elapsed() time.Duration {
 	return dt
 }
 
-// animating reports whether something moves on with every frame.
+// animating reports whether any frame callback, view transition, or style
+// animation requires continuous frames.
 func (r *Root) animating() bool {
 	return !r.frames.empty() || len(r.views.all) > 0 || r.tree.Moving()
 }
 
-// pending reports whether there is something to do that belongs into the next frame.
+// pending reports whether queued render, layout, effect, paint, or console work
+// requires a frame.
 func (r *Root) pending() bool {
 	if r.fibers.Next() >= fiber.PriorityFrame || r.fibers.HasEffects() || r.unsettled || r.relayout ||
 		r.tree.NeedsLayout() {
@@ -50,8 +53,9 @@ func (r *Root) pending() bool {
 	return r.redraw || r.repaint || r.windows.changed || r.tree.NeedsPaint() || r.inline && r.printing()
 }
 
-// draw makes a frame: it moves on by dt what is in motion, renders and lays out what has changed, and sends what looks
-// different. Called in the middle of another frame it does nothing, as that is still to be sent.
+// draw advances animations by dt, settles rendering and layout, paints and
+// transmits changes to the terminal, and flushes effects. Reentrant calls
+// while a frame is already in progress are ignored.
 func (r *Root) draw(dt time.Duration) {
 	if r.drawing {
 		return
@@ -73,7 +77,7 @@ func (r *Root) draw(dt time.Duration) {
 	r.moving = r.animating()
 }
 
-// move takes what is in motion on by dt.
+// move advances active frame callbacks, view transitions, and DOM animations by dt.
 func (r *Root) move(dt time.Duration) {
 	if dt <= 0 {
 		return
@@ -86,7 +90,8 @@ func (r *Root) move(dt time.Duration) {
 	r.events.Arrived(r.tree.Finished())
 }
 
-// settle renders and lays out until nothing is left that belongs into the next frame.
+// settle runs frame-priority rendering and layout passes until the tree
+// stabilizes or maxPasses is reached.
 func (r *Root) settle() {
 	for range maxPasses {
 		if r.fibers.Next() >= fiber.PriorityFrame {
@@ -96,7 +101,7 @@ func (r *Root) settle() {
 			}
 		}
 		if r.fibers.Next() == fiber.PriorityUrgent {
-			continue // Layout effects have set state. Nobody is told of what was before that.
+			continue // Layout effects scheduled urgent state updates; re-render before notifying watchers.
 		}
 		r.arrange()
 		if r.fibers.Next() < fiber.PriorityFrame && !r.unsettled && !r.tree.NeedsLayout() {
@@ -105,14 +110,15 @@ func (r *Root) settle() {
 	}
 }
 
-// settleUrgent renders and lays out what an event has changed, so that the next one finds it done.
+// settleUrgent flushes urgent updates and layout so the next input event
+// observes up-to-date tree geometry and state.
 func (r *Root) settleUrgent() {
 	if r.fibers.Next() == fiber.PriorityUrgent || r.unsettled || r.tree.NeedsLayout() {
 		r.settle()
 	}
 }
 
-// layout lays out the tree for the screen.
+// layout places portals and computes tree geometry for the current screen mode.
 func (r *Root) layout() {
 	r.host.placePortals()
 	if r.static {
@@ -128,7 +134,8 @@ func (r *Root) layout() {
 	r.relayout = false
 }
 
-// arrange lays out what has changed, and tells everyone who wants to know.
+// arrange recomputes layout if dirty and notifies OnLayout handlers, the
+// event dispatcher, and registered watchers.
 func (r *Root) arrange() {
 	r.host.placePortals()
 	if r.relayout || r.tree.NeedsLayout() {
@@ -151,11 +158,12 @@ func (r *Root) arrange() {
 	}
 }
 
-// Watch calls look after everything that can change the layout or the state of a node, until stop is called. It
-// belongs to the goroutine of r.
+// Watch registers look to run after any commit or layout pass that can change
+// node layout or state, and returns a function to unregister it. Watch must be
+// called on r's goroutine.
 func (r *Root) Watch(look func()) (stop func()) { return r.watchers.add(look) }
 
-// area returns the size of what the tree is drawn in.
+// area returns the drawable dimensions for the current frame.
 func (r *Root) area() style.Size {
 	size := r.viewport.Get()
 	if r.inline {
@@ -164,7 +172,7 @@ func (r *Root) area() style.Size {
 	return size
 }
 
-// send paints what has changed and sends it to the terminal.
+// send paints the current frame and writes the encoded diff to the terminal.
 func (r *Root) send() {
 	if r.terminal == nil || !r.output.wait(outputPatience) {
 		return
@@ -193,7 +201,7 @@ func (r *Root) send() {
 	r.output.frames <- out
 }
 
-// paintOptions returns what the painter has to know beside the tree.
+// paintOptions constructs the [paint.Options] for the current frame.
 func (r *Root) paintOptions(full bool) *paint.Options {
 	caps := r.shownCaps()
 	o := &paint.Options{
@@ -211,7 +219,7 @@ func (r *Root) paintOptions(full bool) *paint.Options {
 	return o
 }
 
-// imagesOf returns where the painter can put images on a terminal that shows them in a way.
+// imagesOf maps the screen graphics protocol to the painter's image layering mode.
 func imagesOf(graphics screen.Graphics) paint.ImageKind {
 	switch graphics {
 	case screen.GraphicsNone:
@@ -222,7 +230,8 @@ func imagesOf(graphics screen.Graphics) paint.ImageKind {
 	return paint.ImagesOver
 }
 
-// waitForPulse has another frame drawn after d, for what looks different by then without any change.
+// waitForPulse schedules a redraw after d for self-updating visuals such as
+// blinking cursors or animated sprites. A non-positive d cancels any pending timer.
 func (r *Root) waitForPulse(d time.Duration) {
 	if r.pulse != nil {
 		r.pulse()
@@ -233,12 +242,13 @@ func (r *Root) waitForPulse(d time.Duration) {
 	}
 }
 
-// Flush does all that there is to do right now, and draws it. Time does not pass. It is for a root that is driven by
-// hand. Called from inside of what the root is doing, it does nothing.
+// Flush processes all pending work and draws the resulting frame without
+// advancing the clock. It is intended for [Root.Drive] mode and is a no-op
+// when called reentrantly on r's goroutine.
 func (r *Root) Flush() { r.Step(0) }
 
-// Redraw has all of the next frame painted and sent again, as after a change of the size, when nobody knows what the
-// terminal shows. In a root that is driven by hand that is done when it returns.
+// Redraw forces a full repaint and retransmission of the next frame. Under
+// [Root.Drive], the redraw completes before Redraw returns.
 func (r *Root) Redraw() {
 	r.Do(func() {
 		r.writer.Resized()
@@ -246,14 +256,16 @@ func (r *Root) Redraw() {
 	})
 }
 
-// Step is [Root.Flush] for the frame after a time dt has passed on the clock. What is in motion moves on by that.
+// Step advances animations by dt, processes pending work, and draws until the
+// root settles. It is intended for [Root.Drive] mode and is a no-op on static
+// roots or when called reentrantly on r's goroutine.
 func (r *Root) Step(dt time.Duration) {
 	if r.mine() || r.static {
 		return
 	}
 	r.mounted()
 	r.take(func() {
-		// A program that never comes to rest, such as one with an effect that sets off another one, is left at that.
+		// Cap iterations so non-terminating effect chains cannot hang Step.
 		for range maxFlushes {
 			r.handleAll()
 			if r.ending() {
@@ -269,10 +281,10 @@ func (r *Root) Step(dt time.Duration) {
 	})
 }
 
-// maxFlushes is how many frames [Root.Step] draws at the most.
+// maxFlushes caps the number of settle iterations performed by [Root.Step].
 const maxFlushes = 64
 
-// ending takes down a root that is driven by hand once it is to end, and reports whether it is.
+// ending tears down the root if it has been stopped and reports whether it stopped.
 func (r *Root) ending() bool {
 	if !r.stopped() {
 		return false

@@ -6,14 +6,14 @@ import (
 	"sync"
 )
 
-// errDropped is the error of a run that never started, as one before it has failed.
+// errDropped is returned to queued action runs canceled because an earlier run failed.
 var errDropped = errors.New("state: an action before this one has failed")
 
-// actionQueue runs actions one after the other, each on the value that the one before has returned.
+// actionQueue executes actions serially, passing each action's return value to the next.
 type actionQueue struct {
-	owner   *Fiber // Component that errors belong to.
-	pending *Queue // Counts the runs.
-	result  *Queue // State that what the actions return is put in.
+	owner   *Fiber // Component that receives uncaught action errors.
+	pending *Queue // Tracks the number of pending runs.
+	result  *Queue // Stores the latest action result.
 
 	mu      sync.Mutex
 	latest  any
@@ -21,20 +21,18 @@ type actionQueue struct {
 	running bool
 }
 
-// action is what an [actionQueue] runs.
 type action func(ctx context.Context, prev any) (next any, err error)
 
-// actionRun is one run of an [action].
 type actionRun struct {
 	ctx        context.Context
 	action     action
 	transition *Transition
-	watched    bool // Its error goes to whoever waits for it.
+	watched    bool // Deliver errors to the Watch caller instead of the error boundary.
 	err        error
 	done       chan struct{}
 }
 
-// dispatch queues a run of do. It is part of the transition that this goroutine is in, or else one of its own.
+// dispatch queues a run of do in the current goroutine's transition, or creates a new transition.
 func (a *actionQueue) dispatch(do action) {
 	s := currentScope()
 	run := &actionRun{ctx: a.owner.root.ctx}
@@ -57,8 +55,9 @@ func (a *actionQueue) dispatch(do action) {
 	}
 }
 
-// Watch has dispatch make a run, and waits until that has ended or ctx has. It returns the error of the run, or nil if
-// dispatch has made none.
+// Watch invokes dispatch, captures the action run it queues, and waits for the
+// run to complete or ctx to be canceled. It returns the run's error, ctx.Err(),
+// or nil if dispatch did not queue an action.
 func Watch(ctx context.Context, dispatch func()) error {
 	run := &actionRun{ctx: ctx, watched: true, done: make(chan struct{})}
 	s := scope{kind: scopeRun, run: run}

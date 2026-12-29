@@ -11,25 +11,25 @@ import (
 	"strings"
 )
 
-// file is an entry of a directory.
+// file represents a single directory entry.
 type file struct {
 	path   string
 	name   string
-	isDir  bool // Also of a link to one.
+	isDir  bool // True for directories and symlinks pointing to directories.
 	hidden bool
 	size   int64
 	mode   string
 }
 
-// folder is what there is in a directory.
+// folder holds the contents and status of a read directory.
 type folder struct {
-	dir   string // Its absolute path.
-	files []file // Directories first.
-	err   error  // Why there are no files, or not all of them.
+	dir   string // Resolved absolute path.
+	files []file // Sorted directories first, then case-insensitively by name.
+	err   error  // Error from resolving or reading the directory, if any.
 }
 
-// readFolder reads a directory. What goes wrong is part of what it returns, to show it in place. It takes as long as
-// the disk does, so it is not for the goroutine that renders.
+// readFolder reads and sorts the entries of dir, recording any I/O error on
+// the returned folder for inline display. Call off the render goroutine.
 func readFolder(ctx context.Context, dir string) *folder {
 	f := &folder{dir: dir}
 	if f.dir, f.err = filepath.Abs(cmp.Or(dir, ".")); f.err != nil {
@@ -39,7 +39,7 @@ func readFolder(ctx context.Context, dir string) *folder {
 	entries, f.err = os.ReadDir(f.dir)
 	for _, entry := range entries {
 		if ctx.Err() != nil {
-			break // Nobody waits for it any more.
+			break
 		}
 		f.files = append(f.files, readFile(f.dir, entry))
 	}
@@ -62,7 +62,7 @@ func readFile(dir string, entry fs.DirEntry) file {
 	f.hidden = isHidden(f.path, name)
 	info, err := entry.Info()
 	if entry.Type()&fs.ModeSymlink != 0 {
-		// A link that leads nowhere is listed as itself.
+		// Follow symlinks; keep the symlink's own metadata if the target is broken.
 		if target, failed := os.Stat(f.path); failed == nil {
 			info, err = target, nil
 		}
@@ -73,7 +73,7 @@ func readFile(dir string, entry fs.DirEntry) file {
 	return f
 }
 
-// reasonOf returns why something has failed, without the path, which shows anyway.
+// reasonOf unwraps fs.PathError so inline errors omit the redundant path prefix.
 func reasonOf(err error) error {
 	var at *fs.PathError
 	if errors.As(err, &at) && at.Err != nil {
@@ -82,7 +82,7 @@ func reasonOf(err error) error {
 	return err
 }
 
-// resolvePath returns the directory that typed names, as seen from the directory dir.
+// resolvePath expands "~" and resolves relative paths against dir.
 func resolvePath(typed, dir string) string {
 	typed = strings.TrimSpace(typed)
 	if rest, ok := strings.CutPrefix(typed, "~"); ok && (rest == "" || os.IsPathSeparator(rest[0])) {
@@ -96,7 +96,7 @@ func resolvePath(typed, dir string) string {
 	return filepath.Clean(typed)
 }
 
-// extensionsOf returns extensions in lower case, each with its dot.
+// extensionsOf normalizes file extensions to lowercase with a leading dot.
 func extensionsOf(extensions []string) []string {
 	var all []string
 	for _, ext := range extensions {
@@ -107,7 +107,8 @@ func extensionsOf(extensions []string) []string {
 	return all
 }
 
-// hasExtension reports whether name ends in one of extensions, such as ".tar.gz", or whether there are none to end in.
+// hasExtension reports whether name matches any suffix in extensions
+// (such as ".tar.gz"), or returns true if extensions is empty.
 func hasExtension(name string, extensions []string) bool {
 	name = strings.ToLower(name)
 	return len(extensions) == 0 ||

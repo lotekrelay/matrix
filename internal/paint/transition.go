@@ -8,8 +8,9 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Snapshot returns a copy of the cells in r as the last frame has them, with what [Painter.Show] has drawn over it
-// since. It is blank outside of the frame, and before the first one.
+// Snapshot copies the cells in r from the last painted frame, including any
+// buffers stamped by [Painter.Show]. Cells outside the frame (or before the
+// first paint) are blank.
 func (p *Painter) Snapshot(r style.Rect) *graphics.Buffer {
 	b := graphics.NewBuffer(r.Size)
 	inside := r.Intersect(p.whole())
@@ -26,21 +27,21 @@ func (p *Painter) Snapshot(r style.Rect) *graphics.Buffer {
 	return b
 }
 
-// half returns what is left of a wide grapheme in one of its cells.
+// half returns a blank cell preserving cell.BG for a split wide grapheme.
 func half(cell graphics.Cell) graphics.Cell {
 	return graphics.Cell{Ink: style.Ink{BG: cell.BG}}
 }
 
-// Show draws b over the last frame with its corner at the point at, until the next [Painter.Paint] draws what is
-// there again. It is for the pictures of a view transition. They have no images in them, so those that are there do
-// not show for as long.
+// Show temporarily stamps b onto the last frame at origin at for view
+// transitions, hiding intersecting terminal images until the next
+// [Painter.Paint] repaints the region.
 func (p *Painter) Show(at style.Point, b *graphics.Buffer) {
 	r := style.Rect{Point: at, Size: b.Size}.Intersect(p.whole())
 	if r.Empty() {
 		return
 	}
 	dark := p.tree == nil || isDark(p.tree.Root().Theme())
-	// A wide character that the picture covers one half of loses the other one as well.
+	// Expand damage by 1 column on each side to repaint wide graphemes split at the edge.
 	p.touched = append(p.touched, style.Rect{
 		Point: style.Point{X: r.X - 1, Y: r.Y}, Size: style.Size{W: r.W + 2, H: r.H},
 	})
@@ -52,25 +53,26 @@ func (p *Painter) Show(at style.Point, b *graphics.Buffer) {
 	}
 }
 
-// Change is what happens to a view in a transition.
+// Change describes a view's role in a transition animation.
 type Change uint8
 
-// Changes.
+// Change values for [Painter.Animate].
 const (
-	Update Change = iota // It has looked different, or been somewhere else. Both pictures are of the view.
-	Enter                // It appears. The picture of before is of what was there without it.
-	Exit                 // It goes. The picture of after is of what is there without it.
+	Update Change = iota // View changed in place; old and now are both snapshots of the view.
+	Enter                // View is appearing; old is the backdrop without the view.
+	Exit                 // View is disappearing; now is the backdrop without the view.
 )
 
-// Animate draws into out how a view gets from the picture old to the picture now, at a progress from 0 to 1. The three
-// begin at the same corner. Where neither of the pictures reaches, out stays as it is, so it has to have what is behind
-// the view there.
+// Animate blends a view transition from old to now into out at progress in [0, 1].
+// All three buffers share the same top-left origin. Cells outside both old and
+// now are left untouched in out, so out should hold the underlying backdrop.
 //
-// Slide moves a view that enters in from a side, and one that exits out past it. What updates comes in from the side
-// and pushes what was there out on the other one. Wipe uncovers from the side on, and an exit covers up towards it.
-// Without a side they take the right one, and a corner is two sides at once.
+// Slide moves an entering view in from how.Side, moves an exiting view out toward
+// how.Side, and pushes old out with now on an update. Wipe reveals from how.Side
+// on enter or update and conceals toward how.Side on exit. A zero side defaults
+// to [style.Right]; combining two sides animates diagonally.
 //
-// The colors in the pictures have to be opaque, as they are in those of [Painter.Snapshot].
+// All colors in old and now must be opaque, as produced by [Painter.Snapshot].
 func (p *Painter) Animate(out, old, now *graphics.Buffer, how style.Animation, change Change, progress float64) {
 	if how.Effect == style.EffectNone || !(progress < 1) {
 		progress = 1
@@ -97,7 +99,7 @@ func (p *Painter) Animate(out, old, now *graphics.Buffer, how style.Animation, c
 	}
 }
 
-// paste copies the part of b that is in part to out, moved by the given cells.
+// paste copies the region part of b into out shifted by offset by, splitting cut wide graphemes.
 func paste(out, b *graphics.Buffer, by style.Point, part style.Rect) {
 	part = part.Intersect(style.Rect{Size: b.Size})
 	r := part.Add(by).Intersect(style.Rect{Size: out.Size})
@@ -115,7 +117,7 @@ func paste(out, b *graphics.Buffer, by style.Point, part style.Rect) {
 	}
 }
 
-// towards returns how far a share of size is in the direction of side.
+// towards returns the cell offset of share*size in the direction of side.
 func towards(side style.Side, size style.Size, share float64) (by style.Point) {
 	w, h := int(math.Round(float64(size.W)*share)), int(math.Round(float64(size.H)*share))
 	if side.Has(style.Right) {
@@ -143,7 +145,7 @@ func slide(out, old, now *graphics.Buffer, side style.Side, change Change, progr
 		paste(out, now, style.Point{}, all)
 		paste(out, old, towards(side, old.Size, progress), all)
 	default:
-		// The one is right behind the other.
+		// Place old immediately ahead of now so now pushes old off-screen.
 		in, whole := towards(side, all.Size, 1-progress), towards(side, all.Size, 1)
 		paste(out, old, in.Add(style.Point{X: -whole.X, Y: -whole.Y}), all)
 		paste(out, now, in, all)
@@ -161,8 +163,9 @@ func wipe(out, old, now *graphics.Buffer, side style.Side, change Change, progre
 	paste(out, view, style.Point{}, part.Add(away))
 }
 
-// fade mixes the backgrounds of two pictures. A character that both have at the same place changes its color, and any
-// other sinks into the background before the new one comes out of it.
+// fade cross-fades backgrounds between old and now. Matching graphemes interpolate
+// foreground colors directly; changing graphemes fade into the blended background
+// during the first half and emerge during the second half.
 func (p *Painter) fade(out, old, now *graphics.Buffer, progress float64) {
 	size := style.Size{W: min(max(old.W, now.W), out.W), H: min(max(old.H, now.H), out.H)}
 	for y := range size.H {
@@ -195,11 +198,11 @@ func (p *Painter) fade(out, old, now *graphics.Buffer, progress float64) {
 				cell = to
 				cell.FG = style.Mix(ground, cmp.Or(to.FG, p.fg), 2*progress-1)
 			}
-			cell.BG, cell.UnderlineColor = bg, style.NoColor // The line fades with the text.
+			cell.BG, cell.UnderlineColor = bg, style.NoColor // Let underline inherit the fading foreground color.
 			row[x] = cell
 		}
 	}
-	for y := range size.H { // A picture that ends in the middle of out may have cut a wide character there.
+	for y := range size.H { // Blank any wide grapheme left incomplete where old or now ended inside out.
 		row := out.Cells[y*out.W : (y+1)*out.W]
 		for x := range row {
 			if isWide(&row[x]) && (x+1 == len(row) || row[x+1].Text != "") {

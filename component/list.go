@@ -10,15 +10,15 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ScrollViewProps are the props of a [ScrollView].
+// ScrollViewProps configures a [ScrollView].
 type ScrollViewProps struct {
 	Props
-	FollowEnd      bool // Stays at the end while content is added, unless the user has scrolled up.
-	HideScrollbar  bool // Leaves out the scrollbar.
-	HorizontalStep int  // Cells to scroll sideways at a time. Zero is 4.
+	FollowEnd      bool // Pins scrolling to the bottom as content grows, unless the user scrolls up.
+	HideScrollbar  bool // Hides the scrollbar.
+	HorizontalStep int  // Columns scrolled per horizontal step; zero defaults to 4.
 }
 
-// ScrollView scrolls through children with the wheel, the keys and a scrollbar.
+// ScrollView renders a scrollable container supporting mouse wheel, keyboard, and scrollbar navigation.
 func ScrollView(props ScrollViewProps, children ...element.Node) *element.Element {
 	return widget.ScrollView(widget.ScrollViewProps{
 		Props: widget.Props(props.Props), FollowEnd: props.FollowEnd, HideScrollbar: props.HideScrollbar,
@@ -26,43 +26,44 @@ func ScrollView(props ScrollViewProps, children ...element.Node) *element.Elemen
 	}, children...)
 }
 
-// Collection is what [List], [Table] and [Tree] have in common: [Props] with items, one of which is selected, and a
-// [Filter]. Only the items that show are drawn, so there can be any number of them.
+// Collection holds common props shared by [List], [Table], and [Tree]. Rendering is virtualized so only visible items
+// (plus Overscan) are drawn.
 type Collection[T any] struct {
 	Props
-	Ref          state.Ref[ListHandle] // Gets hold of the view while it is mounted.
-	Items        []T                   // The items in order.
-	ItemKey      func(item T) string   // Returns the identity of an item. Nil is its index as a decimal, for items that are never reordered.
-	ItemText     func(item T) string   // Returns the text of an item, to search and to show if nothing else draws it. Nil is [fmt.Sprint].
-	Selected     state.Prop[string]    // Key of the item that is selected. If it is empty, none is.
-	Filter       Filter                // Search field for the items. Matches stay in order.
-	FollowEnd    bool                  // Stays at the end while items are added, unless the user has scrolled up.
-	ScrollMargin int                   // Rows to keep in view above and below the item that is selected.
-	Overscan     int                   // Items to draw above and below those that show.
-	OnSelect     func(Entry[T])        // Called when the user has selected another item.
-	OnActivate   func(Entry[T])        // Called when the user presses Enter on an item, or clicks on it.
-	OnRange      func(start, end int)  // Called when other items are drawn, with the index of the first and the one after the last.
+	Ref          state.Ref[ListHandle] // Receives a [ListHandle] while the view is mounted.
+	Items        []T                   // Ordered slice of items.
+	ItemKey      func(item T) string   // Returns a stable key for an item; nil uses its decimal index (suitable only for fixed-order slices).
+	ItemText     func(item T) string   // Returns searchable text and default display text for an item; nil uses [fmt.Sprint].
+	Selected     state.Prop[string]    // Key of the selected item; empty means no selection.
+	Filter       Filter                // Search bar for filtering items while preserving their original order.
+	FollowEnd    bool                  // Pins scrolling to the bottom as items are appended, unless the user scrolls up.
+	ScrollMargin int                   // Minimum rows kept visible above and below the selected item.
+	Overscan     int                   // Extra items rendered above and below the visible viewport.
+	OnSelect     func(Entry[T])        // Called when the selected item changes.
+	OnActivate   func(Entry[T])        // Called when an item is clicked or activated with Enter.
+	OnRange      func(start, end int)  // Called when the visible item range [start, end) changes.
 }
 
-// ListHandle is a mounted [List], [Table] or [Tree]. The zero handle does nothing.
+// ListHandle provides programmatic scrolling for a mounted [List], [Table], or [Tree]. Its zero value is a no-op.
 type ListHandle struct {
 	*element.Host
 }
 
-// ScrollToItem scrolls so that the item with a key shows, as [element.Host.ScrollIntoView] does.
+// ScrollToItem scrolls the view to bring the item with key into view using align, matching
+// [element.Host.ScrollIntoView].
 func (h ListHandle) ScrollToItem(key string, align style.Align) {
 	list.ScrollToItem(h.Host, key, align)
 }
 
-// ListProps are the props of a [List].
+// ListProps configures a [List].
 type ListProps[T any] struct {
 	Collection[T]
-	Render    func(Entry[T]) element.Node // Draws an item. Nil draws its text.
-	RowHeight func(item T, width int) int // Estimates the rows of an item that has not been drawn yet. Nil is one.
-	Group     func(item T) string         // Returns the heading to list an item under. The current one stays at the top.
+	Render    func(Entry[T]) element.Node // Renders an item; nil renders its ItemText.
+	RowHeight func(item T, width int) int // Estimates the height in rows of an unmeasured item; nil defaults to 1.
+	Group     func(item T) string         // Returns the group heading for an item; the active group header sticks to the top.
 }
 
-// List shows items of any height below each other.
+// List renders a virtualized vertical list of variable-height items.
 func List[T any](props ListProps[T]) *element.Element {
 	return list.List(list.Props[T, Entry[T]]{
 		Collection: list.Collection[T, Entry[T]]{
@@ -75,35 +76,35 @@ func List[T any](props ListProps[T]) *element.Element {
 	})
 }
 
-// Column is a column of a [Table].
+// Column defines a single column in a [Table].
 type Column[T any] struct {
-	Title   string                      // Heading.
-	Width   style.Dimension             // Width, such as 20 or Fr(2). Auto is Fr(1).
-	Align   style.Align                 // Place of heading and cells in the column.
-	Cell    func(Entry[T]) element.Node // Draws the cell for an item.
-	Compare func(a, b T) int            // Compares two items by the column. Nil does not let the user sort by it.
+	Title   string                      // Column header text.
+	Width   style.Dimension             // Column width (for example, 20 or Fr(2)); Auto defaults to Fr(1).
+	Align   style.Align                 // Alignment of the header and cells within the column.
+	Cell    func(Entry[T]) element.Node // Renders the cell content for a row item.
+	Compare func(a, b T) int            // Comparator used to sort by this column; nil disables sorting on the column.
 }
 
-// CompareOrdered returns a Compare for a [Column] by what key returns for an item.
+// CompareOrdered returns a [Column] comparator that orders items by the value returned by key.
 func CompareOrdered[T any, K cmp.Ordered](key func(item T) K) func(a, b T) int {
 	return list.CompareOrdered(key)
 }
 
-// Sort is the order of a [Table].
+// Sort describes the active sort order of a [Table].
 type Sort struct {
-	Column     string // Title of the column to sort by. If it is empty, items stay in order.
-	Descending bool   // Sorts from the highest to the lowest.
+	Column     string // Title of the sorted column; empty keeps input order.
+	Descending bool   // Reverses the sort order to highest-first.
 }
 
-// TableProps are the props of a [Table].
+// TableProps configures a [Table].
 type TableProps[T any] struct {
 	Collection[T]
-	Columns []Column[T]      // Columns from left to right.
-	Sort    state.Prop[Sort] // Order of the rows.
+	Columns []Column[T]      // Column definitions ordered left to right.
+	Sort    state.Prop[Sort] // Active row sort order.
 }
 
-// Table shows a row for each item, with a cell in each column. If it has a [style.Border], there are lines between the
-// cells as well.
+// Table renders items in rows across defined columns. When a [style.Border] is set, internal grid lines are drawn
+// between cells as well.
 func Table[T any](props TableProps[T]) *element.Element {
 	return list.Table(list.TableProps[T, Entry[T], Sort]{
 		Collection: list.Collection[T, Entry[T]]{
@@ -119,19 +120,19 @@ func Table[T any](props TableProps[T]) *element.Element {
 	})
 }
 
-// TreeProps are the props of a [Tree]. Its Items are the roots.
+// TreeProps configures a [Tree], where Items are the root nodes.
 type TreeProps[T any] struct {
 	Collection[T]
-	Children   func(item T) []T            // Returns the items below one.
-	Leaf       func(item T) bool           // Reports whether there are none, without getting them. Nil calls Children for every item that shows.
-	Expanded   state.Prop[[]string]        // Keys of the items that show what is below them.
-	Render     func(Entry[T]) element.Node // Draws an item. Nil draws its text.
-	Branches   style.Frame                 // Characters of the lines between items. Without one there are no lines.
-	OpenIcon   Icon                        // Icon of an item that is expanded. If it is empty, that is [IconChevronDown].
-	ClosedIcon Icon                        // Icon of an item that is not, but could be. If it is empty, that is [IconChevronRight].
+	Children   func(item T) []T            // Returns the child items of item.
+	Leaf       func(item T) bool           // Reports whether item has no children without calling Children; nil invokes Children for each visible item.
+	Expanded   state.Prop[[]string]        // Keys of currently expanded items.
+	Render     func(Entry[T]) element.Node // Renders an item; nil renders its ItemText.
+	Branches   style.Frame                 // Box-drawing characters for tree guide lines; zero disables branch lines.
+	OpenIcon   Icon                        // Icon for expanded items; defaults to [IconChevronDown].
+	ClosedIcon Icon                        // Icon for collapsed items with children; defaults to [IconChevronRight].
 }
 
-// Tree shows items of any type with other items below them, which the user can show and hide.
+// Tree renders a hierarchical, expandable list of items.
 func Tree[T any](props TreeProps[T]) *element.Element {
 	return list.Tree(list.TreeProps[T, Entry[T]]{
 		Collection: list.Collection[T, Entry[T]]{
@@ -145,15 +146,15 @@ func Tree[T any](props TreeProps[T]) *element.Element {
 	})
 }
 
-// TabsProps are the props of [Tabs].
+// TabsProps configures [Tabs].
 type TabsProps struct {
 	Props
-	Panels      []Panel            // The tabs with their content.
-	Selected    state.Prop[string] // ID of the tab that shows. If it is empty, that is the first one that is not disabled.
-	KeepMounted bool               // Hides the other tabs in an [element.Activity] instead of unmounting them, so that they keep their state.
+	Panels      []Panel            // Tab panels in display order.
+	Selected    state.Prop[string] // ID of the active tab; defaults to the first enabled tab when empty.
+	KeepMounted bool               // Keeps inactive tabs mounted inside an [element.Activity] to preserve their state.
 }
 
-// Tabs shows one of several panels, and a bar to switch between them.
+// Tabs renders a tab bar and displays the active panel's content.
 func Tabs(props TabsProps) *element.Element {
 	return list.Tabs(list.TabsProps{
 		Props: widget.Props(props.Props), Selected: props.Selected, KeepMounted: props.KeepMounted,
@@ -163,15 +164,15 @@ func Tabs(props TabsProps) *element.Element {
 	})
 }
 
-// AccordionProps are the props of an [Accordion].
+// AccordionProps configures an [Accordion].
 type AccordionProps struct {
 	Props
-	Panels   []Panel              // The sections with their content.
-	Expanded state.Prop[[]string] // IDs of the sections that show their content.
-	Multiple bool                 // Lets several of them do so at a time.
+	Panels   []Panel              // Collapsible sections in display order.
+	Expanded state.Prop[[]string] // IDs of currently expanded sections.
+	Multiple bool                 // Allows multiple sections to be expanded simultaneously.
 }
 
-// Accordion shows the headings of panels below each other. The user can show and hide the content of each.
+// Accordion renders a vertical list of collapsible sections.
 func Accordion(props AccordionProps) *element.Element {
 	return list.Accordion(list.AccordionProps{
 		Props: widget.Props(props.Props), Expanded: props.Expanded, Multiple: props.Multiple,

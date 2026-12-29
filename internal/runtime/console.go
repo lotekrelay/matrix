@@ -10,13 +10,14 @@ import (
 	"github.com/lotekrelay/matrix/internal/screen"
 )
 
-// consoles are the programs that run, the last one of which has the console.
+// consoles tracks active roots; the most recently started root receives console writes.
 var consoles struct {
 	mu  sync.Mutex
 	all []*Root
 }
 
-// Console returns the writer behind app.Console.
+// Console returns the [io.Writer] backing app.Console. Writes route to the
+// most recently started [Root], or to os.Stderr when no root is running.
 func Console() io.Writer { return console{} }
 
 type console struct{}
@@ -31,7 +32,8 @@ func (console) Write(p []byte) (int, error) {
 	return os.Stderr.Write(p)
 }
 
-// enterConsole gives the console to r until leave is called, which writes what r has not printed.
+// enterConsole registers r as the active console sink and returns a cleanup
+// function that unregisters r and flushes any buffered console output to os.Stderr.
 func enterConsole(r *Root) (leave func()) {
 	consoles.mu.Lock()
 	defer consoles.mu.Unlock()
@@ -46,13 +48,15 @@ func enterConsole(r *Root) (leave func()) {
 	}
 }
 
-// printed is something to print above the frame: lines of text, or a frame of its own.
+// printed holds an item queued to print above an inline frame, either raw text
+// lines or a pre-rendered frame.
 type printed struct {
 	text  string
 	frame *screen.Frame
 }
 
-// log takes text for the console. A line is printed once all of it is there.
+// log buffers console bytes for r and queues complete newline-terminated lines
+// for printing above the frame.
 func (r *Root) log(p []byte) {
 	r.mu.Lock()
 	r.partial = append(r.partial, p...)
@@ -67,14 +71,14 @@ func (r *Root) log(p []byte) {
 	}
 }
 
-// printing reports whether something waits to be printed above the frame.
+// printing reports whether any output is queued to print above the frame.
 func (r *Root) printing() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.above) > 0
 }
 
-// printAbove hands all that is to be printed above the frame to the writer.
+// printAbove flushes all queued above-frame text and frames to the screen writer.
 func (r *Root) printAbove() {
 	r.mu.Lock()
 	above := r.above
@@ -89,7 +93,8 @@ func (r *Root) printAbove() {
 	}
 }
 
-// unprinted takes the text that was written to the console and is still to be printed.
+// unprinted drains and returns any buffered console text that has not yet been
+// printed to the terminal.
 func (r *Root) unprinted() (rest []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

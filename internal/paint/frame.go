@@ -14,7 +14,7 @@ const (
 	allSides    = acrossSides | downSides
 )
 
-// quadrants is a set of quarters of a cell.
+// quadrants is a bitmask of the four quarters of a terminal cell.
 type quadrants uint8
 
 const (
@@ -24,7 +24,6 @@ const (
 	bottomRight
 )
 
-// count returns how many quarters there are in q.
 func (q quadrants) count() (n int) {
 	for ; q != 0; q &= q - 1 {
 		n++
@@ -32,8 +31,8 @@ func (q quadrants) count() (n int) {
 	return n
 }
 
-// lineQuadrants returns the quarters of a cell in which glyph leans on a side or a corner, and none for a glyph that
-// runs through the middle, as the lines of box drawing do.
+// lineQuadrants returns the cell quadrants occupied by an edge-aligned glyph, or
+// 0 for centered glyphs such as box-drawing lines.
 func lineQuadrants(glyph string) quadrants {
 	switch glyph {
 	case "▁", "▂", "▃", "▅", "▆", "▇":
@@ -48,7 +47,7 @@ func lineQuadrants(glyph string) quadrants {
 	return blockQuadrants(glyph)
 }
 
-// blockQuadrants returns the quarters of a cell that glyph fills, if it fills quarters.
+// blockQuadrants returns the cell quadrants filled by a Unicode quadrant block glyph.
 func blockQuadrants(glyph string) quadrants {
 	switch glyph {
 	case "▘":
@@ -85,7 +84,7 @@ func blockQuadrants(glyph string) quadrants {
 	return 0
 }
 
-// outerQuadrants returns the quarters of a cell that are furthest out on a side or in a corner of a box.
+// outerQuadrants returns the cell quadrants on the exterior edge or corner for side.
 func outerQuadrants(side style.Side) quadrants {
 	q := topLeft | topRight | bottomLeft | bottomRight
 	if side&style.Top != 0 {
@@ -103,10 +102,10 @@ func outerQuadrants(side style.Side) quadrants {
 	return q
 }
 
-// frameLines are the [lineQuadrants] of a frame, by the side or the corner that its characters are for.
+// frameLines maps each border side or corner mask to its glyph's [lineQuadrants].
 type frameLines [allSides]quadrants
 
-// linesOf returns the lines of frame.
+// linesOf returns the cached [frameLines] for frame.
 func (b *brush) linesOf(frame style.Frame) *frameLines {
 	if lines := b.frames[frame]; lines != nil {
 		return lines
@@ -132,16 +131,16 @@ func (b *brush) linesOf(frame style.Frame) *frameLines {
 	return lines
 }
 
-// rim is the outermost cells of a surface that has a border.
+// rim describes the border perimeter of a surface.
 type rim struct {
-	sides style.Side // Sides that have the border.
+	sides style.Side // Active border sides.
 
-	// behind tells for each side and corner whether the surface ends at the inside of the line there. What the line
-	// leaves of such a cell shows what is behind the surface, and elsewhere what the surface is filled with.
+	// behind records, per side or corner, whether the unfilled part of a border
+	// cell reveals the background behind the surface rather than the surface fill.
 	behind [allSides + 1]bool
 }
 
-// rimOf returns the rim that border has.
+// rimOf computes the [rim] layout for border.
 func (b *brush) rimOf(border *style.Border) (r rim) {
 	if border.Frame == "" || border.Frame == style.FrameNone {
 		return r
@@ -153,8 +152,8 @@ func (b *brush) rimOf(border *style.Border) (r rim) {
 	for side := style.Side(1); side < allSides; side++ {
 		q := lines[side]
 		if q == 0 {
-			// A line through the middle of the cells is a part of the surface if it closes a box. A mere rule above or
-			// below stands apart from it, as the surface would end halfway beyond the rule otherwise.
+			// Centered lines are part of the surface when closing a box. A standalone top or
+			// bottom rule sits outside the surface fill so the fill does not bleed past the rule.
 			r.behind[side] = side&downSides != 0 && r.sides&acrossSides != acrossSides
 			continue
 		}
@@ -163,7 +162,7 @@ func (b *brush) rimOf(border *style.Border) (r rim) {
 	return r
 }
 
-// at returns the side or the corner of the border that the cell at (x, y) of box belongs to, or none.
+// at returns the border side or corner mask for (x, y) on box, or 0 if interior.
 func (r *rim) at(box style.Rect, x, y int) (side style.Side) {
 	if y == box.Y {
 		side |= style.Top
@@ -178,7 +177,7 @@ func (r *rim) at(box style.Rect, x, y int) (side style.Side) {
 		side |= style.Right
 	}
 	side &= r.sides
-	// A cell of a box that is a single row or column is on opposite sides at once.
+	// On a 1-row or 1-column box, prefer top over bottom and left over right.
 	if side&style.Top != 0 {
 		side &^= style.Bottom
 	}
@@ -188,7 +187,7 @@ func (r *rim) at(box style.Rect, x, y int) (side style.Side) {
 	return side
 }
 
-// drawBorder draws the border of s and its title.
+// drawBorder renders s's border and title.
 func (b *brush) drawBorder(s *surface) {
 	r := s.bounds
 	visible := r.Intersect(b.clip)
@@ -204,7 +203,7 @@ func (b *brush) drawBorder(s *surface) {
 		b.drawTopLine(s, &border, visible)
 	}
 	if s.pictured {
-		return // The rest of it is in the picture.
+		return // Pixel Mode renders the rest of the border in the surface image.
 	}
 	border.Title = ""
 	if last := r.Bottom() - 1; s.rim.sides&style.Bottom != 0 && visible.Bottom() > last && last != r.Y {
@@ -232,8 +231,8 @@ func (b *brush) drawBorder(s *surface) {
 	}
 }
 
-// titleInset returns how far from the side of its frame the title of s is where its style does not say: as far as what
-// is in the frame, so that the two start in one column. A title is never up against the corner.
+// titleInset computes the default title offset from the edge, aligning the title
+// with the surface's horizontal padding and keeping at least one cell from the corner.
 func titleInset(s *surface) style.Dimension {
 	side := s.style.Padding.Left
 	if s.style.Border.TitleAlign == style.End {
@@ -243,20 +242,20 @@ func titleInset(s *surface) style.Dimension {
 	return style.Cells(max(cells, 1))
 }
 
-// drawLine draws the part of border that is in the row or column at line.
+// drawLine renders the segment of border intersecting line.
 func (b *brush) drawLine(s *surface, border *style.Border, line style.Rect) {
 	b.setLine(s, border, line)
 	b.stampLine(s, &b.strip, line, line.Point)
 }
 
-// setLine makes the strip of b the part of border that is in the row or column at line.
+// setLine renders the segment of border intersecting line into b.strip.
 func (b *brush) setLine(s *surface, border *style.Border, line style.Rect) {
 	resize(&b.strip, line.Size)
 	clear(b.strip.Cells)
 	b.strip.Border(s.bounds.Add(style.Point{X: -line.X, Y: -line.Y}), *border)
 }
 
-// topLine is the top side of a border with its title in it.
+// topLine caches a rendered top border row containing a title.
 type topLine struct {
 	border style.Border
 	size   style.Size
@@ -270,11 +269,11 @@ func sameBorder(a, b *style.Border) bool {
 		slices.Equal(a.Gradient, b.Gradient)
 }
 
-// maxTopLine is how many columns of a border with a title are kept.
+// maxTopLine caps the width of a cached titled top border.
 const maxTopLine = 1024
 
-// drawTopLine draws the part of the top side of border that is in visible. A title takes some work to set, so the line
-// is kept with the node.
+// drawTopLine renders the visible segment of the top border, caching titled top
+// rows on the node to avoid re-shaping the title each frame.
 func (b *brush) drawTopLine(s *surface, border *style.Border, visible style.Rect) {
 	line := visible
 	line.H = 1
@@ -283,7 +282,7 @@ func (b *brush) drawTopLine(s *surface, border *style.Border, visible style.Rect
 		return
 	}
 	if s.data == nil || s.bounds.W > maxTopLine {
-		// A column more on either side has wide characters whole that are cut off at the sides of line.
+		// Pad one column on each side so wide title glyphs crossing the clip boundary stay intact.
 		strip := style.Rect{
 			Point: style.Point{X: line.X - 1, Y: line.Y}, Size: style.Size{W: line.W + 2, H: 1},
 		}
@@ -304,13 +303,13 @@ func (b *brush) drawTopLine(s *surface, border *style.Border, visible style.Rect
 	b.stampLine(s, &top.cells, line, s.bounds.Point)
 }
 
-// stampLine draws the cells of a border that are in line, where those of drawn begin at the point at.
+// stampLine composites border cells from drawn (anchored at at) into line on the canvas.
 func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, at style.Point) {
 	solid := isOpaque(s.fill)
 	for y := line.Y; y < line.Bottom(); y++ {
 		x := line.X
 		if before := drawn.At(style.Point{X: x - at.X - 1, Y: y - at.Y}); isWide(&before) {
-			x-- // Its second half is the first cell of the line.
+			x-- // Include the leading cell of a wide grapheme entering from the left.
 		}
 		for ; x < line.Right(); x++ {
 			side := s.rim.at(s.bounds, x, y)
@@ -327,33 +326,33 @@ func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, a
 			}
 			ink := cell.Ink
 			behind := s.rim.behind[side]
-			title := ink.Attrs.Has(style.Bold) // Nothing else in a border is.
+			title := ink.Attrs.Has(style.Bold) // Border rendering uses bold exclusively for title cells.
 			if s.fill == style.NoColor && s.style.Border.Frame == style.FramePad && blockQuadrants(glyph) != 0 {
-				continue // The half cells are a part of the fill, and there is none.
+				continue // FramePad half-blocks extend the surface fill; skip when unfilled.
 			}
 			if s.pictured {
 				if !title {
 					continue
 				}
-				// In front of the edge of the surface, it stands on a tab of the same color.
+				// Draw the title on an opaque tab matching the surface fill over the pixel rim.
 				behind, ink.BG = false, s.fill
 			}
 			if title && !s.lined {
-				// The color of the lines is too faint to read, so the title has that of text.
+				// Default border colors have low contrast, so use text ink when no explicit border color is set.
 				if ink.FG = s.ink; behind {
 					ink.FG = s.outer
 				}
 			}
 			ink.FG = b.ink(ink.FG, s.dark)
 			if solid && !title {
-				ink.FG = b.over(ink.FG, s.fill, b.bg) // All around the same, whatever is behind the surface.
+				ink.FG = b.over(ink.FG, s.fill, b.bg) // Blend against s.fill for a uniform border color regardless of backdrop.
 			}
 			if behind {
 				ink.BG = b.beside(x, y, glyph)
 				if !title && s.fill != style.NoColor && blockQuadrants(glyph) != 0 && s.fillsBlocks(side) {
-					ink.FG = b.over(s.fill, ink.BG, b.bg) // It is the part of the surface that reaches into the cell.
+					ink.FG = b.over(s.fill, ink.BG, b.bg) // Half-block acts as part of the surface fill.
 					if b.colorless {
-						glyph = edgeOf(glyph) // A fill does not show, so its edge does.
+						glyph = edgeOf(glyph) // Replace filled half-blocks with thin edge lines on colorless terminals.
 					}
 				}
 			}
@@ -365,8 +364,8 @@ func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, a
 	}
 }
 
-// edgeOf returns the line that stands in for a half cell of a fill where colors do not show: one along the side of the
-// cell that the fill is on. A corner has none, as the lines of the sides end there.
+// edgeOf maps a half-block fill glyph to an edge line for colorless terminals.
+// Corner blocks map to spaces because adjacent side lines terminate there.
 func edgeOf(glyph string) string {
 	switch glyph {
 	case "▄":
@@ -381,14 +380,14 @@ func edgeOf(glyph string) string {
 	return " "
 }
 
-// fillsBlocks reports whether the half cells of the border of s on side are a part of what s is filled with. Those of
-// [style.FramePad] always are, as it has no lines that a color could be for. Those of another frame are a line if the
-// border has a color there.
+// fillsBlocks reports whether block glyphs on side use the surface fill color
+// instead of the border color. [style.FramePad] always uses the fill color;
+// other frames do so only when side has no explicit border color.
 func (s *surface) fillsBlocks(side style.Side) bool {
 	return s.style.Border.Frame == style.FramePad || !s.isLined(side)
 }
 
-// isLined reports whether the style of s gives the border a color on side. A corner belongs to its row.
+// isLined reports whether s's border specifies a color on side. Corners inherit their top or bottom edge.
 func (s *surface) isLined(side style.Side) bool {
 	border := &s.style.Border
 	if border.Color != style.NoColor || len(border.Gradient) > 0 {
@@ -405,8 +404,9 @@ func (s *surface) isLined(side style.Side) bool {
 	return false
 }
 
-// beside returns the background for glyph at (x, y) that goes with what is there now. The edge of a surface may run
-// through the cell already, which has two colors then, and glyph leaves room for one: that which there is more of.
+// beside picks the background color for glyph at (x, y) by choosing whichever
+// existing cell color (BG or FG of an existing block glyph) covers more of the
+// quadrants left uncovered by glyph.
 func (b *brush) beside(x, y int, glyph string) style.Color {
 	cell := &b.row(y)[max(x, b.clip.X)]
 	bg := cell.BG

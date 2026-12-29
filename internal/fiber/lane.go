@@ -5,39 +5,40 @@ import (
 	"time"
 )
 
-// lanes is a set of priorities. The lowest bit is the most urgent one.
+// lanes is a bitmask of update priorities where lower bits have higher urgency.
 type lanes uint32
 
 const (
 	noLanes     lanes = 0
-	syncLane    lanes = 1 << 0 // Input, layout effects and stores. It is on the screen with the next frame.
-	defaultLane lanes = 1 << 1 // Everything that is set outside of input and transitions, such as by a timer.
+	syncLane    lanes = 1 << 0 // Discrete input, layout effects, and stores; rendered immediately.
+	defaultLane lanes = 1 << 1 // Standard updates outside discrete input and transitions (e.g., timers).
 
 	firstTransition = 2
 	transitionCount = 14
 
-	retryLane     lanes = 1 << 16 // A Suspense boundary whose content may be there.
-	deferredLane  lanes = 1 << 17 // A deferred value that catches up.
-	offscreenLane lanes = 1 << 18 // The hidden children of an Activity.
+	retryLane     lanes = 1 << 16 // Suspense boundary retries.
+	deferredLane  lanes = 1 << 17 // Deferred values catching up to their latest input.
+	offscreenLane lanes = 1 << 18 // Hidden children of an Activity.
 
 	laneCount = 19
 
-	transitionLanes lanes = (1<<transitionCount - 1) << firstTransition // Every transition has one to itself.
-	blockingLanes         = syncLane | defaultLane                      // Rendered without a break.
-	animatedLanes         = transitionLanes | retryLane | deferredLane  // Animated by a ViewTransition.
+	transitionLanes lanes = (1<<transitionCount - 1) << firstTransition // One bit per concurrent transition.
+	blockingLanes         = syncLane | defaultLane                      // Rendered synchronously without yielding.
+	animatedLanes         = transitionLanes | retryLane | deferredLane  // Eligible for ViewTransition animation.
 	allLanes        lanes = 1<<laneCount - 1
 )
 
-// lowest returns the most urgent lane of l.
+// lowest returns the highest-priority lane bit set in l.
 func (l lanes) lowest() lanes { return l & -l }
 
-// index returns the number of the most urgent lane of l, which must have one.
+// index returns the bit index of the lowest set lane in l, which must be non-zero.
 func (l lanes) index() int { return bits.TrailingZeros32(uint32(l)) }
 
-// within reports whether l has lanes, all of which are in set.
+// within reports whether l is non-zero and all of its lanes belong to set.
 func (l lanes) within(set lanes) bool { return l != noLanes && l&^set == noLanes }
 
-// patience returns how long work in lane l may be put off by more urgent work, or zero if that does not matter.
+// patience returns the maximum starvation delay before lane l expires and runs
+// as blocking work, or 0 if it does not expire.
 func patience(l lanes) time.Duration {
 	if l&(transitionLanes|deferredLane) != noLanes {
 		return 5 * time.Second
@@ -45,15 +46,15 @@ func patience(l lanes) time.Duration {
 	return 0
 }
 
-// Priority is how urgent work is.
+// Priority represents the scheduling urgency of pending work.
 type Priority uint8
 
-// Priorities, from the least urgent on.
+// Work priorities ordered from lowest to highest urgency.
 const (
-	PriorityNone       Priority = iota // There is no work.
-	PriorityBackground                 // It gives way to input: transitions, deferred values and hidden children.
-	PriorityFrame                      // It belongs into the next frame.
-	PriorityUrgent                     // It comes from input or from a layout effect, and is expected at once.
+	PriorityNone       Priority = iota // No pending work.
+	PriorityBackground                 // Interruptible work: transitions, deferred values, and hidden subtrees.
+	PriorityFrame                      // Standard updates scheduled for the next frame.
+	PriorityUrgent                     // Discrete input, layout effects, and stores requiring immediate rendering.
 )
 
 func (l lanes) priority() Priority {
@@ -68,13 +69,13 @@ func (l lanes) priority() Priority {
 	return PriorityBackground
 }
 
-// ready returns the lanes with work in the tree that can be done now. The caller must hold r.mu.
+// ready returns pending tree lanes that are neither held nor suspended. Caller must hold r.mu.
 func (r *Root) ready() lanes { return r.pending &^ (r.held | r.suspended) }
 
-// waiting is ready with what is in the inbox. The caller must hold r.mu.
+// waiting returns ready lanes combined with unheld lanes queued in the inbox. Caller must hold r.mu.
 func (r *Root) waiting() lanes { return r.ready() | r.inbox.lanes()&^r.held }
 
-// chooseLanes returns the lanes to render next. The caller must hold r.mu.
+// chooseLanes selects the next batch of lanes to render. Caller must hold r.mu.
 func (r *Root) chooseLanes() lanes {
 	ready := r.ready()
 	if urgent := ready & blockingLanes; urgent != noLanes {
@@ -84,8 +85,8 @@ func (r *Root) chooseLanes() lanes {
 	if transitions == noLanes {
 		return ready.lowest()
 	}
-	// Transitions render together, so that one that has been overtaken by the next is skipped. Once that has had to
-	// wait for something, each goes on its own.
+	// Batch transitions together so newer transitions supersede stale ones.
+	// Once a batch suspends (marked in r.apart), render transitions individually.
 	if together := transitions &^ r.apart; together != noLanes {
 		transitions = together
 	} else {
@@ -94,7 +95,7 @@ func (r *Root) chooseLanes() lanes {
 	return r.withEntangled(transitions)
 }
 
-// withEntangled adds the lanes that must render together with one of l. The caller must hold r.mu.
+// withEntangled expands l with any pending, unheld lanes entangled with it. Caller must hold r.mu.
 func (r *Root) withEntangled(l lanes) lanes {
 	all := l
 	for rest := l; rest != noLanes; rest &^= rest.lowest() {
@@ -103,8 +104,9 @@ func (r *Root) withEntangled(l lanes) lanes {
 	return l | all&r.pending&^r.held
 }
 
-// entangle has the lanes of l render together from now on. Transitions that change the same state do, as otherwise one
-// that has been overtaken could still show. The caller must hold r.mu.
+// entangle links the lanes in l so they always render together, preventing a
+// superseded transition on the same state from committing independently.
+// Caller must hold r.mu.
 func (r *Root) entangle(l lanes) {
 	if l == l.lowest() {
 		return
@@ -117,14 +119,14 @@ func (r *Root) entangle(l lanes) {
 	}
 }
 
-// giveUp ends the render that is going on, as it can only be finished when something that it waits for is there.
+// giveUp aborts the active render when it suspends on an unready dependency.
 func (r *Root) giveUp() {
 	r.aborted = true
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	l := r.wipLanes
 	if l&r.resumed != noLanes {
-		return // It is there already.
+		return // Dependency resolved during this render.
 	}
 	if l.within(transitionLanes) && r.withEntangled(l.lowest())&l != l {
 		r.apart |= l
@@ -133,7 +135,7 @@ func (r *Root) giveUp() {
 	r.suspended |= l
 }
 
-// claimLane returns a lane for a new transition. The caller must hold r.mu.
+// claimLane allocates a transition lane bit, preferring idle lanes. Caller must hold r.mu.
 func (r *Root) claimLane() lanes {
 	for _, taken := range [...]lanes{r.pending | r.inbox.lanes() | r.held, r.held, noLanes} {
 		for range transitionCount {
@@ -147,7 +149,8 @@ func (r *Root) claimLane() lanes {
 	return transitionLanes.lowest()
 }
 
-// expireLanes notes since when lanes of l have been waiting, and which have waited too long. The caller must hold r.mu.
+// expireLanes records start deadlines for lanes in l and marks any past their
+// patience as expired. Caller must hold r.mu.
 func (r *Root) expireLanes(l lanes, now time.Time) {
 	for ; l != noLanes; l &^= l.lowest() {
 		lane := l.lowest()
@@ -164,8 +167,8 @@ func (r *Root) expireLanes(l lanes, now time.Time) {
 	}
 }
 
-// finishLanes brings the bookkeeping up to date after a commit of done, with remaining still to do in the tree. The
-// caller must hold r.mu.
+// finishLanes updates lane tracking state after committing done with remaining
+// lanes still pending. Caller must hold r.mu.
 func (r *Root) finishLanes(done, remaining lanes) {
 	for l := done; l != noLanes; l &^= l.lowest() {
 		r.committedSeq[l.index()] = r.passSeqStart

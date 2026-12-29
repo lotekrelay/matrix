@@ -14,12 +14,12 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// blankSize is how many cells a drawing without a size of its own likes to have. It is that of a <canvas>, 300 by 150
-// pixels, and shows wherever the parent leaves the size open.
+// blankSize is the default intrinsic size in cells for an unsized drawing,
+// approximating the 300x150 pixel default of an HTML <canvas>.
 var blankSize = style.Size{W: 30, H: 8}
 
-// filling returns p for a drawing that takes all the room there is, unless its style says how large it is to be. It can
-// be made smaller than it likes to be.
+// filling configures p to grow into available space when no explicit size is
+// set, while allowing flex layout to shrink it below its intrinsic height.
 func filling(c *state.Ctx, p widget.Props) widget.Props {
 	if widget.Fills(&p.Style) {
 		p.FlexGrow = 1
@@ -27,13 +27,13 @@ func filling(c *state.Ctx, p widget.Props) widget.Props {
 	return p.Dress(style.Style{MinHeight: style.Zero})
 }
 
-// useRevision returns a number that is another one whenever deps or the theme have changed.
+// useRevision returns a counter that increments whenever deps or th changes.
 func useRevision(c *state.Ctx, th *style.Theme, deps state.Deps) uint64 {
-	// Both only count up, so their sum changes whenever one of them does.
+	// Both counters only increment, so their sum changes whenever either does.
 	return widget.UseRevision(c, deps) + widget.UseRevision(c, state.On(*th))
 }
 
-// resolved returns c as it is under th, with own in place of the terminal's own color.
+// resolved selects c's variant for th.Scheme, substituting own for [style.DefaultColor].
 func resolved(th *style.Theme, c, own style.Color) style.Color {
 	if c = style.Color(pack.ForScheme(uint64(c), th.Scheme != style.Light)); c == style.DefaultColor {
 		return own
@@ -41,7 +41,7 @@ func resolved(th *style.Theme, c, own style.Color) style.Color {
 	return c
 }
 
-// CanvasProps are the props of a component.Canvas.
+// CanvasProps configures [Canvas].
 type CanvasProps struct {
 	widget.Props
 	Cells  func(b *graphics.Buffer)
@@ -50,7 +50,7 @@ type CanvasProps struct {
 	Detail graphics.Detail
 }
 
-// Canvas is component.Canvas.
+// Canvas implements component.Canvas.
 func Canvas(p CanvasProps) *element.Element { return widget.Render("Canvas", p.Key, renderCanvas, p) }
 
 func renderCanvas(c *state.Ctx, p CanvasProps) element.Node {
@@ -61,12 +61,12 @@ func renderCanvas(c *state.Ctx, p CanvasProps) element.Node {
 	}
 	return widget.Drawing("Canvas", props, dom.Picture{
 		Cells: p.Cells, Pixels: p.Pixels, Size: blankSize, Revision: revision,
-		// Its pixels are about square, as those in Pixel Mode are, so a circle is round in both.
+		// Default to DetailColor so pixels stay roughly square, matching Pixel Mode aspect ratios.
 		Detail: cmp.Or(p.Detail, graphics.DetailColor),
 	})
 }
 
-// ShaderProps are the props of a component.Shader.
+// ShaderProps configures [Shader].
 type ShaderProps struct {
 	widget.Props
 	Sample func(at graphics.Vec, elapsed time.Duration) style.Color
@@ -74,7 +74,7 @@ type ShaderProps struct {
 	Detail graphics.Detail
 }
 
-// Shader is component.Shader.
+// Shader implements component.Shader.
 func Shader(p ShaderProps) *element.Element { return widget.Render("Shader", p.Key, renderShader, p) }
 
 func renderShader(c *state.Ctx, p ShaderProps) element.Node {
@@ -91,8 +91,9 @@ func renderShader(c *state.Ctx, p ShaderProps) element.Node {
 	})
 }
 
-// useElapsed returns how long an animation has been running, and renders again after every step of it. While it is not
-// active or has no steps the time stands still, and in what is only printed it does not begin.
+// useElapsed tracks elapsed animation time and triggers a re-render every
+// interval. Elapsed time pauses when active is false, every <= 0, or the
+// runtime is static.
 func useElapsed(c *state.Ctx, every time.Duration, active bool) time.Duration {
 	root := runtime.Of(c)
 	if !active || root.Static() {
@@ -112,7 +113,8 @@ func useElapsed(c *state.Ctx, every time.Duration, active bool) time.Duration {
 	return elapsed
 }
 
-// shade sets every pixel of fb to what sample returns for its place, from (0, 0) in the first to (1, 1) in the last.
+// shade fills fb by evaluating sample at normalized pixel coordinates from
+// (0, 0) at the top-left to (1, 1) at the bottom-right.
 func shade(fb *graphics.Framebuffer, th *style.Theme, sample func(at graphics.Vec) style.Color) {
 	size := fb.Rect.Size()
 	dx, dy := 1/float64(max(1, size.X-1)), 1/float64(max(1, size.Y-1))

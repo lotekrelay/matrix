@@ -10,14 +10,14 @@ import (
 	"github.com/lotekrelay/matrix/event"
 )
 
-// Text returns the text that k enters in a text field, or "" if it enters none.
+// Text returns the text inserted by k in a text field, or "" if k produces no text.
 func Text(k *event.KeyEvent) string {
 	if k.Key != event.KeyRune && k.Key != event.KeySpace && k.Key != event.KeyUnknown {
 		return ""
 	}
 	plain := k.Mod&^event.ModShift == 0
 	if k.Text != "" {
-		// Option and AltGr reach further characters of a key. The Alt of a shortcut leaves its text as it is.
+		// Option and AltGr compose alternate characters, whereas Alt shortcuts leave the base character unchanged.
 		composed := k.Mod&(event.ModAlt|event.ModSuper) == event.ModAlt &&
 			!strings.EqualFold(k.Text, string(k.Rune)) && k.Text != string(k.ShiftedRune)
 		if plain || composed {
@@ -52,7 +52,7 @@ func space(mod event.ModMask) *event.KeyEvent {
 	return &event.KeyEvent{Key: event.KeySpace, Rune: ' ', Mod: mod}
 }
 
-// parseTyped parses a byte or a character that is no part of a sequence.
+// parseTyped parses a single control byte or UTF-8 rune outside an escape sequence.
 func parseTyped(b []byte, mod event.ModMask) (any, int) {
 	c := b[0]
 	switch {
@@ -73,7 +73,7 @@ func parseTyped(b []byte, mod event.ModMask) (any, int) {
 	return char(r, mod), n
 }
 
-// controlKey returns the key that sends the control character c.
+// controlKey maps an ASCII control byte or DEL to its key event.
 func controlKey(c byte, mod event.ModMask) *event.KeyEvent {
 	switch c {
 	case 0:
@@ -92,8 +92,8 @@ func controlKey(c byte, mod event.ModMask) *event.KeyEvent {
 	return char(rune(c)+0x60, mod|event.ModCtrl)
 }
 
-// finalKeys are the keys told by the final byte of an SS3 or a CSI sequence. E is the middle key of the keypad, which
-// has no name of its own.
+// finalKeys maps CSI and SS3 final bytes to key constants.
+// 'E' is the keypad center (Begin) key, which maps to KeyUnknown.
 var finalKeys = map[byte]event.Key{
 	'A': event.KeyUp, 'B': event.KeyDown, 'C': event.KeyRight, 'D': event.KeyLeft,
 	'H': event.KeyHome, 'F': event.KeyEnd,
@@ -101,8 +101,8 @@ var finalKeys = map[byte]event.Key{
 	'E': event.KeyUnknown,
 }
 
-// finalKey returns the key told by the final byte c, or nil. rxvt sends arrows in lower case where they have the
-// modifier lower.
+// finalKey decodes a CSI or SS3 final byte.
+// rxvt sends lowercase 'a'-'d' for arrow keys with the lower modifier applied.
 func finalKey(c byte, mod, lower event.ModMask) *event.KeyEvent {
 	if c >= 'a' && c <= 'd' {
 		c -= 'a' - 'A'
@@ -114,8 +114,7 @@ func finalKey(c byte, mod, lower event.ModMask) *event.KeyEvent {
 	return nil
 }
 
-// ss3Key returns the key told by the final byte of an SS3 sequence, or nil. Beside those of finalKey these are the keys
-// of the keypad.
+// ss3Key decodes an SS3 final byte, covering keypad keys in addition to finalKey.
 func ss3Key(c byte, mod event.ModMask) *event.KeyEvent {
 	switch {
 	case c == 'M':
@@ -130,7 +129,7 @@ func ss3Key(c byte, mod event.ModMask) *event.KeyEvent {
 	return finalKey(c, mod, event.ModCtrl)
 }
 
-// xtermMods returns the modifiers of a parameter, which is one more than the sum of their bits.
+// xtermMods decodes an xterm modifier parameter (1 + modifier bitmask).
 func xtermMods(param int) event.ModMask {
 	if param <= 1 {
 		return 0
@@ -144,7 +143,7 @@ func xtermMods(param int) event.ModMask {
 	return mod
 }
 
-// keyState is the "modifiers:event" parameter of a key.
+// keyState holds the decoded "modifiers:event" sub-parameters of a key sequence.
 type keyState struct {
 	mod             event.ModMask
 	repeat, release bool
@@ -158,7 +157,7 @@ func parseKeyState(param string) (s keyState, ok bool) {
 	return keyState{mod: xtermMods(m), repeat: k == 2, release: k == 3}, ok1 && ok2
 }
 
-// parseCSIKey returns the key that a control sequence stands for, or nil.
+// parseCSIKey decodes a CSI key sequence, returning nil if unrecognized.
 func parseCSIKey(params string, final byte) any {
 	parts := strings.Split(params, ";")
 	var nums [3]int
@@ -183,11 +182,11 @@ func parseCSIKey(params string, final byte) any {
 	case final == 'Z':
 		k = key(event.KeyBackTab, state.mod|event.ModShift)
 	case final == '~' && nums[0] == 27 && len(parts) == 3:
-		k = codeKey(nums[2], state.mod) // The form of modifyOtherKeys.
+		k = codeKey(nums[2], state.mod) // xterm modifyOtherKeys format.
 	case strings.IndexByte("~^$@", final) >= 0:
 		k = tildeKey(nums[0], state.mod|rxvtMods[final])
 	case final == 'R' && nums[0] > 1:
-		// A cursor position that is not valid.
+		// Invalid cursor position report; ignore instead of misreading as F3.
 	default:
 		k = finalKey(final, state.mod, event.ModShift)
 	}
@@ -198,21 +197,21 @@ func parseCSIKey(params string, final byte) any {
 	return k
 }
 
-// rxvtMods are the modifiers that rxvt tells by what a key ends with in place of a tilde.
+// rxvtMods maps rxvt's non-tilde terminator bytes to modifier masks.
 var rxvtMods = map[byte]event.ModMask{
 	'^': event.ModCtrl,
 	'$': event.ModShift,
 	'@': event.ModCtrl | event.ModShift,
 }
 
-// tildeKeys are the keys told by a number ahead of a tilde.
+// tildeKeys maps numeric CSI tilde parameters to key constants.
 var tildeKeys = map[int]event.Key{
 	1: event.KeyHome, 2: event.KeyInsert, 3: event.KeyDelete, 4: event.KeyEnd,
 	5: event.KeyPageUp, 6: event.KeyPageDown, 7: event.KeyHome, 8: event.KeyEnd,
 	11: event.KeyF1, 12: event.KeyF2, 13: event.KeyF3, 14: event.KeyF4, 15: event.KeyF5,
 	17: event.KeyF6, 18: event.KeyF7, 19: event.KeyF8, 20: event.KeyF9, 21: event.KeyF10,
 	23: event.KeyF11, 24: event.KeyF12, 25: event.KeyF13, 26: event.KeyF14, 28: event.KeyF15,
-	29: event.KeyMenu, // F16 on a VT220, but keyboards of today have the menu key.
+	29: event.KeyMenu, // VT220 F16; PC keyboards use this code for Menu.
 	31: event.KeyF17, 32: event.KeyF18, 33: event.KeyF19, 34: event.KeyF20,
 	kittyKeypadBegin: event.KeyUnknown,
 }
@@ -224,12 +223,11 @@ func tildeKey(n int, mod event.ModMask) *event.KeyEvent {
 	return nil
 }
 
-// parseKittyKey parses the parameters of a key in the Kitty keyboard protocol, which are
-// "code:shifted:base;modifiers:event;text".
+// parseKittyKey decodes Kitty keyboard protocol parameters ("code:shifted:base;modifiers:event;text").
 func parseKittyKey(params string) any {
 	parts := strings.Split(params, ";")
 	codes := strings.Split(parts[0], ":")
-	// A code that is too large for an int becomes the largest one, which is no character either.
+	// strconv.Atoi clamps out-of-range values to math.MaxInt, which codeKey maps to KeyUnknown.
 	code, err := strconv.Atoi(codes[0])
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return nil
@@ -261,7 +259,7 @@ func parseKittyKey(params string) any {
 	return k
 }
 
-// parseRune reads a character from its number. It is 0 if there is none.
+// parseRune parses a decimal Unicode code point, returning 0 if empty or invalid.
 func parseRune(s string) rune {
 	v, err := strconv.ParseInt(s, 10, 32)
 	if err != nil || v < 0 || !utf8.ValidRune(rune(v)) {
@@ -270,7 +268,7 @@ func parseRune(s string) rune {
 	return rune(v)
 }
 
-// Numbers that the Kitty keyboard protocol has for keys without a character.
+// Kitty keyboard protocol functional key code points (Unicode Private Use Area).
 const (
 	kittyEscape      = 57344
 	kittyMenu        = 57363
@@ -280,24 +278,24 @@ const (
 	kittyKeypadBegin = 57427
 )
 
-// kittyKeys are the keys from kittyEscape on.
+// kittyKeys maps consecutive Kitty functional key codes starting at kittyEscape.
 var kittyKeys = [...]event.Key{
 	event.KeyEscape, event.KeyEnter, event.KeyTab, event.KeyBackspace, event.KeyInsert, event.KeyDelete,
 	event.KeyLeft, event.KeyRight, event.KeyUp, event.KeyDown,
 	event.KeyPageUp, event.KeyPageDown, event.KeyHome, event.KeyEnd,
 }
 
-// kittyKeypadChars are the keys of the keypad with a character, from kittyKeypad0 on. A blank is Enter.
+// kittyKeypadChars maps consecutive Kitty keypad codes starting at kittyKeypad0; space represents Enter.
 const kittyKeypadChars = "0123456789./*-+ =,"
 
-// kittyKeypadKeys are the keys of the keypad behind those.
+// kittyKeypadKeys maps Kitty keypad navigation keys immediately following kittyKeypadChars.
 var kittyKeypadKeys = [...]event.Key{
 	event.KeyLeft, event.KeyRight, event.KeyUp, event.KeyDown,
 	event.KeyPageUp, event.KeyPageDown, event.KeyHome, event.KeyEnd,
 	event.KeyInsert, event.KeyDelete, event.KeyUnknown,
 }
 
-// codeKey returns the key with the given number, which is that of its character if it has one.
+// codeKey converts a Unicode or Kitty functional key code point into a KeyEvent.
 func codeKey(code int, mod event.ModMask) *event.KeyEvent {
 	switch {
 	case code == '\t', code == kittyEscape+2:

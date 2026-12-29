@@ -7,17 +7,18 @@ import (
 	"sync"
 )
 
-// Result is what state.Result is.
+// Result holds a snapshot of a [Resource]'s current value, error, and loading
+// state. It mirrors state.Result.
 type Result[T any] struct {
 	Value   T
 	Err     error
 	Pending bool
 }
 
-// errExited is the error of a loader that has ended its goroutine.
+// errExited is reported when a resource loader terminates via runtime.Goexit without returning.
 var errExited = errors.New("state: the loader of a resource did not return")
 
-// Resource is behind state.Resource.
+// Resource manages an asynchronous value or stream and backs state.Resource.
 type Resource[T any] struct {
 	parent context.Context
 	run    func(ctx context.Context, emit func(value T)) (last *T, err error)
@@ -25,13 +26,13 @@ type Resource[T any] struct {
 	mu      sync.Mutex
 	shell   any
 	started bool
-	attempt int // Number of the latest attempt. What earlier ones deliver does not count.
+	attempt int // Generation counter; deliveries from older attempts are ignored.
 	cancel  context.CancelFunc
 	result  Result[T]
-	has     bool          // There is a value.
-	version uint64        // Goes up with every change of the result.
-	news    uint64        // Goes up with those of them that matter to who waits for the value.
-	settled chan struct{} // Closed when the result is no longer pending.
+	has     bool          // True once at least one value has been produced.
+	version uint64        // Incremented on every result change (including Pending transitions).
+	news    uint64        // Incremented on value or error changes relevant to suspending readers.
+	settled chan struct{} // Closed when result.Pending becomes false.
 	waiting map[any]func()
 	changes listeners
 }
@@ -65,21 +66,22 @@ func fromStream[T any](
 	return func(ctx context.Context, emit func(T)) (*T, error) { return nil, stream(ctx, emit) }
 }
 
-// NewResource is state.NewResource.
+// NewResource creates and immediately starts a [Resource] backed by load.
 func NewResource[T any](ctx context.Context, load func(ctx context.Context) (T, error)) *Resource[T] {
 	r := newResource(ctx, fromLoad(load))
 	r.begin()
 	return r
 }
 
-// NewStream is state.NewStream.
+// NewStream creates and immediately starts a streaming [Resource] backed by run.
 func NewStream[T any](ctx context.Context, run func(ctx context.Context, emit func(value T)) error) *Resource[T] {
 	r := newResource(ctx, fromStream(run))
 	r.begin()
 	return r
 }
 
-// Shell returns the state.Resource around r, which wrap makes when it is asked for first. The type S is that.
+// Shell returns the outer state.Resource wrapper (type S) for r, creating and
+// caching it via wrap on first access.
 func Shell[S, T any](r *Resource[T], wrap func(r *Resource[T]) *S) *S {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -89,7 +91,7 @@ func Shell[S, T any](r *Resource[T], wrap func(r *Resource[T]) *S) *S {
 	return r.shell.(*S)
 }
 
-// begin starts the first attempt, unless there was one.
+// begin starts the initial load attempt if it has not already started.
 func (r *Resource[T]) begin() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -98,7 +100,7 @@ func (r *Resource[T]) begin() {
 	}
 }
 
-// start starts another attempt. The caller must hold r.mu.
+// start cancels any active attempt and launches a new loader goroutine. Caller must hold r.mu.
 func (r *Resource[T]) start() {
 	if r.cancel != nil {
 		r.cancel()
@@ -114,7 +116,7 @@ func (r *Resource[T]) start() {
 	}()
 }
 
-// try runs the loader. A panic in it is an error.
+// try executes r.run, converting panics and runtime.Goexit into errors.
 func (r *Resource[T]) try(ctx context.Context, attempt int) (last *T, err error) {
 	returned := false
 	defer func() {
@@ -129,7 +131,7 @@ func (r *Resource[T]) try(ctx context.Context, attempt int) (last *T, err error)
 	return last, err
 }
 
-// deliver takes in what an attempt has come to.
+// deliver applies a value or terminal outcome from an attempt and notifies waiters and listeners.
 func (r *Resource[T]) deliver(attempt int, value *T, err error, final bool) {
 	r.mu.Lock()
 	if attempt != r.attempt || !r.result.Pending {
@@ -158,7 +160,7 @@ func (r *Resource[T]) deliver(attempt int, value *T, err error, final bool) {
 	r.changes.tell()
 }
 
-// Reload is state.Resource.Reload.
+// Reload cancels any in-flight attempt and starts a fresh load.
 func (r *Resource[T]) Reload() {
 	r.mu.Lock()
 	if !r.result.Pending {
@@ -174,7 +176,7 @@ func (r *Resource[T]) Reload() {
 	r.changes.tell()
 }
 
-// close ends the attempt that is going on. Whoever still waits for the value gets an error.
+// close cancels any active attempt and settles pending waiters with context.Canceled.
 func (r *Resource[T]) close() {
 	r.mu.Lock()
 	if r.cancel != nil {
@@ -196,7 +198,7 @@ func (r *Resource[T]) close() {
 	}
 }
 
-// used reports whether a component reads r or waits for it.
+// used reports whether any component is subscribed to or waiting on r.
 func (r *Resource[T]) used() bool {
 	r.mu.Lock()
 	waits := len(r.waiting) > 0
@@ -204,14 +206,14 @@ func (r *Resource[T]) used() bool {
 	return waits || !r.changes.empty()
 }
 
-// Peek is state.Resource.Peek.
+// Peek returns the current [Result] snapshot without starting the loader or subscribing.
 func (r *Resource[T]) Peek() Result[T] {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.result
 }
 
-// Wait is state.Resource.Wait.
+// Wait blocks until r finishes loading or ctx is canceled, starting the loader if needed.
 func (r *Resource[T]) Wait(ctx context.Context) (T, error) {
 	r.begin()
 	for {
@@ -244,7 +246,7 @@ func (r *Resource[T]) OnReady(key any, wake func()) {
 	r.mu.Unlock()
 }
 
-// Read implements [Source] with the value. It suspends without one, and throws an error.
+// Read implements [Source], returning the loaded value, throwing on error, or suspending while pending.
 func (r *Resource[T]) Read(c *Render) T {
 	if c.Peek() {
 		return r.Peek().Value
@@ -267,7 +269,7 @@ func (r *Resource[T]) Read(c *Render) T {
 	return result.Value
 }
 
-// Result returns a source for all that there is of r, which does not suspend.
+// Result returns a non-suspending [Source] that reads the full [Result] state of r.
 func (r *Resource[T]) Result() Source[Result[T]] {
 	return SourceFunc[Result[T]](func(c *Render) Result[T] {
 		if !c.Peek() {
@@ -285,8 +287,8 @@ func (r *Resource[T]) Result() Source[Result[T]] {
 	})
 }
 
-// kept is the resource of a component. It is in the same place for a render that is on the screen and one that is not,
-// so that the latter finds what it has begun to load when it is tried again.
+// kept stores a component's committed resource alongside a pending replacement
+// so speculative or suspended renders reuse the same in-flight load across retries.
 type kept[T any] struct {
 	current *Resource[T]
 	deps    Deps
@@ -307,7 +309,7 @@ func (k *kept[T]) get(deps Deps, create func() *Resource[T]) *Resource[T] {
 	return k.next
 }
 
-// keep makes r, which came from get, the current one.
+// keep commits r as the active resource, closing the previous resource if replaced.
 func (k *kept[T]) keep(r *Resource[T]) {
 	if k.next == r {
 		if k.current != nil {
@@ -325,7 +327,7 @@ func useResource[T any](
 	k := UseOnce(c, func() *kept[T] { return new(kept[T]) })
 	r := k.get(deps, func() *Resource[T] { return newResource(c.root.ctx, run) })
 	f := c.fiber
-	// An insertion effect stays when an Activity hides the component.
+	// Use an insertion effect so the resource stays alive while hidden by an Activity.
 	c.Effect(EffectInsertion, func() func() {
 		k.keep(r)
 		return func() {
@@ -337,19 +339,19 @@ func useResource[T any](
 	return r
 }
 
-// UseResource is state.UseResource.
+// UseResource creates or reuses a component-scoped [Resource] keyed by deps.
 func UseResource[T any](c *Render, load func(ctx context.Context) (T, error), deps Deps) *Resource[T] {
 	return useResource(c, fromLoad(load), deps)
 }
 
-// UseStream is state.UseStream.
+// UseStream creates or reuses a component-scoped streaming [Resource] keyed by deps.
 func UseStream[T any](
 	c *Render, run func(ctx context.Context, emit func(value T)) error, deps Deps,
 ) *Resource[T] {
 	return useResource(c, fromStream(run), deps)
 }
 
-// Cache is behind state.Cache.
+// Cache caches keyed [Resource] instances and backs state.Cache.
 type Cache[K comparable, T any] struct {
 	load func(ctx context.Context, key K) (T, error)
 
@@ -357,12 +359,12 @@ type Cache[K comparable, T any] struct {
 	entries map[K]*Resource[T]
 }
 
-// NewCache is state.NewCache.
+// NewCache returns a [Cache] that loads missing entries with load.
 func NewCache[K comparable, T any](load func(ctx context.Context, key K) (T, error)) *Cache[K, T] {
 	return &Cache[K, T]{load: load, entries: make(map[K]*Resource[T])}
 }
 
-// Get is state.Cache.Get.
+// Get returns the cached [Resource] for key, creating and starting it if absent.
 func (h *Cache[K, T]) Get(key K) *Resource[T] {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -374,7 +376,7 @@ func (h *Cache[K, T]) Get(key K) *Resource[T] {
 	return r
 }
 
-// Invalidate is state.Cache.Invalidate.
+// Invalidate reloads active entries for keys and evicts unused ones.
 func (h *Cache[K, T]) Invalidate(keys ...K) {
 	for _, key := range keys {
 		if r := h.drop(key); r != nil {
@@ -383,7 +385,7 @@ func (h *Cache[K, T]) Invalidate(keys ...K) {
 	}
 }
 
-// drop drops the entry for key, or returns it if a component uses it.
+// drop evicts and closes key's entry if unused, or returns it for reload if in use.
 func (h *Cache[K, T]) drop(key K) *Resource[T] {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -396,7 +398,7 @@ func (h *Cache[K, T]) drop(key K) *Resource[T] {
 	return nil
 }
 
-// Clear is state.Cache.Clear.
+// Clear invalidates every entry currently in the cache.
 func (h *Cache[K, T]) Clear() {
 	h.mu.Lock()
 	keys := make([]K, 0, len(h.entries))

@@ -6,23 +6,26 @@ import (
 	"slices"
 )
 
-// blockSize is how many values are looked at one by one before the index is of use.
+// blockSize is the number of values per leaf in the range-extrema segment tree.
+// Ranges shorter than blockSize are scanned linearly.
 const blockSize = 64
 
-// series is the values of a [Plot], with an index of the extremes in any range of them, and what was made of them last.
+// series stores a [Plot]'s data along with a range-extrema index and the most
+// recently rasterized dot-grid cache.
 type series struct {
 	values []float64
-	lo, hi float64 // The range of all finite values, which is empty if there are none.
+	lo, hi float64 // min and max finite values; lo > hi when no values are finite
 
-	tree []extremes // A binary tree over blocks of values. The root is at 1, and the children of i at 2i and 2i+1.
-	base int        // Where the leaves begin, or 0 without a tree.
+	tree []extremes // 1-indexed binary segment tree over blockSize chunks (children at 2i, 2i+1)
+	base int        // leaf offset in tree, or 0 when no tree is built
 
-	columns []column // The line in the last grid of dots that it was drawn in,
-	height  int      // and how many rows that has.
+	columns []column // cached dot-grid columns from the last grid call
+	height  int      // dot height corresponding to columns
 }
 
-// extremes is where the first, the last, the least and the greatest finite value of a range are, and how many finite
-// ones there are. Without any, nothing else counts.
+// extremes records the indices of the first, last, minimum, and maximum finite
+// values in a range, along with the count of finite values. Index fields are
+// only valid when count > 0.
 type extremes struct {
 	first, last, least, greatest int
 	count                        int
@@ -30,7 +33,8 @@ type extremes struct {
 
 func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
-// newSeries returns a series of a copy of values, since whoever has them may go on changing them.
+// newSeries clones values so later caller mutations do not invalidate the index,
+// builds the range-extrema tree when needed, and computes the overall finite range.
 func newSeries(values []float64) *series {
 	s := &series{values: slices.Clone(values), lo: math.Inf(1), hi: math.Inf(-1)}
 	if len(values) > blockSize {
@@ -50,14 +54,14 @@ func newSeries(values []float64) *series {
 	return s
 }
 
-// has reports whether s is made of values. A NaN is the same as itself.
+// has reports whether s holds the same values, comparing NaNs by bit pattern.
 func (s *series) has(values []float64) bool {
 	return slices.EqualFunc(s.values, values, func(a, b float64) bool {
 		return a == b || math.Float64bits(a) == math.Float64bits(b)
 	})
 }
 
-// scan returns the extremes from first up to end by looking at every value.
+// scan computes the extremes of s.values[first:end] linearly.
 func (s *series) scan(first, end int) (e extremes) {
 	for i := first; i < end; i++ {
 		v := s.values[i]
@@ -79,7 +83,7 @@ func (s *series) scan(first, end int) (e extremes) {
 	return e
 }
 
-// join returns the extremes of two ranges, of which a comes first.
+// join merges the extremes of two adjacent ranges where a precedes b.
 func (s *series) join(a, b extremes) extremes {
 	switch {
 	case b.count == 0:
@@ -98,12 +102,12 @@ func (s *series) join(a, b extremes) extremes {
 	return a
 }
 
-// find returns the extremes from first up to end, both of which are inside of the values.
+// find returns the extremes of s.values[first:end].
 func (s *series) find(first, end int) extremes {
 	if end-first <= blockSize || s.base == 0 {
 		return s.scan(first, end)
 	}
-	// Whole blocks come from the tree, and what is left over at both ends is looked at.
+	// Query complete blocks from the segment tree and scan partial edge blocks linearly.
 	i, j := (first+blockSize-1)/blockSize, end/blockSize
 	left, right := s.scan(first, i*blockSize), s.scan(j*blockSize, end)
 	for i, j = i+s.base, j+s.base; i < j; i, j = i/2, j/2 {
@@ -119,7 +123,8 @@ func (s *series) find(first, end int) extremes {
 	return s.join(left, right)
 }
 
-// position returns where value i is in a grid of w by h dots. Without a finite value ok is false, and y does not count.
+// position maps value index i onto a w-by-h coordinate grid. If s.values[i] is
+// non-finite, ok is false and y is 0.
 func (s *series) position(i, w, h int) (x, y float64, ok bool) {
 	x = float64(w-1) * float64(i) / float64(max(1, len(s.values)-1))
 	v := s.values[i]
@@ -129,12 +134,13 @@ func (s *series) position(i, w, h int) (x, y float64, ok bool) {
 	if s.lo == s.hi {
 		return x, float64(h / 2), true
 	}
-	// Halves, as the whole range may be more than a float64 holds.
+	// Halve terms before subtracting so hi - lo cannot overflow float64.
 	return x, float64(h-1) * ((s.hi/2 - v/2) / (s.hi/2 - s.lo/2)), true
 }
 
-// trace calls point for the points of the line in a grid of w by h dots, from left to right. The line does not lead to
-// a point with start.
+// trace emits polyline vertices from left to right within a w-by-h grid.
+// When start is true, the vertex begins a new disconnected segment (such as at
+// the start of the series or after a non-finite gap).
 func (s *series) trace(w, h int, point func(x, y float64, start bool)) {
 	switch {
 	case w <= 0 || h <= 0:
@@ -145,8 +151,8 @@ func (s *series) trace(w, h int, point func(x, y float64, start bool)) {
 	}
 }
 
-// traceDense is trace for many values per column. The first, the least, the greatest and the last one of each draw the
-// same line as all of them.
+// traceDense downsamples dense series by emitting at most four points per
+// column (first, min, max, and last), preserving the exact visual envelope.
 func (s *series) traceDense(w, h int, point func(x, y float64, start bool)) {
 	previous, first := -1, 0
 	for col := range w {
@@ -163,7 +169,7 @@ func (s *series) traceDense(w, h int, point func(x, y float64, start bool)) {
 			if i <= previous {
 				continue
 			}
-			between := i - previous - 1 // Values that are left out. If any of them is a gap, the line has one.
+			between := i - previous - 1 // Break the polyline if any skipped value is non-finite.
 			start := previous < 0 || between > 0 && s.find(previous+1, i).count != between
 			x, y, _ := s.position(i, w, h)
 			point(x, y, start)
@@ -172,7 +178,9 @@ func (s *series) traceDense(w, h int, point func(x, y float64, start bool)) {
 	}
 }
 
-// columnEnd returns the first of n values that is nearer to column col+1 of w than to col.
+// columnEnd returns the first index among n values that maps closer to column
+// col+1 than to col in a w-column grid, using double-width arithmetic to avoid
+// overflow.
 func columnEnd(col, w, n int) int {
 	hi, lo := bits.Mul(uint(2*col+1), uint(n-1))
 	quotient, rest := bits.Div(hi, lo, uint(2*(w-1)))
@@ -182,10 +190,11 @@ func columnEnd(col, w, n int) int {
 	return int(quotient)
 }
 
-// traceSparse is trace for few values. The line between two that are far apart is a curve that goes no higher and no
-// lower than they are, and that is level wherever the values turn.
+// traceSparse traces sparse series, interpolating wide gaps between adjacent
+// points with a monotone cubic Hermite curve that does not overshoot local
+// extrema.
 func (s *series) traceSparse(w, h int, point func(x, y float64, start bool)) {
-	const step = 2 // Dots from one point of a curve to the next.
+	const step = 2 // maximum horizontal spacing in dots between interpolated curve vertices
 	var x0, y0, before float64
 	run := 0
 	for i := range s.values {
@@ -217,7 +226,8 @@ func (s *series) traceSparse(w, h int, point func(x, y float64, start bool)) {
 	}
 }
 
-// slope returns the slope of a curve between a piece that rises by a and one that rises by b.
+// slope returns the monotone tangent between adjacent deltas a and b (harmonic
+// mean when signs match, zero at local extrema).
 func slope(a, b float64) float64 {
 	if a*b <= 0 {
 		return 0
@@ -225,16 +235,20 @@ func slope(a, b float64) float64 {
 	return 2 * a * b / (a + b)
 }
 
-// stretch is the dots of a column from top to bottom. It is empty if bottom is less than top.
+// stretch is an inclusive vertical range [top, bottom] of dot rows in a column.
+// A stretch with bottom < top is empty.
 type stretch struct{ top, bottom int }
 
-// column is what the line covers of a column of dots. It has several stretches if the values have gaps there.
+// column stores the vertical dot stretches covered by the series line in a
+// single dot column. Disconnected segments in the same column are recorded in
+// before.
 type column struct {
 	stretch
 	before []stretch
 }
 
-// grid returns the line in a grid of w by h dots, column by column.
+// grid rasterizes the series line into a w-by-h dot grid, caching the result
+// for the last requested dimensions.
 func (s *series) grid(w, h int) []column {
 	if len(s.columns) == w && s.height == h {
 		return s.columns

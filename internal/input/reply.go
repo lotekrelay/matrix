@@ -9,8 +9,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// parseOSC parses a reply that is an OSC string, which begins with a number and a semicolon and has no control
-// characters. If it is something else, Alt+] was pressed and the rest is typed.
+// parseOSC parses an OSC reply (ESC ] <num>;<data> BEL/ST).
+// If the bytes cannot be a valid OSC reply, it falls back to Alt+] so the remaining bytes are parsed as typed input.
 func parseOSC(b []byte) (any, int) {
 	limit := maxString
 	if strings.HasPrefix(string(b[2:min(len(b), 5)]), "52;") {
@@ -46,9 +46,9 @@ func parseOSC(b []byte) (any, int) {
 	return nil, 0
 }
 
-// parseString parses a reply that is a DCS or an APC string. The one begins with a parameter or an intermediate byte,
-// the other with a G and pairs of keys and values. If it is something else, Alt and a letter were pressed and the rest
-// is typed.
+// parseString parses a DCS (ESC P) or APC (ESC _) reply terminated by ST.
+// DCS replies start with a parameter or intermediate byte; APC replies start with 'G' followed by key=value pairs.
+// If the bytes cannot match either format, it returns Alt+P or Alt+_ so the rest is parsed as typed input.
 func parseString(b []byte) (any, int) {
 	apc := b[1] == '_'
 	inPairs := apc
@@ -116,7 +116,7 @@ func oscReply(payload string) any {
 }
 
 func parseClipboard(selection, data string) any {
-	// Not every terminal pads the end. A question mark, which is the query sent back, does not decode.
+	// Strip padding since some terminals omit it; echoed "?" queries fail base64 decoding and are ignored.
 	text, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(data), "="))
 	if err != nil {
 		return nil
@@ -166,7 +166,7 @@ func apcReply(payload string) any {
 	return reply
 }
 
-// parsePrivateReply returns what a control sequence with a question mark ahead of its parameters means.
+// parsePrivateReply decodes a CSI ? private reply sequence.
 func parsePrivateReply(params string, final byte) any {
 	switch final {
 	case 'c':
@@ -218,7 +218,7 @@ func parseCellSize(params string) any {
 	return CellSize{Pixels: image.Pt(v[1], v[0])}
 }
 
-// parseCursor parses "row;column".
+// parseCursor parses a 1-based "row;column" cursor position into zero-based coordinates.
 func parseCursor(params string) (pos CursorPosition, ok bool) {
 	v, ok := numbers(params, 2)
 	if !ok || v[0] <= 0 || v[1] <= 0 {
@@ -228,8 +228,8 @@ func parseCursor(params string) (pos CursorPosition, ok bool) {
 	return pos, true
 }
 
-// parseColor reads a color in one of the notations of X11 that terminals reply with: rgb:RRRR/GGGG/BBBB, or rgba: with
-// a fourth channel, or #RRGGBB, each with one to four digits per channel.
+// parseColor parses an X11 color reply in rgb:R/G/B, rgba:R/G/B/A, or #RGB hex format
+// with 1 to 4 hex digits per channel.
 func parseColor(s string) (style.Color, bool) {
 	s = strings.TrimSpace(s)
 	var channels []string
@@ -260,7 +260,7 @@ func parseColor(s string) (style.Color, bool) {
 	return style.RGB(rgb[0], rgb[1], rgb[2]), true
 }
 
-// parseChannel reads a channel of one to four hexadecimal digits.
+// parseChannel parses 1 to 4 hex digits and scales the value to 8 bits.
 func parseChannel(s string) (uint8, bool) {
 	if s == "" || len(s) > 4 {
 		return 0, false

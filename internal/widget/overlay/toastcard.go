@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	toastWidth = 42 // Columns that a toast has if nothing is said about it.
-	toastLines = 4  // Lines of its text that show before it is opened.
+	toastWidth = 42 // Default toast card width in columns.
+	toastLines = 4  // Default visible body lines before expanding.
 )
 
-// ToastCardProps are the props of a component.ToastCard.
+// ToastCardProps holds the properties for component.ToastCard.
 type ToastCardProps struct {
 	widget.Props
 	Toast    Toast
@@ -27,18 +27,17 @@ type ToastCardProps struct {
 	OnOpen   func()
 }
 
-// ToastCard is component.ToastCard. One that is short takes a single line.
-//
-// The time shows on a toast that is no longer on the screen, where it is not just now.
+// ToastCard implements component.ToastCard. Short toasts collapse onto a single
+// line, and inactive (historical) toasts display their timestamp.
 func ToastCard(p ToastCardProps) *element.Element {
 	return widget.Render("ToastCard", p.Key, renderToastCard, p)
 }
 
-// toastFit is how a toast fits into its card.
+// toastFit tracks layout measurements used to decide single-line and expand states.
 type toastFit struct {
-	room   int  // Columns inside of the card.
-	hidden int  // Lines of its text that do not show.
-	cut    bool // Its title is cut short.
+	room   int  // Available inner width in columns.
+	hidden int  // Number of clipped body lines.
+	cut    bool // Whether the title was truncated.
 }
 
 func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
@@ -68,7 +67,7 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 
 	own := p.Style
 	if own.Material > style.Panel {
-		own.Tone = cmp.Or(own.Tone, t.tone()) // On a panel the icon is enough to tell it.
+		own.Tone = cmp.Or(own.Tone, t.tone()) // Tinted/solid cards adopt the toast tone; panels rely on the icon.
 	}
 	look := widget.CardStyle(th, &own, 3)
 	look.Shadow = style.On
@@ -83,7 +82,7 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 	if open != nil {
 		look.MouseShape = style.MouseShapePointer
 		props.OnClick = widget.Then(p.OnClick, func(*event.MouseEvent) { open() })
-		// A toast that has just come up is not to get into the way of the Tab key.
+		// Keep active popup toasts out of the Tab order.
 		props.Focusable = p.Focusable || !t.Active
 	}
 	props.Style = widget.Dress(look, p.Style)
@@ -105,7 +104,7 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 		return widget.Host("ToastCard", props, widget.OnSurface(th, &props.Style, parts.head(parts.line())))
 	}
 
-	// The text is in a view as high as it is to be, which gives way before anything else does.
+	// Wrap body text in a clipping viewport that shrinks first and lets measure detect hidden lines.
 	ink := parts.quiet()
 	if t.Title == "" {
 		ink.FG = parts.ink(th.FG)
@@ -136,15 +135,16 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 		parts.detail(all), parts.hint(widget.UseWords(c), folds, opened, fits.hidden), parts.action()))
 }
 
-// toastParts makes the parts of a card, each with the inks that its text has on it.
+// toastParts builds the sub-elements of a toast card with surface-appropriate colors.
 type toastParts struct {
 	props *ToastCardProps
 	th    *style.Theme
 	icon  string
 }
 
-// ink returns c for text on the card, or none if the card has a color that c is not made for. Text takes the one that
-// reads on it then.
+// ink returns c when the card uses default surface colors, or style.NoColor
+// when the card has a solid material or explicit FG/BG so inherited contrast
+// ink applies instead.
 func (p *toastParts) ink(c style.Color) style.Color {
 	if s := &p.props.Style; s.Material == style.Solid || s.BG != style.NoColor || s.FG != style.NoColor {
 		return style.NoColor
@@ -152,17 +152,17 @@ func (p *toastParts) ink(c style.Color) style.Color {
 	return c
 }
 
-// accent returns the color of the tone of the toast, for text on the card.
+// accent returns the foreground color for the toast's tone.
 func (p *toastParts) accent() style.Color {
 	surface := p.props.Surface
 	surface.Tone = cmp.Or(surface.Tone, p.props.Toast.tone())
 	return p.ink(widget.ToneInk(p.th, surface))
 }
 
-// quiet returns the ink of what is not the title.
+// quiet returns the muted secondary text ink for body and metadata.
 func (p *toastParts) quiet() style.Ink { return style.Ink{FG: p.ink(p.th.FGSecondary)} }
 
-// indent returns the column that the text of the toast starts in.
+// indent returns the left text column offset aligned past the icon and gap.
 func (p *toastParts) indent() int { return text.Width(p.icon) + 1 }
 
 func (p *toastParts) count() string {
@@ -179,11 +179,11 @@ func (p *toastParts) time() string {
 	return ""
 }
 
-// separator is between the title and the text in a single line.
+// separator joins title and body on a single-line toast.
 const separator = " · "
 
-// width returns how many columns it takes to show all of the toast in a single line. If it cannot be done there are
-// never enough.
+// width returns the column width required to render the toast on a single line,
+// or a large sentinel value if the toast cannot fit on one line.
 func (p *toastParts) width() int {
 	const never = 1 << 30
 	t := &p.props.Toast
@@ -198,12 +198,12 @@ func (p *toastParts) width() int {
 		n += 1 + text.Width(count)
 	}
 	if p.props.OnClose != nil {
-		n += 3 // It has a gap ahead of it, and its last column is in the padding.
+		n += 3 // Account for leading gap and close button (its trailing cell overlaps padding).
 	}
-	return n + 1 // There is a gap ahead of the space that is left over, too.
+	return n + 1 // Account for the gap before the flexible spacer.
 }
 
-// line returns all of the toast in a single line.
+// line renders the title and body joined on a single truncated line.
 func (p *toastParts) line() element.Node {
 	t := &p.props.Toast
 	bold := style.Ink{FG: p.ink(p.th.FGHighlight), Attrs: style.Bold}
@@ -220,7 +220,8 @@ func (p *toastParts) line() element.Node {
 	return widget.RichText(widget.Props{Style: style.Style{TextWrap: style.WrapTruncate}}, spans...)
 }
 
-// head returns the first row of the card, which has first after the icon.
+// head renders the top row containing the icon, primary content, repeat count,
+// timestamp, and close button.
 func (p *toastParts) head(first element.Node) element.Node {
 	var count, time, shut element.Node
 	quiet := p.quiet()
@@ -231,19 +232,19 @@ func (p *toastParts) head(first element.Node) element.Node {
 		time = widget.Fixed(label, quiet)
 	}
 	if p.props.OnClose != nil {
-		// While the toast is on the screen for a time only, its button would be the first thing to have the focus on a
-		// page where nothing else can.
+		// Keep close buttons on transient active toasts non-focusable so they do not
+		// become the sole focus target on pages with no other focusable elements.
 		shut = widget.CloseButton(p.props.ID, p.props.OnClose, p.props.Toast.Active)
 	}
 	st := style.Style{FlexDirection: style.Row, Gap: 1, AlignItems: style.Start, FlexShrink: style.Off}
-	if p.props.Toast.Title == "" { // The text is in here, which gives way.
+	if p.props.Toast.Title == "" { // Header holds the body viewport, so allow shrinking.
 		st.MinHeight, st.FlexShrink = style.Zero, style.On
 	}
 	icon := widget.Fixed(p.icon, style.Ink{FG: p.accent(), Attrs: style.Bold})
 	return widget.Host("Header", widget.Props{Style: st}, icon, first, count, widget.Spacer(), time, shut)
 }
 
-// detail returns the further text of an open toast, or nil.
+// detail renders the expanded detail block when shown is true and Detail is non-empty.
 func (p *toastParts) detail(shown bool) element.Node {
 	t := &p.props.Toast
 	if !shown || t.Detail == "" {
@@ -255,7 +256,7 @@ func (p *toastParts) detail(shown bool) element.Node {
 	}}, widget.Text(t.Detail, style.Style{FlexShrink: style.Off}))
 }
 
-// hint returns the line that says what a click on the card shows or hides, or nil.
+// hint renders the expand/collapse indicator when the card has hidden lines or details.
 func (p *toastParts) hint(words widget.Words, folds, opened bool, hidden int) element.Node {
 	if !folds {
 		return nil
@@ -275,7 +276,8 @@ func (p *toastParts) hint(words widget.Words, folds, opened bool, hidden int) el
 	})
 }
 
-// action returns the row for what can be done about the toast, or nil.
+// action renders the custom action row, stopping click propagation so it does
+// not toggle expansion.
 func (p *toastParts) action() element.Node {
 	if widget.IsNothing(p.props.Toast.Action) {
 		return nil

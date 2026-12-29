@@ -6,17 +6,17 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// span is a number of tracks from start on.
+// span is a contiguous range of grid tracks starting at start.
 type span struct{ start, count int }
 
-// gridItem is a child of a grid and the area that it has.
+// gridItem pairs a grid child with its placed column and row spans.
 type gridItem struct {
 	node     *Node
 	placed   bool
 	col, row span
 }
 
-// occupancy is which cells of a grid are taken, as runs of columns for each row.
+// occupancy tracks occupied grid cells as sorted half-open column intervals per row.
 type occupancy struct {
 	cols, rows int
 	runs       [][]columnRun
@@ -37,20 +37,20 @@ func (o *occupancy) ensure(cols, rows int) {
 	o.cols, o.rows = max(o.cols, cols), max(o.rows, rows)
 	for len(o.runs) < rows {
 		if len(o.runs) < cap(o.runs) {
-			o.runs = o.runs[:len(o.runs)+1] // With what it has had before, to use that again.
+			o.runs = o.runs[:len(o.runs)+1] // Reuse previously allocated row slice capacity.
 		} else {
 			o.runs = append(o.runs, nil)
 		}
 	}
 }
 
-// lastRunBefore returns the index of the last run that starts before col, or -1.
+// lastRunBefore returns the index of the last run starting before col, or -1.
 func lastRunBefore(row []columnRun, col int) int {
 	i, _ := slices.BinarySearchFunc(row, col, func(r columnRun, col int) int { return r.lo - col })
 	return i - 1
 }
 
-// blocker returns a cell in the given area that is taken: of the last row that has one the last.
+// blocker returns the last occupied cell (highest row, then highest column) intersecting the area.
 func (o *occupancy) blocker(col, row, cols, rows int) (atCol, atRow int, ok bool) {
 	end := col + cols
 	for r := min(row+rows, len(o.runs)) - 1; r >= row; r-- {
@@ -94,16 +94,15 @@ func clampArea(start, count int) (int, int) {
 	return start, min(count, maxTracks-start)
 }
 
-// placer places the children of a grid. It thinks in the axis along which children without a place fill the grid, the
-// major one, and the other one, the minor one.
+// placer assigns grid areas to items in terms of a major auto-flow axis and a minor axis.
 type placer struct {
 	taken    occupancy
-	byColumn bool // The major axis goes down the columns.
+	byColumn bool // Major axis runs down columns rather than across rows.
 	dense    bool
-	past     map[int]int // For a line of the minor axis, where the last item that only that line was given for ends.
+	past     map[int]int // Major-axis cursor per minor line for non-dense placement.
 }
 
-// lines returns the lines that n is to start in, from 1, or 0 for any, and how many tracks it covers.
+// lines returns n's 1-based major/minor start lines (0 for auto) and clamped track spans.
 func (pl *placer) lines(n *Node) (major, minor, majorSpan, minorSpan int) {
 	s := n.look.style
 	cols, rows := clampSpan(s.ColumnSpan), clampSpan(s.RowSpan)
@@ -121,7 +120,7 @@ func (pl *placer) blocker(major, minor, majorSpan, minorSpan int) (atMajor, atMi
 	return pl.taken.blocker(major, minor, majorSpan, minorSpan)
 }
 
-// put gives it an area and returns where that is on the major axis.
+// put records the item's clamped grid area in taken and returns its major-axis span.
 func (pl *placer) put(it *gridItem, major, minor, majorSpan, minorSpan int) (start, count int) {
 	major, majorSpan = clampArea(major, majorSpan)
 	minor, minorSpan = clampArea(minor, minorSpan)
@@ -134,8 +133,8 @@ func (pl *placer) put(it *gridItem, major, minor, majorSpan, minorSpan int) (sta
 	return major, majorSpan
 }
 
-// place gives every item an area in a grid with a template of cols by rows, and returns how many columns and rows there
-// are with those that it takes beyond the template.
+// place assigns areas to all items in a cols-by-rows template grid and returns the final
+// column and row counts including implicit tracks.
 func (pl *placer) place(items []gridItem, s *style.Style, cols, rows int) (numCols, numRows int) {
 	if len(items) == 0 {
 		return cols, rows
@@ -149,7 +148,7 @@ func (pl *placer) place(items []gridItem, s *style.Style, cols, rows int) (numCo
 	}
 	pl.taken.reset(cols, rows)
 
-	// First the items that have both a column and a row.
+	// Place items with explicit column and row positions first.
 	for i := range items {
 		major, minor, majorSpan, minorSpan := pl.lines(items[i].node)
 		if major > 0 && minor > 0 {
@@ -161,8 +160,8 @@ func (pl *placer) place(items []gridItem, s *style.Style, cols, rows int) (numCo
 	return max(pl.taken.cols, cols), max(pl.taken.rows, rows)
 }
 
-// placeOnLines places the items that only have a line of the minor axis. Unless the grid is dense, each goes past the
-// ones that this has put on the same line.
+// placeOnLines places items with an explicit minor line only.
+// In sparse mode, each item advances past earlier placements on the same line.
 func (pl *placer) placeOnLines(items []gridItem) {
 	clear(pl.past)
 	for i := range items {
@@ -190,9 +189,9 @@ func (pl *placer) placeOnLines(items []gridItem) {
 	}
 }
 
-// flow places the items that are left along the major axis, one after the other.
+// flow places remaining items sequentially along the major axis.
 func (pl *placer) flow(items []gridItem, cols, rows int) {
-	// The grid has space from the first item on for the one that reaches the furthest.
+	// Ensure the major-axis extent accommodates the widest unplaced item from the start.
 	furthest := 0
 	for i := range items {
 		if items[i].placed {
@@ -249,7 +248,8 @@ func (pl *placer) flow(items []gridItem, cols, rows int) {
 	}
 }
 
-// nextFree returns the first free place for an area from the given one on, on lines that are end tracks long.
+// nextFree finds the first unoccupied area of size majorSpan-by-minorSpan starting at
+// (major, minor), wrapping major lines at end.
 func (pl *placer) nextFree(major, minor, majorSpan, minorSpan, end int) (atMajor, atMinor int) {
 	for {
 		if major+majorSpan <= end {

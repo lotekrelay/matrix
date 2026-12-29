@@ -12,7 +12,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Field is component.Field[T].
+// Field mirrors component.Field[T].
 type Field[T any] struct {
 	Props
 	Value    state.Prop[T]
@@ -23,19 +23,20 @@ type Field[T any] struct {
 	ReadOnly bool
 }
 
-// leastCells is what a control can be made to do with where nothing says how narrow it may get.
+// leastCells is the default minimum width in cells for a framed form control.
 const leastCells = 6
 
-// Control is a form control in one render.
+// Control holds the per-render state and props for a form control.
 type Control[T any] struct {
-	// Props are for the element that is the control, the one that has the focus: with its states, with handlers that
-	// keep up with the user, and with the part of the style that is not for [Control.Frame]. The keys that the control
-	// has a use for are laid under the handler of the user with [Control.Keys].
+	// Props are applied to the focusable control element, including validation and
+	// read-only states, focus handlers, and inner styles split out from [Control.Frame].
+	// Register control-specific key handling via [Control.Keys] so it runs after the
+	// caller's OnKeyDown handler.
 	Props
 
-	Value    state.Binding[T] // The value to show and to change. Changes of one that is read-only do nothing.
-	Err      error            // What is wrong with it and shows by now.
-	ReadOnly bool             // The value cannot be changed, because the control says so or the form around it.
+	Value    state.Binding[T] // Bound field value; writes are no-ops when ReadOnly is true.
+	Err      error            // Current visible validation or caller error, if any.
+	ReadOnly bool             // True if either the field or its enclosing form is read-only.
 	Theme    *style.Theme
 
 	outer style.Style
@@ -43,17 +44,18 @@ type Control[T any] struct {
 	hint  string
 	must  bool
 	host  *state.RefObject[*element.Host]
-	form  *form                    // The one around, or nil.
-	keyed func(ev *event.KeyEvent) // The handler of the user.
-	wrong error                    // What Required and Validate say about the value, whether or not it shows.
+	form  *form                    // Enclosing form, or nil.
+	keyed func(ev *event.KeyEvent) // Caller's OnKeyDown handler.
+	wrong error                    // Current Required/Validate error, even before reveal.
 	show  func()
 }
 
-// UseField is what form controls have in common. It binds the value, finds out what is wrong with it and when to say
-// so, and registers the control with the [Form] around. The function missing reports whether a value is no answer where
-// one is Required.
+// UseField implements shared form-control behavior: it binds the value, runs
+// validation, tracks when errors should appear, and registers the control with
+// any enclosing [Form]. When f.Required is true, missing reports whether a value
+// counts as empty.
 //
-// Enter submits the form, unless the control has a use for it by its [Control.Keys].
+// Pressing Enter submits the enclosing form unless handled via [Control.Keys].
 func UseField[T any](c *state.Ctx, f Field[T], missing func(value T) bool) Control[T] {
 	k := useField(c, f, missing)
 	k.outer, k.Style = SplitOuter(k.Style)
@@ -64,8 +66,8 @@ func UseField[T any](c *state.Ctx, f Field[T], missing func(value T) bool) Contr
 	return k
 }
 
-// Keys has own deal with the keys that are pressed on the control. It comes after the handler of the user and before
-// the form, which Enter submits if own has left it alone.
+// Keys installs own as the control's key-down handler. It runs after the caller's
+// OnKeyDown handler and before the default Enter-to-submit handler.
 func (k *Control[T]) Keys(own func(ev *event.KeyEvent)) {
 	k.OnKeyDown = Then(k.keyed, Then(own, func(ev *event.KeyEvent) {
 		if IsKey(ev, event.KeyEnter) && k.InForm() {
@@ -77,23 +79,23 @@ func (k *Control[T]) Keys(own func(ev *event.KeyEvent)) {
 	}))
 }
 
-// InForm reports whether there is a form for the control to submit.
+// InForm reports whether the control is inside a [Form].
 func (k *Control[T]) InForm() bool { return k.form != nil }
 
-// Submit submits the form around the control, if there is one.
+// Submit submits the enclosing [Form], if any.
 func (k *Control[T]) Submit() { k.form.submit(nil) }
 
-// Reveal shows what is wrong with the value from now on, as leaving the control does.
+// Reveal marks the control as touched so validation errors display immediately.
 func (k *Control[T]) Reveal() { k.show() }
 
-// isShare reports whether d depends on the length of the parent.
+// isShare reports whether d is a relative dimension that depends on parent size.
 func isShare(d style.Dimension) bool {
 	small, ok := d.Resolve(0)
 	large, _ := d.Resolve(1000)
 	return ok && small != large
 }
 
-// useField is [UseField] without what is for a control and not for a form in another one.
+// useField implements [UseField] without outer-style splitting or Enter-to-submit handling, so nested forms can reuse it.
 func useField[T any](c *state.Ctx, f Field[T], missing func(value T) bool) Control[T] {
 	around := state.Use(c, state.Select(formScope, func(s scope) formLink { return formLink{s.form, s.readOnly} }))
 	value := state.UseBinding(c, f.Value)
@@ -110,7 +112,7 @@ func useField[T any](c *state.Ctx, f Field[T], missing func(value T) bool) Contr
 	if f.Err != nil {
 		said = f.Err.Error()
 	}
-	// The value that Err is about. Once the user has changed it, only a new Err keeps the form from trying it.
+	// Snapshot the value associated with f.Err; once the user edits past it, stale caller errors stop blocking submission.
 	about := state.UseMemo(c, value.Get, state.On(said))
 	var wrong error
 	switch {
@@ -160,20 +162,20 @@ func useField[T any](c *state.Ctx, f Field[T], missing func(value T) bool) Contr
 	return k
 }
 
-// IsBound reports whether the caller has the state of prop, so that it is not for the component to start it over.
+// IsBound reports whether prop is a controlled [state.Binding] owned by the caller.
 func IsBound[T any](prop state.Prop[T]) bool {
 	_, bound := prop.(state.Binding[T])
 	return bound
 }
 
-// HasLabel reports whether the control has a label above it.
+// HasLabel reports whether the control has a non-empty label.
 func (k *Control[T]) HasLabel() bool { return k.label != "" }
 
-// HasMessage reports whether the control has a line below it, which says what is wrong with it or gives a hint.
+// HasMessage reports whether the control has an error or hint message to display.
 func (k *Control[T]) HasMessage() bool { return k.Err != nil || k.hint != "" }
 
-// Frame returns control, which is the element with the Props of k, with its label above it, and below it what is wrong
-// with it or else its hint. It is the same element whether or not it has any of them.
+// Frame wraps control in a Field container with its optional label above and
+// error or hint message below, preserving a stable wrapper element in either case.
 func (k *Control[T]) Frame(control element.Node) *element.Element {
 	var label element.Node
 	if k.label != "" {
@@ -181,17 +183,18 @@ func (k *Control[T]) Frame(control element.Node) *element.Element {
 	}
 	outer := k.outer
 	if outer.MinWidth == style.Auto {
-		outer.MinWidth = leastCells // Or the width that the control likes to have would keep it from giving way.
+		outer.MinWidth = leastCells // Allow the field to shrink below its intrinsic width.
 	}
 	return Host("Field", Props{Style: outer}, label, control, k.message())
 }
 
-// FrameBare is [Control.Frame] for a control that shows its label by itself, such as beside a checkbox.
+// FrameBare wraps control like [Control.Frame] without rendering an outer label,
+// for controls that render their own label inline (such as checkboxes).
 func (k *Control[T]) FrameBare(control element.Node) *element.Element {
 	return Host("Field", Props{Style: k.outer}, nil, control, k.message())
 }
 
-// heading returns the label. A click on it is one on the control as far as the focus is concerned.
+// heading renders the field label and forwards clicks to focus the control.
 func (k *Control[T]) heading() *element.Element {
 	host := k.host
 	dimmed := style.When{style.Disabled: {Ink: style.Ink{FG: k.Theme.FGDisabled}}}
@@ -212,7 +215,7 @@ func (k *Control[T]) heading() *element.Element {
 	return Host("Label", p, Line(k.label, style.Ink{}), must)
 }
 
-// focusIn moves the focus to h, or to the first thing in it that can have it.
+// focusIn moves keyboard focus to h or its first focusable descendant.
 func focusIn(h *element.Host) {
 	n := handle.NodeOf(h)
 	if n == nil {
@@ -223,7 +226,7 @@ func focusIn(h *element.Host) {
 	}
 }
 
-// message returns the line below the control: what is wrong, or else the hint, or nil if there is neither.
+// message renders the validation error or hint line below the control, or nil if neither is set.
 func (k *Control[T]) message() element.Node {
 	p := Props{Style: style.Style{FlexShrink: style.Off}}
 	content := k.hint

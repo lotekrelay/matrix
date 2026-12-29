@@ -7,7 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ptmget is struct ptmget: both ends of a new pseudo-terminal, and their names.
+// ptmget matches OpenBSD's struct ptmget, returning both PTY file descriptors and their device names.
 type ptmget struct {
 	master, slave         int32
 	masterName, slaveName [16]byte
@@ -22,8 +22,8 @@ func openFiles() (master, slave *os.File, err error) {
 		return nil, nil, err
 	}
 	defer ptm.Close()
-	// Package unix has no call for this request, only others that pass a pointer on. The size of what it points to is
-	// a part of the request.
+	// x/sys/unix lacks a dedicated PTMGET helper; IoctlSetWinsize forwards the
+	// pointer directly, and ioctlPtmGet already encodes sizeof(ptmget).
 	var pair ptmget
 	if err := unix.IoctlSetWinsize(int(ptm.Fd()), ioctlPtmGet, (*unix.Winsize)(unsafe.Pointer(&pair))); err != nil {
 		return nil, nil, err

@@ -9,11 +9,11 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// component is an element of a component as its props.
+// component implements [fiber.Builder] for a function component element.
 type component[P any] struct {
-	name   string // Empty for the name of render.
+	name   string // Optional display name; defaults to render's function name.
 	key    string
-	id     any // Tells apart components that share the code of render. Nil goes by the type of the props.
+	id     any // Distinct component identity when render is shared; defaults to reflect.TypeFor[P]().
 	memo   bool
 	render func(c *state.Ctx, props P) element.Node
 	props  P
@@ -31,10 +31,11 @@ func (e component[P]) Build() fiber.Elem {
 	}
 }
 
-// identity is the Type of a component that was made by a function. It has a size, so that no two share an address.
+// identity gives each dynamically constructed component a unique pointer address;
+// the non-zero field prevents zero-sized allocation deduplication.
 type identity struct{ _ byte }
 
-// New is component.New.
+// New implements component.New.
 func New[P any](render func(c *state.Ctx, props P) element.Node) func(P, ...element.Node) *element.Element {
 	id, keyOf := new(identity), keyIn[P]()
 	return func(props P, children ...element.Node) *element.Element {
@@ -42,8 +43,8 @@ func New[P any](render func(c *state.Ctx, props P) element.Node) func(P, ...elem
 	}
 }
 
-// keyIn returns a function for the Key in props that embed component.Props, which is what tells an element from its
-// siblings whatever component it is of. Of other props it returns "".
+// keyIn returns a getter for the Key field on props structs that embed [Props]
+// (or a convertible type such as component.Props), or a constant "" getter otherwise.
 func keyIn[P any]() func(props *P) string {
 	t, shared := reflect.TypeFor[P](), reflect.TypeFor[Props]()
 	if t.Kind() == reflect.Struct {
@@ -60,7 +61,7 @@ func keyIn[P any]() func(props *P) string {
 	return func(*P) string { return "" }
 }
 
-// View is component.View.
+// View implements component.View.
 func View(render func(c *state.Ctx) element.Node) func(children ...element.Node) *element.Element {
 	id := new(identity)
 	type none struct{}
@@ -71,12 +72,12 @@ func View(render func(c *state.Ctx) element.Node) func(children ...element.Node)
 	}
 }
 
-// Memo is component.Memo.
+// Memo implements component.Memo.
 func Memo[P any](of func(P, ...element.Node) *element.Element) func(P, ...element.Node) *element.Element {
 	return func(props P, children ...element.Node) *element.Element { return of(props, children...).Memo() }
 }
 
-// compared is props that a function of the user compares.
+// compared wraps component props with a caller-supplied equality function.
 type compared[P any] struct {
 	props P
 	equal func(prev, next P) bool
@@ -89,7 +90,7 @@ func (m compared[P]) EqualTo(other any) bool {
 	return ok && m.equal(m.props, o.props)
 }
 
-// MemoFunc is component.MemoFunc.
+// MemoFunc implements component.MemoFunc.
 func MemoFunc[P any](
 	of func(P, ...element.Node) *element.Element, equal func(prev, next P) bool,
 ) func(P, ...element.Node) *element.Element {
@@ -103,7 +104,7 @@ func MemoFunc[P any](
 	}
 }
 
-// Lazy is component.Lazy. The type F is component.FC[P].
+// Lazy implements component.Lazy, where F is component.FC[P].
 func Lazy[P any, F ~func(P, ...element.Node) *element.Element](
 	load func(ctx context.Context) (F, error),
 ) func(P, ...element.Node) *element.Element {

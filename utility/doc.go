@@ -1,7 +1,7 @@
-// Package utility tests programs that are made with Matrix.
+// Package utility provides test harnesses, virtual terminals, fake clocks, and golden helpers for testing Matrix apps.
 //
-// [Render] mounts a tree without a terminal and drives it step by step, and [Run] runs one the way a terminal does. Both
-// find elements by what they are and what they are called, as a user does:
+// [Render] mounts a component tree without a real terminal for synchronous step-by-step testing, while [Run] executes a
+// live program through an in-memory terminal byte stream. Both query elements by role, label, text, ID, or state:
 //
 //	h := utility.Render(t, login(), nil)
 //	h.Click(h.Get(utility.Query{Role: "textbox", Label: "Name"}))
@@ -9,6 +9,6 @@
 //	h.Press("enter")
 //	h.ExpectText("Welcome, ada")
 //
-// Under them are a [Clock] that stands still, a [Terminal] in memory, a [VT] and a [KittySim] that show what a
-// terminal makes of the output, and a real [PTY].
+// Lower-level test doubles include a controllable [Clock], an in-memory [Terminal], terminal output simulators ([VT]
+// and [KittySim]), and an OS-backed [PTY].
 package utility

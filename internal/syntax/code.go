@@ -2,7 +2,7 @@ package syntax
 
 import "strings"
 
-// lexState is what a lexer is in the middle of. It carries over from line to line.
+// lexState records multi-line lexer state carried across lines.
 type lexState uint8
 
 const (
@@ -23,7 +23,7 @@ func tripleQuoteState(quote byte) lexState {
 	return lexTripleDouble
 }
 
-// tripleQuote returns the quote character of lexTripleSingle or lexTripleDouble.
+// tripleQuote returns the quote byte for lexTripleSingle or lexTripleDouble.
 func (s lexState) tripleQuote() byte {
 	if s == lexTripleSingle {
 		return '\''
@@ -31,14 +31,14 @@ func (s lexState) tripleQuote() byte {
 	return '"'
 }
 
-// codeLexer reads the languages that differ only by their [langSpec].
+// codeLexer tokenizes languages configured by a [langSpec].
 type codeLexer struct {
 	spec  *langSpec
 	state lexState
 
 	commentDepth int
-	rawHashes    int   // The number of # that end the open raw string.
-	braces       []int // For each open ${ of a template, the braces that are open inside of it.
+	rawHashes    int   // '#' count closing the open raw string
+	braces       []int // nested '{' depth for each open template ${...} interpolation
 	attr         rustAttrState
 
 	out  lineBuilder
@@ -64,13 +64,13 @@ func lexCode(lines []string, spec *langSpec) [][]token {
 	return out
 }
 
-// take makes a token of kind of what is up to end.
+// take emits a token covering [lx.i, end) and advances lx.i to end.
 func (lx *codeLexer) take(end int, kind tokKind) {
 	lx.out.add(lx.i, end, kind)
 	lx.i = end
 }
 
-// takeOpen is take for a token that goes on in the next line, in the given state, unless it is closed.
+// takeOpen emits a token covering [lx.i, end) and sets lx.state to lexNormal if closed, or state otherwise.
 func (lx *codeLexer) takeOpen(end int, closed bool, state lexState, kind tokKind) {
 	lx.take(end, kind)
 	lx.state = lexNormal
@@ -79,7 +79,7 @@ func (lx *codeLexer) takeOpen(end int, closed bool, state lexState, kind tokKind
 	}
 }
 
-// at returns the byte n after the current one, or 0 if the line ends before it.
+// at returns the byte at lx.i+n, or 0 if out of bounds.
 func (lx *codeLexer) at(n int) byte {
 	if lx.i+n < len(lx.line) {
 		return lx.line[lx.i+n]
@@ -87,7 +87,7 @@ func (lx *codeLexer) at(n int) byte {
 	return 0
 }
 
-// resume goes on with a token that began in a line before.
+// resume continues a multi-line token carried over from a previous line.
 func (lx *codeLexer) resume() {
 	switch lx.state {
 	case lexBlockComment:
@@ -126,7 +126,8 @@ func (lx *codeLexer) token() {
 	}
 }
 
-// template takes a part of a template literal, whose text goes on at body: up to its end, or into a ${.
+// template consumes a template literal segment starting at body, stopping at
+// the closing backtick, an interpolation "${", or end of line.
 func (lx *codeLexer) template(body int) {
 	end, stop := scanTemplateSegment(lx.line, body)
 	lx.takeOpen(end, stop != 0, lexTemplate, tokStr)
@@ -136,7 +137,8 @@ func (lx *codeLexer) template(body int) {
 	}
 }
 
-// templateBrace takes a brace inside of a ${}, which can be the one that ends it.
+// templateBrace tracks nested braces inside a template "${...}" interpolation
+// and switches back to lexTemplate on the closing "}".
 func (lx *codeLexer) templateBrace() bool {
 	top := len(lx.braces) - 1
 	if top < 0 {
@@ -177,7 +179,7 @@ func (lx *codeLexer) comment() bool {
 	return true
 }
 
-// annotation takes a preprocessor directive, an attribute or a decorator.
+// annotation consumes a preprocessor directive, Rust attribute, or @decorator.
 func (lx *codeLexer) annotation() bool {
 	rest := lx.line[lx.i:]
 	switch {
@@ -283,7 +285,7 @@ func (lx *codeLexer) word() {
 	kind := tokPlain
 	switch {
 	case lx.spec.rustLifetimes && strings.HasPrefix(lx.line[end:], "!") && !strings.HasPrefix(lx.line[end:], "!="):
-		end++ // The name of a macro has a ! at its end.
+		end++ // include trailing '!' for Rust macro invocations
 		kind = tokDecorator
 	case lx.spec.keywords.has(word):
 		kind = tokKeyword

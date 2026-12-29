@@ -1,5 +1,5 @@
-// Package late is behind event.Listen, which adds listeners to elements that are on the screen already. It is a package
-// of its own because package dispatch, which calls the listeners, builds on package event.
+// Package late implements event.Listen for attaching event listeners to mounted elements.
+// It exists as a separate package to break the import cycle between event and dispatch.
 package late
 
 import (
@@ -8,16 +8,18 @@ import (
 	"github.com/lotekrelay/matrix/internal/runtime/handle"
 )
 
-// Owner is the Owner of a [dom.Tree] and of its [fiber.Root], as far as this package needs it.
+// Owner is the subset of a [dom.Tree] and fiber root owner required to register listeners.
 type Owner interface {
-	// Do runs fn on the goroutine that has the tree, and waits for it.
+	// Do runs fn synchronously on the goroutine that owns the tree.
 	Do(fn func())
 
-	// Listen has listeners, an *event.Listeners, hear the events of whatever nodes returns, until remove is called.
+	// Listen attaches listeners (an *event.Listeners) to the nodes returned by nodes
+	// until remove is called.
 	Listen(nodes func() []*dom.Node, listeners any) (remove func())
 }
 
-// Listen is event.Listen. It takes the listeners as an *event.Listeners.
+// Listen attaches listeners (an *event.Listeners) to target and returns a
+// function that removes them. It backs event.Listen.
 func Listen(target element.Mounted, listeners any) (stop func()) {
 	owner := ownerOf(target)
 	if owner == nil {

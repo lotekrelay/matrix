@@ -14,34 +14,34 @@ import (
 )
 
 const (
-	leaveGrace = 250 * time.Millisecond // How long leaving raw mode waits for the output to take its last sequences.
-	stopGrace  = 500 * time.Millisecond // How long the program has to stop itself once it is asked to.
-	endGrace   = 3 * time.Second        // How long the program has to end once a signal has told it to.
+	leaveGrace = 250 * time.Millisecond // Timeout for writing cleanup sequences when leaving raw mode.
+	stopGrace  = 500 * time.Millisecond // Grace period for the program to handle a suspend signal before forcing suspend.
+	endGrace   = 3 * time.Second        // Grace period for the program to exit after a termination signal.
 )
 
-// device is a terminal on top of package tty: it adds the sequences for modes, and what signals do.
+// device wraps [tty.Terminal] with terminal mode escape sequences and OS signal handling.
 //
-// Locks are taken in the order transMu, outMu, mu.
+// Lock acquisition order: transMu, outMu, mu.
 type device struct {
 	tty       *tty.Terminal
 	out       io.Writer
-	signaled  error // What Read returns after a signal to end.
+	signaled  error // Error returned by Read after a termination signal.
 	noSignals atomic.Bool
-	session   atomic.Pointer[Session] // What it runs under, if anything that this package knows.
+	session   atomic.Pointer[Session] // Owning session, if managed by this package.
 
-	resize    chan event.ResizeEvent // Holds the last size that was not received yet.
-	continued chan struct{}          // Gets a token whenever the process was stopped and has the terminal again.
+	resize    chan event.ResizeEvent // Buffered (1); coalesces unread resize events.
+	continued chan struct{}          // Buffered (1); signaled after SIGCONT restores the terminal.
 	done      chan struct{}          // Closed by Close.
 	closeOnce sync.Once
-	ended     atomic.Bool // A signal has ended the process, and the shell has the terminal.
-	stopAsked atomic.Bool // A signal to stop has still to be followed.
+	ended     atomic.Bool // True once a termination signal hands the terminal back to the shell.
+	stopAsked atomic.Bool // True while a suspend signal is awaiting program action.
 
-	transMu  sync.Mutex // Held while entering or leaving raw mode.
-	signals  bool       // Signals are handled.
-	watching bool       // The goroutine for that runs.
-	mode     tty.Mode   // The one set last.
+	transMu  sync.Mutex // Serializes raw-mode transitions and signal setup.
+	signals  bool       // Protected by transMu.
+	watching bool       // Protected by transMu; true once watch goroutine has started.
+	mode     tty.Mode   // Protected by transMu; last OS mode applied.
 
-	outMu sync.Mutex // Held while writing.
+	outMu sync.Mutex // Serializes writes to out.
 
 	mu    sync.Mutex
 	caps  Caps
@@ -75,13 +75,13 @@ func (d *device) closed() bool {
 	}
 }
 
-// Read waits for input. After a signal to end it returns the error for that, and [io.EOF] after Close.
+// Read reads terminal input. It returns the configured signaled error after a termination signal and [io.EOF] after Close.
 func (d *device) Read(p []byte) (int, error) { return d.tty.Read(p) }
 
-// ReadEvents returns the input that was no bytes and came after what Read has returned last.
+// ReadEvents returns non-byte input events queued after the last Read.
 func (d *device) ReadEvents() []event.Event { return d.tty.ReadEvents() }
 
-// Write sends p to the terminal.
+// Write writes p to the terminal, or returns [os.ErrClosed] once closed or terminated.
 func (d *device) Write(p []byte) (int, error) {
 	d.outMu.Lock()
 	defer d.outMu.Unlock()
@@ -91,7 +91,7 @@ func (d *device) Write(p []byte) (int, error) {
 	return d.out.Write(p)
 }
 
-// EnterRaw puts the terminal in raw mode and in the modes that were set, and starts to handle signals.
+// EnterRaw switches the terminal into raw mode, applies configured terminal modes, and enables signal handling.
 func (d *device) EnterRaw() error {
 	d.transMu.Lock()
 	defer d.transMu.Unlock()
@@ -106,7 +106,7 @@ func (d *device) EnterRaw() error {
 	return err
 }
 
-// Restore undoes EnterRaw.
+// Restore stops signal handling and exits raw mode.
 func (d *device) Restore() error {
 	d.transMu.Lock()
 	defer d.transMu.Unlock()
@@ -114,7 +114,7 @@ func (d *device) Restore() error {
 	return d.leave(nil)
 }
 
-// Close restores the terminal and ends its use.
+// Close ends input reading, restores the terminal, and closes the underlying tty.
 func (d *device) Close() (err error) {
 	d.closeOnce.Do(func() {
 		d.tty.EndInput(io.EOF)
@@ -125,7 +125,7 @@ func (d *device) Close() (err error) {
 	return err
 }
 
-// Size returns the size in cells.
+// Size returns the terminal dimensions in cells and updates the cached cell pixel size.
 func (d *device) Size() (style.Size, error) {
 	size, err := d.tty.Size()
 	if err != nil {
@@ -139,16 +139,16 @@ func (d *device) Size() (style.Size, error) {
 	return size.Size, nil
 }
 
-// ResizeCh returns the channel for every new size. One that is not received in time gives way to the next.
+// ResizeCh returns a channel of resize events. Unread events are replaced by newer ones.
 func (d *device) ResizeCh() <-chan event.ResizeEvent { return d.resize }
 
-// PauseInput has Read take no input until ResumeInput.
+// PauseInput suspends reading from the terminal until ResumeInput is called.
 func (d *device) PauseInput() { d.tty.PauseInput() }
 
-// ResumeInput undoes PauseInput.
+// ResumeInput resumes terminal input reading after PauseInput.
 func (d *device) ResumeInput() { d.tty.ResumeInput() }
 
-// TTYFiles returns the input and the output, or nil for one that is no file.
+// TTYFiles returns the underlying input and output files, or nil for non-file streams.
 func (d *device) TTYFiles() (in, out *os.File) { return d.tty.Files() }
 
 func (d *device) capabilities() Caps {
@@ -157,7 +157,7 @@ func (d *device) capabilities() Caps {
 	return d.caps
 }
 
-// apply sets the capabilities. The name and the size of a cell stay if caps has none.
+// apply updates capabilities, preserving the existing terminal name and cell size when unset in caps.
 func (d *device) apply(caps Caps) {
 	d.mu.Lock()
 	if caps.Cell.X <= 0 || caps.Cell.Y <= 0 {
@@ -186,7 +186,7 @@ func (d *device) raw() bool {
 	return d.modes.raw
 }
 
-// setRaw notes whether the terminal is raw, and returns whether it was.
+// setRaw updates the raw-mode flag and returns its previous value.
 func (d *device) setRaw(raw bool) (was bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -194,21 +194,21 @@ func (d *device) setRaw(raw bool) (was bool) {
 	return was
 }
 
-// sync returns the sequence for modes that have changed. It is written while outMu is still held, so that sequences go
-// out in the order that they are made in.
+// sync returns the escape sequence for any pending mode changes.
+// Callers must hold outMu so sequences are emitted in the order they are generated.
 func (d *device) sync() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.modes.sync(d.caps)
 }
 
-// ttyMode returns what the operating system has to do for the modes.
+// ttyMode computes the OS-level tty mode settings for the current capabilities and modes.
 func (d *device) ttyMode() tty.Mode {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	mouse := d.modes.want.wantsMouse(d.caps)
 	return tty.Mode{
-		Signals: d.caps.NoInput, // With nothing reading the keys, Ctrl+C has to stay a signal.
+		Signals: d.caps.NoInput, // Keep OS signal generation (e.g., Ctrl+C) enabled when input is not read.
 		Newline: d.caps.plain(),
 		Mouse:   mouse != MouseAuto,
 		Moves:   mouse == MouseAll,
@@ -216,7 +216,7 @@ func (d *device) ttyMode() tty.Mode {
 	}
 }
 
-// enter puts the terminal in raw mode. The caller holds transMu.
+// enter enters raw mode and writes initial mode sequences. The caller must hold transMu.
 func (d *device) enter() error {
 	if d.raw() {
 		return nil
@@ -231,8 +231,8 @@ func (d *device) enter() error {
 	return nil
 }
 
-// leave takes the terminal out of raw mode. If it is in it, tidy returns what to write first. It may be nil. The caller
-// holds transMu.
+// leave exits raw mode and restores terminal modes. If non-nil, tidy returns
+// cleanup sequences written before mode resets. The caller must hold transMu.
 func (d *device) leave(tidy func() string) error {
 	if !d.setRaw(false) {
 		return nil
@@ -245,13 +245,13 @@ func (d *device) leave(tidy func() string) error {
 	return d.tty.Restore()
 }
 
-// update brings a terminal that is raw to its modes after they, or what it can do, have changed.
+// update applies updated terminal modes and OS tty settings while in raw mode.
 func (d *device) update() {
 	if !d.raw() {
 		return
 	}
 	d.outMu.Lock()
-	// The terminal may just be on its way out of raw mode, which does the rest.
+	// Re-check under outMu in case leave exited raw mode concurrently.
 	if d.raw() {
 		if seq := d.sync(); seq != "" {
 			_, _ = io.WriteString(d.out, seq)
@@ -266,7 +266,7 @@ func (d *device) update() {
 	}
 }
 
-// startSignals starts to handle signals. The caller holds transMu.
+// startSignals enables OS signal handling and starts the watch goroutine. The caller must hold transMu.
 func (d *device) startSignals() {
 	if d.noSignals.Load() || d.signals {
 		return
@@ -279,7 +279,7 @@ func (d *device) startSignals() {
 	}
 }
 
-// stopSignals leaves signals to the system again. The caller holds transMu.
+// stopSignals disables OS signal handling. The caller must hold transMu.
 func (d *device) stopSignals() {
 	if d.signals {
 		d.signals = false
@@ -287,10 +287,10 @@ func (d *device) stopSignals() {
 	}
 }
 
-// watch does what signals ask for until the terminal is closed.
+// watch handles resize, suspend, resume, and termination signals until d is closed.
 //
-// The program is asked first to stop or to end, since only it can put the screen in order. If it does not get to that,
-// the terminal is given back without it.
+// For suspend and termination, watch notifies the program first so it can clear
+// the screen cleanly; if the grace period expires, watch restores the terminal directly.
 func (d *device) watch() {
 	signals := d.tty.Signals()
 	var ending os.Signal
@@ -327,7 +327,7 @@ func (d *device) watch() {
 	}
 }
 
-// reportSize sends the size to whoever receives from ResizeCh. Only watch calls it.
+// reportSize queries the current size and enqueues a ResizeEvent on d.resize. Only called by watch.
 func (d *device) reportSize(resumed bool) {
 	size, err := d.Size()
 	if err != nil && !resumed {
@@ -343,10 +343,10 @@ func (d *device) reportSize(resumed bool) {
 		}
 	default:
 	}
-	d.resize <- next // There is room, as nothing else sends.
+	d.resize <- next // Safe: watch is the sole sender and drained any buffered event above.
 }
 
-// canSuspend reports whether suspend would stop the process now.
+// canSuspend reports whether the process can currently be suspended.
 func (d *device) canSuspend() bool {
 	d.transMu.Lock()
 	defer d.transMu.Unlock()
@@ -357,9 +357,9 @@ func (d *device) stoppable() bool {
 	return d.signals && !d.closed() && !d.ended.Load() && d.tty.CanSuspend()
 }
 
-// suspend restores the terminal and stops the process, and reports whether it has. With asked it does so only if a
-// signal to stop has not been followed yet. It returns without waiting for the process to have the terminal again, of
-// which continued tells.
+// suspend restores the terminal, suspends the process, and reports whether suspension occurred.
+// When asked is true, it only suspends if a pending suspend signal has not yet been handled.
+// It returns without waiting for SIGCONT, which signals d.continued.
 func (d *device) suspend(asked bool) (stopped bool, err error) {
 	d.transMu.Lock()
 	defer d.transMu.Unlock()
@@ -383,8 +383,9 @@ func (d *device) suspend(asked bool) (stopped bool, err error) {
 	return true, nil
 }
 
-// resume takes the terminal back from the shell. After a SIGSTOP, which no program can handle, it still counts as raw
-// although the shell has used it since. So everything is undone and done again.
+// resume reclaims the terminal after SIGCONT. Because SIGSTOP cannot be caught,
+// d may still consider itself in raw mode even after the shell reset the terminal,
+// so resume tears down and re-enters raw mode cleanly.
 func (d *device) resume() {
 	d.transMu.Lock()
 	raw := d.signals && !d.closed() && !d.ended.Load()
@@ -403,7 +404,7 @@ func (d *device) resume() {
 	}
 }
 
-// handOver returns what is to be written before the shell gets the terminal.
+// handOver returns cleanup sequences to write before handing the terminal to the shell.
 func (d *device) handOver() string {
 	if s := d.session.Load(); s != nil {
 		return s.handOver()
@@ -422,7 +423,7 @@ func (d *device) regained() {
 	}
 }
 
-// handBack gives the terminal to the shell for good and has sig end the process.
+// handBack permanently restores the terminal to the shell and re-raises sig.
 func (d *device) handBack(sig os.Signal) {
 	d.ended.Store(true)
 	d.transMu.Lock()
@@ -434,9 +435,9 @@ func (d *device) handBack(sig os.Signal) {
 	}
 }
 
-// writeWithin writes what seq returns to out, calling it with mu held. An output that has stopped taking anything, such
-// as that of a stalled connection, blocks the write, maybe behind one of a frame. The shell must have its terminal back
-// anyway, so this gives up after grace.
+// writeWithin acquires mu, calls seq, and writes the result to out, giving up after grace.
+// A stalled connection can block writes indefinitely; bounding the wait ensures the terminal
+// is still restored to the shell.
 func writeWithin(grace time.Duration, mu *sync.Mutex, out io.Writer, seq func() string) {
 	var late atomic.Bool
 	if !within(grace, func() {
@@ -453,7 +454,7 @@ func writeWithin(grace time.Duration, mu *sync.Mutex, out io.Writer, seq func() 
 	}
 }
 
-// within runs fn and reports whether it has returned after grace. If not, it goes on by itself.
+// within runs fn in a goroutine and reports whether it finishes within grace.
 func within(grace time.Duration, fn func()) bool {
 	done := make(chan struct{})
 	go func() {

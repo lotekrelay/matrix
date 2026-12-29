@@ -356,7 +356,6 @@ func isPyStringPrefix(line string, i int) bool {
 	return j > i && j < n && (line[j] == '"' || line[j] == '\'')
 }
 
-// scanIdent returns where the identifier at i ends.
 func scanIdent(line string, i int) int {
 	for i < len(line) && isIdentPart(line[i]) {
 		i++

@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fiodname is struct fiodname_args: a buffer for the name of a device.
+// fiodname matches DragonFly BSD's struct fiodname_args.
 type fiodname struct {
 	name *byte
 	size uint32
@@ -22,8 +22,8 @@ func openFiles() (master, slave *os.File, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// Package unix has no call for this request, only others that pass a pointer on. The size of what it points to is
-	// a part of the request.
+	// x/sys/unix lacks a dedicated FIODNAME helper; IoctlSetWinsize forwards the
+	// pointer directly, and ioctlDeviceName already encodes sizeof(fiodname).
 	name := make([]byte, 64)
 	args := &fiodname{name: &name[0], size: uint32(len(name))}
 	err = unix.IoctlSetWinsize(int(master.Fd()), ioctlDeviceName, (*unix.Winsize)(unsafe.Pointer(args)))

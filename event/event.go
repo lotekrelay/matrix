@@ -7,7 +7,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Event is any event of this package. They are always passed as pointers.
+// Event is implemented by all event types in this package. Concrete events are
+// always passed as pointers.
 type Event interface {
 	StopPropagation()
 	PropagationStopped() bool
@@ -16,71 +17,74 @@ type Event interface {
 	event()
 }
 
-// Phase is how far an event is on its way through the tree.
+// Phase identifies the current stage of event dispatch through the tree.
 type Phase uint8
 
-// Phases.
+// Event dispatch phases.
 const (
-	PhaseNone    Phase = iota // Not on its way.
-	PhaseCapture              // On its way down to the target.
-	PhaseTarget               // At the target.
-	PhaseBubble               // On its way back up.
+	PhaseNone    Phase = iota // Not currently being dispatched.
+	PhaseCapture              // Descending from root toward Target.
+	PhaseTarget               // Dispatched at Target.
+	PhaseBubble               // Bubbling from Target back toward root.
 )
 
-// Propagation is what all events have in common: the elements they are about, and their way through the tree.
+// Propagation holds the common metadata and dispatch state embedded in every
+// [Event].
 type Propagation struct {
-	Target        *element.Host // Element that the event is for.
-	CurrentTarget *element.Host // Element whose handler is running.
-	RelatedTarget *element.Host // Element that the focus, the mouse or what is dragged has come from or goes to, if there is one.
-	Phase         Phase         // How far the event is.
-	TimeStamp     time.Time     // When it happened.
+	Target        *element.Host // Original target element of the event.
+	CurrentTarget *element.Host // Element whose listener is currently executing.
+	RelatedTarget *element.Host // Secondary element involved in focus, pointer, or drag transitions, if any.
+	Phase         Phase         // Current dispatch phase.
+	TimeStamp     time.Time     // Time when the event occurred.
 
 	stopped   bool
 	prevented bool
 }
 
-// StopPropagation keeps the event from all handlers that are still to come.
+// StopPropagation prevents any subsequent handlers from receiving the event.
 func (p *Propagation) StopPropagation() {
 	p.stopped = true
 }
 
-// PropagationStopped reports whether StopPropagation was called.
+// PropagationStopped reports whether [Propagation.StopPropagation] was called.
 func (p *Propagation) PropagationStopped() bool {
 	return p.stopped
 }
 
-// PreventDefault keeps Matrix from doing what it does after the handlers, such as to move the focus on Tab.
+// PreventDefault cancels Matrix's default post-dispatch action (such as moving
+// focus on Tab).
 func (p *Propagation) PreventDefault() {
 	p.prevented = true
 }
 
-// DefaultPrevented reports whether PreventDefault was called.
+// DefaultPrevented reports whether [Propagation.PreventDefault] was called.
 func (p *Propagation) DefaultPrevented() bool {
 	return p.prevented
 }
 
 func (*Propagation) event() {}
 
-// FocusEvent is an element getting or losing the focus.
+// FocusEvent represents an element gaining or losing keyboard focus.
 type FocusEvent struct {
 	Propagation
 }
 
-// ClipboardEvent is text on its way to or from the clipboard.
+// ClipboardEvent represents a copy, cut, or paste operation.
 type ClipboardEvent struct {
-	Text string // The text. A handler for copy or cut can put another one in its place.
+	Text string // Clipboard text; OnCopy and OnCut handlers may modify it.
 	Propagation
 }
 
-// TransitionEvent is the end of a movement that [style.Style.Transition] has caused.
+// TransitionEvent signals that a [style.Style.Transition] animation has
+// finished.
 type TransitionEvent struct {
-	Elapsed time.Duration // Time that it took.
+	Elapsed time.Duration // Total transition duration.
 	Propagation
 }
 
-// ResizeEvent is the terminal getting another size.
+// ResizeEvent signals a change in terminal dimensions.
 type ResizeEvent struct {
-	style.Size      // The new size.
-	Resumed    bool // The program has just got the terminal back, which may have changed meanwhile.
+	style.Size      // New terminal dimensions in cells.
+	Resumed    bool // True when emitted after regaining the terminal from suspend or exec.
 	Propagation
 }

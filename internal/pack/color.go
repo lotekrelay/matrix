@@ -2,9 +2,10 @@ package pack
 
 import "sync"
 
-// A color is a uint64: its kind in the top byte, how far it lets through what is behind it in the next, and its value
-// in the 48 bits below. Keeping the transparency rather than the alpha makes a color opaque unless it says otherwise,
-// so that a plain 0xRRGGBB is one.
+// Packed color layout (uint64):
+//   - bits 56..63: [ColorKind]
+//   - bits 48..55: transparency (255 - alpha), so 0 is opaque and bare 0xRRGGBB literals are opaque
+//   - bits  0..47: kind-specific payload
 const (
 	colorKindShift   = 56
 	colorSheerShift  = 48
@@ -16,18 +17,18 @@ const (
 	colorHueTurn     = 360
 )
 
-// ColorKind is what the value of a color is.
+// ColorKind identifies the encoding stored in a packed color value.
 type ColorKind uint8
 
-// Kinds of colors. Their numbers are the top byte of the color.
+// Supported color encodings, stored in the high byte of a packed color.
 const (
-	ColorPlain       ColorKind = iota // sRGB in the low 24 bits, as in 0x7AA2F7. Zero is no color at all.
-	ColorRGB                          // sRGB in the low 24 bits, where it has to say so: black, or with alpha.
-	ColorDefault                      // The terminal's own foreground or background.
-	ColorTransparent                  // Nothing.
-	ColorANSI                         // An index into the terminal's palette.
-	ColorOKLCH                        // Lightness, chroma and hue, 16 bits each.
-	ColorLightDark                    // One of two colors, by the scheme of the theme.
+	ColorPlain       ColorKind = iota // Opaque sRGB in the low 24 bits (e.g., 0x7AA2F7); zero means unset.
+	ColorRGB                          // Explicit sRGB in the low 24 bits (used for black or non-opaque alpha).
+	ColorDefault                      // Terminal's default foreground or background.
+	ColorTransparent                  // Fully transparent.
+	ColorANSI                         // Index into the terminal's ANSI palette.
+	ColorOKLCH                        // Lightness, chroma, and hue quantized to 16 bits each.
+	ColorLightDark                    // Index into interned light/dark theme color pairs.
 )
 
 var colorPairs struct {
@@ -41,7 +42,7 @@ func KindOf(c uint64) ColorKind {
 	return ColorKind(c >> colorKindShift)
 }
 
-// Opacity returns the alpha of c from 0 to 255.
+// Opacity returns the alpha channel of c in the range [0, 255].
 func Opacity(c uint64) uint8 {
 	if KindOf(c) == ColorTransparent {
 		return 0
@@ -49,7 +50,7 @@ func Opacity(c uint64) uint8 {
 	return 255 - uint8(c>>colorSheerShift)
 }
 
-// WithOpacity returns c with the alpha a. A plain color turns into a ColorRGB to have it.
+// WithOpacity returns c with alpha set to a, promoting a non-zero [ColorPlain] value to [ColorRGB].
 func WithOpacity(c uint64, a uint8) uint64 {
 	if KindOf(c) == ColorPlain {
 		if c == 0 {
@@ -60,7 +61,7 @@ func WithOpacity(c uint64, a uint8) uint64 {
 	return c&^colorSheerMask | uint64(255-a)<<colorSheerShift
 }
 
-// RGB returns the color with the given sRGB channels: plain, unless it is black.
+// RGB packs an opaque sRGB color, using [ColorPlain] for non-black colors and [ColorRGB] for black.
 func RGB(r, g, b uint8) uint64 {
 	c := uint64(r)<<16 | uint64(g)<<8 | uint64(b)
 	if c == 0 {
@@ -69,23 +70,23 @@ func RGB(r, g, b uint8) uint64 {
 	return c
 }
 
-// RGBOf returns the sRGB channels of a ColorPlain or a ColorRGB.
+// RGBOf extracts the sRGB channels from a [ColorPlain] or [ColorRGB] value.
 func RGBOf(c uint64) (r, g, b uint8) {
 	v := c & colorRGBMask
 	return uint8(v >> 16), uint8(v >> 8), uint8(v)
 }
 
-// ANSI returns the color at index in the terminal's palette.
+// ANSI packs an index into the terminal's ANSI color palette.
 func ANSI(index uint8) uint64 {
 	return uint64(ColorANSI)<<colorKindShift | uint64(index)
 }
 
-// ANSIOf returns the palette index of a ColorANSI.
+// ANSIOf extracts the palette index from a [ColorANSI] value.
 func ANSIOf(c uint64) uint8 {
 	return uint8(c)
 }
 
-// OKLCH returns the color with lightness l in [0, 1], chroma ch in [0, 1] and hue h in degrees.
+// OKLCH packs a color with lightness l in [0, 1], chroma ch in [0, 1], and hue h in degrees.
 func OKLCH(l, ch, h float64) uint64 {
 	h -= colorHueTurn * float64(int(h/colorHueTurn))
 	if h < 0 {
@@ -95,7 +96,7 @@ func OKLCH(l, ch, h float64) uint64 {
 		quantize(l, 1)<<(2*colorChannelBits) | quantize(ch, 1)<<colorChannelBits | quantize(h, colorHueTurn)
 }
 
-// OKLCHOf returns the lightness, chroma and hue of a ColorOKLCH.
+// OKLCHOf extracts the lightness, chroma, and hue from a [ColorOKLCH] value.
 func OKLCHOf(c uint64) (l, ch, h float64) {
 	return float64(c>>(2*colorChannelBits)&colorChannelMax) / colorChannelMax,
 		float64(c>>colorChannelBits&colorChannelMax) / colorChannelMax,
@@ -107,7 +108,7 @@ func quantize(v, scale float64) uint64 {
 	return uint64(v*colorChannelMax + 0.5)
 }
 
-// LightDark returns the color that is light under a light scheme and dark under a dark one.
+// LightDark interns and packs a color pair that resolves to light or dark depending on the theme scheme.
 func LightDark(light, dark uint64) uint64 {
 	pair := [2]uint64{light, dark}
 	colorPairs.RLock()
@@ -128,7 +129,7 @@ func LightDark(light, dark uint64) uint64 {
 	return uint64(ColorLightDark)<<colorKindShift | i
 }
 
-// LightDarkOf returns the two colors of a ColorLightDark.
+// LightDarkOf returns the light and dark colors of a [ColorLightDark] value.
 func LightDarkOf(c uint64) (light, dark uint64) {
 	colorPairs.RLock()
 	pair := colorPairs.entries[c&colorValueMask]
@@ -136,8 +137,9 @@ func LightDarkOf(c uint64) (light, dark uint64) {
 	return pair[0], pair[1]
 }
 
-// ForScheme returns c as it is under a dark or a light scheme: the side of a ColorLightDark, with the alpha of c laid
-// over its own, and any other color as it is.
+// ForScheme resolves any nested [ColorLightDark] values for a dark or light
+// scheme, multiplying outer alpha into the chosen color. Non-adaptive colors
+// are returned unchanged.
 func ForScheme(c uint64, dark bool) uint64 {
 	for KindOf(c) == ColorLightDark {
 		alpha := Opacity(c)

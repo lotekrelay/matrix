@@ -2,80 +2,81 @@ package style
 
 import "github.com/lotekrelay/matrix/internal/overlay"
 
-// Style is how an element is laid out and drawn. Every component takes these fields directly among its props.
+// Style describes an element's layout and visual appearance. Components accept Style fields directly in their props.
 type Style struct {
-	Width     Dimension // Width with border and padding.
-	Height    Dimension // Height with border and padding.
-	MinWidth  Dimension // Width it does not go below.
-	MaxWidth  Dimension // Width it does not go above.
-	MinHeight Dimension // Height it does not go below.
-	MaxHeight Dimension // Height it does not go above.
+	Width     Dimension // Outer width including border and padding.
+	Height    Dimension // Outer height including border and padding.
+	MinWidth  Dimension // Minimum outer width.
+	MaxWidth  Dimension // Maximum outer width.
+	MinHeight Dimension // Minimum outer height.
+	MaxHeight Dimension // Maximum outer height.
 
-	// How children are laid out.
+	// Container layout.
 
-	Display             Display     // Layout algorithm.
-	FlexDirection       Direction   // Main axis, and the orientation of components that have one.
-	FlexWrap            Switch      // Starts another line when one is full.
-	JustifyContent      Align       // Children along the main axis.
-	AlignItems          Align       // Children across the main axis.
-	JustifyItems        Align       // Children inside their grid columns.
-	Gap                 Dimension   // Space between children.
-	RowGap              Dimension   // Space between rows, in place of Gap.
-	ColumnGap           Dimension   // Space between columns, in place of Gap.
-	GridTemplateColumns []Dimension // Columns of a grid.
-	GridTemplateRows    []Dimension // Rows of a grid.
-	GridAutoColumns     Dimension   // Columns past the template.
-	GridAutoRows        Dimension   // Rows past the template.
-	GridAutoFlow        Direction   // Axis along which children without a place fill the grid; not set, it is Row.
-	GridDense           Switch      // Lets later children fill gaps that earlier ones left.
+	Display             Display     // Child layout algorithm.
+	FlexDirection       Direction   // Main flex axis, or orientation for directional components.
+	FlexWrap            Switch      // Whether flex children wrap onto additional lines.
+	JustifyContent      Align       // Child alignment along the main axis.
+	AlignItems          Align       // Child alignment along the cross axis.
+	JustifyItems        Align       // Child alignment within grid columns.
+	Gap                 Dimension   // Spacing between children along both axes.
+	RowGap              Dimension   // Spacing between rows, overriding Gap.
+	ColumnGap           Dimension   // Spacing between columns, overriding Gap.
+	GridTemplateColumns []Dimension // Explicit grid column track definitions.
+	GridTemplateRows    []Dimension // Explicit grid row track definitions.
+	GridAutoColumns     Dimension   // Implicit column track size beyond the template.
+	GridAutoRows        Dimension   // Implicit row track size beyond the template.
+	GridAutoFlow        Direction   // Auto-placement axis for grid children; defaults to Row.
+	GridDense           Switch      // Whether auto-placement backfills earlier grid holes.
 
-	// The element among its siblings.
+	// Item placement.
 
-	FlexGrow    float64   // Share of the space left over that it takes; negative is none.
-	FlexShrink  Switch    // Gives up space when there is too little; it does unless this is Off.
-	FlexBasis   Dimension // Length along the main axis before it grows or shrinks.
-	AlignSelf   Align     // Its own place across the main axis.
-	JustifySelf Align     // Its own place inside its grid column.
-	GridColumn  int       // Grid column it starts in, from 1.
-	GridRow     int       // Grid row it starts in, from 1.
-	ColumnSpan  int       // Grid columns it covers.
-	RowSpan     int       // Grid rows it covers.
+	FlexGrow    float64   // Flex growth factor for remaining space; negative disables growing.
+	FlexShrink  Switch    // Whether the item shrinks when space is tight; enabled unless Off.
+	FlexBasis   Dimension // Initial main-axis length before flex growing or shrinking.
+	AlignSelf   Align     // Cross-axis alignment overriding the parent's AlignItems.
+	JustifySelf Align     // Grid column alignment overriding the parent's JustifyItems.
+	GridColumn  int       // 1-based starting grid column.
+	GridRow     int       // 1-based starting grid row.
+	ColumnSpan  int       // Number of grid columns spanned.
+	RowSpan     int       // Number of grid rows spanned.
 
-	// The box.
+	// Box model and positioning.
 
-	Padding       Edges         // Space inside the border.
-	Margin        Edges         // Space outside the border.
-	Position      Position      // What the offsets below are measured from.
-	Top           Dimension     // Distance from the top. As with every length, no distance is the constant Zero.
-	Right         Dimension     // Distance from the right.
-	Bottom        Dimension     // Distance from the bottom.
-	Left          Dimension     // Distance from the left.
-	ZIndex        int           // Place in front of or behind its siblings.
-	Translate     Point         // Shift that the layout does not see.
-	Overflow      Overflow      // What becomes of content that does not fit.
-	PointerEvents PointerEvents // Whether the mouse can hit it.
-	MouseShape    MouseShape    // Shape of the mouse pointer over it.
-	Layer         Switch        // Caches what is painted inside until something in it changes.
+	Padding       Edges         // Inner spacing inside the border.
+	Margin        Edges         // Outer spacing outside the border.
+	Position      Position      // Positioning scheme for Top, Right, Bottom, and Left.
+	Top           Dimension     // Top offset; use [Zero] for an explicit 0-cell offset.
+	Right         Dimension     // Right offset.
+	Bottom        Dimension     // Bottom offset.
+	Left          Dimension     // Left offset.
+	ZIndex        int           // Stacking order relative to siblings.
+	Translate     Point         // Visual translation offset ignored by layout.
+	Overflow      Overflow      // Handling for content overflowing the box.
+	PointerEvents PointerEvents // Whether the element receives mouse hit tests.
+	MouseShape    MouseShape    // Mouse cursor shape when hovered.
+	Layer         Switch        // Whether to cache painted output until descendant content changes.
 
-	// Paint.
+	// Painting and typography.
 
-	Border Border // Frame around the element.
+	Border Border // Border around the element.
 	Surface
 	Ink
-	Gradient      []Color       // Colors its text runs through from left to right, in place of FG.
-	TextAlign     Align         // Lines of text inside the element.
-	TextWrap      TextWrap      // What becomes of lines that do not fit.
-	TextDirection TextDirection // Base direction of its text.
-	Ornament      Switch        // Leaves its text out of what is selected and copied.
-	Caret         Caret         // Look of the text caret in it.
-	Pixel         Pixel         // Refinements that only Pixel Mode draws.
+	Gradient      []Color       // Horizontal text color gradient, overriding FG.
+	TextAlign     Align         // Horizontal alignment of text lines.
+	TextWrap      TextWrap      // Wrapping or truncation behavior for overflowing text.
+	TextDirection TextDirection // Base direction for bidirectional text.
+	Ornament      Switch        // Excludes text from user selection and clipboard copy.
+	Caret         Caret         // Text cursor appearance inside editable elements.
+	Pixel         Pixel         // Pixel Mode visual refinements.
 
-	Transition Motion // How it moves to new colors, a new size and a new place, instead of jumping.
-	When       When   // Styles that apply under a condition.
+	Transition Motion // Transition motion for animating color, size, and position changes.
+	When       When   // Conditional style overrides.
 }
 
-// Merge returns styles laid over each other: a field that a later one sets wins. Edges, Border, Caret and Pixel merge
-// field by field as well, attributes add up, and so do the conditions of When.
+// Merge overlays styles in order so non-zero fields from later styles override earlier ones. [Edges], [Border],
+// [Caret], and [Pixel] merge field by field, [Attr] flags accumulate (unless reset by [Regular]), and [When] maps
+// merge per condition.
 func Merge(styles ...Style) Style {
 	return overlay.Fold(styles, func(merged, s *Style) {
 		overlay.Set(&merged.Width, s.Width)

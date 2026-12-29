@@ -9,20 +9,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// keyHoldTime is how long a key is taken to be held down on a terminal that does not report when it comes up.
+// keyHoldTime is how long style.Pressed remains active for keyboard clicks on terminals without key-release events.
 const keyHoldTime = 120 * time.Millisecond
 
-// keyHold is a key that clicks something and holds it down.
+// keyHold tracks the pressed visual state of a keyboard-activated click (Enter or Space).
 type keyHold struct {
 	key      event.Key
-	nodes    []*dom.Node // The nodes that are in style.Pressed.
-	stop     func()      // Stops the timer that ends it.
-	releases bool        // The terminal reports releases.
+	nodes    []*dom.Node // Nodes currently in style.Pressed.
+	stop     func()      // Cancels the fallback release timer.
+	releases bool        // True once the terminal is observed sending key-release events.
 }
 
-// Key deals with a key going down, repeating or coming up. It reports whether there is nothing more to do, because a
-// handler has prevented the default or because the key has done something. If not, the runtime may have a use for it,
-// such as Ctrl+C.
+// Key dispatches a key press, repeat, or release event.
+// It reports whether the event was handled (via PreventDefault or a built-in
+// default action). When false, the runtime may handle global bindings such as Ctrl+C.
 func (d *Dispatcher) Key(ev *event.KeyEvent) (done bool) {
 	d.noteInput()
 	if !ev.Repeat && (ev.Release || ev.Key == d.held.key) {
@@ -43,8 +43,8 @@ func (d *Dispatcher) Key(ev *event.KeyEvent) (done bool) {
 
 	focused := d.active
 	out := send(d, focused, ev, &ev.Propagation, nil, onKeyDown, urgent|user)
-	// A key that the active node has acted on is use of the keyboard there. Those that nothing has taken are for the
-	// program, and one that has scrolled something around the node must not bring it back into view.
+	// Show focus when the active node handles a key, unless an ancestor scroll
+	// container consumed the key to scroll away from it.
 	scrolled := out.stopped && out.stoppedAt != nil && out.stoppedAt != focused &&
 		out.stoppedAt.Style().Overflow == style.OverflowScroll
 	if focused != nil && focused == d.active && out.answered() && !scrolled {
@@ -53,8 +53,8 @@ func (d *Dispatcher) Key(ev *event.KeyEvent) (done bool) {
 	return ev.DefaultPrevented() || d.defaultOf(ev, focused)
 }
 
-// defaultOf does what a key does by itself, for the node that had the focus when it was pressed. It reports whether
-// that is anything.
+// defaultOf runs built-in keyboard actions (Tab cycling, spatial navigation,
+// Enter/Space activation, context menu, PageUp/PageDown) and reports whether one ran.
 func (d *Dispatcher) defaultOf(ev *event.KeyEvent, focused *dom.Node) bool {
 	switch {
 	case ev.Key == event.KeyTab && ev.Mod == 0:
@@ -103,8 +103,8 @@ func sideOf(key event.Key) style.Side {
 	return 0
 }
 
-// pressKey has Enter or Space click the active node, if something around it listens for clicks. Where the keys are
-// text, they are not for what is around the text, and those on something disabled are for nobody.
+// pressKey activates a click on focused for Enter or Space when an ancestor
+// listens for OnClick. Nodes with a text caret or disabled state are ignored.
 func (d *Dispatcher) pressKey(ev *event.KeyEvent, focused *dom.Node) bool {
 	if focused.Attrs().CaretAt != nil || isDisabled(focused) {
 		return false
@@ -131,14 +131,15 @@ func (d *Dispatcher) pressKey(ev *event.KeyEvent, focused *dom.Node) bool {
 	return true
 }
 
-// releaseKey ends the hold of key. One that is held for a time only goes on until that is over.
+// releaseKey clears the pressed state for key when tracking terminal key releases.
+// Timer-backed holds expire on their timer instead.
 func (d *Dispatcher) releaseKey(key event.Key) {
 	if key == d.held.key && d.held.stop == nil {
 		d.endKey()
 	}
 }
 
-// endKey ends the hold of whatever key it is.
+// endKey clears any active keyboard-pressed state and cancels its timer.
 func (d *Dispatcher) endKey() {
 	h := &d.held
 	if h.stop != nil {
@@ -150,8 +151,9 @@ func (d *Dispatcher) endKey() {
 	h.key, h.nodes, h.stop = event.KeyUnknown, nil, nil
 }
 
-// LineFeed deals with a \n byte: as the Ctrl+J that it is, and if no handler has an answer to that, as Enter. It
-// reports what [Dispatcher.Key] does.
+// LineFeed dispatches a raw \n byte first as Ctrl+J, and falls back to Enter
+// if no handler consumes or stops propagation of Ctrl+J.
+// It reports whether either event was handled, matching [Dispatcher.Key].
 func (d *Dispatcher) LineFeed(l input.LineFeed) (done bool) {
 	return d.Key(l.Key) || l.Key.PropagationStopped() || d.Key(l.Enter())
 }

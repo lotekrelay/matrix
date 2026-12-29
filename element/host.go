@@ -8,10 +8,12 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Host is an element on the screen. Refs hold it, and events point at it.
+// Host is a handle to a mounted element on screen, held by refs and referenced
+// by events.
 //
-// It answers questions about the element and does what props are not made for: to move the focus, to scroll, to click.
-// What the element shows changes only by rendering it again. All methods can be called on a nil Host, and do nothing.
+// Host exposes read-only queries and imperative actions (focus, scroll, click)
+// outside the declarative prop model; visual changes still happen through
+// re-rendering. All methods are safe to call on a nil Host and act as no-ops.
 type Host struct{ n *dom.Node }
 
 func init() {
@@ -28,112 +30,121 @@ func init() {
 	}
 }
 
-// ID returns the ID from the props of the element.
+// ID returns the element's ID prop.
 func (h *Host) ID() string {
 	return handle.ID(h)
 }
 
-// Tag returns the name of the component that put the element on the screen, such as "Box" or "Text".
+// Tag returns the element's component tag name, such as "Box" or "Text".
 func (h *Host) Tag() string {
 	return handle.Tag(h)
 }
 
-// Role returns what the element is, as an ARIA role such as "button", or "" if it is nothing in particular.
+// Role returns the element's ARIA role, such as "button", or "" if unset.
 func (h *Host) Role() string {
 	return handle.Role(h)
 }
 
-// Label returns what the element is called.
+// Label returns the element's accessible label.
 func (h *Host) Label() string {
 	return handle.Label(h)
 }
 
-// Text returns the text inside the element.
+// Text returns the text content inside the element.
 func (h *Host) Text() string {
 	return handle.Text(h)
 }
 
-// State returns the states that the element is in. While rendering, use [WatchState].
+// State returns the element's current interactive states. Inside render
+// functions, use [WatchState] instead.
 func (h *Host) State() style.State {
 	return handle.State(h)
 }
 
-// Layout returns the place and size of the element. While rendering, use [WatchLayout].
+// Layout returns the element's current geometry and scroll metrics. Inside
+// render functions, use [WatchLayout] instead.
 func (h *Host) Layout() Layout {
 	return Layout(handle.Layout(h))
 }
 
-// Parent returns the element around this one, or nil at the top of the tree and of a [Portal].
+// Parent returns the enclosing host element, or nil at the root or a [Portal]
+// boundary.
 func (h *Host) Parent() *Host {
 	return handle.Parent(h)
 }
 
-// Contains reports whether o is this element or inside of it.
+// Contains reports whether o is h or a descendant of h.
 func (h *Host) Contains(o *Host) bool {
 	return handle.Contains(h, o)
 }
 
-// Focus moves the focus to the element, if it can have it and no focus trap keeps it elsewhere.
+// Focus moves keyboard focus to the element if it is focusable and allowed by
+// active focus traps.
 func (h *Host) Focus() {
 	handle.Focus(h)
 }
 
-// Blur takes the focus away from the element, if it has it.
+// Blur removes keyboard focus from the element if it is currently focused.
 func (h *Host) Blur() {
 	handle.Blur(h)
 }
 
-// Click does what a click on the element does.
+// Click triggers a synthetic click on the element.
 func (h *Host) Click() {
 	handle.Click(h)
 }
 
-// ScrollTo scrolls the content of the element to offset, or as close to it as it goes.
+// ScrollTo scrolls the element's content to offset, clamped to the scrollable
+// range.
 func (h *Host) ScrollTo(offset style.Point) {
 	handle.ScrollTo(h, offset)
 }
 
-// ScrollIntoView scrolls everything around the element so that it shows. It is moved to the place that align names, or
-// with [style.AlignAuto] no further than it takes.
+// ScrollIntoView scrolls ancestor containers so the element is visible
+// according to align. With [style.AlignAuto], it scrolls the minimum distance
+// needed.
 func (h *Host) ScrollIntoView(align style.Align) {
 	handle.ScrollIntoView(h, align)
 }
 
-// Read returns the value that source has for a component at this element, for event handlers. That of a
-// [state.Resource] is the latest there is.
+// Read returns the current value of source as seen by a component at h, for use
+// in event handlers. For a [state.Resource], Read returns its latest available
+// value.
 func (h *Host) Read[T any](source state.Usable[T]) T {
 	return handle.Read(h, source)
 }
 
-// Hosts returns the element itself, as [Mounted] has it.
+// Hosts returns a slice containing h itself, implementing [Mounted].
 func (h *Host) Hosts() []*Host {
 	return handle.Hosts(h)
 }
 
-// Layout is the place and size of an element, in cells of the terminal.
+// Layout describes an element's position, dimensions, and scroll state in
+// terminal cells.
 type Layout struct {
-	Bounds    style.Rect  // The element with border and padding.
-	Content   style.Rect  // The space inside border and padding.
-	Visible   style.Rect  // The part of Bounds that shows, as nothing around the element cuts it off.
-	Scroll    style.Point // How far the content is scrolled.
-	ScrollMax style.Point // How far it can be scrolled.
-	Truncated bool        // Text in it is cut short.
+	Bounds    style.Rect  // Outer bounding box including border and padding.
+	Content   style.Rect  // Inner content box inside border and padding.
+	Visible   style.Rect  // Unclipped portion of Bounds visible on screen.
+	Scroll    style.Point // Current scroll offset.
+	ScrollMax style.Point // Maximum scroll offset.
+	Truncated bool        // True if text inside the element was truncated.
 }
 
-// AtEnd reports whether the content is scrolled all the way down.
+// AtEnd reports whether the content is scrolled to the bottom.
 func (l Layout) AtEnd() bool {
 	return handle.AtEnd(l.Scroll, l.ScrollMax)
 }
 
-// Mounted is what a ref can hold of the screen: a [*Host], the handle of a component, which includes one, or a
-// [FragmentHandle] for several.
+// Mounted is implemented by handles to mounted screen elements: [*Host],
+// component handles that embed one, and [FragmentHandle].
 type Mounted interface {
 	Hosts() []*Host
 	Layout() Layout
 	State() style.State
 }
 
-// WatchLayout returns the layout of what ref holds as something to [state.Use]. It is zero until there is one.
+// WatchLayout returns a reactive source tracking the [Layout] of ref for use
+// with [state.Use]. Its value is zero until ref is mounted.
 //
 //	box := state.UseRef[*element.Host](c, nil)
 //	wide := state.Use(c, state.Select(element.WatchLayout(box), func(l element.Layout) bool { return l.Content.W > 60 }))
@@ -141,49 +152,54 @@ func WatchLayout[M Mounted](ref *state.RefObject[M]) state.Usable[Layout] {
 	return handle.Watch(ref, M.Layout)
 }
 
-// WatchState returns the states of what ref holds as something to [state.Use]. If only the look of the element depends
-// on them, [style.When] does it without rendering.
+// WatchState returns a reactive source tracking the [style.State] of ref for
+// use with [state.Use]. For style-only changes that do not need re-rendering,
+// use [style.When] instead.
 func WatchState[M Mounted](ref *state.RefObject[M]) state.Usable[style.State] {
 	return handle.Watch(ref, M.State)
 }
 
-// FragmentHandle is a handle on the elements that the children of a [FragmentWithRef] have on the screen. The zero
-// handle has none.
+// FragmentHandle references the host elements mounted by a [FragmentWithRef].
+// The zero value references no elements.
 type FragmentHandle struct {
 	f *fiber.Fiber
 }
 
-// Hosts returns the outermost of the elements, in the order of the tree.
+// Hosts returns the outermost mounted host elements of the fragment in tree
+// order.
 func (f FragmentHandle) Hosts() []*Host {
 	return handle.HostsIn[*Host](f.f)
 }
 
-// Layout returns the box around all of the elements, of which Visible is what shows of any.
+// Layout returns the bounding layout enclosing all host elements in the
+// fragment, with Visible representing their combined visible area.
 func (f FragmentHandle) Layout() Layout {
 	return Layout(handle.LayoutOf(f.f))
 }
 
-// State returns the states that any of the elements is in.
+// State returns the union of states across all host elements in the fragment.
 func (f FragmentHandle) State() style.State {
 	return handle.StateOf(f.f)
 }
 
-// Focus moves the focus to the first element inside that can have it.
+// Focus moves keyboard focus to the first focusable element in the fragment.
 func (f FragmentHandle) Focus() {
 	handle.FocusIn(f.f, false)
 }
 
-// FocusLast moves the focus to the last element inside that can have it.
+// FocusLast moves keyboard focus to the last focusable element in the fragment.
 func (f FragmentHandle) FocusLast() {
 	handle.FocusIn(f.f, true)
 }
 
-// Blur takes the focus away from whatever has it inside.
+// Blur removes keyboard focus from whichever element inside the fragment holds
+// it.
 func (f FragmentHandle) Blur() {
 	handle.BlurIn(f.f)
 }
 
-// ScrollIntoView scrolls everything around the elements so that they show, as [Host.ScrollIntoView] does.
+// ScrollIntoView scrolls ancestor containers so the fragment's elements are
+// visible, like [Host.ScrollIntoView].
 func (f FragmentHandle) ScrollIntoView(align style.Align) {
 	handle.ScrollInto(f.f, align)
 }

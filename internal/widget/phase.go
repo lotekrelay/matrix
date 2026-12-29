@@ -8,12 +8,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// day is the seconds in a day, after which animations may skip.
+// day is the number of seconds in a day; timestamps wrap daily to avoid overflow,
+// so animations may skip at midnight.
 const day = 24 * 60 * 60
 
-// usePhase returns how far an animation of count steps is that goes around, with the time every for each. It goes by
-// the clock, so all that move at the same pace move together. While active is false, where things are not to move, and
-// in what is only printed, it is 0.
+// usePhase returns the current step in [0, count) for a looping animation with
+// step interval every. Steps derive from the root clock so animations sharing a
+// cadence stay synchronized. Returns 0 when inactive, under reduced motion, or
+// during static renders.
 func usePhase(c *state.Ctx, active bool, every time.Duration, count int) int {
 	root := runtime.Of(c)
 	if UseTheme(c).Motion == style.MotionReduced || root.Static() || count < 2 || every <= 0 {
@@ -33,5 +35,5 @@ func usePhase(c *state.Ctx, active bool, every time.Duration, count int) int {
 	if !active {
 		return 0
 	}
-	return (step%count + count) % count // A clock can start before the epoch.
+	return (step%count + count) % count // Normalize negative remainders for pre-epoch clocks.
 }

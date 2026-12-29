@@ -1,4 +1,4 @@
-// Package input turns the bytes that a terminal sends into events and replies.
+// Package input parses terminal byte streams into input events and protocol replies.
 package input
 
 import (
@@ -9,27 +9,26 @@ import (
 	"github.com/lotekrelay/matrix/event"
 )
 
-// EscapeTimeout is how long to wait for the rest of an escape sequence before [Parser.Flush].
+// EscapeTimeout is the duration to wait for trailing bytes of an ambiguous escape sequence before calling [Parser.Flush].
 const EscapeTimeout = 25 * time.Millisecond
 
 const (
-	maxString    = 4096    // Longest reply, but for the clipboard.
-	maxClipboard = 1 << 20 // Longest reply with the clipboard.
-	maxPaste     = 1 << 20 // Longest text in one event of a paste.
-	maxCSI       = 128     // Longest control sequence.
-	keepBuffer   = 4096    // Largest buffer to keep once it is empty.
+	maxString    = 4096    // Maximum byte length for non-clipboard OSC/DCS/APC replies.
+	maxClipboard = 1 << 20 // Maximum byte length for OSC 52 clipboard replies.
+	maxPaste     = 1 << 20 // Maximum text size per bracketed-paste ClipboardEvent.
+	maxCSI       = 128     // Maximum byte length for a CSI sequence.
+	keepBuffer   = 4096    // Maximum buffer capacity retained after draining.
 	keepPaste    = 64 << 10
 )
 
-// A paste that receives nothing for pasteStall and then no more than pasteStallChunk bytes, without its end among them,
-// was never ended by the terminal: it is over, and the new bytes are typed.
+// If a bracketed paste receives no data for pasteStall and is followed by at most pasteStallChunk bytes
+// without an end marker, assume the terminal dropped the end marker and treat the new bytes as typed input.
 const (
 	pasteStall      = time.Second
 	pasteStallChunk = 64
 )
 
-// lineEndWindow is how soon a \n that is read by itself follows the \r of the same line end. A person takes longer from
-// Enter to Ctrl+J.
+// lineEndWindow is the maximum delay after a trailing \r for a standalone \n to be treated as part of a CRLF line ending.
 const lineEndWindow = 15 * time.Millisecond
 
 const (
@@ -37,58 +36,61 @@ const (
 	pasteEndSeq   = "\x1b[201~"
 )
 
-// Parser reads the input of a terminal. The zero value is ready to use, by one goroutine at a time.
+// Parser decodes a terminal input byte stream into events and protocol replies.
+// The zero value is ready to use and is not safe for concurrent access.
 //
-// The messages it returns are, in the order of the input:
-//   - [*event.KeyEvent], [*event.MouseEvent], [*event.WheelEvent] and, for pasted text, [*event.ClipboardEvent], with
-//     their TimeStamp set. A very long paste is several events. A wheel event moves by one cell per notch. The Clicks
-//     of a mouse event are left to the caller.
-//   - [LineFeed] for a \n byte.
-//   - [WindowFocus].
-//   - Replies to queries: [DeviceAttributes], [ModeReport], [TerminalName], [KeyboardFlags], [GraphicsReply],
-//     [ForegroundColor], [BackgroundColor], [CursorColor], [ColorScheme], [CellSize], [CursorPosition] and [Clipboard].
+// Returned messages appear in input order and have one of the following types:
+//   - [*event.KeyEvent], [*event.MouseEvent], [*event.WheelEvent], and [*event.ClipboardEvent] (for bracketed pastes),
+//     each with TimeStamp set. Large pastes are split across multiple clipboard events. Wheel events report a delta of
+//     one cell per notch; mouse click counting is left to the caller.
+//   - [LineFeed] for a raw \n byte (unless Piped is true, in which case it emits an Enter key event).
+//   - [WindowFocus] for terminal focus changes.
+//   - Query replies: [DeviceAttributes], [ModeReport], [TerminalName], [KeyboardFlags], [GraphicsReply],
+//     [ForegroundColor], [BackgroundColor], [CursorColor], [ColorScheme], [CellSize], [CursorPosition], and [Clipboard].
 //
-// Sequences that mean none of these are dropped.
+// Unrecognized sequences are discarded.
 type Parser struct {
-	// Piped says that the input is a file or a pipe, where \n ends a line and is Enter at once.
+	// Piped indicates that input comes from a file or pipe, so \n is decoded directly as Enter.
 	Piped bool
 
-	// CursorQueries returns how many queries for the cursor position have yet to be answered. The reply from the top
-	// row is the same as F3 with modifiers, and is only taken for a reply if there are any. It may be nil. It is called
-	// while parsing, and is not to know of replies that the same call to Feed finds. The caller counts down when it
-	// gets them.
+	// CursorQueries returns the number of outstanding cursor-position queries.
+	// Because top-row CSI R replies collide with modified F3 keys, they are decoded as
+	// [CursorPosition] only while queries are pending. It may be nil.
+	// It is called during [Parser.Feed] before the caller processes replies returned by that same call;
+	// Parser tracks replies already parsed within the call and the caller decrements its count on receipt.
 	CursorQueries func() int
 
 	buf     []byte
-	skip    skipKind // What is left of a string that was too long.
-	replies int      // Cursor positions returned by the running call.
+	skip    skipKind // Active discard mode for an oversized sequence.
+	replies int      // CursorPosition replies emitted during the current parse call.
 
 	inPaste    bool
 	paste      bytes.Buffer
-	pasteSplit bool      // Part of the paste was returned already.
-	pasteAt    time.Time // When the paste last received bytes.
+	pasteSplit bool      // Whether at least one chunk of the current paste was already emitted.
+	pasteAt    time.Time // Timestamp of the last chunk received during a paste.
 
-	// returnAt is when a \r at the end of all input so far came. A \n that comes next belongs to it.
+	// returnAt records when a trailing \r was seen so a following \n can be collapsed as CRLF.
 	returnAt time.Time
 
-	// flushed is the start of a sequence that Flush has returned as a key. If the next bytes complete it to a reply, it
-	// was one, split by a slow connection. For that it is put back ahead of them, as the first restored bytes of buf.
+	// flushed holds a reply-starting prefix that Flush already emitted as a key.
+	// If subsequent bytes arrive, the prefix is prepended back into buf (with length restored)
+	// so a split terminal reply can still be decoded.
 	flushed  []byte
 	restored int
 }
 
-// Feed returns the messages in data, which was read at the given time, together with what is left from before.
+// Feed appends data read at time at to the parser buffer and returns all complete messages.
 func (p *Parser) Feed(data []byte, at time.Time) []any {
 	return p.parse(data, at, false)
 }
 
-// Flush returns the start of an escape sequence, such as a lone escape byte, as the keys it is if nothing follows. It
-// is to be called when [Parser.Pending] has been true for [EscapeTimeout], and at the end of the input.
+// Flush resolves any pending ambiguous escape prefix (such as a lone ESC) as key events.
+// Call Flush after [Parser.Pending] remains true for [EscapeTimeout], and at EOF.
 func (p *Parser) Flush(at time.Time) []any {
 	return p.parse(nil, at, true)
 }
 
-// Pending reports whether the input so far ends with what is either a key or the start of an escape sequence.
+// Pending reports whether the buffer holds an ambiguous prefix that could be either a key or the start of a longer sequence.
 func (p *Parser) Pending() bool {
 	if p.inPaste || p.skip != skipNone {
 		return false
@@ -133,7 +135,7 @@ func (p *Parser) parse(data []byte, at time.Time, flush bool) []any {
 	return out
 }
 
-// trimLineEnd takes a \n off data if it is the second half of a line end.
+// trimLineEnd strips a leading \n that completes a CRLF split across two Feed calls.
 func (p *Parser) trimLineEnd(data []byte, at time.Time) []byte {
 	if p.returnAt.IsZero() {
 		return data
@@ -145,7 +147,7 @@ func (p *Parser) trimLineEnd(data []byte, at time.Time) []byte {
 	return data
 }
 
-// take adds data to the buffer.
+// take appends data to buf, restoring any flushed reply prefix and ending a stalled paste.
 func (p *Parser) take(data []byte, at time.Time) (out []any) {
 	if len(p.flushed) > 0 && len(p.buf) == 0 {
 		p.buf = append(p.buf, p.flushed...)
@@ -164,7 +166,7 @@ func (p *Parser) take(data []byte, at time.Time) (out []any) {
 	return out
 }
 
-// parseRestored parses the bytes behind those that Flush has returned already, which count again only for a reply.
+// parseRestored retries parsing a previously flushed prefix combined with new bytes, accepting only a terminal reply.
 func (p *Parser) parseRestored(out []any, at time.Time, flush bool) (_ []any, more bool) {
 	msg, n := parseEscape(p.buf, flush, p.wantsCursor())
 	if n == 0 && !flush {
@@ -178,7 +180,6 @@ func (p *Parser) parseRestored(out []any, at time.Time, flush bool) (_ []any, mo
 	return p.emit(out, msg, at), true
 }
 
-// parseNext parses one key or sequence at the start of the buffer.
 func (p *Parser) parseNext(out []any, at time.Time, flush bool) (_ []any, more bool) {
 	var msg any
 	var n int
@@ -193,7 +194,7 @@ func (p *Parser) parseNext(out []any, at time.Time, flush bool) (_ []any, more b
 	last := p.buf[n-1]
 	p.buf = p.buf[n:]
 	if last == '\r' {
-		// A \n right behind it is part of the same Enter.
+		// Collapse a following \n into the same CRLF Enter event.
 		if len(p.buf) == 0 {
 			p.returnAt = at
 		} else if p.buf[0] == '\n' {
@@ -203,7 +204,7 @@ func (p *Parser) parseNext(out []any, at time.Time, flush bool) (_ []any, more b
 	return p.emit(out, msg, at), true
 }
 
-// emit adds msg to out, or does what it says if it is for the parser.
+// emit handles internal parser directives (pasteStart, overflow) or appends msg to out.
 func (p *Parser) emit(out []any, msg any, at time.Time) []any {
 	switch msg := msg.(type) {
 	case nil:
@@ -229,13 +230,13 @@ func (p *Parser) wantsCursor() bool {
 	return p.CursorQueries != nil && p.CursorQueries() > p.replies
 }
 
-// pasteStart is the mark ahead of pasted text.
+// pasteStart is an internal sentinel indicating the start of a bracketed paste.
 type pasteStart struct{}
 
 func (p *Parser) parsePaste(out []any) (_ []any, more bool) {
 	end := bytes.Index(p.buf, []byte(pasteEndSeq))
 	if start := bytes.Index(p.buf, []byte(pasteStartSeq)); start >= 0 && (end < 0 || start < end) {
-		// A new paste began, so the terminal has never ended this one.
+		// A nested paste start implies the previous paste end marker was lost.
 		p.paste.Write(p.buf[:start])
 		p.buf = p.buf[start:]
 		return p.endPaste(out), true
@@ -245,7 +246,7 @@ func (p *Parser) parsePaste(out []any) (_ []any, more bool) {
 		p.buf = p.buf[end+len(pasteEndSeq):]
 		return p.endPaste(out), true
 	}
-	// The last bytes may be the first ones of a mark.
+	// Keep up to len(pasteEndSeq)-1 trailing bytes in case they begin a paste marker.
 	if cut := len(p.buf) - (len(pasteEndSeq) - 1); cut > 0 {
 		p.paste.Write(p.buf[:cut])
 		p.buf = p.buf[cut:]
@@ -253,7 +254,7 @@ func (p *Parser) parsePaste(out []any) (_ []any, more bool) {
 	return p.splitPaste(out), false
 }
 
-// splitPaste returns text of a long paste ahead of its end.
+// splitPaste flushes full maxPaste-sized chunks while keeping UTF-8 runes and CRLF pairs intact.
 func (p *Parser) splitPaste(out []any) []any {
 	for p.paste.Len() > maxPaste {
 		data := p.paste.Bytes()
@@ -274,7 +275,7 @@ func (p *Parser) splitPaste(out []any) []any {
 	return out
 }
 
-// endPaste returns the rest of the paste. One without any text is an event as well.
+// endPaste flushes the remaining paste text and resets paste state, emitting an empty event for empty pastes.
 func (p *Parser) endPaste(out []any) []any {
 	out = p.splitPaste(out)
 	if p.paste.Len() > 0 || !p.pasteSplit {
@@ -289,7 +290,7 @@ func (p *Parser) endPaste(out []any) []any {
 	return out
 }
 
-// skipKind is a kind of string that was too long, by how it ends.
+// skipKind identifies the terminator rule used when discarding an oversized sequence.
 type skipKind uint8
 
 const (
@@ -299,10 +300,10 @@ const (
 	skipCSI
 )
 
-// overflow has the parser drop the rest of a string.
+// overflow is an internal sentinel that switches the parser into discard mode for an oversized sequence.
 type overflow struct{ rest skipKind }
 
-// skipRest drops bytes up to the end of the string that was too long, and reports whether that was there.
+// skipRest discards bytes through the end of an oversized sequence and reports whether the terminator was found.
 func (p *Parser) skipRest() (more bool) {
 	n, done := p.skip.end(p.buf)
 	p.buf = p.buf[n:]
@@ -312,7 +313,7 @@ func (p *Parser) skipRest() (more bool) {
 	return done
 }
 
-// end returns how many bytes of b belong to a string of kind k, and whether it ends there.
+// end returns the number of bytes in b belonging to an oversized sequence of kind k and whether it terminated.
 func (k skipKind) end(b []byte) (n int, done bool) {
 	for i, c := range b {
 		switch {
@@ -329,14 +330,13 @@ func (k skipKind) end(b []byte) (n int, done bool) {
 			}
 			return i, true
 		case c < 0x20 || c == 0x7f || c > 0x7f && k == skipCSI:
-			// No reply has such a byte, so all of it was typed. This is the first key that cannot belong to it.
+			// Control bytes do not occur inside replies; stop discarding before this byte.
 			return i, true
 		}
 	}
 	return len(b), false
 }
 
-// stamp sets the time of all events in out.
 func stamp(out []any, at time.Time) {
 	for _, msg := range out {
 		switch msg := msg.(type) {

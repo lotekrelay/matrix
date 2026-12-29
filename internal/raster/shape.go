@@ -9,16 +9,16 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Vec is a point in pixels, which may lie between them. Whole numbers are the corners of pixels.
+// Vec is a 2D point in pixel coordinates, where integer values fall on pixel corners.
 type Vec struct {
 	X float64
 	Y float64
 }
 
-// Shape is an outline to [Fill] or [Stroke].
+// Shape describes a geometric primitive passed to [Fill] or [Stroke].
 type Shape struct {
 	kind    shapeKind
-	a, b    Vec // The ends of a line, two corners of a rectangle, or the center of a circle in a.
+	a, b    Vec // Line endpoints, rectangle opposite corners, or circle center (in a).
 	radius  float64
 	corners []Vec
 }
@@ -32,22 +32,22 @@ const (
 	shapePolygon
 )
 
-// Line returns the line from a to b.
+// Line returns a line segment [Shape] from a to b.
 func Line(a, b Vec) Shape {
 	return Shape{kind: shapeLine, a: a, b: b}
 }
 
-// Rect returns the rectangle with the corners a and b.
+// Rect returns an axis-aligned rectangle [Shape] with opposite corners a and b.
 func Rect(a, b Vec) Shape {
 	return Shape{kind: shapeRect, a: a, b: b}
 }
 
-// Circle returns the circle around center.
+// Circle returns a circle [Shape] with the given center and radius.
 func Circle(center Vec, radius float64) Shape {
 	return Shape{kind: shapeCircle, a: center, radius: radius}
 }
 
-// Polygon returns the closed shape with the given corners.
+// Polygon returns a closed polygon [Shape] with the given vertices.
 func Polygon[V ~struct {
 	X float64
 	Y float64
@@ -59,7 +59,7 @@ func Polygon[V ~struct {
 	return s
 }
 
-// Fill lays c over the inside of shape. A line has none, and what a polygon encloses twice is outside of it.
+// Fill composites c over the interior of shape. Lines have no interior, and polygons use the even-odd fill rule.
 func Fill(fb *image.NRGBA, shape Shape, c style.Color) {
 	px := channels(c)
 	if px.A == 0 || !shape.sane() {
@@ -87,7 +87,7 @@ func Fill(fb *image.NRGBA, shape Shape, c style.Color) {
 	}
 }
 
-// Stroke lays c over the outline of shape, width pixels wide. Lines have round ends.
+// Stroke composites c along the outline of shape with the given stroke width in pixels. Lines use round caps.
 func Stroke(fb *image.NRGBA, shape Shape, width float64, c style.Color) {
 	px := channels(c)
 	if px.A == 0 || !(width > 0) || !shape.sane() {
@@ -131,7 +131,7 @@ func Stroke(fb *image.NRGBA, shape Shape, width float64, c style.Color) {
 	}
 }
 
-// sane reports whether the coordinates of s are numbers in the range that can be drawn.
+// sane reports whether all coordinates and radii of s are finite and within maxCoordinate.
 func (s *Shape) sane() bool {
 	for _, v := range [...]float64{s.a.X, s.a.Y, s.b.X, s.b.Y, s.radius} {
 		if !(math.Abs(v) <= maxCoordinate) {
@@ -146,7 +146,7 @@ func (s *Shape) sane() bool {
 	return true
 }
 
-// distinct returns corners without those that repeat the one before them.
+// distinct removes consecutive duplicate vertices (including wrap-around duplicates).
 func distinct(corners []Vec) []Vec {
 	out := make([]Vec, 0, len(corners))
 	for _, v := range corners {
@@ -160,7 +160,7 @@ func distinct(corners []Vec) []Vec {
 	return out
 }
 
-// fillRect lays c over the rectangle with the corners a and b.
+// fillRect composites c over the axis-aligned rectangle between a and b with analytical edge anti-aliasing.
 func fillRect(fb *image.NRGBA, a, b Vec, c color.NRGBA) {
 	lo := Vec{max(min(a.X, b.X), float64(fb.Rect.Min.X)), max(min(a.Y, b.Y), float64(fb.Rect.Min.Y))}
 	hi := Vec{min(max(a.X, b.X), float64(fb.Rect.Max.X)), min(max(a.Y, b.Y), float64(fb.Rect.Max.Y))}
@@ -168,12 +168,12 @@ func fillRect(fb *image.NRGBA, a, b Vec, c color.NRGBA) {
 		return
 	}
 	x0, x1 := int(math.Floor(lo.X)), int(math.Ceil(hi.X))
-	// The columns that are covered all the way are those from in0 to in1. There are none of them if in0 >= in1.
+	// Columns [in0, in1) have full horizontal coverage (empty when in0 >= in1).
 	in0, in1 := int(math.Ceil(lo.X)), int(math.Floor(hi.X))
 	for y := int(math.Floor(lo.Y)); float64(y) < hi.Y; y++ {
 		tall := min(hi.Y, float64(y+1)) - max(lo.Y, float64(y))
 		row := run(fb, x0, x1, y)
-		if in0 > in1 { // Both sides are in the same column.
+		if in0 > in1 { // Left and right edges fall inside the same pixel column.
 			over(row, faded(c, tall*(hi.X-lo.X)))
 			continue
 		}
@@ -187,7 +187,7 @@ func fillRect(fb *image.NRGBA, a, b Vec, c color.NRGBA) {
 	}
 }
 
-// strokeLine lays c over the line from a to b with round ends, half a pixel width to each side of it.
+// strokeLine composites a round-capped segment of half-width half from a to b.
 func strokeLine(fb *image.NRGBA, a, b Vec, half float64, c color.NRGBA) {
 	r := beginRaster(fb.Rect, half, a, b)
 	defer r.release()
@@ -199,7 +199,7 @@ func strokeLine(fb *image.NRGBA, a, b Vec, half float64, c color.NRGBA) {
 	r.paint(fb, c, false)
 }
 
-// faded returns c with the alpha of a pixel that it covers a share of.
+// faded scales c's alpha by coverage fraction share (clamped to 1).
 func faded(c color.NRGBA, share float64) color.NRGBA {
 	c.A = uint8(float64(c.A)*min(share, 1) + 0.5)
 	return c

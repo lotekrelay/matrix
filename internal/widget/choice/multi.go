@@ -16,10 +16,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// multiRows is how many options a multi-select shows where nothing says how high it is.
+// multiRows is the default visible row count when no height is specified.
 const multiRows = 6
 
-// MultiSelectProps are the props of a component.MultiSelect.
+// MultiSelectProps holds the props for component.MultiSelect.
 type MultiSelectProps[T comparable, C any, E widget.EntryShape[C]] struct {
 	widget.Field[[]T]
 	Choices[T, C, E]
@@ -28,7 +28,7 @@ type MultiSelectProps[T comparable, C any, E widget.EntryShape[C]] struct {
 	OnSubmit func(value []T)
 }
 
-// MultiSelect is component.MultiSelect.
+// MultiSelect renders a component.MultiSelect.
 func MultiSelect[T comparable, C any, E widget.EntryShape[C]](p MultiSelectProps[T, C, E]) *element.Element {
 	return widget.Render("MultiSelect", p.Key, renderMultiSelect[T, C, E], p)
 }
@@ -60,7 +60,7 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 	at := r.at(marked, -1)
 	shown := r.key(at)
 	if marked == "" && r.search == "" && shown != typedKey {
-		shown = "" // Nobody has been there yet.
+		shown = "" // Leave no row highlighted until the user navigates or searches.
 	}
 	is := make(map[T]bool, len(chosen))
 	for _, value := range chosen {
@@ -156,7 +156,7 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 		}
 	})
 	var top, status, none element.Node
-	around := 0 // Lines that are not rows.
+	around := 0 // Non-row chrome lines (filter bar and status bar).
 	if p.Filter.Show {
 		top = find.line(th, &words)
 		around++
@@ -172,7 +172,7 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 		none = nothing(th, p.Filter.Empty, words.NoMatches)
 	}
 
-	// The panel is the control as a whole, which is what the user leaves. The list in it has the focus.
+	// Split outer panel chrome from the focusable inner list.
 	panel, props := panelOf(&k.Props, th, grows)
 	switch {
 	case k.Height != style.Auto || k.MaxHeight != style.Auto || panel.FlexGrow > 0:
@@ -208,8 +208,8 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 	return k.Frame(widget.Host("MultiSelect", panel, top, none, view, status))
 }
 
-// count returns how many options are chosen, next to how many there have to be or can be. What an error says
-// already is not said again.
+// count renders the selection count status line alongside min/max limits.
+// When failed is true, validation bounds are omitted to avoid repeating the field error.
 func (p *MultiSelectProps[T, C, E]) count(th *style.Theme, words *widget.Words, n int, failed bool) *element.Element {
 	switch {
 	case n < p.Min && !failed:
@@ -220,9 +220,8 @@ func (p *MultiSelectProps[T, C, E]) count(th *style.Theme, words *widget.Words, 
 	return widget.Line(words.Selected(n), widget.Quiet(th))
 }
 
-// checkBox returns what an option has before it: sign in the tone, which is that of a checkbox, or what stands for
-// something else that choosing the option does. The options of a list are right below each other, where boxes would
-// run into a bar, so one that is chosen has the sign alone, as in a menu, and the others have its room.
+// checkBox renders a single-cell selection indicator before an option.
+// Adjacent list rows omit box borders so stacked indicators do not merge into a vertical bar.
 func checkBox(th *style.Theme, tone style.Tone, sign string, off, invalid bool) *element.Element {
 	ink := style.Ink{FG: widget.Accent(th, tone, style.Primary), Attrs: style.Bold}
 	switch {
@@ -235,9 +234,7 @@ func checkBox(th *style.Theme, tone style.Tone, sign string, off, invalid bool) 
 		widget.Fixed(sign, ink))
 }
 
-// panelOf takes the props of a control apart that has a list and more around it: panel is for all of it, and rows for
-// the list, which has the focus. With grows the panel takes the room that there is.
-// edges returns the lines that the panel of a control takes up around its rows.
+// edges returns the vertical border height (top plus bottom) around a panel's rows.
 func edges(th *style.Theme) int {
 	if th.Density == style.Compact {
 		return 0
@@ -245,11 +242,13 @@ func edges(th *style.Theme) int {
 	return 2
 }
 
+// panelOf splits widget props into outer panel chrome and focusable inner list
+// props. When grows is true, the panel expands to fill available space.
 func panelOf(k *widget.Props, th *style.Theme, grows bool) (panel, rows widget.Props) {
 	look := style.Style{MinHeight: style.Zero}
 	if k.Material == style.MaterialAuto {
-		// This is the color of a well without a surface that lights up. As that of a text field, it begins and ends
-		// half a line from what is in it, where there is room for that.
+		// Use recessed panel background without focus highlight; add half-cell
+		// vertical padding when theme density allows.
 		look.BG, _, _ = th.Paint(style.Surface{Material: style.Panel, Elevation: -1}, 0)
 		if edges(th) > 0 {
 			look.Border = style.Border{Frame: style.FramePad}

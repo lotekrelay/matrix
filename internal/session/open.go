@@ -8,9 +8,9 @@ import (
 	"unicode"
 )
 
-// Open opens address with the program that the user has for it. It returns once that is started. The address must have
-// a scheme, such as https or mailto. A file can be a program, which some systems run, so an address that comes from
-// elsewhere is for the caller to check.
+// Open launches the system handler for address and returns once the handler starts.
+// address must include a URL scheme such as https or mailto. Callers should validate
+// untrusted addresses before calling Open, because file URLs may execute programs on some systems.
 func Open(address string) error {
 	if strings.ContainsFunc(address, unicode.IsControl) {
 		return errors.New("matrix: opening a URL: it has control characters")
@@ -19,7 +19,7 @@ func Open(address string) error {
 	if err != nil {
 		return fmt.Errorf("matrix: opening a URL: %w", err)
 	}
-	// A scheme of one letter is a drive.
+	// Reject single-letter schemes (such as Windows drive letters).
 	if len(u.Scheme) < 2 {
 		return fmt.Errorf("matrix: opening a URL: %q has no scheme", address)
 	}

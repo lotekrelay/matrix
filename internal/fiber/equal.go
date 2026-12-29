@@ -7,18 +7,19 @@ import (
 	"unsafe"
 )
 
-// Equal compares two values by their content, except for pointers, channels and functions, which are compared by
-// identity. NaN is equal to itself, and a nil slice or map is not equal to an empty one. An [Equaler] compares itself.
+// Equal compares a and b by value, except pointers, channels, and functions,
+// which are compared by identity. NaN equals NaN, nil slices and maps do not
+// equal empty ones, and values implementing [Equaler] use their EqualTo method.
 func Equal(a, b any) bool {
 	return equalAt(a, b, 0)
 }
 
-// Equaler is a value that knows better than [Equal] whether another one of its type is equal to it.
+// Equaler is implemented by types that define custom equality semantics for [Equal].
 type Equaler interface {
 	EqualTo(other any) bool
 }
 
-// maxEqualDepth ends the comparison of values that contain themselves.
+// maxEqualDepth bounds recursion for cyclic data structures.
 const maxEqualDepth = 64
 
 func equalAt(a, b any, depth int) bool {
@@ -42,15 +43,15 @@ func equalAt(a, b any, depth int) bool {
 	return comparerOf(t).equal(inside(&a, t), inside(&b, t), depth)
 }
 
-// inside returns the address of the value of type t in v.
+// inside returns a pointer to the payload of type t stored in interface v.
 func inside(v *any, t reflect.Type) unsafe.Pointer {
 	word := &(*[2]unsafe.Pointer)(unsafe.Pointer(v))[1]
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Map, reflect.UnsafePointer:
-		return unsafe.Pointer(word) // The interface has the value itself.
+		return unsafe.Pointer(word) // Interface data word holds the pointer directly.
 	case reflect.Struct, reflect.Array:
 		if t.Size() == unsafe.Sizeof(uintptr(0)) {
-			// The interface has the value itself if that is a pointer in a wrapper, which is up to the compiler.
+			// Pointer-shaped single-word structs and arrays may be stored directly in the interface data word.
 			own := reflect.New(t)
 			own.Elem().Set(reflect.ValueOf(*v))
 			return own.UnsafePointer()
@@ -59,13 +60,13 @@ func inside(v *any, t reflect.Type) unsafe.Pointer {
 	return *word
 }
 
-// comparer compares two values of one type by their addresses.
+// comparer compares two values of the same type given their memory addresses.
 type comparer struct {
 	equal  func(a, b unsafe.Pointer, depth int) bool
-	memory bool // Values are equal if and only if their memory is.
+	memory bool // True when byte-for-byte comparison is exact.
 }
 
-var comparers sync.Map // Has a *comparer for every reflect.Type that was compared.
+var comparers sync.Map // map[reflect.Type]*comparer
 
 func comparerOf(t reflect.Type) *comparer {
 	if known, ok := comparers.Load(t); ok {
@@ -149,7 +150,7 @@ func compareFields(t reflect.Type) *comparer {
 		memory = memory && c.memory
 		size += f.Type.Size()
 	}
-	if memory && size == t.Size() { // Without padding, which can have anything in it.
+	if memory && size == t.Size() { // No padding bytes that could hold arbitrary memory.
 		return compareMemory(size)
 	}
 	return &comparer{equal: func(a, b unsafe.Pointer, depth int) bool {
@@ -163,12 +164,12 @@ func compareFields(t reflect.Type) *comparer {
 	}}
 }
 
-// A type can contain itself by way of a slice, a map or an interface, so these look up what is in them only when they
-// are compared.
+// Slices, maps, and interfaces can form recursive types, so their element
+// comparers are resolved lazily during comparison.
 
 func compareSlices(elem reflect.Type) *comparer {
 	return &comparer{equal: func(a, b unsafe.Pointer, depth int) bool {
-		// The header of a slice is the same whatever is in it.
+		// All slice headers share the same memory layout regardless of element type.
 		x, y := *(*[]struct{})(a), *(*[]struct{})(b)
 		if len(x) != len(y) || (x == nil) != (y == nil) {
 			return false
@@ -224,7 +225,7 @@ func compareInterfaces(t reflect.Type) *comparer {
 	}}
 }
 
-// loader returns a function that returns the value of type t at an address.
+// loader returns a function that boxes the value of type t at address p as an any.
 func loader(t reflect.Type) func(p unsafe.Pointer) any {
 	if t == reflect.TypeFor[any]() {
 		return func(p unsafe.Pointer) any { return *(*any)(p) }

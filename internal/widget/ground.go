@@ -9,7 +9,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ground is the surface that a component is on, if that is one of the kit. The zero ground is the page.
+// ground describes the enclosing surface provided to descendants. The zero value represents the page background.
 type ground struct {
 	fill  style.Color
 	level style.Elevation
@@ -17,21 +17,22 @@ type ground struct {
 
 var groundContext = state.NewContext(ground{})
 
-// bandShare is how much of black or white a band takes on over what it is on.
+// bandShare is the mix ratio used to tint a contrasting band over its background surface.
 const bandShare = 0.05
 
-// OnSurface returns children for an element that has the style look, with which they can stand out from it.
+// OnSurface provides the resolved surface background and elevation of look to children via context.
 func OnSurface(th *style.Theme, look *style.Style, children ...element.Node) *element.Element {
 	fill, _, _ := th.Paint(look.Surface, 0)
 	fill = cmp.Or(look.BG, fill)
 	if fill == style.NoColor || look.BG == style.NoColor && look.Material >= style.Glass {
-		return element.Fragment(children...) // What is around it shows through.
+		return element.Fragment(children...) // Transparent or translucent surfaces inherit the outer ground.
 	}
 	return element.Provide(groundContext, ground{fill, look.Elevation}, children...)
 }
 
-// Ground returns the color of what a component is on: that of the surface around it, or of the page. Something that
-// stays in place while what is below it scrolls has it, so that nothing shows through. It is not a hook.
+// Ground returns the effective background color behind a component: the nearest
+// enclosing surface fill, or th.BG on the page. Sticky elements use it as an
+// opaque fill while content scrolls beneath them. Ground is not a hook.
 func Ground(c *state.Ctx, th *style.Theme) style.Color {
 	if on := state.Use(c, groundContext); on.fill != style.NoColor {
 		return on.fill
@@ -39,20 +40,21 @@ func Ground(c *state.Ctx, th *style.Theme) style.Color {
 	return th.BG
 }
 
-// Band returns the color of a line that stands out from what a component is on, such as the headings of a table, or a
-// row under the mouse. It is not a hook.
+// Band returns a subtle contrasting fill over the enclosing surface, used for
+// table headers and hovered rows. Band is not a hook.
 func Band(c *state.Ctx, th *style.Theme) style.Color {
 	on := state.Use(c, groundContext)
 	if on.fill == style.NoColor {
-		// On the page, that is what a button has which is out of use.
+		// On the bare page, reuse the disabled solid surface fill.
 		fill, _, _ := th.Paint(style.Surface{Material: style.Solid}, style.Disabled)
 		return fill
 	}
 	return style.Mix(on.fill, style.Color(chroma.InkOn(uint64(on.fill))), bandShare)
 }
 
-// Above returns the level of something that is to stand out from what it is on, such as a button. On the page it is not
-// set, and in Pixel Mode neither, where the shape shows it. It is not a hook.
+// Above returns an elevation one step above the enclosing surface so controls
+// such as buttons remain distinct. It returns 0 on the page background and in
+// Pixel Mode, where borders and shadows provide separation. Above is not a hook.
 func Above(c *state.Ctx, th *style.Theme) style.Elevation {
 	on := state.Use(c, groundContext)
 	if on.fill == style.NoColor || th.Render == style.PixelMode {

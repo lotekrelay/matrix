@@ -13,36 +13,37 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// TB is what this package needs of a [*testing.T], a [*testing.B] or a [*testing.F].
+// TB is the subset of [*testing.T], [*testing.B], and [*testing.F] required by this package.
 type TB interface {
 	Helper()
 	Fatalf(format string, args ...any)
 	Cleanup(func())
 }
 
-// Options configures [Render], [Run] and [NewStage]. It has all that a program can be given. A nil *Options is a
-// terminal of 80 by 24 cells that can do everything but show images.
+// Options configures [Render], [Run], and [NewStage]. A nil *Options defaults to an 80x24 terminal supporting all
+// capabilities except graphics.
 type Options struct {
 	app.Options
-	Terminal *Terminal // Terminal to run on; nil is one of its own.
-	Clock    *Clock    // Clock to run on; nil is one of its own.
-	Probe    bool      // Has the program ask the terminal what it can do.
+	Terminal *Terminal // Terminal to attach; nil creates a new in-memory terminal.
+	Clock    *Clock    // Clock to use; nil creates a new deterministic clock.
+	Probe    bool      // Enables terminal capability probing on startup.
 }
 
-// Query describes an element to look for. Fields that are not set do not matter.
+// Query matches mounted elements by one or more criteria. Zero-valued fields are ignored.
 type Query struct {
-	ID    string      // Its ID.
-	Role  string      // What it is, as an ARIA role.
-	Label string      // What it is called.
-	Text  string      // Text that it contains.
-	State style.State // States that it is in, among others.
+	ID    string      // Exact element ID.
+	Role  string      // ARIA role.
+	Label string      // Accessible label.
+	Text  string      // Substring contained in rendered text.
+	State style.State // Required state flags (all specified flags must be set).
 }
 
-// Harness is a tree that is mounted without a terminal. What it is told to do is done and drawn when the call returns,
-// except for work on other goroutines, such as that of a state.Action. For that there is [Harness.WaitFor].
+// Harness drives a mounted component tree synchronously without a real terminal. Actions flush and paint before
+// returning, except asynchronous work on background goroutines (such as a state.Action), which can be awaited with
+// [Harness.WaitFor].
 type Harness struct{ h *harness.Harness }
 
-// Render mounts node until the end of the test.
+// Render mounts node in a new [Harness] and registers automatic cleanup on tb.
 func Render(tb TB, node element.Node, opts *Options) *Harness {
 	tb.Helper()
 	o := cmp.Or(opts, new(Options))
@@ -52,153 +53,153 @@ func Render(tb TB, node element.Node, opts *Options) *Harness {
 	})}
 }
 
-// Root returns the root that the tree is mounted in.
+// Root returns the mounted [app.Root].
 func (h *Harness) Root() *app.Root {
 	return h.h.Root()
 }
 
-// Clock returns the clock that the tree runs on.
+// Clock returns the [Clock] driving h.
 func (h *Harness) Clock() *Clock {
 	return &Clock{h.h.Clock()}
 }
 
-// Terminal returns the terminal that the tree is drawn to.
+// Terminal returns the in-memory [Terminal] attached to h.
 func (h *Harness) Terminal() *Terminal {
 	return &Terminal{h.h.Terminal()}
 }
 
-// Screen returns what is on the screen.
+// Screen returns the current rendered frame buffer.
 func (h *Harness) Screen() *graphics.Buffer {
 	return h.h.Screen()
 }
 
-// Get returns the element that q describes. It fails the test if there is none, or more than one.
+// Get returns the unique element matching q, failing the test if zero or multiple elements match.
 func (h *Harness) Get(q Query) *element.Host {
 	h.h.Helper()
 	return h.h.Get(harness.Query(q))
 }
 
-// Find returns all elements that q describes, in the order of the tree.
+// Find returns all elements matching q in tree order.
 func (h *Harness) Find(q Query) []*element.Host {
 	h.h.Helper()
 	return h.h.Find(harness.Query(q))
 }
 
-// ExpectText fails the test if want is not on the screen.
+// ExpectText fails the test if want does not appear on the screen.
 func (h *Harness) ExpectText(want string) {
 	h.h.Helper()
 	h.h.ExpectText(want)
 }
 
-// Render shows node in place of what was mounted.
+// Render replaces the mounted tree with node and repaints.
 func (h *Harness) Render(node element.Node) {
 	h.h.Helper()
 	h.h.Render(node)
 }
 
-// Act runs fn and draws what comes of it, for changes that do not come from input. It is React's act.
+// Act executes fn and flushes resulting updates and paint, analogous to React's act.
 func (h *Harness) Act(fn func()) {
 	h.h.Helper()
 	h.h.Act(fn)
 }
 
-// Dispatch sends ev through the tree.
+// Dispatch delivers ev into the mounted tree.
 func (h *Harness) Dispatch(ev event.Event) {
 	h.h.Helper()
 	h.h.Dispatch(ev)
 }
 
-// Type presses and releases the key for each character of text.
+// Type synthesizes key press and release events for each character in text.
 func (h *Harness) Type(text string) {
 	h.h.Helper()
 	h.h.Type(text)
 }
 
-// Press presses the key that pattern describes, as [event.KeyEvent.Matches] has it.
+// Press synthesizes a key press matching pattern (using [event.KeyEvent.Matches] syntax).
 func (h *Harness) Press(pattern string) {
 	h.h.Helper()
 	h.h.Press(pattern)
 }
 
-// Release lets go of the key that pattern describes.
+// Release synthesizes a key release matching pattern.
 func (h *Harness) Release(pattern string) {
 	h.h.Helper()
 	h.h.Release(pattern)
 }
 
-// Click clicks in the middle of host.
+// Click clicks the center cell of host.
 func (h *Harness) Click(host *element.Host) {
 	h.h.Helper()
 	h.h.Click(host)
 }
 
-// ClickAt clicks on a cell.
+// ClickAt clicks the cell at coordinate at.
 func (h *Harness) ClickAt(at style.Point) {
 	h.h.Helper()
 	h.h.ClickAt(at)
 }
 
-// MoveMouse moves the mouse to a cell.
+// MoveMouse moves the mouse pointer to cell to.
 func (h *Harness) MoveMouse(to style.Point) {
 	h.h.Helper()
 	h.h.MoveMouse(to)
 }
 
-// Drag moves the mouse from one cell to another with the left button held.
+// Drag drags the mouse from from to to while holding the primary button.
 func (h *Harness) Drag(from, to style.Point) {
 	h.h.Helper()
 	h.h.Drag(from, to)
 }
 
-// Drop drops files from outside on a cell.
+// Drop simulates dropping external files onto cell at.
 func (h *Harness) Drop(at style.Point, files ...event.File) {
 	h.h.Helper()
 	h.h.Drop(at, files...)
 }
 
-// Wheel turns the wheel over a cell, to scroll by delta.
+// Wheel dispatches a mouse wheel scroll event of delta at cell at.
 func (h *Harness) Wheel(at, delta style.Point) {
 	h.h.Helper()
 	h.h.Wheel(at, delta)
 }
 
-// Paste pastes text.
+// Paste dispatches a bracketed paste event containing text.
 func (h *Harness) Paste(text string) {
 	h.h.Helper()
 	h.h.Paste(text)
 }
 
-// Resize gives the terminal another size.
+// Resize changes the simulated terminal size and re-renders.
 func (h *Harness) Resize(size style.Size) {
 	h.h.Helper()
 	h.h.Resize(size)
 }
 
-// Advance moves the clock on by d, frame by frame.
+// Advance steps the clock forward by d one frame at a time.
 func (h *Harness) Advance(d time.Duration) {
 	h.h.Helper()
 	h.h.Advance(d)
 }
 
-// WaitFor waits for work on other goroutines until ok returns true. It fails the test if that takes longer than timeout.
+// WaitFor polls until ok returns true, failing the test if timeout expires first.
 func (h *Harness) WaitFor(ok func() bool, timeout time.Duration) {
 	h.h.Helper()
 	h.h.WaitFor(ok, timeout)
 }
 
-// Unmount unmounts the tree before the test is over.
+// Unmount tears down the mounted tree before test cleanup runs.
 func (h *Harness) Unmount() {
 	h.h.Helper()
 	h.h.Unmount()
 }
 
-// Live is a program that runs on goroutines of its own, reading and writing bytes as it does in a terminal.
+// Live runs a Matrix application asynchronously in background goroutines over an in-memory terminal byte stream.
 type Live struct {
 	l  *harness.Live
 	vt *VT
 }
 
-// Run runs node until the end of the test.
+// Run starts node as a [Live] application and registers automatic teardown on tb.
 func Run(tb TB, node element.Node, opts *Options) *Live {
 	tb.Helper()
 	o, screen := cmp.Or(opts, new(Options)), NewVT(style.Size{})
@@ -208,69 +209,69 @@ func Run(tb TB, node element.Node, opts *Options) *Live {
 	}, screen.m), screen}
 }
 
-// Root returns the root of the program.
+// Root returns the running [app.Root].
 func (l *Live) Root() *app.Root {
 	return l.l.Root()
 }
 
-// Terminal returns the terminal that the program runs on.
+// Terminal returns the in-memory [Terminal] attached to l.
 func (l *Live) Terminal() *Terminal {
 	return &Terminal{l.l.Terminal()}
 }
 
-// Input sends bytes to the program as if the terminal did.
+// Input writes raw terminal bytes into the program's input stream.
 func (l *Live) Input(data string) {
 	l.l.Input(data)
 }
 
-// Screen returns what the terminal shows by now.
+// Screen flushes pending terminal output into the emulator and returns the current [VT] state.
 func (l *Live) Screen() *VT {
 	l.l.Show()
 	return l.vt
 }
 
-// Resize gives the terminal another size.
+// Resize resizes the simulated terminal.
 func (l *Live) Resize(size style.Size) {
 	l.l.Resize(size)
 }
 
-// WaitFor waits until ok returns true, and fails the test if that takes longer than timeout.
+// WaitFor polls until ok returns true, failing the test if timeout expires first.
 func (l *Live) WaitFor(ok func() bool, timeout time.Duration) {
 	l.l.Helper()
 	l.l.WaitFor(ok, timeout)
 }
 
-// WaitText waits until want is on the screen.
+// WaitText waits until want appears on the simulated screen.
 func (l *Live) WaitText(want string) {
 	l.l.Helper()
 	l.l.WaitText(want)
 }
 
-// Wait waits for the program to end by itself, and returns its error.
+// Wait blocks up to timeout for the program to exit on its own and returns its exit error.
 func (l *Live) Wait(timeout time.Duration) error {
 	l.l.Helper()
 	return l.l.Wait(timeout)
 }
 
-// Stop ends the program and returns its error.
+// Stop shuts down the program and returns its exit error.
 func (l *Live) Stop() error {
 	l.l.Helper()
 	return l.l.Stop()
 }
 
-// Stage checks that what a terminal shows after a frame is what was drawn. It has a [Harness] draw to a [VT].
+// Stage pairs a [Harness] with a [VT] emulator to verify that terminal escape output reproduces the painted buffer.
 type Stage struct {
-	Harness *Harness     // The harness, from the first frame on.
-	VT      *VT          // The terminal.
-	Node    element.Node // What to draw.
-	Height  int          // Rows to draw it in.
-	CaretAt *style.Point // Where the caret has to be; nil is nowhere.
-	Caret   style.Caret  // How it has to look.
+	Harness *Harness     // Underlying harness, populated after the first Frame call.
+	VT      *VT          // Target virtual terminal emulator.
+	Node    element.Node // Root node rendered on each Frame call.
+	Height  int          // Viewport height in rows.
+	CaretAt *style.Point // Expected cursor position, or nil if hidden.
+	Caret   style.Caret  // Expected cursor appearance.
 
 	s *harness.Stage
 }
 
-// NewStage returns a stage on vt with nothing on it.
+// NewStage creates a [Stage] targeting vt.
 func NewStage(tb TB, vt *VT, opts *Options) *Stage {
 	o, s := cmp.Or(opts, new(Options)), &Stage{VT: vt, Height: vt.H}
 	s.s = harness.NewStage(tb, harness.Options{
@@ -284,24 +285,24 @@ func NewStage(tb TB, vt *VT, opts *Options) *Stage {
 	return s
 }
 
-// Frame draws Node, and returns the output that the terminal got for it.
+// Frame renders Node, feeds the emitted bytes into VT, and returns the raw output.
 func (s *Stage) Frame() string {
 	s.s.Helper()
 	return s.s.Frame()
 }
 
-// Redraw draws everything again, and returns the output for that.
+// Redraw forces a full repaint, feeds the emitted bytes into VT, and returns the raw output.
 func (s *Stage) Redraw() string {
 	s.s.Helper()
 	return s.s.Redraw()
 }
 
-// Sync hands the terminal output that did not come from a frame, and returns it.
+// Sync feeds any non-frame terminal output into VT and returns the raw bytes.
 func (s *Stage) Sync() string {
 	return s.s.Sync()
 }
 
-// Mismatch returns how the terminal differs from what was drawn, with the stage from row top on, or "" if it does not.
+// Mismatch compares VT (starting at row top) against the painted buffer and returns a diff description, or "" if equal.
 func (s *Stage) Mismatch(top int) string {
 	return s.s.Mismatch(top)
 }

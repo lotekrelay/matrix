@@ -8,16 +8,17 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// quadrants are the characters from U+2596 on, by the quarters of the cell that they fill: one bit each, row by row.
+// quadrants maps U+2596..U+259F to 4-bit row-major quadrant coverage masks.
 var quadrants = [...]uint8{4, 8, 1, 13, 9, 7, 11, 2, 6, 14}
 
-// brailleDots are the places of the dots of a braille pattern, by the bits of its number.
+// brailleDots maps each bit of a Unicode braille offset (0..7) to its 2x4 grid position.
 var brailleDots = [8]image.Point{
 	{X: 0, Y: 0}, {X: 0, Y: 1}, {X: 0, Y: 2}, {X: 1, Y: 0}, {X: 1, Y: 1}, {X: 1, Y: 2}, {X: 0, Y: 3}, {X: 1, Y: 3},
 }
 
-// drawBlock draws r into cell if it is a character that has to fit its cell exactly, for a picture or a frame to have
-// no gaps. It reports false for any other one.
+// drawBlock draws cell-aligned glyphs (box drawing, blocks, quadrants,
+// sextants, braille, and powerline caps) directly in pixel coordinates so
+// adjacent cells meet without gaps. It returns false for other runes.
 func (p *painter) drawBlock(cell image.Rectangle, r rune, c style.Color) bool {
 	w, h := cell.Dx(), cell.Dy()
 	part := func(x0, y0, x1, y1 int) {
@@ -45,7 +46,7 @@ func (p *painter) drawBlock(cell image.Rectangle, r rune, c style.Color) bool {
 	case r >= '▖' && r <= '▟':
 		p.drawMosaic(cell, quadrants[r-'▖'], 2, c)
 	case r >= 0x1FB00 && r <= 0x1FB3B:
-		// Sextants are in the order of the sixths that they fill, without the left and the right half.
+		// Unicode sextants enumerate 6-bit masks 1..62, omitting 0x15 (left half) and 0x2A (right half).
 		mask := uint8(r-0x1FB00) + 1
 		if mask >= 0x15 {
 			mask++
@@ -67,12 +68,12 @@ func (p *painter) drawBlock(cell image.Rectangle, r rune, c style.Color) bool {
 	return true
 }
 
-// blockEighths returns how many pixels n eighths of size are. It is always at least one.
+// blockEighths scales size by n/8 pixels, clamped to at least 1.
 func blockEighths(size, n int) int {
 	return max(1, size*n/8)
 }
 
-// drawMosaic fills the parts of cell that are in mask, of which there are two in each row.
+// drawMosaic fills the 2-by-rows subcells selected by mask.
 func (p *painter) drawMosaic(cell image.Rectangle, mask uint8, rows int, c style.Color) {
 	w, h := cell.Dx(), cell.Dy()
 	for i := range 2 * rows {
@@ -83,7 +84,6 @@ func (p *painter) drawMosaic(cell image.Rectangle, mask uint8, rows int, c style
 	}
 }
 
-// drawBraille draws the dots in mask.
 func (p *painter) drawBraille(cell image.Rectangle, mask uint8, c style.Color) {
 	w, h := float64(cell.Dx()), float64(cell.Dy())
 	radius := max(1.2, w*0.16)
@@ -98,7 +98,7 @@ func (p *painter) drawBraille(cell image.Rectangle, mask uint8, c style.Color) {
 	}
 }
 
-// drawCap draws the round end of a bar, which bulges to the left or to the right.
+// drawCap draws a rounded powerline half-pill cap curving left or right.
 func (p *painter) drawCap(cell image.Rectangle, left bool, c style.Color) {
 	radius := float64(cell.Dy()) / 2
 	x0, middle := float64(cell.Min.X), float64(cell.Min.Y)+radius

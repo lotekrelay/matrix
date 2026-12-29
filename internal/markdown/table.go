@@ -4,7 +4,7 @@ import (
 	"strings"
 )
 
-// startTable makes a table of the last line of a paragraph if the line is the row of dashes below its heading.
+// startTable converts the last line of paragraph into a table header if the current line is a matching delimiter row.
 func (p *blockParser) startTable(paragraph *node, depth int) *node {
 	align, ok := parseAlign(p.line[p.next:])
 	if !ok || len(paragraph.lines) == 0 {
@@ -23,8 +23,8 @@ func (p *blockParser) startTable(paragraph *node, depth int) *node {
 	return table
 }
 
-// startUnfinishedTable makes a table of the end of a paragraph that is going to be one: a line that starts with a pipe,
-// or a line with a pipe and some of the row of dashes below it.
+// startUnfinishedTable speculatively starts a table at the end of a streaming paragraph
+// when the trailing line starts with '|' or has a '|' header followed by a partial delimiter row.
 func (p *blockParser) startUnfinishedTable(paragraph *node) {
 	lines := paragraph.lines
 	i := len(lines) - 1
@@ -55,7 +55,7 @@ func (p *blockParser) startUnfinishedTable(paragraph *node) {
 	}
 }
 
-// replaceLastLine puts a table in the place of the last line of a paragraph, which is open.
+// replaceLastLine replaces the last line of open paragraph with a table node using header and align.
 func (p *blockParser) replaceLastLine(paragraph *node, header []string, align []Align) *node {
 	start := paragraph.lastStart
 	line := paragraph.end
@@ -66,13 +66,13 @@ func (p *blockParser) replaceLastLine(paragraph *node, header []string, align []
 		paragraph.end--
 		table = p.add(&node{})
 		table.start, table.line = start, line
-		table.sealed = never // On its own, the heading could be read as something else.
+		table.sealed = never // The header line was a paragraph continuation and may parse differently at offset 0.
 	}
 	table.kind, table.align, table.rows, table.openCell = Table, align, [][]string{header}, -1
 	return table
 }
 
-// addRow adds the line to a table. It returns nil if the table has become too large.
+// addRow parses line and appends it to table, returning nil if document-wide cell padding exceeds maxPaddedCells.
 func (p *blockParser) addRow(table *node, line string) *node {
 	cells, closed := splitRow(line)
 	missing := len(table.align) - len(cells)
@@ -90,7 +90,7 @@ func (p *blockParser) addRow(table *node, line string) *node {
 	return table
 }
 
-// parseAlign returns the alignment of the columns from the row of dashes below the heading of a table.
+// parseAlign parses a GFM table delimiter row into per-column alignments.
 func parseAlign(line string) ([]Align, bool) {
 	if strings.Trim(line, "|-: \t") != "" || strings.IndexByte(line, '-') < 0 {
 		return nil, false
@@ -123,14 +123,14 @@ func parseColumn(cell string) Align {
 	return AlignNone
 }
 
-// splitRow returns the cells of a row, and whether the last one has a pipe after it. A pipe after a backslash does not
-// end a cell, and neither does one in a code span.
+// splitRow splits a table row into trimmed cells and reports whether it ends with a closing pipe.
+// Escaped pipes and pipes inside code spans do not split cells.
 func splitRow(line string) (cells []string, closed bool) {
 	s := strings.Trim(line, " \t")
 	s = strings.TrimPrefix(s, "|")
 	var cell strings.Builder
 	ticks := tickIndex{text: s}
-	start := 0 // Of what is not in cell yet.
+	start := 0 // Start offset of uncopied slice in s.
 	flush := func(end int) {
 		cell.WriteString(s[start:end])
 		cells = append(cells, strings.Trim(cell.String(), " \t"))
@@ -148,7 +148,7 @@ func splitRow(line string) (cells []string, closed bool) {
 			length := runLength(s[i:])
 			i += length
 			if end := ticks.find(i, length); end >= 0 {
-				// The pipes in a code span may be escaped too.
+				// Unescape \| inside code spans per GFM table rules.
 				cell.WriteString(s[start:i])
 				cell.WriteString(strings.ReplaceAll(s[i:end], `\|`, "|"))
 				start = end

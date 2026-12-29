@@ -6,7 +6,7 @@ import (
 	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// linearLight is the linear value of each 8-bit sRGB channel.
+// linearLight maps each 8-bit sRGB channel value to linear light in [0, 1].
 var linearLight = func() (t [256]float64) {
 	for i := range t {
 		t[i] = srgbToLinear(float64(i) / 255)
@@ -14,12 +14,12 @@ var linearLight = func() (t [256]float64) {
 	return t
 }()
 
-// oklab is a color in the rectangular OKLab space.
+// oklab represents a color in rectangular OKLab coordinates.
 type oklab struct {
 	l, a, b float64
 }
 
-// labOf returns c in OKLab, by its sRGB channels unless it was made in OKLCH.
+// labOf converts c to OKLab directly from OKLCH if possible, or from sRGB otherwise.
 func labOf(c uint64) oklab {
 	if v := pack.ForScheme(c, true); pack.KindOf(v) == pack.ColorOKLCH {
 		return oklabOf(pack.OKLCHOf(v))
@@ -28,7 +28,7 @@ func labOf(c uint64) oklab {
 	return labOfLinear(linearLight[n.R], linearLight[n.G], linearLight[n.B])
 }
 
-// oklabOf returns the color with a lightness, a chroma and a hue in degrees.
+// oklabOf converts OKLCH coordinates (with hue h in degrees) to rectangular OKLab.
 func oklabOf(l, ch, h float64) oklab {
 	sin, cos := math.Sincos(h * math.Pi / 180)
 	return oklab{l: l, a: ch * cos, b: ch * sin}
@@ -45,7 +45,7 @@ func labOfLinear(r, g, b float64) oklab {
 	}
 }
 
-// polar returns the chroma and the hue of p. A grey has the hue 0.
+// polar returns p's chroma and hue in degrees, using hue 0 for achromatic colors.
 func (p oklab) polar() (ch, h float64) {
 	if ch = math.Hypot(p.a, p.b); ch > 1e-7 {
 		h = turn(math.Atan2(p.b, p.a) * 180 / math.Pi)
@@ -53,7 +53,7 @@ func (p oklab) polar() (ch, h float64) {
 	return ch, h
 }
 
-// srgb returns the 8-bit channels of p. What lies outside of sRGB has each linear channel cut off at its end.
+// srgb converts p to 8-bit sRGB channels, clamping out-of-gamut linear channels to [0, 1].
 func (p oklab) srgb() (r, g, b uint8) {
 	switch {
 	case p.l <= 0:
@@ -84,12 +84,12 @@ func linearToByte(v float64) uint8 {
 	return toByte(1.055*math.Pow(v, 1/2.4) - 0.055)
 }
 
-// toByte returns v in [0, 1] as a number from 0 to 255.
+// toByte clamps v to [0, 1] and rounds it to an 8-bit value in [0, 255].
 func toByte(v float64) uint8 {
 	return uint8(math.Round(unit(v) * 255))
 }
 
-// unit returns v within [0, 1], and 0 for what is not a number.
+// unit clamps v to [0, 1], mapping NaN to 0.
 func unit(v float64) float64 {
 	if v > 0 {
 		return min(v, 1)
@@ -97,7 +97,7 @@ func unit(v float64) float64 {
 	return 0
 }
 
-// turn returns the angle h in [0, 360), and 0 for what is not one.
+// turn wraps angle h in degrees into [0, 360), mapping NaN and Inf to 0.
 func turn(h float64) float64 {
 	if h = math.Mod(h, 360); h < 0 {
 		h += 360

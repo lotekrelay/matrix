@@ -9,7 +9,7 @@ import (
 )
 
 func openFiles() (master, slave *os.File, err error) {
-	// There is a /dev/ptmx only with a kernel module that few have loaded.
+	// Use posix_openpt directly because /dev/ptmx requires loading the optional pty kernel module.
 	fd, _, errno := unix.Syscall(unix.SYS_POSIX_OPENPT, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0, 0)
 	if errno != 0 {
 		return nil, nil, os.NewSyscallError("posix_openpt", errno)

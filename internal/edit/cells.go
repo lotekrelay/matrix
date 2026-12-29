@@ -9,15 +9,15 @@ import (
 	"github.com/lotekrelay/matrix/internal/uni"
 )
 
-// cell is a character and the cells that show it.
+// cell represents one grapheme cluster and its visual span within a row.
 type cell struct {
-	start, end int    // Its bytes in the value.
-	text       string // What shows it.
-	x, width   int    // Its cells in the row.
-	rtl        bool   // It runs right to left.
+	start, end int    // Byte range [start, end) in content.value.
+	text       string // Display string rendered for this cluster.
+	x, width   int    // Visual start column and cell width within the row.
+	rtl        bool   // Reports whether this cluster sits in a right-to-left bidi run.
 }
 
-// edge returns the column of the side where the character starts, or of the one where it ends.
+// edge returns the visual column of g's logical leading edge (end == false) or trailing edge (end == true).
 func (g *cell) edge(end bool) int {
 	if end != g.rtl {
 		return g.x + g.width
@@ -25,14 +25,14 @@ func (g *cell) edge(end bool) int {
 	return g.x
 }
 
-// reader finds the cells of rows. It remembers the direction of the text in the line that it has read last, as that
-// takes reading all of the line.
+// reader iterates visual cells within rows and caches bidi embedding levels
+// for the most recently inspected logical line.
 type reader struct {
 	content
 	mask     rune
-	from, to int     // The line that it has read.
-	levels   []uint8 // The level of each byte of it, if it is bidirectional.
-	ready    bool    // It has read one.
+	from, to int     // Byte bounds of the cached logical line.
+	levels   []uint8 // Per-byte bidi embedding levels for [from, to), or nil if purely LTR.
+	ready    bool    // Reports whether [from, to) has been analyzed.
 }
 
 func (r *reader) readLine(at int) {
@@ -45,8 +45,8 @@ func (r *reader) readLine(at int) {
 	}
 }
 
-// cells yields the characters of a row from left to right. It may leave out ones of the first skip bytes that take up a
-// cell each.
+// cells yields the clusters of row in visual left-to-right order.
+// For purely LTR rows, it may fast-skip up to skip leading single-cell ASCII bytes.
 func (r *reader) cells(in row, skip int) iter.Seq[cell] {
 	return func(yield func(cell) bool) {
 		r.readLine(in.start)
@@ -81,7 +81,7 @@ func (r *reader) cells(in row, skip int) iter.Seq[cell] {
 	}
 }
 
-// written yields the characters of a row in the order that they are written in, as if all of them ran left to right.
+// written yields the clusters of row in logical storage order, advancing x left to right.
 func (r *reader) written(in row, skip int) iter.Seq[cell] {
 	return func(yield func(cell) bool) {
 		rest := r.value[in.start:in.end]
@@ -102,7 +102,7 @@ func (r *reader) written(in row, skip int) iter.Seq[cell] {
 	}
 }
 
-// width returns the cells that a row takes up.
+// width returns the total display width of row in terminal cells.
 func (r *reader) width(in row) int {
 	width := 0
 	for g := range r.cells(in, in.end-in.start) {
@@ -111,8 +111,7 @@ func (r *reader) width(in row) int {
 	return width
 }
 
-// column returns the column of a caret at a place in a row: where the character after it starts, or where the last one
-// ends.
+// column returns the visual column for a caret at byte offset at within row.
 func (r *reader) column(in row, at int) int {
 	x := 0
 	for g := range r.cells(in, at-in.start) {
@@ -126,15 +125,15 @@ func (r *reader) column(in row, at int) int {
 	return x
 }
 
-// place returns the place of a caret at the left edge of the character in column x of a row, or at the end of the row
-// that x is beyond.
+// place returns the byte offset corresponding to visual column x in row,
+// clamping to the end of the row when x is past its width.
 func (r *reader) place(in row, x int) int {
 	at := in.start
 	for g := range r.cells(in, max(0, x)) {
 		left, right := g.start, g.end
 		if g.rtl {
 			left, right = right, left
-			// Where the direction changes, the place after the character is shown elsewhere.
+			// At an RTL-to-LTR boundary, placing the caret at g.end would jump to the LTR run.
 			if left < in.end && r.levels[left-r.from]&1 == 0 {
 				left = right
 			}
@@ -146,13 +145,14 @@ func (r *reader) place(in row, x int) int {
 		at = right
 	}
 	if !in.last && at >= in.end {
-		return r.prev(in.end) // The end of the row is the start of the next one.
+		return r.prev(in.end) // Keep the caret on this wrapped row rather than the start of the next.
 	}
 	return at
 }
 
-// plainPrefix returns how many of the first n bytes of s can be skipped, as each of them takes up one cell. The last
-// character is never one of them.
+// plainPrefix returns the length of the leading printable-ASCII prefix (up to n bytes)
+// where each byte occupies one cell and cannot combine with the following byte.
+// It never consumes the final byte of s.
 func plainPrefix(s string, n int) int {
 	n = min(n, len(s)-1)
 	i := 0
@@ -164,7 +164,7 @@ func plainPrefix(s string, n int) int {
 
 func plain(c byte) bool { return c >= 0x20 && c < 0x7f }
 
-// cellWidth returns the cells that shown takes up for a cluster of the given width in column x of its row.
+// cellWidth returns the rendered cell width of cluster at column x under mask.
 func cellWidth(cluster string, width, x int, mask rune) int {
 	switch first, size := utf8.DecodeRuneInString(cluster); {
 	case mask < 0:
@@ -179,8 +179,9 @@ func cellWidth(cluster string, width, x int, mask rune) int {
 	return width
 }
 
-// shown returns what shows a cluster in width cells: the mask if there is one, blanks for white space, and a stand-in
-// for other control characters and for bytes that are not text.
+// shown returns the display text for cluster occupying width cells: the mask rune if set,
+// spaces for tabs and line breaks, or the Unicode replacement character for control characters
+// and invalid UTF-8 bytes.
 func shown(cluster string, width int, mask rune) string {
 	switch first, size := utf8.DecodeRuneInString(cluster); {
 	case mask < 0:

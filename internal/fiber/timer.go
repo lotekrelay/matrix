@@ -2,12 +2,12 @@ package fiber
 
 import "time"
 
-// UseInterval is state.UseInterval.
+// UseInterval runs fn repeatedly every d while mounted (disabled when d <= 0). Backs state.UseInterval.
 func UseInterval(r *Render, d time.Duration, fn func()) {
 	useClock(r, d, d > 0, fn, (*Root).Every)
 }
 
-// UseTimeout is state.UseTimeout.
+// UseTimeout runs fn once after delay d while mounted (disabled when d < 0). Backs state.UseTimeout.
 func UseTimeout(r *Render, d time.Duration, fn func()) {
 	useClock(r, d, d >= 0, fn, (*Root).After)
 }
@@ -26,7 +26,7 @@ func useClock(
 	}, Deps{Kept: true, Values: []any{d}})
 }
 
-// UseDebounce is state.UseDebounce.
+// UseDebounce returns value after it remains unchanged for d (or immediately when d <= 0). Backs state.UseDebounce.
 func UseDebounce[T any](r *Render, value T, d time.Duration) T {
 	settled, set := UseState(r, value)
 	root, owner := r.root, r.fiber
@@ -43,7 +43,7 @@ func UseDebounce[T any](r *Render, value T, d time.Duration) T {
 	return settled
 }
 
-// UseThrottle is state.UseThrottle.
+// UseThrottle limits updates to value to at most once per interval d (or immediately when d <= 0). Backs state.UseThrottle.
 func UseThrottle[T any](r *Render, value T, d time.Duration) T {
 	shown, set := UseState(r, value)
 	root, owner := r.root, r.fiber
@@ -66,14 +66,14 @@ func UseThrottle[T any](r *Render, value T, d time.Duration) T {
 	return shown
 }
 
-// TimerOptions is what state.TimerOptions is.
+// TimerOptions configures [UseTimer] and mirrors state.TimerOptions.
 type TimerOptions struct {
 	Running bool
 	Limit   time.Duration
 	Every   time.Duration
 }
 
-// Timer is what a timer has measured.
+// Timer holds the elapsed and remaining durations reported by [UseTimer].
 type Timer struct {
 	Elapsed   time.Duration
 	Remaining time.Duration
@@ -81,26 +81,26 @@ type Timer struct {
 	Reset     *Reset
 }
 
-// Reset starts a timer from zero. A nil Reset does nothing.
+// Reset resets a [Timer] to zero elapsed time. A nil Reset is a no-op.
 type Reset struct {
 	root *Root
 	do   func(timerEvent)
 }
 
-// Do does it.
+// Do resets the timer to zero if r is non-nil.
 func (r *Reset) Do() {
 	if r != nil {
 		r.do(timerEvent{timerReset, r.root.Now()})
 	}
 }
 
-// stopwatch is the time that a timer has measured: what was before, and what has passed since it was started, if it is
-// running.
+// stopwatch tracks accumulated elapsed duration plus the start timestamp of
+// the current running interval.
 type stopwatch struct {
 	before time.Duration
 	since  time.Time
 	resets int
-	ticks  int // Goes up to have the component render.
+	ticks  int // Incremented on each tick to trigger re-renders.
 }
 
 type timerEvent struct {
@@ -142,7 +142,7 @@ func (w stopwatch) handle(e timerEvent) stopwatch {
 	return w
 }
 
-// UseTimer is state.UseTimer.
+// UseTimer tracks elapsed and remaining time according to opts and backs state.UseTimer.
 func UseTimer(r *Render, opts TimerOptions) Timer {
 	watch, send := UseReducer(r, stopwatch.handle, stopwatch{})
 	root, owner := r.root, r.fiber

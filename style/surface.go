@@ -2,99 +2,100 @@ package style
 
 import "github.com/lotekrelay/matrix/internal/names"
 
-// Surface is what an element is made of, and how it sits in the light. Any element can have one, and the text inside
-// keeps its contrast against it.
+// Surface describes an element's background material, semantic tone, and elevation. Text inside a Surface preserves
+// readable contrast against it.
 type Surface struct {
-	Material    Material  // What fills the element.
-	Tone        Tone      // Meaning that its colors carry.
-	Elevation   Elevation // Level above the page. Below zero it is sunk in.
-	Shadow      Switch    // Whether it casts a shadow on what is behind it, in Pixel Mode. Text Mode has none.
-	ShadowColor Color     // Color of the shadow; not set, it is the theme's.
+	Material    Material  // Fill style.
+	Tone        Tone      // Semantic color role.
+	Elevation   Elevation // Depth relative to the page; negative values appear recessed.
+	Shadow      Switch    // Whether the surface casts a shadow in Pixel Mode (unused in Text Mode).
+	ShadowColor Color     // Shadow color; defaults to the theme shadow color when unset.
 }
 
-// Material is what fills an element.
+// Material selects how a surface fills its area.
 type Material uint8
 
-// Materials.
+// Surface materials.
 const (
-	MaterialAuto Material = iota // The component's own. A plain box has none.
-	Plain                        // Nothing: the content sits on whatever is behind it.
-	Panel                        // Neutral, and lighter or darker with Elevation.
-	Tint                         // A panel with a wash of its Tone.
-	Solid                        // Its Tone at full strength.
-	Glass                        // Translucent, tinted by its Tone if it has one.
-	Skeleton                     // A pulsing placeholder for content on its way.
+	MaterialAuto Material = iota // Component default; plain boxes have no fill.
+	Plain                        // Unfilled surface showing underlying content.
+	Panel                        // Neutral surface lightened or darkened by Elevation.
+	Tint                         // Panel surface tinted with Tone.
+	Solid                        // Full-saturation Tone fill.
+	Glass                        // Translucent surface optionally tinted by Tone.
+	Skeleton                     // Pulsing placeholder fill for loading content.
 )
 
-// Tone is the meaning of a color. A [Theme] has the color for it.
+// Tone identifies the semantic color role resolved through a [Theme].
 type Tone uint8
 
-// Tones.
+// Semantic tones.
 const (
-	ToneAuto  Tone = iota // The component's own.
-	Neutral               // No meaning in particular.
-	Primary               // The main thing to look at or do.
-	Secondary             // The next one.
-	Success               // It went well.
-	Warning               // It needs attention.
-	Danger                // It went wrong, or destroys something.
+	ToneAuto  Tone = iota // Component default.
+	Neutral               // Default non-semantic tone.
+	Primary               // Primary call-to-action or emphasis.
+	Secondary             // Secondary accent.
+	Success               // Positive or completed state.
+	Warning               // Cautionary state requiring attention.
+	Danger                // Error or destructive action.
 )
 
-// String returns the name of t in lower case.
+// String returns the lowercase name of t.
 func (t Tone) String() string {
 	return names.Tone(uint8(t))
 }
 
-// Elevation is a level above the page, from [MinElevation] to [MaxElevation]. Zero is not set.
+// Elevation sets a surface's height relative to the page, from [MinElevation] to [MaxElevation]. Zero means unset.
 type Elevation int8
 
-// Elevation levels.
+// Elevation bounds and sentinel values.
 const (
-	Flat         Elevation = -128 // Level with the page.
-	MinElevation Elevation = -5   // Sunk in the deepest.
-	MaxElevation Elevation = 5    // Raised the highest.
+	Flat         Elevation = -128 // Explicitly flush with the page (level 0).
+	MinElevation Elevation = -5   // Maximum recessed depth.
+	MaxElevation Elevation = 5    // Maximum raised height.
 )
 
-// Pixel is what only Pixel Mode draws. Text Mode leaves all of it out, so an element has to look right without it.
+// Pixel configures visual refinements rendered only in Pixel Mode. Text Mode ignores these fields, so elements should
+// remain legible without them.
 type Pixel struct {
-	Radius Radius // Rounding of the corners.
-	Relief Relief // Shape that Elevation gives the surface.
-	Rim    Switch // Hairline around the surface; it has one unless this is Off.
-	Ripple Ripple // Rings of shadow that keep running from the edge.
+	Radius Radius // Corner rounding.
+	Relief Relief // Surface contour driven by Elevation.
+	Rim    Switch // Hairline outline around the surface; drawn unless Off.
+	Ripple Ripple // Repeating shadow wave radiating from the edge.
 }
 
-// Radius is a corner rounding.
+// Radius selects the corner rounding applied in Pixel Mode.
 type Radius uint8
 
-// Corner roundings.
+// Corner radii.
 const (
-	RadiusAuto Radius = iota // The component's own.
+	RadiusAuto Radius = iota // Component default.
 	RadiusNone
 	RadiusSM
 	RadiusMD
 	RadiusLG
 	RadiusXL
-	RadiusPill // Round ends.
+	RadiusPill // Fully rounded capsule ends.
 )
 
-// Relief is the shape of a raised or sunk surface.
+// Relief selects the surface contour of a raised or recessed element in Pixel Mode.
 type Relief uint8
 
-// Reliefs.
+// Surface reliefs.
 const (
-	ReliefAuto   Relief = iota // The component's own.
-	ReliefBevel                // Flat, with beveled edges.
-	ReliefConvex               // Domed.
-	ReliefWell                 // A raised rim around a sunk middle.
+	ReliefAuto   Relief = iota // Component default.
+	ReliefBevel                // Flat face with beveled edges.
+	ReliefConvex               // Domed contour.
+	ReliefWell                 // Raised rim surrounding a recessed center.
 )
 
-// Ripple is a repeating wave of shadow that draws the eye to a surface.
+// Ripple selects an animated shadow wave around a surface in Pixel Mode.
 type Ripple uint8
 
-// Ripples.
+// Ripple directions.
 const (
-	RippleAuto Ripple = iota // The component's own.
+	RippleAuto Ripple = iota // Component default.
 	RippleNone
-	RippleOut // Away from the surface.
-	RippleIn  // Toward the surface.
+	RippleOut // Expands outward from the surface.
+	RippleIn  // Contracts inward toward the surface.
 )

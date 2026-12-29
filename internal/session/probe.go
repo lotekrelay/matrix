@@ -10,14 +10,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// DefaultProbeTimeout is how long [Session.Probe] waits if [Config] does not say.
+// DefaultProbeTimeout is the default timeout for [Session.Probe] when [Config.ProbeTimeout] is zero.
 const DefaultProbeTimeout = 120 * time.Millisecond
 
-// ProbeImage is the ID of the image in the query for the Kitty graphics protocol. Replies about any other are for
-// whoever has sent the image.
+// ProbeImage is the Kitty graphics image ID reserved for capability probing.
+// Replies with any other ID are forwarded to the caller.
 const ProbeImage = 31
 
-// DEC private modes that the probe asks about.
+// DEC private modes queried during capability probing.
 const (
 	modeSyncOutput   = 2026
 	modeUnicodeCore  = 2027
@@ -25,19 +25,19 @@ const (
 )
 
 const (
-	queryAttributes  = "\x1b[c" // DA1, which every terminal answers.
+	queryAttributes  = "\x1b[c" // Primary Device Attributes (DA1); used as a reply sentinel.
 	queryCursor      = "\x1b[6n"
 	queryCursorColor = "\x1b]12;?\x07"
 
-	// queryBasics asks for the three modes, the color scheme, the default colors, the keyboard protocol and the size
-	// of a cell.
+	// queryBasics queries DEC private modes (2026, 2027, 2031), color scheme,
+	// default foreground/background colors, Kitty keyboard flags, and cell pixel size.
 	queryBasics = "\x1b[?2026$p" + "\x1b[?2027$p" + "\x1b[?2031$p" + "\x1b[?996n" +
 		"\x1b]10;?\x07" + "\x1b]11;?\x07" + "\x1b[?u" + "\x1b[16t"
 	queryName = "\x1b[>0q"
 )
 
-// probeSequence returns the queries for what caps leaves open, or "" if the terminal cannot be asked. The query for the
-// device attributes is to follow, as the end of the answers.
+// probeSequence builds the capability query sequence for caps, or "" if the
+// terminal cannot be probed. Callers append DA1 (queryAttributes) as a sentinel.
 func probeSequence(caps Caps) string {
 	if caps.plain() || !caps.MouseSGR || caps.NoInput {
 		return ""
@@ -52,29 +52,29 @@ func probeSequence(caps Caps) string {
 	return seq
 }
 
-// probesKitty reports whether to ask for the Kitty graphics protocol. A multiplexer or an old terminal might show the
-// query.
+// probesKitty reports whether it is safe to send a Kitty graphics probe.
+// Multiplexers and legacy terminals may display the escape sequence verbatim.
 func probesKitty(caps Caps) bool {
 	return caps.OSC8 && !caps.InScreen && !caps.InTmux && !caps.GraphicsPinned
 }
 
-// prober turns what the terminal answers into its capabilities. It goes on doing so after the time for that is over,
-// for answers that are late and for a color scheme that changes.
+// prober accumulates terminal probe replies into [Caps]. It continues accepting
+// messages after probing ends to handle late replies and color-scheme updates.
 type prober struct {
 	caps        Caps
-	asksKitty   bool // The query for the Kitty graphics protocol was sent.
-	over        bool // The device attributes have come, so all that was not answered never will be.
+	asksKitty   bool // True if a Kitty graphics query was sent.
+	over        bool // True once DA1 arrives, marking the end of probe replies.
 	hasKeyboard bool
 	hasKitty    bool
-	hasPage     bool // The background color was answered.
-	hasCell     bool // The size of a cell was answered since that was last looked at.
+	hasPage     bool // True once the background color reply arrives.
+	hasCell     bool // True when a new cell pixel size arrived since last adoption.
 }
 
 func newProber(caps Caps) *prober {
 	return &prober{caps: caps, asksKitty: probesKitty(caps)}
 }
 
-// take reports whether msg says something about the terminal, and learns from it.
+// take incorporates a terminal capability reply into p and reports whether msg was handled.
 func (p *prober) take(msg any) bool {
 	caps := &p.caps
 	switch msg := msg.(type) {
@@ -119,12 +119,12 @@ func (p *prober) take(msg any) bool {
 		p.hasCell = true
 		caps.Cell = msg.Pixels
 	case input.ColorScheme:
-		// While it answers, the color it gives is what counts. After that this is news.
+		// During the initial probe, prefer the explicit background color; afterward accept live scheme updates.
 		if p.hasPage && !p.over {
 			break
 		}
 		if caps.Scheme != msg.Scheme && caps.Scheme != style.SchemeAuto {
-			// The colors belong to the scheme that the terminal has left.
+			// Clear cached colors from the previous color scheme.
 			caps.Foreground, caps.Background = style.NoColor, style.NoColor
 		}
 		caps.Scheme = msg.Scheme
@@ -135,7 +135,7 @@ func (p *prober) take(msg any) bool {
 	return true
 }
 
-// result returns the capabilities as far as they are known.
+// result returns the resolved capabilities, clearing unconfirmed features once DA1 has arrived.
 func (p *prober) result() Caps {
 	caps := p.caps
 	if !p.over {
@@ -151,17 +151,17 @@ func (p *prober) result() Caps {
 		caps.KittyGraphics = false
 	}
 	if caps.InTmux || caps.InScreen {
-		// The name can tell of a multiplexer that the environment does not.
+		// XTVERSION may identify a multiplexer that was hidden from the environment.
 		caps.KittyGraphics, caps.ITerm2Graphics = false, false
 	}
 	if caps.InVSCode && !caps.Sixel {
-		// VS Code has inline images and Sixel in one setting, and answers for Sixel only.
+		// VS Code toggles iTerm2 images and Sixel together, but only advertises Sixel in DA1.
 		caps.ITerm2Graphics = false
 	}
 	return caps
 }
 
-// applyName sets what is known of terminals by the name in caps.
+// applyName updates caps based on the XTVERSION terminal name in caps.Name.
 func applyName(caps *Caps) {
 	name := strings.ToLower(caps.Name)
 	if strings.Contains(name, "tmux") {
@@ -193,7 +193,7 @@ func applyName(caps *Caps) {
 	}
 }
 
-// xtermVersion returns the version of xterm by its name in lower case, or 0 for another terminal.
+// xtermVersion parses the version number from a lowercase "xterm(<n>)" name, or returns 0.
 func xtermVersion(name string) int {
 	version, ok := strings.CutPrefix(name, "xterm(")
 	if !ok {

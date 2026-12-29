@@ -13,56 +13,56 @@ import (
 )
 
 const (
-	firstImageID uint32 = 0x4D580001 // The IDs from here on are unlikely to be those of another program.
-	imageIDs     uint32 = 1 << 24    // How many of them there are.
+	firstImageID uint32 = 0x4D580001 // "MX"-prefixed base ID to avoid colliding with other programs.
+	imageIDs     uint32 = 1 << 24    // Number of allocatable image IDs.
 
-	maxImageSide   = 10000     // Most pixels that an image can be wide or high in Kitty.
-	storeBytes     = 48 << 20  // How much to keep in the terminal.
-	storeImages    = 4096      // How many images to keep.
-	passingImage   = 256 << 10 // From this size on, an image that was shown once is not kept.
+	maxImageSide   = 10000     // Maximum image width or height accepted by Kitty, in pixels.
+	storeBytes     = 48 << 20  // Maximum cached image bytes kept in the terminal.
+	storeImages    = 4096      // Maximum cached images kept in the terminal.
+	passingImage   = 256 << 10 // Size threshold above which single-frame images are deleted immediately.
 	healInterval   = 250 * time.Millisecond
-	rejectWindow   = 3 * time.Second  // An error so long after an image was sent is about sending it.
-	rejectStrikes  = 2                // How many of them it takes to give up on the image.
-	rejectFor      = 60 * time.Second // For how long.
-	strikeMemory   = 30 * time.Second // How long a single one counts.
+	rejectWindow   = 3 * time.Second  // Window after upload in which a terminal error blames that upload.
+	rejectStrikes  = 2                // Upload errors needed to temporarily reject an image.
+	rejectFor      = 60 * time.Second // Rejection cooldown duration.
+	strikeMemory   = 30 * time.Second // Expiry window for a single upload error strike.
 	maxRejects     = 256
-	quarantine     = 2 * time.Second // How long late errors about a deleted image may come.
+	quarantine     = 2 * time.Second // Delay before reusing a deleted image ID so late errors are ignored.
 	maxQuarantined = 512
 )
 
-// imageKey tells the images in the terminal apart.
+// imageKey uniquely identifies an uploaded image by content hash and pixel dimensions.
 type imageKey struct {
 	hash uint64
 	size image.Point
 }
 
-// storedImage is an image that the terminal has.
+// storedImage tracks an image uploaded to the terminal.
 type storedImage struct {
-	number  uint32 // Its ID, from firstImageID on.
+	number  uint32 // Offset from firstImageID.
 	key     imageKey
 	bytes   int
-	places  []*placement // Where it shows.
-	last    uint64       // The last frame with it.
+	places  []*placement // Active placements referencing this image.
+	last    uint64       // Last frame number that used this image.
 	sent    time.Time
-	reused  bool // It was in more than one frame.
-	lost    bool // The terminal may have lost it.
-	accused bool // An error has already been counted against it.
+	reused  bool // Used across more than one frame.
+	lost    bool // Marked lost after invalidation; awaiting deletion.
+	accused bool // Already counted a terminal error for this upload.
 }
 
-// placement is an image where the terminal shows it.
+// placement tracks a single Kitty image placement on screen.
 type placement struct {
 	id     uint32
 	image  *storedImage
 	rect   style.Rect
 	source image.Rectangle
 	z      int32
-	frame  uint64 // The last frame with it.
+	frame  uint64 // Last frame number that claimed this placement.
 }
 
-// numbers gives out the lowest numbers that are not in use.
+// numbers is a recycled ID allocator that always returns the lowest free ID.
 type numbers struct {
-	free []uint32 // In descending order.
-	high uint32   // How many have ever been in use at once.
+	free []uint32 // Recycled IDs in descending order for O(1) pop of the minimum.
+	high uint32   // Next never-allocated ID (high-water mark).
 }
 
 func (n *numbers) take() uint32 {
@@ -80,51 +80,53 @@ func (n *numbers) give(id uint32) {
 	n.free = slices.Insert(n.free, at, id)
 }
 
-// quarantined is a number that is not used again until late errors about its image have arrived.
+// quarantined holds a deleted image ID until late terminal errors can no longer arrive.
 type quarantined struct {
 	number uint32
 	until  time.Time
 }
 
-// reject is what is held against an image.
+// reject tracks upload failures and cooldown state for an image key.
 type reject struct {
 	strikes int
-	last    time.Time // When it got the last one.
-	until   time.Time // When to try again.
+	last    time.Time // Time of the most recent strike.
+	until   time.Time // Time when upload retries resume.
 }
 
-// kittyStore is what the terminal has of images by the Kitty graphics protocol. Images and placements are apart: an
-// image is sent once, and shown and moved with short commands.
+// kittyStore tracks Kitty graphics protocol state in the terminal. Image uploads
+// and on-screen placements are managed separately so images upload once and can be
+// moved or cropped with short placement commands.
 type kittyStore struct {
 	images     map[imageKey]*storedImage
-	shown      []*placement // Those of the last frame.
-	next       []*placement // Those of this one, one for each place.
-	wanted     []placement  // What those of this one have to be.
-	spare      []*placement // Memory for new ones.
+	shown      []*placement // Active placements from the previous frame.
+	next       []*placement // Placements matched or allocated for the current frame.
+	wanted     []placement  // Target placements for the current frame.
+	spare      []*placement // Free list of placement structs.
 	puts       []*placement
 	victims    []*storedImage
-	lost       []*storedImage // Images from before it was all lost, which are still to be deleted.
+	lost       []*storedImage // Invalidated images pending terminal deletion.
 	quarantine []quarantined
 	numbers    numbers
 	placeIDs   numbers
-	sent       atomic.Uint32 // As numbers.high, for HandOver.
+	sent       atomic.Uint32 // Mirror of numbers.high for concurrent HandOver.
 	bytes      int
 	frame      uint64
-	moved      bool // Whether the placements may not be where they were.
+	moved      bool // True when screen/scroll state may have displaced existing placements.
 
 	rejects map[imageKey]*reject
-	broken  bool // Whether an error has come since the images were last sent again.
+	broken  bool // True if a graphics error arrived since the last re-upload.
 	healed  time.Time
 }
 
-// upload is how an image is sent.
+// upload describes how to upload an image and reference its source region.
 type upload struct {
 	key    imageKey
-	source image.Rectangle // The part to show, or empty for all of it.
-	crop   bool            // Whether only the part that shows is sent, scaled down to the size of the key.
+	source image.Rectangle // Source crop passed to placement; empty means full uploaded image.
+	crop   bool            // If true, crop and scale the source region before uploading.
 }
 
-// planUpload returns how to send img. One that is larger than the terminal takes is cut and scaled first.
+// planUpload computes the upload strategy for img. Images exceeding maxImageSide
+// in either dimension are cropped and scaled before upload.
 func planUpload(img *Image) upload {
 	size, from := img.Pixels.Rect.Size(), img.source()
 	if max(size.X, size.Y) <= maxImageSide {
@@ -143,12 +145,12 @@ func planUpload(img *Image) upload {
 	return upload{key: imageKey{hash: hash, size: part}, crop: true}
 }
 
-// active reports whether the terminal has any images.
+// active reports whether any uploaded or pending-deletion images remain in the store.
 func (k *kittyStore) active() bool {
 	return len(k.images) > 0 || len(k.lost) > 0
 }
 
-// invalidate takes all images for lost.
+// invalidate marks all uploaded images as lost so they are deleted and re-uploaded.
 func (k *kittyStore) invalidate() {
 	k.broken, k.moved = false, true
 	from := len(k.lost)
@@ -161,7 +163,7 @@ func (k *kittyStore) invalidate() {
 	k.bytes = 0
 }
 
-// reset forgets everything but the rejects.
+// reset clears all image and placement state while preserving rejection history.
 func (k *kittyStore) reset() {
 	clear(k.images)
 	clear(k.shown)
@@ -172,7 +174,8 @@ func (k *kittyStore) reset() {
 	k.bytes, k.broken = 0, false
 }
 
-// fail takes in an error about the image with an ID. It reports whether that is one of those here.
+// fail records a terminal graphics error for image id and reports whether id belongs
+// to a currently tracked image.
 func (k *kittyStore) fail(id uint32, now time.Time) bool {
 	if id < firstImageID || id-firstImageID >= imageIDs {
 		return false
@@ -212,12 +215,13 @@ func (k *kittyStore) fail(id uint32, now time.Time) bool {
 	return true
 }
 
-// expired reports whether nothing is held against an image any more.
+// expired reports whether both the rejection cooldown and any strike history have elapsed.
 func (r *reject) expired(now time.Time) bool {
 	return !now.Before(r.until) && (r.strikes == 0 || now.Sub(r.last) > strikeMemory)
 }
 
-// pruneRejects makes room for one more, by the oldest one if none has expired.
+// pruneRejects removes expired rejection entries, evicting the oldest entry if the
+// map is still at capacity.
 func (k *kittyStore) pruneRejects(now time.Time) {
 	var oldest imageKey
 	var since time.Time
@@ -233,14 +237,14 @@ func (k *kittyStore) pruneRejects(now time.Time) {
 	}
 }
 
-// rejected reports whether the terminal does not take an image.
+// rejected reports whether key is currently in its rejection cooldown window.
 func (k *kittyStore) rejected(key imageKey, now time.Time) bool {
 	r := k.rejects[key]
 	return r != nil && now.Before(r.until)
 }
 
-// drawKitty has the terminal show the places with the Kitty graphics protocol. What is new is shown before what is old
-// is taken away, so that nothing flickers.
+// drawKitty updates Kitty graphics placements for the current frame. New placements
+// are emitted before stale ones are deleted to avoid flicker.
 func (w *Writer) drawKitty(now time.Time) {
 	k := &w.kitty
 	if k.images == nil {
@@ -256,7 +260,7 @@ func (w *Writer) drawKitty(now time.Time) {
 	}
 	for _, p := range k.puts {
 		if w.term.Tmux {
-			w.at = style.Point{X: -1, Y: -1} // tmux may have moved the cursor of the outer terminal in between.
+			w.at = style.Point{X: -1, Y: -1} // tmux may have moved the outer terminal cursor.
 		}
 		w.moveTo(p.rect.X, p.rect.Y, false)
 		w.out = gfx.AppendKittyPlacement(w.out, gfx.KittyPlacement{
@@ -298,7 +302,7 @@ func (w *Writer) drawKitty(now time.Time) {
 	}
 }
 
-// nearness are the ways in which a placement can be used for another place of the same image, the best first.
+// nearness ranks candidate placement reuse predicates from exact match to any match.
 var nearness = [...]func(have, want *placement) bool{
 	func(have, want *placement) bool {
 		return have.rect == want.rect && have.source == want.source && have.z == want.z
@@ -307,9 +311,9 @@ var nearness = [...]func(have, want *placement) bool{
 	func(*placement, *placement) bool { return true },
 }
 
-// placeKitty sends the images that the terminal does not have, and finds a placement for each place. One that shows the
-// same image already is moved there. Those that are right as they are come first, so that of identical images in a row
-// that scrolls only one has to move.
+// placeKitty uploads missing images and matches target places to existing placements.
+// Exact matches are claimed before partial matches so scrolling a row of identical
+// images moves only the entering/leaving placement instead of shifting every one.
 func (w *Writer) placeKitty(now time.Time) {
 	k := &w.kitty
 	for i := range w.places {
@@ -333,7 +337,7 @@ func (w *Writer) placeKitty(now time.Time) {
 			k.next[i] = have
 		}
 		if fresh || k.moved || have.rect != want.rect || have.source != want.source || have.z != want.z ||
-			w.touched(want.rect) { // Some terminals keep images in the cells, where text replaces them.
+			w.touched(want.rect) { // Some terminals store Kitty images in cell slots that text overwrites.
 			k.puts = append(k.puts, have)
 		}
 		have.rect, have.source, have.z, have.frame = want.rect, want.source, want.z, k.frame
@@ -341,7 +345,7 @@ func (w *Writer) placeKitty(now time.Time) {
 	clear(k.wanted)
 }
 
-// claim returns a placement that is near what is wanted and that this frame has no use for yet, or nil.
+// claim finds and marks an unclaimed placement of want.image satisfying near, or returns nil.
 func (k *kittyStore) claim(want *placement, near func(have, want *placement) bool) *placement {
 	for _, have := range want.image.places {
 		if have.frame != k.frame && near(have, want) {
@@ -352,7 +356,7 @@ func (k *kittyStore) claim(want *placement, near func(have, want *placement) boo
 	return nil
 }
 
-// send returns the image of p in the terminal, and sends it if it is not there yet.
+// send returns the storedImage for plan, uploading p's pixels if not already cached.
 func (w *Writer) send(p *place, plan *upload, now time.Time) *storedImage {
 	k := &w.kitty
 	if img := k.images[plan.key]; img != nil {
@@ -379,7 +383,7 @@ func (w *Writer) send(p *place, plan *upload, now time.Time) *storedImage {
 	return img
 }
 
-// newPlacement returns a placement of img that does not show yet.
+// newPlacement allocates a fresh placement ID bound to img.
 func (k *kittyStore) newPlacement(img *storedImage) *placement {
 	p := new(placement)
 	if last := len(k.spare) - 1; last >= 0 {
@@ -390,7 +394,7 @@ func (k *kittyStore) newPlacement(img *storedImage) *placement {
 	return p
 }
 
-// endQuarantine gives numbers free that have waited long enough.
+// endQuarantine returns expired or overflow quarantined image IDs to the free pool.
 func (k *kittyStore) endQuarantine(now time.Time) {
 	done := max(len(k.quarantine)-maxQuarantined, 0)
 	for done < len(k.quarantine) && !now.Before(k.quarantine[done].until) {
@@ -402,8 +406,8 @@ func (k *kittyStore) endQuarantine(now time.Time) {
 	k.quarantine = slices.Delete(k.quarantine, 0, done)
 }
 
-// dropPassing deletes large images that were shown in a single frame and no longer are. The frames of an animation
-// would otherwise fill the memory of the terminal.
+// dropPassing immediately deletes unplaced large images used for only one frame so
+// video or animation frames do not exhaust terminal memory.
 func (w *Writer) dropPassing() {
 	k := &w.kitty
 	k.victims = k.victims[:0]
@@ -419,7 +423,7 @@ func (w *Writer) dropPassing() {
 	clear(k.victims)
 }
 
-// evict deletes the images that have not been shown for the longest time, if there are too many.
+// evict deletes least-recently-used unplaced images when cache limits are exceeded.
 func (w *Writer) evict() {
 	k := &w.kitty
 	if k.bytes <= storeBytes && len(k.images) <= storeImages {
@@ -435,7 +439,7 @@ func (w *Writer) evict() {
 		return cmp.Or(cmp.Compare(a.last, b.last), cmp.Compare(a.number, b.number))
 	})
 	for _, img := range k.victims {
-		if k.bytes <= storeBytes*7/8 && len(k.images) <= storeImages*7/8 { // So that it is not needed every frame.
+		if k.bytes <= storeBytes*7/8 && len(k.images) <= storeImages*7/8 { // Leave 1/8 headroom to avoid evicting every frame.
 			break
 		}
 		w.dropImage(img)
@@ -470,10 +474,11 @@ func (w *Writer) freeKitty() {
 	k.reset()
 }
 
-// GraphicsError takes in an error that the terminal has replied to a command of the Kitty graphics protocol with, by
-// the ID of the image. It reports whether images are missing, and how long to wait before encoding the next frame, also
-// if nothing has changed, which sends them again. An image that the terminal keeps rejecting is drawn with cells for a
-// while. Other replies need not be passed on.
+// GraphicsError reports a Kitty graphics protocol error reply for image id.
+// If id matches a tracked image, it returns missing == true and the delay wait
+// before the caller should re-encode a frame to re-upload missing images (even if
+// nothing has changed). Images that repeatedly fail upload are temporarily rendered
+// with cells instead. Non-error replies do not need to be passed here.
 func (w *Writer) GraphicsError(id uint32) (wait time.Duration, missing bool) {
 	now := w.now()
 	if !w.kitty.fail(id, now) {
@@ -482,7 +487,8 @@ func (w *Writer) GraphicsError(id uint32) (wait time.Duration, missing bool) {
 	return max(w.kitty.healed.Add(healInterval).Sub(now), 0), true
 }
 
-// Rejects reports whether img is one that the terminal does not take, so that something else can be drawn in its place.
+// Rejects reports whether img is currently rejected by the terminal after repeated
+// Kitty upload errors.
 func (w *Writer) Rejects(img *Image) bool {
 	if len(w.kitty.rejects) == 0 || !hasPixels(img.Pixels) {
 		return false
@@ -490,7 +496,7 @@ func (w *Writer) Rejects(img *Image) bool {
 	return w.kitty.rejected(planUpload(img).key, w.now())
 }
 
-// heal has the images sent again if some are missing, but not too often.
+// heal invalidates Kitty image state after an error once healInterval has elapsed.
 func (w *Writer) heal(now time.Time) {
 	if w.kitty.broken && now.Sub(w.kitty.healed) >= healInterval {
 		w.kitty.invalidate()

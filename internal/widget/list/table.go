@@ -10,7 +10,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Column is component.Column[T], with component.Entry[T] as E.
+// Column defines a table column, matching component.Column[T] with component.Entry[T] as E.
 type Column[T any, E widget.EntryShape[T]] struct {
 	Title   string
 	Width   style.Dimension
@@ -19,18 +19,18 @@ type Column[T any, E widget.EntryShape[T]] struct {
 	Compare func(a, b T) int
 }
 
-// CompareOrdered is component.CompareOrdered.
+// CompareOrdered implements component.CompareOrdered.
 func CompareOrdered[T any, K cmp.Ordered](key func(item T) K) func(a, b T) int {
 	return func(a, b T) int { return cmp.Compare(key(a), key(b)) }
 }
 
-// Sort is component.Sort, which converts to it.
+// Sort describes the active column sort, structurally identical to component.Sort.
 type Sort struct {
 	Column     string
 	Descending bool
 }
 
-// SortShape is what component.Sort looks like.
+// SortShape constrains type parameters that convert to and from [Sort].
 type SortShape interface {
 	~struct {
 		Column     string
@@ -38,8 +38,7 @@ type SortShape interface {
 	}
 }
 
-// next returns the order after a click on the heading of a column: from the lowest, then from the highest, and then as
-// the items were given.
+// next cycles the sort state for column through ascending, descending, and unsorted.
 func (s Sort) next(column string) Sort {
 	switch {
 	case s.Column != column:
@@ -50,14 +49,14 @@ func (s Sort) next(column string) Sort {
 	return Sort{}
 }
 
-// TableProps are the props of a component.Table, with component.Sort as S.
+// TableProps holds the properties for component.Table, with component.Sort as S.
 type TableProps[T any, E widget.EntryShape[T], S SortShape] struct {
 	Collection[T, E]
 	Columns []Column[T, E]
 	Sort    state.Prop[S]
 }
 
-// Table is component.Table.
+// Table implements component.Table.
 func Table[T any, E widget.EntryShape[T], S SortShape](p TableProps[T, E, S]) *element.Element {
 	return widget.Render("Table", p.Key, renderTable[T, E, S], p)
 }
@@ -130,7 +129,7 @@ func renderTable[T any, E widget.EntryShape[T], S SortShape](c *state.Ctx, p Tab
 	return g.around(c, v)
 }
 
-// heading returns the heading of a column. One to sort by has a mark for the order, and is something to press.
+// heading renders a column header cell, making it interactive with a sort indicator when sort is non-nil.
 func (p *pane) heading(
 	th *style.Theme, title, mark string, look style.Style, sort func(*event.MouseEvent),
 ) element.Node {
@@ -151,7 +150,7 @@ func (p *pane) heading(
 		}
 		props.OnClick = sort
 		props.OnMouseDown = func(ev *event.MouseEvent) {
-			// Whoever sorts with the mouse goes on with the rows.
+			// Keep focus on the table body when clicking a column header to sort.
 			ev.PreventDefault()
 			p.mem.host.Current.Focus()
 		}

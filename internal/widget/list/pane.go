@@ -8,15 +8,15 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// pane is what [List], [Table] and [Tree] have in common, in one render: rows that scroll, one of which is selected.
-// It knows them only by their number.
+// pane holds the per-render state shared by [List], [Table], and [Tree].
+// It manages scrollable, virtualized rows identified solely by row index.
 type pane struct {
 	widget.Props
 	handle   state.Ref[*element.Host]
 	tag      string
 	rowRole  string
 	filter   widget.Filter
-	query    state.Binding[string] // What is in the search field.
+	query    state.Binding[string] // Current search field text.
 	selected state.Binding[string]
 
 	follow   bool
@@ -28,89 +28,91 @@ type pane struct {
 
 	rows   int
 	groups []group
-	gap    int    // Lines between two groups.
-	basis  any    // Equal as long as the rows are the same ones.
-	plain  bool   // The rows are the items as they were given, so when there are more of them they come at the end.
-	search string // What the rows were searched for.
-	found  int    // How many of them match that. The others only lead there.
-	lead   int    // The first of those.
-	sorted any    // How they were sorted.
+	gap    int    // Spacing lines between adjacent groups.
+	basis  any    // Cache key that stays equal while row identity and order are unchanged.
+	plain  bool   // True when rows are unfiltered and unsorted, so growing items appends at the end.
+	search string // Active filter query applied to rows.
+	found  int    // Number of directly matching rows (excludes tree ancestor rows).
+	lead   int    // Row index of the first directly matching row.
+	sorted any    // Active sort specification, used as a layout-effect dependency.
 
-	key  func(row int) string // Returns the identity of a row.
-	name func(row int) string // Returns what a row is called: the text of its item.
-	find func(key string) int // Returns the row with an identity, or -1.
-	idle func(row int) bool   // Reports whether a row cannot be selected. Nil is none.
+	key  func(row int) string // Returns the stable key for row.
+	name func(row int) string // Returns the accessible label text for row.
+	find func(key string) int // Returns the row index for key, or -1 if absent.
+	idle func(row int) bool   // Reports whether row is unselectable; nil means all are selectable.
 
-	look     style.Style              // Style of a row, laid over that of all rows.
-	marks    bool                     // What is drawn in a row shows the mark of the selection by itself.
-	custom   bool                     // The user draws the rows, so their states matter and their height is not known.
-	estimate func(row, width int) int // Returns the lines of a row that has not been drawn yet. Nil is one.
+	look     style.Style              // Extra style merged onto each row.
+	marks    bool                     // True when row children render their own leading gutter border (as in [Table]).
+	custom   bool                     // True when callers render rows, enabling state tracking and height measurement.
+	estimate func(row, width int) int // Optional height estimator for unmeasured rows; nil defaults to 1 line.
 	draw     func(row int, s style.State, mark style.Border) []element.Node
-	head     element.Node // Stays at the top.
+	head     element.Node // Optional sticky header rendered above rows.
 
-	chosen   func(row int)                         // Tells the user that another row is selected.
-	activate func(row int)                         // Nil if Enter and a click do nothing.
-	keys     func(ev *event.KeyEvent, at int) bool // Takes keys for a row ahead of the pane. It may be nil.
+	chosen   func(row int)                         // Invoked when the selected row changes.
+	activate func(row int)                         // Invoked on Enter or click; nil disables activation.
+	keys     func(ev *event.KeyEvent, at int) bool // Optional row-level key handler run before pane defaults.
 
-	// pad is the lines of space that a row has beside its content, see [rowPad]. A row with it is drawn a line higher
-	// than it counts for, and the line after it is the first one of the next row as well.
+	// pad is the per-row vertical padding from [rowPad]. When non-zero, each row
+	// renders 1 line taller than its layout stride because adjacent rows overlap on
+	// their shared boundary line.
 	pad int
 
 	mem    *memory
 	theme  *style.Theme
-	band   style.Color // Behind the row under the mouse.
-	ground style.Color // What the pane is on, which is behind a heading that stays in place.
+	band   style.Color // Hover background color for rows.
+	ground style.Color // Surface background color behind sticky group headings.
 	looks  looks
-	settle func(by int)             // Renders the rows again, as one of them has another height.
-	made   map[int]*element.Element // The rows that were drawn last. They stay the same while the view moves.
+	settle func(by int)             // Triggers a re-render after a row's measured height changes.
+	made   map[int]*element.Element // Row elements reused across scroll updates within the same pane render.
 
-	// at is the row that the keys are on: the one that is selected, or else the one that stands in for it, such as the
-	// first of those that were found. It is -1 if there is none.
+	// at is the active row index for keyboard navigation: the selected row, or the
+	// first selectable match when filtering or passive. It is -1 if none.
 	at int
 }
 
-// memory is what a pane remembers from one commit to the next.
+// memory holds persistent [pane] state across commits.
 type memory struct {
 	host  *state.RefObject[*element.Host]
-	stuck *state.RefObject[*element.Host] // Has what stays at the top.
+	stuck *state.RefObject[*element.Host] // Sticky top container (search bar and header).
 	field *state.RefObject[*element.Host]
-	pane  *pane // The one on the screen.
+	pane  *pane // Most recently committed pane.
 
 	places  places
 	plain   bool
-	width   int            // Width that the heights are for.
-	known   map[string]int // Heights that were not as expected, by the key of the row.
-	first   string         // Keys of the first and the last row in places.
+	width   int            // Content width used to compute places.
+	known   map[string]int // Measured row heights keyed by row key.
+	first   string         // Keys of the first and last rows in places.
 	last    string
 	shown   window
-	told    view // The last one that the user was told about.
-	top     int  // Row at the top of the view in the last frame.
-	shift   int  // Lines that have come between the start and that row since.
+	told    view // Last visible range reported to onRange.
+	top     int  // Topmost visible row in the previous frame.
+	shift   int  // Accumulated height delta above top since the last layout pass.
 	goal    goal
-	near    int    // Row that the user has gone to last.
-	pointed string // Key of the row that a click has selected, which does not move the view.
+	near    int    // Most recently selected row index, used as a lookup hint.
+	pointed string // Row key selected by pointer click (suppresses auto-scroll).
 	mounted bool
 }
 
-// barCells is the cells at the end of a pane that the scrollbar has. What is filled goes on below it, up to the edge of
-// the pane, whether or not there is anything to scroll, and has a padding of as many cells to keep its content clear.
+// barCells is the width in cells reserved on the trailing edge for the scrollbar.
+// Row backgrounds extend under this column while content pads clear of it.
 const barCells = 1
 
-// goal is a row that the view was brought to. It goes there again if rows on the way turn out to be higher.
+// goal records a programmatic scroll target so layout updates can re-reveal the
+// row if preceding row heights change after measurement.
 type goal struct {
 	key    string
 	margin int
 	align  style.Align
-	offset int // Where that has led. If the view is elsewhere by now, the user has moved it.
+	offset int // Expected scroll Y after revealing; a mismatch means the user scrolled away.
 }
 
-// port gives access to a pane by its element.
+// port exposes a pane's [memory] through context on its host element.
 type port struct{ mem *memory }
 
 var portContext = state.NewContext[*port](nil)
 
-// ScrollToItem scrolls the List, Table or Tree that h is the element of so that the item with a key shows, at the place
-// that align names. A nil h does nothing.
+// ScrollToItem scrolls the [List], [Table], or [Tree] hosted by h to bring the
+// item with key into view using align. It is a no-op if h is nil.
 func ScrollToItem(h *element.Host, key string, align style.Align) {
 	if p := h.Read(portContext); p != nil && p.mem.pane != nil {
 		if row := p.mem.pane.find(key); row >= 0 {
@@ -119,14 +121,14 @@ func ScrollToItem(h *element.Host, key string, align style.Align) {
 	}
 }
 
-// Key has the List, Table or Tree that h is the element of deal with a key that was pressed elsewhere, such as in a
-// search field outside of it. It reports whether the list had a use for it.
+// Key forwards a key event from an external control (such as an external search
+// input) to the [List], [Table], or [Tree] hosted by h. It reports whether the
+// widget handled the event.
 func Key(h *element.Host, ev *event.KeyEvent) bool {
 	p := h.Read(portContext)
 	return p != nil && p.mem.pane != nil && p.mem.pane.press(ev, false, true)
 }
 
-// useMemory returns the memory of a pane.
 func useMemory(c *state.Ctx) *memory {
 	stuck, field := state.UseRef[*element.Host](c, nil), state.UseRef[*element.Host](c, nil)
 	return state.UseMemo(c, func() *memory {
@@ -134,7 +136,6 @@ func useMemory(c *state.Ctx) *memory {
 	}, state.OnMount)
 }
 
-// render returns the element of p.
 func (p *pane) render(c *state.Ctx) element.Node {
 	m := p.mem
 	p.theme = widget.UseTheme(c)
@@ -159,7 +160,7 @@ func (p *pane) render(c *state.Ctx) element.Node {
 	s := widget.UseScroller(c, props, widget.ScrollOptions{
 		Tag: p.tag, FollowEnd: p.follow, KeepKeys: true, UnderBar: true, NoFocus: p.passive,
 	})
-	m.host = s.Ref // The same in every render.
+	m.host = s.Ref // Stable across renders.
 
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		m.pane = p
@@ -191,7 +192,7 @@ func (p *pane) render(c *state.Ctx) element.Node {
 		s.Element(top, widget.Render("Rows", "", renderRows, p), p.nothing(c), p.more(c)))
 }
 
-// nothing returns what shows if nothing was found.
+// nothing renders the empty-state node when filtering produces no matching rows.
 func (p *pane) nothing(c *state.Ctx) element.Node {
 	if p.rows > 0 || p.filter.Loading || p.query.Get() == "" {
 		return nil
@@ -210,7 +211,7 @@ func (p *pane) nothing(c *state.Ctx) element.Node {
 	}}, line)
 }
 
-// more returns the line at the end while there are more rows to come.
+// more renders the trailing loading spinner while additional rows are loading.
 func (p *pane) more(c *state.Ctx) element.Node {
 	if !p.filter.Loading {
 		return nil
@@ -220,29 +221,30 @@ func (p *pane) more(c *state.Ctx) element.Node {
 	return widget.Spinner(s)
 }
 
-// page returns how many lines what stays at the top leaves for the rows.
+// page returns the visible viewport height in lines below the sticky top area.
 func (m *memory) page() int {
 	return m.host.Current.Layout().Content.H - m.stuck.Current.Layout().Bounds.H
 }
 
-// reveal scrolls so that a row shows, with margin lines more on both sides if there is room. It goes no further than it
-// takes, unless align says where the row is to be. A row that is higher than the view shows from its start.
+// reveal scrolls row into view with margin extra lines on each side when space
+// permits. It scrolls by the minimum distance needed unless align specifies a
+// target position; rows taller than the viewport align to their top edge.
 func (m *memory) reveal(row, margin int, align style.Align) {
 	if row >= m.places.count {
 		return
 	}
-	above := m.stuck.Current.Layout().Bounds.H // The rows begin below what stays at the top.
+	above := m.stuck.Current.Layout().Bounds.H // Rows start below the sticky top area.
 	start := above + m.places.line(row)
 	covered := above
 	if len(m.places.groups) > 0 && m.places.groups[m.places.groupOf(row)].title != "" {
-		covered++ // The heading of its group is in the line above it.
+		covered++ // Account for the sticky group heading covering the first visible row line.
 	}
-	// With space around its rows, the half line that ends a row is in the line after it.
+	// Include the trailing half-line padding that extends one line past the row's stride.
 	offset := widget.Reveal(m.host.Current, start, start+m.places.of(row)+m.pane.pad, covered, margin, align)
 	m.goal = goal{key: m.pane.key(row), margin: margin, align: align, offset: offset}
 }
 
-// press deals with a key. The letters are for the pane if it has the focus itself, and so is Enter.
+// press handles a keyboard event. Printable shortcuts and Enter apply only when letters or enter is true.
 func (p *pane) press(ev *event.KeyEvent, letters, enter bool) bool {
 	if p.keys != nil && letters && p.at >= 0 && p.keys(ev, p.at) {
 		return true
@@ -285,7 +287,7 @@ func (p *pane) press(ev *event.KeyEvent, letters, enter bool) bool {
 	return true
 }
 
-// pageFrom returns how many rows it is from the row at to the one that is lines away.
+// pageFrom converts a vertical line offset from row at into a non-zero row delta.
 func (m *memory) pageFrom(at, lines int) int {
 	if at < 0 {
 		return max(min(lines, 1), -1)
@@ -299,7 +301,6 @@ func (m *memory) pageFrom(at, lines int) int {
 
 func (p *pane) isIdle(row int) bool { return p.idle != nil && p.idle(row) }
 
-// choose selects a row.
 func (p *pane) choose(row int) {
 	key := p.key(row)
 	p.mem.near = row
@@ -309,7 +310,7 @@ func (p *pane) choose(row int) {
 	}
 }
 
-// click selects a row and activates it. The view stays where it is, as the row is under the mouse.
+// click selects and activates row without scrolling, since the row is already under the pointer.
 func (p *pane) click(row int) {
 	if p.isIdle(row) {
 		return

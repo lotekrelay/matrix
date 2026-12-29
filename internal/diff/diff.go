@@ -1,56 +1,57 @@
-// Package diff reads unified diffs and finds the differences between two texts, by line and within a line.
+// Package diff parses unified diffs and computes line-level and word-level differences between two texts.
 //
-// [Parse] reads a diff and [Compare] makes one. Both give a [File], so either can be shown the same way: its hunks one
-// after the other, the lines of each as they are or side by side as [Hunk.Rows], and with what differs within the
-// lines from [Hunk.Words].
+// [Parse] reads an existing unified diff and [Compare] computes one from two strings. Both produce [File]
+// values whose hunks can be rendered sequentially or side by side with [Hunk.Rows], with intra-line
+// changes from [Hunk.Words].
 package diff
 
 import (
 	"strconv"
 )
 
-// Op is what a change does with a line.
+// Op identifies the change operation applied to a diff line.
 type Op uint8
 
-// Operations on a line.
+// Line change operations.
 const (
-	Keep   Op = iota // The line is in both texts.
-	Delete           // The line is only in the old text.
-	Insert           // The line is only in the new text.
+	Keep   Op = iota // Line is unchanged in both texts.
+	Delete           // Line appears only in the old text.
+	Insert           // Line appears only in the new text.
 )
 
-// Line is a line of a hunk.
+// Line represents a single line within a [Hunk].
 type Line struct {
 	Op        Op
-	Old       int    // Number of the line in the old text, from 1. It is 0 for an inserted line.
-	New       int    // Number of the line in the new text, from 1. It is 0 for a deleted line.
-	Text      string // The line, without a line break.
-	NoNewline bool   // The text ends in this line without a line break. [Compare] does not tell.
+	Old       int    // 1-based line number in the old text, or 0 for inserted lines.
+	New       int    // 1-based line number in the new text, or 0 for deleted lines.
+	Text      string // Line contents without a trailing line break.
+	NoNewline bool   // File ends on this line without a trailing newline (not set by [Compare]).
 }
 
-// Hunk is a part of a text with changes and the lines around them. In a run of changes, the deleted lines go first.
+// Hunk holds a contiguous group of changed lines and their surrounding context.
+// Within each change run, deleted lines precede inserted lines.
 type Hunk struct {
-	OldStart int    // Number of the first line in the old text. Without any, it is the number of the line before.
-	OldCount int    // Lines that are from the old text.
-	NewStart int    // Number of the first line in the new text. Without any, it is the number of the line before.
-	NewCount int    // Lines that are from the new text.
-	Section  string // What a diff says that the hunk is in, such as the head of a function.
+	OldStart int    // 1-based starting line in the old text (or the preceding line if OldCount is 0).
+	OldCount int    // Number of old-text lines in the hunk.
+	NewStart int    // 1-based starting line in the new text (or the preceding line if NewCount is 0).
+	NewCount int    // Number of new-text lines in the hunk.
+	Section  string // Optional hunk header context, such as an enclosing function signature.
 	Lines    []Line
-	Added    int // Inserted lines.
-	Deleted  int // Deleted lines.
+	Added    int // Number of inserted lines.
+	Deleted  int // Number of deleted lines.
 }
 
-// File is the changes to one file.
+// File describes the changes to a single file.
 type File struct {
-	OldName string // Name before the changes. It is empty if the file is new, or has no name.
-	NewName string // Name after the changes. It is empty if the file is deleted, or has no name.
-	Binary  bool   // The file is not text, so there are no hunks.
-	Hunks   []Hunk // The changes in order. There are none if only the name or the mode has changed.
-	Added   int    // Inserted lines in all hunks.
-	Deleted int    // Deleted lines in all hunks.
+	OldName string // Original path, or empty for newly added or unnamed files.
+	NewName string // Updated path, or empty for deleted or unnamed files.
+	Binary  bool   // Reports whether the file is binary (and therefore has no hunks).
+	Hunks   []Hunk // Hunks in file order; empty for metadata-only or binary changes.
+	Added   int    // Total inserted lines across all hunks.
+	Deleted int    // Total deleted lines across all hunks.
 }
 
-// Name returns the name of the file after the changes, or before them if it is deleted.
+// Name returns the file's new path, or its old path if the file was deleted.
 func (f *File) Name() string {
 	if f.NewName != "" {
 		return f.NewName
@@ -58,13 +59,13 @@ func (f *File) Name() string {
 	return f.OldName
 }
 
-// Renamed reports whether the file has another name after the changes.
+// Renamed reports whether the file was moved to a different path.
 func (f *File) Renamed() bool {
 	return f.OldName != "" && f.NewName != "" && f.OldName != f.NewName
 }
 
-// MaxLine returns the highest number of a line in the old and in the new text, to know how much space the numbers take
-// up.
+// MaxLine returns the highest old and new line numbers across all hunks,
+// useful for sizing line-number gutters.
 func (f *File) MaxLine() (old, new int) {
 	for _, h := range f.Hunks {
 		old = max(old, h.OldStart+h.OldCount-1)
@@ -79,7 +80,7 @@ func (f *File) addHunk(h Hunk) {
 	f.Deleted += h.Deleted
 }
 
-// Header returns the line that starts the hunk in a unified diff, such as "@@ -1,4 +1,5 @@ func main() {".
+// Header formats the unified diff header line for h, such as "@@ -1,4 +1,5 @@ func main() {".
 func (h *Hunk) Header() string {
 	s := "@@ -" + formatRange(h.OldStart, h.OldCount) + " +" + formatRange(h.NewStart, h.NewCount) + " @@"
 	if h.Section != "" {
@@ -95,7 +96,6 @@ func formatRange(start, count int) string {
 	return strconv.Itoa(start) + "," + strconv.Itoa(count)
 }
 
-// add appends a line, and counts it.
 func (h *Hunk) add(line Line) {
 	h.Lines = append(h.Lines, line)
 	if line.Op != Insert {
@@ -112,14 +112,15 @@ func (h *Hunk) add(line Line) {
 	}
 }
 
-// Row is two lines that stand beside each other, as indexes into the lines of a [Hunk]. An index of -1 is a gap.
+// Row pairs old and new line indexes within a [Hunk] for side-by-side display.
+// An index of -1 indicates a blank gap on that side.
 type Row struct {
-	Old int // Line from the old text.
-	New int // Line from the new text.
+	Old int // Index into Hunk.Lines for the old text, or -1.
+	New int // Index into Hunk.Lines for the new text, or -1.
 }
 
-// Rows returns the lines of the hunk side by side. A line that is in both texts is in both columns of its row, and the
-// deleted lines of a change stand beside the inserted ones.
+// Rows pairs the hunk's lines for side-by-side display. Unchanged lines appear in both columns,
+// and deleted lines are aligned next to the inserted lines in the same change run.
 func (h *Hunk) Rows() []Row {
 	rows := make([]Row, 0, len(h.Lines))
 	h.eachChange(func(start, inserted, end int) {
@@ -141,8 +142,8 @@ func (h *Hunk) Rows() []Row {
 	return rows
 }
 
-// Words returns what differs within each line of the hunk, by its index: for a deleted line what is not in the
-// inserted line that it stands beside, and the other way around. It is nil for all other lines.
+// Words computes intra-line diff ranges for each line in h, indexed parallel to h.Lines.
+// Paired deleted and inserted lines receive the byte ranges unique to each side; all other entries are nil.
 func (h *Hunk) Words() [][]Range {
 	words := make([][]Range, len(h.Lines))
 	h.eachChange(func(start, inserted, end int) {
@@ -153,8 +154,8 @@ func (h *Hunk) Words() [][]Range {
 	return words
 }
 
-// eachChange calls f with the index of the first line, the first inserted line and the line after the last one of each
-// run of deleted and inserted lines. For a line that is in both texts, all three are its own index.
+// eachChange invokes f for each contiguous delete/insert run with the start index,
+// the first inserted index, and the exclusive end index. For a Keep line at i, it calls f(i, i, i).
 func (h *Hunk) eachChange(f func(start, inserted, end int)) {
 	for i := 0; i < len(h.Lines); {
 		start := i

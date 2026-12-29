@@ -1,5 +1,5 @@
-// Package cond has the rules behind the conditions of a style that are made by a function. A condition that is a plain
-// value, such as a state, has no rule and stands for itself.
+// Package cond defines composable rules for style conditions built by functions.
+// Plain value conditions, such as a style state, carry no rule and match directly.
 package cond
 
 import (
@@ -7,36 +7,39 @@ import (
 	"sync"
 )
 
-// Kind is what a Rule asks for.
+// Kind identifies the check performed by a [Rule].
 type Kind uint8
 
-// Kinds of rules.
+// Rule kinds.
 const (
-	MinWidth  Kind = iota // The parent offers at least Cells columns.
-	MaxWidth              // The parent offers at most Cells columns.
-	MinHeight             // The parent offers at least Cells rows.
-	MaxHeight             // The parent offers at most Cells rows.
-	AnyOf                 // One of the Parts is met. Without any it is never met.
-	NotOf                 // The only one of the Parts is not met.
+	MinWidth  Kind = iota // Parent offers at least Cells columns.
+	MaxWidth              // Parent offers at most Cells columns.
+	MinHeight             // Parent offers at least Cells rows.
+	MaxHeight             // Parent offers at most Cells rows.
+	AnyOf                 // At least one condition in Parts matches (false when empty).
+	NotOf                 // Single condition in Parts does not match.
 )
 
-// Rule is what has to be the case for a condition to be met. Rules that ask for the same compare equal.
+// Rule describes when a style condition matches.
+// Identical rules compare equal with ==.
 type Rule struct {
 	Kind  Kind
-	Cells int // Columns or rows of a rule about space.
+	Cells int // Column or row threshold for size rules.
 	parts *parts
 }
 
-// Ruled is a condition that has a Rule: a Rule, or a struct that embeds one.
+// Ruled is implemented by conditions backed by a [Rule], including [Rule] itself
+// and structs that embed it.
 type Ruled interface {
 	Ruling() Rule
 }
 
-// Ruling returns r, which is what has to be the case for a condition that embeds it to be met.
+// Ruling returns r so [Rule] and structs embedding it implement [Ruled].
 func (r Rule) Ruling() Rule { return r }
 
-// Parts returns the conditions that an AnyOf or a NotOf is made of: values such as a style.State, or a Ruled. They must
-// not be changed.
+// Parts returns the child conditions of an [AnyOf] or [NotOf] rule.
+// Each element is either a plain value (such as a style.State) or a [Ruled].
+// Callers must not modify the returned slice.
 func (r Rule) Parts() []any {
 	if r.parts == nil {
 		return nil
@@ -44,13 +47,14 @@ func (r Rule) Parts() []any {
 	return r.parts.list
 }
 
-// Space returns a rule about the space that the parent offers.
+// Space returns a layout-size rule for the given kind and cell threshold.
 func Space(kind Kind, cells int) Rule {
 	return Rule{Kind: kind, Cells: cells}
 }
 
-// Any returns the condition that is met where one of conditions is, with ruled to make one of a rule. An Any among them
-// is taken apart, and what is there twice counts once. If that leaves a single condition, it is that one.
+// Any returns a condition that matches when any element of conditions matches,
+// wrapping a composite [Rule] with ruled. Nested [AnyOf] rules are flattened and
+// duplicate conditions are removed. If only one condition remains, Any returns it directly.
 func Any[C any](conditions []C, ruled func(Rule) C) C {
 	all := &none
 	for _, c := range conditions {
@@ -69,7 +73,8 @@ func Any[C any](conditions []C, ruled func(Rule) C) C {
 	return ruled(Rule{Kind: AnyOf, parts: all})
 }
 
-// Not returns the condition that is met where c is not, with ruled to make one of a rule.
+// Not returns a condition that matches when c does not, wrapping the resulting
+// [Rule] with ruled. Negating an existing [NotOf] rule unwraps it.
 func Not[C any](c C, ruled func(Rule) C) C {
 	if r, ok := any(c).(Ruled); ok && r.Ruling().Kind == NotOf {
 		return r.Ruling().Parts()[0].(C)
@@ -77,16 +82,15 @@ func Not[C any](c C, ruled func(Rule) C) C {
 	return ruled(Rule{Kind: NotOf, parts: none.with(c)})
 }
 
-// parts is a list of different conditions. There is one for the same conditions in the same order, so that rules made
-// of them can be compared.
+// parts holds an interned, deduplicated list of conditions. Identical sequences
+// share the same pointer so [Rule] values remain comparable with ==.
 type parts struct {
 	list []any
 }
 
-// none is the list that every other one starts from.
+// none is the shared empty parts root from which all interned lists derive.
 var none parts
 
-// extension is what a list becomes another one with.
 type extension struct {
 	of   *parts
 	with any
@@ -97,7 +101,7 @@ var extended struct {
 	parts map[extension]*parts
 }
 
-// with returns the list of what is in p and c.
+// with returns the interned list containing p's elements followed by c (if non-nil and absent).
 func (p *parts) with(c any) *parts {
 	if c == nil || slices.Contains(p.list, c) {
 		return p

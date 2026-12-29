@@ -10,32 +10,32 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// brush paints nodes on a canvas.
+// brush holds per-frame state and reusable scratch buffers for painting onto a canvas.
 type brush struct {
 	canvas
 
-	pulse float64 // How strong a placeholder is right now,
-	phase float64 // and how far the waves of a ripple have got.
+	pulse float64 // Current skeleton pulse intensity in [0, 1].
+	phase float64 // Current ripple phase in [0, 1).
 
-	cell      image.Point // Size of a cell in pixels.
-	colorless bool        // The terminal shows no colors.
+	cell      image.Point // Cell dimensions in pixels.
+	colorless bool        // True when the terminal does not display colors.
 	rejected  func(img *screen.Image) bool
-	probe     screen.Image // The image that rejected is asked about.
-	pageNow   style.Color  // What is behind all that has no fill behind it.
+	probe     screen.Image // Scratch image passed to rejected.
+	pageNow   style.Color  // Effective backdrop behind unfilled elements.
 	behind    graphics.Buffer
 
-	// keeps says that the canvas has the last frame, and that nodes are told what has changed since. Without it nothing
-	// is remembered about them but what they look like.
+	// keeps is true during stateful [Painter.Paint] calls, enabling layer caching
+	// and pulse tracking across frames.
 	keeps  bool
-	pulses []*dom.Node // Placeholders and ripples that have been painted.
-	epoch  uint64      // Number of the page that layers are painted on.
+	pulses []*dom.Node // Active animated skeleton and ripple nodes.
+	epoch  uint64      // Incremented on full repaints to invalidate cached layers.
 
 	frames map[style.Frame]*frameLines
 	strip  graphics.Buffer
-	orders [][]*dom.Node // Children in the order in which they are painted, by depth.
+	orders [][]*dom.Node // Reusable stacked child order slices indexed by tree depth.
 }
 
-// nodeData is what is kept about a node between frames, as its Paint.Data.
+// nodeData stores per-node paint caches in [dom.Node.Paint].Data.
 type nodeData struct {
 	colors  *nodeColors
 	top     *topLine
@@ -43,11 +43,11 @@ type nodeData struct {
 	picture *pictureData
 	layer   *layer
 	rise    *rise
-	pulses  bool // The node is in brush.pulses.
-	refused bool // The terminal does not take the picture of its surface.
+	pulses  bool // True when the node is registered in brush.pulses.
+	refused bool // True when the terminal rejected this surface's Pixel Mode image.
 }
 
-// nodeColors are the colors that the theme has for a surface.
+// nodeColors caches resolved theme surface colors for a style, theme, and state.
 type nodeColors struct {
 	style  *style.Style
 	theme  *style.Theme
@@ -55,7 +55,7 @@ type nodeColors struct {
 	colors dom.Colors
 }
 
-// dataOf returns what is kept about n.
+// dataOf returns n's [nodeData], allocating it on first use.
 func dataOf(n *dom.Node) *nodeData {
 	data, ok := n.Paint.Data.(*nodeData)
 	if !ok {
@@ -65,7 +65,7 @@ func dataOf(n *dom.Node) *nodeData {
 	return data
 }
 
-// begin sets what holds for all that is painted in a frame.
+// begin initializes per-frame rendering state from o and theme.
 func (b *brush) begin(o *Options, theme *style.Theme) {
 	b.fg, b.bg = o.tones(theme)
 	b.pulse, b.phase = pulseAt(o.Now), rippleAt(o.Now)
@@ -75,7 +75,7 @@ func (b *brush) begin(o *Options, theme *style.Theme) {
 	}
 }
 
-// tones returns what the terminal's own colors count as.
+// tones resolves the assumed terminal foreground and background colors for alpha blending.
 func (o *Options) tones(theme *style.Theme) (fg, bg style.Color) {
 	known := func(colors ...style.Color) style.Color {
 		for _, c := range colors {
@@ -98,13 +98,13 @@ func (o *Options) tones(theme *style.Theme) (fg, bg style.Color) {
 	return known(fg, builtin.FG), known(bg, builtin.BG)
 }
 
-// What the terminal's own colors count as if nothing is known about them.
+// Default themes used when neither Options nor the root theme provides terminal colors.
 var (
 	darkTones  = style.NewTheme(style.Seed{Settings: style.Settings{Scheme: style.Dark}})
 	lightTones = style.NewTheme(style.Seed{Settings: style.Settings{Scheme: style.Light}})
 )
 
-// paintTree paints the region of the canvas: the nodes below the root of t, the layers, and what is above them.
+// paintTree paints the tree root, portal layers, and overlays into the active canvas region.
 func (b *brush) paintTree(t *dom.Tree, o *Options) {
 	in := around{onPage: true}
 	b.pageNow = b.ground(o.Page, isDark(t.Root().Theme()))
@@ -117,13 +117,13 @@ func (b *brush) paintTree(t *dom.Tree, o *Options) {
 	}
 }
 
-// paintNode paints n and what is in it, as far as it is in the region.
+// paintNode paints n and its descendants within the active canvas region.
 func (b *brush) paintNode(n *dom.Node, in around, depth int) {
 	if !n.Shown() {
 		return
 	}
 	reach := n.Clip().Intersect(b.region)
-	// Only what is in n can be outside of its extent.
+	// Without overflowing children, n cannot affect cells outside its own extent.
 	alone := !n.Overflows() || len(n.Children()) == 0
 	if reach.Empty() || alone && n.Extent().Intersect(reach).Empty() {
 		return
@@ -140,23 +140,23 @@ func (b *brush) paintNode(n *dom.Node, in around, depth int) {
 			return
 		}
 		if data, ok := n.Paint.Data.(*nodeData); ok {
-			data.layer = nil // It would miss what is painted now.
+			data.layer = nil // Drop stale layer cache when layer caching is inactive.
 		}
 	}
 	b.paintParts(n, &s, inside, depth)
 }
 
-// paintParts paints the surface s of n, and what is in n.
+// paintParts draws n's surface followed by its text, drawing, or children.
 func (b *brush) paintParts(n *dom.Node, s *surface, inside around, depth int) {
 	if s.style != nil {
 		b.clipTo(n.Clip())
 		if s.pictured && isRippling(s.style.Pixel.Ripple) {
-			b.notePulse(n) // Also if the terminal does not take the picture, since it may take the next one.
+			b.notePulse(n) // Track ripple even if this frame's image is rejected; future frames may accept it.
 		}
 		b.drawSurface(s)
 		if s.style.Material == style.Skeleton {
 			b.notePulse(n)
-			return // It stands in for what is in it.
+			return // Skeleton placeholders replace their children.
 		}
 	}
 	switch n.Kind() {
@@ -186,7 +186,7 @@ func (b *brush) paintChildren(n *dom.Node, inside around, depth int) {
 	}
 }
 
-// surfaceOf settles the surface of n as it is right now, on its way through a transition.
+// surfaceOf resolves n's surface colors and transition state into s.
 func (b *brush) surfaceOf(s *surface, n *dom.Node, in around) (inside around) {
 	p := paints{style: n.Style(), theme: n.Theme(), state: n.State()}
 	if hasMaterial(p.style) {
@@ -216,14 +216,14 @@ func (b *brush) surfaceOf(s *surface, n *dom.Node, in around) (inside around) {
 	return inside
 }
 
-// rise is how a surface gets from one elevation to another.
+// rise tracks an in-progress elevation transition for a surface.
 type rise struct {
 	from, now float64
 	to        style.Elevation
-	at        float64 // How far it has got, from 0 to 1.
+	at        float64 // Last observed transition progress in [0, 1].
 }
 
-// levelOf returns the elevation of n, a share at of the way through its transition.
+// levelOf computes n's interpolated elevation at transition progress at.
 func levelOf(n *dom.Node, at float64) float64 {
 	to := n.Style().Elevation
 	if to == style.Flat {
@@ -235,13 +235,13 @@ func levelOf(n *dom.Node, at float64) float64 {
 		r = &rise{from: float64(to), to: to}
 		data.rise = r
 	} else if r.to != to || at < r.at {
-		r.from, r.to = r.now, to // It sets off again from wherever it is.
+		r.from, r.to = r.now, to // Restart transition from the current interpolated elevation.
 	}
 	r.at, r.now = at, r.from+(float64(to)-r.from)*at
 	return r.now
 }
 
-// notePulse has n painted again whenever placeholders, or ripples if it has one, look different.
+// notePulse registers n for periodic repaints while its skeleton or ripple animates.
 func (b *brush) notePulse(n *dom.Node) {
 	if !b.keeps || isStill(n.Theme()) {
 		return
@@ -252,10 +252,10 @@ func (b *brush) notePulse(n *dom.Node) {
 	}
 }
 
-// isStill reports whether nothing moves under theme.
+// isStill reports whether theme enables reduced motion.
 func isStill(theme *style.Theme) bool { return theme != nil && theme.Motion == style.MotionReduced }
 
-// The pulse of a placeholder: how long it takes, in how many steps, and how far it fades.
+// Skeleton pulse animation parameters.
 const (
 	pulseCycle = 3 * time.Second
 	pulseSteps = 30
@@ -263,7 +263,7 @@ const (
 	pulseDepth = 0.5
 )
 
-// pulseAt returns how strong a placeholder is at a time. It fades, comes back, and then rests for a while.
+// pulseAt returns the skeleton opacity multiplier at now (fade out, fade in, then hold).
 func pulseAt(now time.Duration) float64 {
 	const fades, returns = pulseSteps * 4 / 10, pulseSteps * 8 / 10
 	step := int(now / pulseStep % pulseSteps)
@@ -279,10 +279,10 @@ func pulseAt(now time.Duration) float64 {
 	return 1
 }
 
-// smooth eases t in [0, 1] in and out.
+// smooth applies cubic smoothstep easing to t in [0, 1].
 func smooth(t float64) float64 { return t * t * (3 - 2*t) }
 
-// untilPulse returns how long it takes until a placeholder looks different.
+// untilPulse returns the duration until pulseAt changes value.
 func untilPulse(now time.Duration) time.Duration {
 	at := pulseAt(now)
 	next := pulseStep - (now%pulseStep+pulseStep)%pulseStep

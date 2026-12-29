@@ -9,15 +9,15 @@ import (
 	"time"
 )
 
-// turns decides which goroutine has the tree.
+// turns coordinates exclusive goroutine ownership of a [Root]'s tree and state.
 type turns struct {
-	turn    sync.Mutex    // Held by a goroutine that has it while no loop is running, and to start or end a loop.
-	driver  atomic.Uint64 // The ID of the goroutine that has it, or 0.
-	looping bool          // A loop is running. Guarded by turn.
-	hand    atomic.Bool   // The root is driven by hand.
+	turn    sync.Mutex    // Guards non-loop tree access and loop start/stop transitions.
+	driver  atomic.Uint64 // Goroutine ID of the current owner, or 0.
+	looping bool          // True while the main loop owns the tree; guarded by turn.
+	hand    atomic.Bool   // True when driven synchronously via [Root.Drive].
 }
 
-// goroutineID returns the number of this goroutine, which the Go runtime tells only in a stack trace.
+// goroutineID parses the current goroutine's ID from [runtime.Stack].
 func goroutineID() uint64 {
 	var buf [40]byte
 	head := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
@@ -26,7 +26,7 @@ func goroutineID() uint64 {
 	return id
 }
 
-// beginLoop makes this goroutine the one that has the tree until endLoop.
+// beginLoop claims exclusive tree ownership for the calling goroutine until endLoop.
 func (t *turns) beginLoop() {
 	t.turn.Lock()
 	defer t.turn.Unlock()
@@ -41,13 +41,15 @@ func (t *turns) endLoop() {
 	t.looping = false
 }
 
-// driven reports whether the root is driven by hand.
+// driven reports whether r is running in synchronous [Root.Drive] mode.
 func (r *Root) driven() bool { return r.hand.Load() }
 
-// mine reports whether this goroutine has the tree.
+// mine reports whether the calling goroutine currently owns r.
 func (r *Root) mine() bool { return r.driver.Load() == goroutineID() }
 
-// take runs fn on this goroutine if it has the tree, or can have it because no loop is running.
+// take runs fn directly on the calling goroutine if it already owns r or can
+// acquire ownership while no loop is running. It returns false if a loop is
+// active on another goroutine.
 func (r *Root) take(fn func()) bool {
 	if r.static || r.mine() {
 		fn()
@@ -64,8 +66,8 @@ func (r *Root) take(fn func()) bool {
 	return true
 }
 
-// Look runs fn on the goroutine that has the tree, and returns when that is done. If the program ends before it is the
-// turn of fn, it does not run. It is for what changes nothing.
+// Look runs a read-only fn on r's owning goroutine and waits for it to finish.
+// If the program exits before fn starts, fn is not called.
 func (r *Root) Look(fn func()) {
 	if r.take(fn) {
 		return
@@ -81,8 +83,9 @@ func (r *Root) Look(fn func()) {
 	}
 }
 
-// Do is [Root.Look] for what changes something. In a root that is driven by hand, that is on the screen when this
-// returns, unless it is called from inside of what the root is doing.
+// Do runs a mutating fn on r's owning goroutine and marks the tree unsettled.
+// Under [Root.Drive], Do flushes and draws before returning unless called
+// reentrantly on r's goroutine.
 func (r *Root) Do(fn func()) {
 	r.Look(func() {
 		fn()
@@ -93,10 +96,10 @@ func (r *Root) Do(fn func()) {
 	}
 }
 
-// Post runs fn on the goroutine that has the tree, some time soon.
+// Post queues fn to run asynchronously on r's owning goroutine.
 func (r *Root) Post(fn func()) { r.queue.push(call(fn)) }
 
-// within runs fn on another goroutine, and reports whether it has returned within the time d.
+// within runs fn in a separate goroutine and reports whether it finished within d.
 func within(d time.Duration, fn func()) bool {
 	done := make(chan struct{})
 	go func() {
@@ -113,8 +116,9 @@ func within(d time.Duration, fn func()) bool {
 	}
 }
 
-// sync runs fn, which renders something, and draws what comes of it, for state.FlushSync. In the middle of a frame that
-// is left to the frame.
+// sync backs state.FlushSync by running fn and immediately drawing a frame.
+// If called mid-frame, draw ignores the reentrant call and lets the active
+// frame complete.
 func (r *Root) sync(fn func()) {
 	r.Look(func() {
 		fn()

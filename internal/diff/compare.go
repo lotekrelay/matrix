@@ -8,20 +8,21 @@ import (
 	"github.com/lotekrelay/matrix/internal/ansi"
 )
 
+// Edit distance limits for shortest-edit-script search.
 const (
-	maxLineEdits = 1024 // Most edits to look for the shortest way to make, for lines,
-	maxWordEdits = 256  // and for words.
+	maxLineEdits = 1024
+	maxWordEdits = 256
 )
 
-// Range is a part of a text, by its bytes.
+// Range identifies a half-open byte span [Start, End) within a string.
 type Range struct {
-	Start int // First byte.
-	End   int // Byte after the last.
+	Start int // Inclusive start byte offset.
+	End   int // Exclusive end byte offset.
 }
 
-// Compare returns the changes from one text to another, without a name. Around each change it keeps context lines that
-// are in both texts, or all of them if context is negative. Changes that are closer to each other share a hunk. Escape
-// sequences, and whether there is a line break at the end, make no difference.
+// Compare computes an unnamed [File] diff from old to new. It retains up to context unchanged
+// lines around each change (or all lines if context is negative) and merges adjacent hunks
+// whose contexts overlap. ANSI escape sequences and trailing line breaks are ignored.
 func Compare(old, new string, context int) File {
 	oldLines, newLines := splitLines(old), splitLines(new)
 	matches := match(oldLines, newLines, maxLineEdits)
@@ -39,9 +40,8 @@ func Compare(old, new string, context int) File {
 			hunk.add(Line{Op: Keep, Old: i + k + 1, New: j + k + 1, Text: oldLines[i+k]})
 		}
 	}
-	i, j := 0, 0 // The lines up to here are done.
+	i, j := 0, 0
 	for m := 0; ; {
-		// The lines that match from here on, up to the next change.
 		same := 0
 		for m < len(matches) && matches[m] == [2]int{i + same, j + same} {
 			same++
@@ -49,7 +49,7 @@ func Compare(old, new string, context int) File {
 		}
 		atEnd := i+same == len(oldLines) && j+same == len(newLines)
 		if atEnd && hunk == nil {
-			break // There are no changes.
+			break
 		}
 		before, after := same, same
 		if context >= 0 {
@@ -105,7 +105,8 @@ func splitLines(s string) []string {
 	return strings.Split(strings.TrimSuffix(ansi.StripLines(s), "\n"), "\n")
 }
 
-// Words returns the parts of two lines that are not in the other one, by whole words.
+// Words computes word-level diff ranges between old and new, returning the byte ranges
+// unique to old (deleted) and unique to new (inserted).
 func Words(old, new string) (deleted, inserted []Range) {
 	if old == new {
 		return nil, nil
@@ -132,7 +133,8 @@ func Words(old, new string) (deleted, inserted []Range) {
 	return unmatched(oldWords, 0), unmatched(newWords, 1)
 }
 
-// splitWords splits s into words, runs of spaces and tabs, and single other characters.
+// splitWords tokenizes s into word runs, horizontal whitespace runs, and individual
+// punctuation symbols (including any trailing combining marks).
 func splitWords(s string) []string {
 	var words []string
 	for s != "" {

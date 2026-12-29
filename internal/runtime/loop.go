@@ -15,14 +15,15 @@ import (
 )
 
 const (
-	stallTime      = 500 * time.Millisecond // How long the loop may be busy before the program counts as stuck.
-	doubleTime     = 400 * time.Millisecond // Time between two presses of Ctrl+C that end a program that is.
-	emergencyGrace = 2 * time.Second        // How long it then has to end by itself.
-	unmountGrace   = time.Second            // How long the cleanups of a program may take that has ended.
-	outputGrace    = 500 * time.Millisecond // How long the last frame may take.
+	stallTime      = 500 * time.Millisecond // Duration before a busy loop or blocked queue counts as stalled.
+	doubleTime     = 400 * time.Millisecond // Max interval between two Ctrl+C presses to force-exit a stalled program.
+	emergencyGrace = 2 * time.Second        // Grace period before abandoning the terminal on forced exit.
+	unmountGrace   = time.Second            // Timeout for unmount cleanup hooks.
+	outputGrace    = 500 * time.Millisecond // Timeout for draining the final frame on shutdown.
 )
 
-// open gets the terminal ready to be started.
+// open opens and configures the terminal session. When ask is false, capability
+// probing is disabled.
 func (r *Root) open(ask bool) error {
 	timeout := r.opts.ProbeTimeout
 	if !ask {
@@ -45,7 +46,8 @@ func (r *Root) open(ask bool) error {
 	return nil
 }
 
-// Run runs the program until it has quit or ctx has ended.
+// Run opens the terminal and runs the event and frame loop until the program
+// quits or ctx is canceled.
 func (r *Root) Run(ctx context.Context) (err error) {
 	if r.static {
 		return errStatic
@@ -84,8 +86,9 @@ func (r *Root) Run(ctx context.Context) (err error) {
 	return r.result(ctx)
 }
 
-// live runs the program up to the moment that it is to end. A panic ends it. The error is that of a terminal that
-// cannot be started.
+// live starts the terminal session and runs the main loop until shutdown.
+// Any panic is captured as a fatal failure; the returned error is non-nil only
+// if starting the terminal session fails.
 func (r *Root) live() error {
 	defer func() {
 		if v := recover(); v != nil {
@@ -106,7 +109,7 @@ func (r *Root) live() error {
 	})
 	r.loop()
 
-	// What has changed just before the end is what the program leaves behind.
+	// Flush any final pending frame before shutting down so last-moment updates appear.
 	r.terminal.Quit()
 	r.mu.Lock()
 	failed := r.failure != nil || r.writeErr != nil
@@ -125,12 +128,12 @@ func asError(v any) error {
 	return fmt.Errorf("%v", v)
 }
 
-// loop handles input and draws until the program is to end.
+// loop runs the main event, frame pacing, and background rendering loop until r stops.
 func (r *Root) loop() {
 	due := time.NewTimer(0)
 	due.Stop()
 	defer due.Stop()
-	var drawn time.Time // When the last frame was made, by the time of the system, which is that of whoever looks at it.
+	var drawn time.Time // Wall-clock time of the last drawn frame for real-time pacing.
 	first := true
 	for !r.stopped() {
 		r.busySince.Store(time.Now().UnixNano())
@@ -140,7 +143,7 @@ func (r *Root) loop() {
 		}
 		var wait <-chan time.Time
 		if r.output.ready() && (first || r.pending() || r.more && !r.away || r.animating()) {
-			// A frame is due no earlier than an interval after the last one.
+			// Pace frames to at most one per configured interval.
 			left := r.opts.interval() - time.Since(drawn)
 			if first || left <= 0 {
 				first = false
@@ -165,7 +168,8 @@ func (r *Root) loop() {
 	}
 }
 
-// workAhead renders in the background, until something else is to be done or a frame is due.
+// workAhead processes background-priority fiber work until input arrives, the
+// time slice expires, or the next animated frame is due.
 func (r *Root) workAhead(drawn time.Time) {
 	until := time.Now().Add(r.opts.slice())
 	if due := drawn.Add(r.opts.interval()); r.animating() && due.Before(until) {
@@ -179,9 +183,10 @@ func (r *Root) workAhead(drawn time.Time) {
 	}
 }
 
-// receiver returns the function that takes what the terminal has sent, on a goroutine of the session.
+// receiver returns the session input callback invoked on the session's reader
+// goroutine.
 func (r *Root) receiver() func(msg session.Message) {
-	var pressed time.Time // When Ctrl+C was pressed last.
+	var pressed time.Time // Timestamp of the previous Ctrl+C press.
 	patience := time.Second
 	return func(msg session.Message) {
 		if key, ok := msg.(*event.KeyEvent); ok && !key.Release && !key.Repeat && key.Matches("ctrl+c") {
@@ -201,19 +206,21 @@ func (r *Root) receiver() func(msg session.Message) {
 			if r.queue.offer(msg, patience, r.quit) {
 				patience = time.Second
 			} else {
-				patience = 0 // The program is stuck, so nothing more will be taken for now.
+				patience = 0 // Drop subsequent backpressured input immediately while stalled.
 			}
 		}
 	}
 }
 
-// stuck reports whether the program does not answer.
+// stuck reports whether the main loop or input queue has been stalled longer
+// than stallTime.
 func (r *Root) stuck(now time.Time) bool {
 	busy := r.busySince.Load()
 	return busy != 0 && now.Sub(time.Unix(0, busy)) > stallTime || r.queue.stuck(stallTime)
 }
 
-// abandon gives the terminal back if the program does not get around to it.
+// abandon forcibly restores the terminal if normal shutdown does not finish
+// within emergencyGrace.
 func (r *Root) abandon() {
 	grace := time.NewTimer(emergencyGrace)
 	defer grace.Stop()
@@ -224,7 +231,7 @@ func (r *Root) abandon() {
 	}
 }
 
-// finish gives the terminal back and unmounts the tree.
+// finish closes the terminal session and unmounts the component tree.
 func (r *Root) finish() {
 	if r.unmounted {
 		return
@@ -244,7 +251,7 @@ func (r *Root) finish() {
 	r.unmount()
 }
 
-// unmount takes down the tree, which runs the cleanups of the program.
+// unmount tears down animations, dispatchers, and fibers within unmountGrace.
 func (r *Root) unmount() {
 	if r.unmounted {
 		return
@@ -253,7 +260,7 @@ func (r *Root) unmount() {
 	mine := r.driver.Load()
 	within(unmountGrace, func() {
 		r.driver.Store(goroutineID())
-		defer func() { _ = recover() }() // The program has ended already, for whatever reason counts.
+		defer func() { _ = recover() }() // Ignore cleanup panics during shutdown.
 		r.views.end(r, func(*animation) bool { return true })
 		r.events.Close()
 		r.fibers.Unmount()
@@ -261,7 +268,7 @@ func (r *Root) unmount() {
 	r.driver.Store(mine)
 }
 
-// result returns how the program has ended.
+// result resolves the final error returned by [Root.Run].
 func (r *Root) result(ctx context.Context) error {
 	r.mu.Lock()
 	f, writeErr := r.failure, r.writeErr
@@ -286,7 +293,7 @@ func (r *Root) result(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// print writes what has gone wrong, and where, to the standard error.
+// print writes the failure message and any available stack traces to os.Stderr.
 func (f *failure) print() {
 	text := f.err.Error() + "\n"
 	for _, part := range [...]string{f.info.ComponentStack, f.info.Stack} {
@@ -297,8 +304,8 @@ func (f *failure) print() {
 	_, _ = os.Stderr.WriteString(text)
 }
 
-// Unmount ends the program, unmounts the tree and gives the terminal back. It returns when that is done, unless it is
-// called from inside of what the program is doing.
+// Unmount stops the program, unmounts the tree, and restores the terminal.
+// It blocks until teardown completes unless called reentrantly on r's goroutine.
 func (r *Root) Unmount() {
 	r.stop()
 	if r.mine() {
@@ -316,12 +323,14 @@ func (r *Root) Unmount() {
 	}
 }
 
-// Drive has r driven by hand from now on, without a loop: what it is told to do is done and drawn when the call
-// returns. The terminal has to be one that is given. It is not asked what it can do.
+// Drive starts r in synchronous mode without a background loop. Mutations and
+// dispatched events execute and draw before returning. The caller must supply
+// an [Options.Terminal]; terminal capability probing is skipped.
 //
-// Time passes only with [Root.Step], and what other goroutines leave to do waits for that or for [Root.Flush]. An
-// error that nothing catches unmounts r and is returned by [Root.Err], while a panic in an event handler goes to
-// whoever sent the event.
+// Simulated time advances only via [Root.Step], and work posted from other
+// goroutines waits for [Root.Step] or [Root.Flush]. Uncaught render errors
+// unmount r and are reported by [Root.Err]; panics in event handlers propagate
+// to the caller of [Root.Dispatch].
 func (r *Root) Drive() (err error) {
 	if r.static {
 		return errStatic

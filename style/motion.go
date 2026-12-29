@@ -6,45 +6,46 @@ import (
 	"github.com/lotekrelay/matrix/internal/spring"
 )
 
-// Motion is how something gets from one value to the next: over a set time, or on a spring. The zero Motion is not set.
+// Motion configures how a value animates between states, using either a fixed duration or spring physics. The zero
+// Motion means unset.
 type Motion struct {
-	Duration  time.Duration // Time it takes; zero moves on the spring.
-	Ease      Ease          // Curve of a timed move.
-	Stiffness float64       // Pull of the spring; zero is no spring.
-	Damping   float64       // Friction of the spring.
-	Mass      float64       // Weight on the spring; zero is 1.
-	Precision float64       // Distance at which the spring has arrived; zero is 0.005.
+	Duration  time.Duration // Timed transition duration; zero selects spring physics.
+	Ease      Ease          // Easing curve for timed transitions.
+	Stiffness float64       // Spring stiffness; zero disables spring physics.
+	Damping   float64       // Spring damping coefficient.
+	Mass      float64       // Spring mass; zero defaults to 1.
+	Precision float64       // Settlement threshold for spring physics; zero defaults to 0.005.
 }
 
-// Built-in motions.
+// Built-in motion presets.
 var (
-	Instant = Motion{Duration: -1}                // No movement: it is there at once.
-	Snappy  = Motion{Stiffness: 320, Damping: 28} // Quick, with hardly any overshoot.
-	Smooth  = Motion{Stiffness: 180, Damping: 26} // Even.
-	Bouncy  = Motion{Stiffness: 240, Damping: 16} // Overshoots and swings back.
-	Gentle  = Motion{Stiffness: 120, Damping: 20} // Slow.
+	Instant = Motion{Duration: -1}                // Snap immediately with no animation.
+	Snappy  = Motion{Stiffness: 320, Damping: 28} // Fast spring with minimal overshoot.
+	Smooth  = Motion{Stiffness: 180, Damping: 26} // Balanced spring without overshoot.
+	Bouncy  = Motion{Stiffness: 240, Damping: 16} // Underdamped spring with visible overshoot.
+	Gentle  = Motion{Stiffness: 120, Damping: 20} // Slow, soft spring.
 )
 
-// Ease is the curve of a timed [Motion].
+// Ease specifies the timing curve of a duration-based [Motion].
 type Ease uint8
 
 // Easing curves.
 const (
-	EaseInOut Ease = iota // Slow at both ends.
-	EaseIn                // Slow at the start.
-	EaseOut               // Slow at the end.
-	Linear                // The same speed throughout.
+	EaseInOut Ease = iota // Slow start and slow end.
+	EaseIn                // Slow start.
+	EaseOut               // Slow end.
+	Linear                // Constant rate.
 )
 
-// Spring is a spring in motion, for animation that is driven by hand. Components have app.UseSpring for it.
+// Spring tracks the state of a manually stepped spring animation. Components should use app.UseSpring instead.
 type Spring struct {
-	Value    float64 // Where it is.
-	Velocity float64 // How fast it moves, per second.
-	Target   float64 // Where it comes to rest.
-	Motion   Motion  // Its stiffness, damping and mass.
+	Value    float64 // Current position.
+	Velocity float64 // Current velocity in units per second.
+	Target   float64 // Target resting position.
+	Motion   Motion  // Spring stiffness, damping, mass, and precision parameters.
 }
 
-// Step moves s on by dt and reports whether it has come to rest.
+// Step advances s by dt and reports the new position and whether the spring has settled.
 func (s *Spring) Step(dt time.Duration) (value float64, resting bool) {
 	if s.Motion.Duration < 0 {
 		s.Value, s.Velocity = s.Target, 0
@@ -59,21 +60,21 @@ func (s *Spring) Step(dt time.Duration) (value float64, resting bool) {
 	return s.Value, resting
 }
 
-// Animation is how a view comes, goes or changes in a view transition.
+// Animation configures how a view enters, exits, or updates during a view transition.
 type Animation struct {
-	Effect Effect // What it does; not set, it is Fade.
-	Side   Side   // Side that Slide and Wipe come from or go to.
-	Motion Motion // How it moves; not set, it is Smooth.
+	Effect Effect // Transition effect; defaults to Fade when unset.
+	Side   Side   // Edge direction used by Slide and Wipe effects.
+	Motion Motion // Animation timing or spring; defaults to Smooth when unset.
 }
 
-// Effect is what an [Animation] does.
+// Effect selects the visual effect for an [Animation].
 type Effect uint8
 
-// Effects.
+// Transition effects.
 const (
-	EffectAuto Effect = iota // Not set.
-	EffectNone               // Changes at once.
-	Fade                     // Fades the old view into the new one, or in or out where there is only one.
-	Slide                    // Moves in or out past a side.
-	Wipe                     // Uncovers or covers it from a side.
+	EffectAuto Effect = iota // Unset.
+	EffectNone               // Switch immediately with no transition.
+	Fade                     // Cross-fade between views, or fade in/out for a single view.
+	Slide                    // Slide in from or out past a side.
+	Wipe                     // Reveal or conceal from a side.
 )

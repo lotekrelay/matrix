@@ -8,44 +8,46 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Tree is all that is on a screen: the nodes below the root, and above them the layers of portals.
+// Tree manages the root layout tree and overlay portal layers for a screen.
 type Tree struct {
-	// Owner is whoever runs the tree, for those that only have a node to find it by.
+	// Owner holds an opaque reference to the tree's controller for callers that
+	// only have a [Node].
 	Owner any
 
 	root   *Node
-	layers []*Node // The containers of portals that are layers and not hidden, the topmost last.
+	layers []*Node // Visible layer portal containers ordered bottom to top.
 	theme  *style.Theme
 
-	viewport style.Size // Size of the last layout.
-	inline   bool       // The last layout was one of LayoutInline.
-	dirty    bool       // Something has to be laid out.
+	viewport style.Size // Viewport size from the last layout.
+	inline   bool       // Last layout used LayoutInline.
+	dirty    bool       // Tree needs layout.
 
 	focusChanged bool
-	roomy        int    // How many nodes there are whose look depends on the room that they are offered.
-	offers       bool   // There were some at the last layout.
-	sticky       bool   // There has been a node that is sticky.
-	portals      uint64 // How many portals there have been.
-	generation   uint64 // Number of the layout.
+	roomy        int    // Count of nodes with container-size-dependent styles.
+	offers       bool   // Whether roomy > 0 during the last layout.
+	sticky       bool   // Whether any sticky node has been styled in this tree.
+	portals      uint64 // Monotonic counter for portal creation order.
+	generation   uint64 // Incremented on each layout or ContentHeight pass.
 
-	touched  []*Node // Nodes for Changed to go through.
+	touched  []*Node // Candidate nodes queued for Changed.
 	changed  []*Node
 	orphans  []style.Rect
 	released []*Node
 
-	moving   []*Node // Nodes with a transition on its way.
+	moving   []*Node // Nodes with active transitions.
 	finished []Arrival
 
-	met    []uint64      // Scratch space of the cascade,
-	styles []style.Style // and for what it merges.
+	met    []uint64      // Scratch buffer for matched cascade rules.
+	styles []style.Style // Scratch buffer for merged cascade styles.
 }
 
-// Portal is where a portal shows its children. The zero Portal shows them nowhere, as long as it is not known where.
+// Portal configures where a portal container renders its children.
+// The zero Portal renders children nowhere until configured via [Tree.SetPortal].
 type Portal struct {
-	Layer     bool  // In a layer of their own, above everything.
-	Into      *Node // In a node, after its children, if Layer is false.
-	ZIndex    int   // Place among the layers. Of the same ones, the later one is above.
-	FocusTrap bool  // Keeps the focus inside. The mouse does not reach what is behind such a layer either.
+	Layer     bool  // Render in an overlay layer above the main tree.
+	Into      *Node // Render appended inside this node when Layer is false.
+	ZIndex    int   // Layer stacking order; ties break by creation order (later on top).
+	FocusTrap bool  // Trap keyboard focus inside and block pointer hits to lower layers.
 
 	number uint64
 }
@@ -57,7 +59,7 @@ var (
 	plainLayer = Attrs{Tag: "Portal", Style: &rootStyle}
 )
 
-// New returns a tree with nothing in it but the root, which is under theme.
+// New returns a new [Tree] containing only a root node styled under theme.
 func New(theme *style.Theme) *Tree {
 	t := &Tree{theme: theme, dirty: true}
 	t.root = t.NewNode(&rootAttrs)
@@ -65,7 +67,7 @@ func New(theme *style.Theme) *Tree {
 	return t
 }
 
-// NewNode returns a node with attrs. It is in the tree once it is among the children of a node that is.
+// NewNode creates a detached [Node] with attrs. It enters layout when attached as a child of a mounted node.
 func (t *Tree) NewNode(attrs *Attrs) *Node {
 	n := &Node{tree: t, attrs: attrs, dirty: true}
 	n.want = attrs.StartScroll
@@ -83,8 +85,9 @@ func (t *Tree) NewNode(attrs *Attrs) *Node {
 	return n
 }
 
-// NewPortal returns the container of a portal that is declared in the node under, which can be nil for the root. It
-// shows its children nowhere until [Tree.SetPortal] says where.
+// NewPortal creates a portal container declared under the given logical parent
+// (or the root if under is nil). Its children are not rendered until configured
+// with [Tree.SetPortal].
 func (t *Tree) NewPortal(under *Node) *Node {
 	if under == nil {
 		under = t.root
@@ -98,7 +101,7 @@ func (t *Tree) NewPortal(under *Node) *Node {
 	return n
 }
 
-// SetPortal has the portal with the given container show its children in place.
+// SetPortal sets place as the target where portal container renders its children.
 func (t *Tree) SetPortal(container *Node, place Portal) {
 	place.number = container.portal.number
 	if place.Layer {
@@ -120,7 +123,7 @@ func (t *Tree) SetPortal(container *Node, place Portal) {
 	t.arrange(container)
 }
 
-// arrange puts the children of a portal where they are to be shown.
+// arrange attaches or detaches a portal container's children at its configured target.
 func (t *Tree) arrange(container *Node) {
 	place := container.portal
 	if place.Layer && !container.released {
@@ -143,13 +146,13 @@ func (t *Tree) arrange(container *Node) {
 	}
 }
 
-// dismiss takes the children of a portal out of n.
+// dismiss removes container from n's portal guests and rebuilds n's layout children.
 func (n *Node) dismiss(container *Node) {
 	n.guests = slices.DeleteFunc(n.guests, func(g *Node) bool { return g == container })
 	n.arrange()
 }
 
-// stack puts the layer of a portal among the others, or takes it out if it has none or is hidden.
+// stack inserts or updates container in t.layers by ZIndex and creation order, or removes it if not a visible layer.
 func (t *Tree) stack(container *Node) {
 	at := slices.Index(t.layers, container)
 	if at >= 0 {
@@ -169,7 +172,7 @@ func (t *Tree) stack(container *Node) {
 	container.markStale()
 }
 
-// Release lets go of n, which is gone for good. It is no longer among the children of a node that stays.
+// Release permanently disposes of n after it has been detached from any retained parent.
 func (t *Tree) Release(n *Node) {
 	if n.released {
 		return
@@ -201,22 +204,22 @@ func (t *Tree) Release(n *Node) {
 	t.focusChanged = true
 }
 
-// SetTheme puts the root under theme.
+// SetTheme sets the tree's root theme and propagates inherited changes.
 func (t *Tree) SetTheme(theme *style.Theme) {
 	before := t.root.appearance()
 	t.theme = theme
 	t.root.inherit(before)
 }
 
-// Root returns the node at the top of the tree. It fills the screen and lays out what the program shows.
+// Root returns the root node of the tree.
 func (t *Tree) Root() *Node { return t.root }
 
-// Layers returns the containers of the portals that are layers, the topmost last, without those that are hidden. The
-// slice must not be changed, and is good until the next portal comes or goes.
+// Layers returns visible layer portal containers ordered from bottom to top.
+// Callers must not modify the slice, which remains valid until portals change.
 func (t *Tree) Layers() []*Node { return t.layers }
 
-// Walk calls visit for every node that is not hidden: those below the root, and then those of each layer. If visit
-// returns false it goes no deeper from there.
+// Walk visits every visible node in the root tree followed by each layer in
+// pre-order. Returning false from visit skips that node's children.
 func (t *Tree) Walk(visit func(n *Node) (deeper bool)) {
 	t.root.Walk(visit)
 	for _, layer := range t.layers {
@@ -224,7 +227,7 @@ func (t *Tree) Walk(visit func(n *Node) (deeper bool)) {
 	}
 }
 
-// Find returns the first node with the given ID that is not hidden, or nil. An empty ID finds nothing.
+// Find returns the first visible node with the given ID, or nil if none matches or id is empty.
 func (t *Tree) Find(id string) (found *Node) {
 	if id == "" {
 		return nil
@@ -238,17 +241,18 @@ func (t *Tree) Find(id string) (found *Node) {
 	return found
 }
 
-// NeedsLayout reports whether anything has changed that a layout has to deal with.
+// NeedsLayout reports whether the tree has pending layout changes.
 func (t *Tree) NeedsLayout() bool { return t.dirty }
 
-// NeedsPaint reports whether anything has changed that has to be painted.
+// NeedsPaint reports whether the tree has pending paint changes.
 func (t *Tree) NeedsPaint() bool {
 	return t.root.Paint.Pending || len(t.orphans) > 0 ||
 		slices.ContainsFunc(t.layers, func(n *Node) bool { return n.Paint.Pending })
 }
 
-// Changed returns the nodes whose layout has changed since the last call, of those that have an OnLayout or are
-// watched. The slice is good until the next call.
+// Changed returns watched nodes and nodes with OnLayout callbacks whose
+// [Layout] changed since the previous call. The returned slice is valid until
+// the next call to Changed.
 func (t *Tree) Changed() []*Node {
 	clear(t.changed)
 	t.changed = t.changed[:0]
@@ -274,22 +278,22 @@ func (t *Tree) Changed() []*Node {
 	return t.changed
 }
 
-// TakeFocusChanged reports whether, since the last call, anything has changed that the order of the focus or what can
-// have it depends on.
+// TakeFocusChanged reports whether focusability or focus order changed since
+// the previous call and resets the flag.
 func (t *Tree) TakeFocusChanged() bool {
 	changed := t.focusChanged
 	t.focusChanged = false
 	return changed
 }
 
-// TakeOrphans returns dst with the parts of the screen added that nodes were painted on which are gone or hidden now.
+// TakeOrphans appends screen rects previously occupied by hidden or removed nodes to dst and clears the queue.
 func (t *Tree) TakeOrphans(dst []style.Rect) []style.Rect {
 	dst = append(dst, t.orphans...)
 	t.orphans = t.orphans[:0]
 	return dst
 }
 
-// TakeReleased returns dst with the nodes added that are gone for good and whose Paint.Data is set.
+// TakeReleased appends released nodes that hold non-nil Paint.Data to dst and clears the queue.
 func (t *Tree) TakeReleased(dst []*Node) []*Node {
 	dst = append(dst, t.released...)
 	clear(t.released)
@@ -297,8 +301,8 @@ func (t *Tree) TakeReleased(dst []*Node) []*Node {
 	return dst
 }
 
-// Arrival is the end of a movement that a transition has caused.
+// Arrival records a completed transition reported by [Tree.Finished].
 type Arrival struct {
 	Node    *Node
-	Elapsed time.Duration // Time that it took.
+	Elapsed time.Duration // Total duration of the transition.
 }

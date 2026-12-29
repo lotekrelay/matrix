@@ -12,18 +12,18 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ButtonProps are the props of a component.Button.
+// ButtonProps holds the props for component.Button.
 type ButtonProps struct {
 	Props
 	Icon    Icon
 	Command *Command
 	Action  state.Action
 	Submit  bool
-	Name    string // What it is called if that is not its Label, which shows, or else its Tooltip.
-	NoFocus bool   // It never takes the focus, for a button on something that has only come up.
+	Name    string // Accessible name; defaults to Label, then Tooltip.
+	NoFocus bool   // Prevents keyboard focus, for pointer-only buttons such as overlay close buttons.
 }
 
-// Button is component.Button.
+// Button implements component.Button.
 func Button(p ButtonProps, children ...element.Node) *element.Element {
 	return Render("Button", p.Key, renderButton, p, children...)
 }
@@ -75,7 +75,7 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 
 	surface := p.Surface
 	if surface.Material == style.MaterialAuto && grouped {
-		surface.Material = style.Plain // The group has a surface for all of its buttons.
+		surface.Material = style.Plain // The ButtonGroup provides the shared surface.
 	}
 	surface.Material = cmp.Or(surface.Material, style.Tint)
 	if surface.Tone == style.ToneAuto {
@@ -84,7 +84,7 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 			surface.Tone = style.Primary
 		}
 	}
-	if !p.State.Has(style.Selected) { // That stands out by itself.
+	if !p.State.Has(style.Selected) { // Selected buttons already stand out without extra elevation.
 		surface.Elevation = cmp.Or(surface.Elevation, Above(c, th))
 	}
 	single := grouped || IsSingle(th, &p.Style) || surface.Material == style.Plain && p.Height == style.Auto
@@ -102,7 +102,7 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 			look.Padding.Left--
 			look.Padding.Right--
 		} else if icon == "" {
-			look.Padding = style.XY(0, 0) // The spinner takes the space beside the label, so the width stays.
+			look.Padding = style.XY(0, 0) // Reclaim horizontal padding so the spinner keeps the button width stable.
 		}
 	case icon != "":
 		mark = Fixed(icon, style.Ink{})
@@ -126,20 +126,20 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 	return Host("Button", props, append([]element.Node{mark, label}, children...)...)
 }
 
-// group is what a [ButtonGroup] tells the buttons in it, which has the surface for all of them then.
+// group is the context value provided by [ButtonGroup] to its child buttons.
 type group struct {
 	is    bool
-	lined bool // There are lines between the buttons.
+	lined bool // Draw vertical dividers between horizontal buttons.
 }
 
 var groupContext = state.NewContext(group{})
 
-// ButtonGroup is component.ButtonGroup.
+// ButtonGroup implements component.ButtonGroup.
 func ButtonGroup(p Props, children ...element.Node) *element.Element {
 	return Render("ButtonGroup", p.Key, renderButtonGroup, p, separate(children, isVertical(p.FlexDirection))...)
 }
 
-// separate puts lines between children. Every child keeps its place, also when another one comes or goes.
+// separate interleaves dividers between horizontal children while keeping each child at a stable index.
 func separate(children []element.Node, vertical bool) []element.Node {
 	if vertical {
 		return children
@@ -158,23 +158,22 @@ func separate(children []element.Node, vertical bool) []element.Node {
 	return all
 }
 
-// IsNothing reports whether node shows nothing.
+// IsNothing reports whether node is nil or a typed nil *[element.Element].
 func IsNothing(node element.Node) bool {
 	e, ok := node.(*element.Element)
 	return node == nil || ok && e == nil
 }
 
-// HasNothing reports whether none of nodes shows anything.
+// HasNothing reports whether every node in nodes is empty according to [IsNothing].
 func HasNothing(nodes []element.Node) bool {
 	return !slices.ContainsFunc(nodes, func(node element.Node) bool { return !IsNothing(node) })
 }
 
-// groupLine is the props of the line between two parts of a group.
 type groupLine struct{}
 
 func renderGroupLine(c *state.Ctx, _ groupLine) element.Node {
 	if in := state.Use(c, groupContext); !in.lined {
-		return nil // The button that is in use is a surface of its own on that of the group, and shows where it ends.
+		return nil // Unlined groups rely on the active button's surface to mark boundaries.
 	}
 	return Divider(Props{Style: style.Style{FlexDirection: style.Column}})
 }
@@ -184,8 +183,7 @@ func renderButtonGroup(c *state.Ctx, p Props) element.Node {
 	surface := p.Surface
 	pictured := th.Render == style.PixelMode
 	if !pictured && surface.Material == style.MaterialAuto {
-		// In Text Mode the group is a well, as a row of choices on a page is: the buttons in it are text, and the one
-		// in use is raised from it.
+		// In Text Mode, default to a recessed well so the active button stands out when raised.
 		surface.Material, surface.Elevation = style.Panel, cmp.Or(surface.Elevation, -1)
 	}
 	surface.Material, surface.Tone = cmp.Or(surface.Material, style.Tint), cmp.Or(surface.Tone, style.Neutral)

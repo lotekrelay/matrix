@@ -2,47 +2,48 @@ package fiber
 
 import "slices"
 
-// EffectKind is when an effect runs.
+// EffectKind specifies the commit phase in which an effect runs.
 type EffectKind uint8
 
-// Kinds of effects.
+// Effect timing phases.
 const (
-	EffectPassive   EffectKind = iota // Once the frame is on the screen, see [Root.FlushEffects].
-	EffectLayout                      // When everything is laid out and refs are attached.
-	EffectInsertion                   // Before anything changes.
+	EffectPassive   EffectKind = iota // Runs after commit via [Root.FlushEffects].
+	EffectLayout                      // Runs synchronously after host layout and ref attachment.
+	EffectInsertion                   // Runs synchronously before host mutations.
 )
 
-// Deps are the values that something depends on. The zero Deps is never the same as another.
+// Deps holds dependency values for an effect or memoized hook.
+// A zero Deps (Kept == false) never matches another Deps.
 type Deps struct {
-	Kept   bool  // It lasts as long as Values are equal, which without any is forever.
-	Values []any // The values.
+	Kept   bool  // Enables dependency comparison; empty Values with Kept true always match.
+	Values []any // Dependency values compared with [Equal].
 }
 
-// Same reports whether what has come from d is still good for next.
+// Same reports whether d and next both have Kept set and equal Values.
 func (d Deps) Same(next Deps) bool {
 	return d.Kept && next.Kept && slices.EqualFunc(d.Values, next.Values, Equal)
 }
 
-// effect is an effect as one render has it.
+// effect holds a single render's effect declaration.
 type effect struct {
 	kind   EffectKind
 	create func() func()
 	deps   Deps
 	fiber  *Fiber
 	life   *effectLife
-	twice  bool // Set it up twice, in strict mode.
+	twice  bool // Run create/destroy once extra on initial mount in strict mode.
 }
 
-// effectLife is what an effect is up to, for all renders.
+// effectLife tracks an effect's lifecycle state across renders.
 type effectLife struct {
 	destroy func()
-	active  bool   // It was set up.
-	cleaned bool   // It is not to be set up, even if it waits for its turn.
-	staged  bool   // It was set up or has waited for its turn at least once.
-	pass    uint64 // Pass whose commit has it wait for its turn.
+	active  bool   // Effect setup ran and has not been torn down.
+	cleaned bool   // Effect was torn down and must not run even if already queued.
+	staged  bool   // Effect has been staged in at least one commit.
+	pass    uint64 // Render pass that last staged this effect.
 }
 
-// Effect declares an effect of the component. It runs when it is new and whenever deps are others than the last time.
+// Effect registers a component effect that runs on mount and whenever deps change.
 func (r *Render) Effect(kind EffectKind, create func() func(), deps Deps) {
 	h, mount := r.Hook(HookEffect)
 	var life *effectLife
@@ -66,7 +67,7 @@ func (r *Render) Effect(kind EffectKind, create func() func(), deps Deps) {
 	}
 }
 
-// stage has e run in its turn of this commit.
+// stage queues e to run in the appropriate phase of the current commit.
 func (r *Root) stage(e *effect) {
 	e.life.cleaned, e.life.staged, e.life.pass = false, true, r.pass
 	switch e.kind {
@@ -77,7 +78,7 @@ func (r *Root) stage(e *effect) {
 	}
 }
 
-// runEffects cleans up and then sets up effects.
+// runEffects runs previous cleanups for effects, then invokes their create functions.
 func (r *Root) runEffects(effects []*effect) {
 	for _, e := range effects {
 		destroy := e.life.destroy
@@ -107,7 +108,7 @@ func (r *Root) setUp(e *effect) {
 	}
 }
 
-// runFor is guard for the middle of work: owner is what the scope of the root belongs to in the meantime.
+// runFor runs fn under r.guard while temporarily setting the root's scope owner to owner.
 func (r *Root) runFor(owner *Fiber, fn func()) bool {
 	outer := r.scope.owner
 	r.scope.owner = owner
@@ -116,13 +117,13 @@ func (r *Root) runFor(owner *Fiber, fn func()) bool {
 	return ok
 }
 
-// cleanup is the cleanup of an effect that waits for its turn.
+// cleanup pairs a queued effect teardown callback with its owning fiber.
 type cleanup struct {
 	owner *Fiber
 	fn    func()
 }
 
-// cleanUp takes down e. Its cleanup waits for its turn.
+// cleanUp marks e inactive and queues its destroy callback for the appropriate commit phase.
 func (r *Root) cleanUp(e *effect) {
 	destroy := e.life.destroy
 	e.life.destroy, e.life.active, e.life.cleaned = nil, false, true
@@ -142,13 +143,13 @@ func (r *Root) runCleanups(cleanups []cleanup) {
 	}
 }
 
-// HasEffects reports whether effects wait for the frame to be on the screen.
+// HasEffects reports whether passive effects or cleanups are waiting to flush.
 func (r *Root) HasEffects() bool {
 	return len(r.commit.passive)+len(r.commit.passiveCleanups) > 0
 }
 
-// FlushEffects runs the effects that wait for the frame to be on the screen. If it is not called, they run ahead of the
-// next [Root.Work].
+// FlushEffects runs queued passive effect cleanups and callbacks.
+// Any unflushed passive effects run automatically before the next [Root.Work].
 func (r *Root) FlushEffects() {
 	if r.HasEffects() && r.begin(scopeCallback) {
 		defer r.end()

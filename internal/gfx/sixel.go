@@ -11,20 +11,23 @@ import (
 )
 
 const (
-	sixelColors  = 256     // Most colors in one image, which is what terminals have registers for.
-	sixelTable   = 1024    // Size of the table of exact colors, a power of two.
-	sixelBuckets = 1 << 15 // Colors with five bits per channel.
-	sixelBand    = 6       // Rows of pixels in one row of sixels.
-	sixelVisible = 128     // Least alpha of a pixel that shows, as there is nothing in between.
+	sixelColors  = 256     // Maximum Sixel color registers supported by terminals.
+	sixelTable   = 1024    // Hash table size for exact palette lookup (must be a power of two).
+	sixelBuckets = 1 << 15 // 5-bit-per-channel RGB histogram size.
+	sixelBand    = 6       // Pixel rows per Sixel band.
+	sixelVisible = 128     // Alpha threshold for binary visibility (Sixel has no partial alpha).
 
 	keepSixelIndices = 2 << 20
 	keepSixelMasks   = 4 << 20
 )
 
-// AppendSixel appends fb as Sixel, stretched to size in pixels, or in its own size if size is zero. Pixels that are
-// rather transparent leave what is behind them. An image with more than 256 colors gets the 256 that suit it best.
+// AppendSixel appends fb encoded as a Sixel image, scaled to size in pixels or
+// kept at its native size if size is zero. Pixels with alpha below 128 are
+// left transparent. Images with more than 256 colors are quantized to a
+// 256-color palette via median cut.
 //
-// Where the cursor ends up depends on the terminal, and at the bottom of the screen some of them scroll.
+// Post-draw cursor position is terminal-dependent, and drawing at the bottom
+// row may scroll the screen.
 func AppendSixel(dst []byte, fb *graphics.Framebuffer, size image.Point) []byte {
 	if !valid(fb) || size.X < 0 || size.Y < 0 {
 		return dst
@@ -50,36 +53,34 @@ func AppendSixel(dst []byte, fb *graphics.Framebuffer, size image.Point) []byte 
 
 type rgbColor [3]uint8
 
-// sixelEncoder has what it takes to encode an image, to be used again for the next one.
+// sixelEncoder holds reusable scratch buffers for quantizing and encoding Sixel images.
 type sixelEncoder struct {
 	palette []rgbColor
-	indices []int16 // Colors of the pixels in palette, or -1 for one that does not show.
+	indices []int16 // Palette index per pixel, or -1 for transparent pixels.
 
-	// The colors so far, as long as there are few enough: a hash table with linear probing.
-	keys [sixelTable]uint32 // A color plus 1, or 0 for an empty slot.
-	vals [sixelTable]int16  // Its index in palette.
-	used []uint16           // Slots that are not empty.
+	// Linear-probing hash table for exact quantization (up to sixelColors unique colors).
+	keys [sixelTable]uint32 // Packed RGB+1, or 0 for an empty slot.
+	vals [sixelTable]int16  // Palette index for the color in keys.
+	used []uint16           // Occupied slot indices to reset on release.
 
-	// The colors in buckets, if there are too many.
+	// Median-cut histogram state used when the image exceeds sixelColors unique colors.
 	sums    [sixelBuckets]colorSum
-	nearest [sixelBuckets]int16 // The color in palette for a bucket.
-	filled  []uint16            // Buckets that are not empty.
+	nearest [sixelBuckets]int16 // Assigned palette index per histogram bucket.
+	filled  []uint16            // Non-empty bucket keys to reset on release.
 	buckets []colorBucket
 	boxes   []colorBox
 
-	// The band that is being encoded.
-	slots [sixelColors]int16 // Where in band a color is, or -1.
+	// Active 6-row Sixel band state.
+	slots [sixelColors]int16 // Index into band for each palette color, or -1 if unused in this band.
 	band  []bandColor
-	masks []byte // For every color in band, the sixels of the whole width.
+	masks []byte // Per-band-color bitmasks across the full image width.
 }
 
-// bandColor is a color in a band.
 type bandColor struct {
 	color int16
-	last  int // Last column with that color.
+	last  int // Rightmost column containing this color.
 }
 
-// colorSum adds up colors.
 type colorSum struct{ r, g, b, n uint64 }
 
 func (s *colorSum) add(o colorSum) {
@@ -89,29 +90,28 @@ func (s *colorSum) add(o colorSum) {
 	s.n += o.n
 }
 
-// mean returns the average of the colors, of which there has to be one.
+// mean returns the rounded average color. s.n must be positive.
 func (s colorSum) mean() rgbColor {
 	half := s.n / 2
 	return rgbColor{uint8((s.r + half) / s.n), uint8((s.g + half) / s.n), uint8((s.b + half) / s.n)}
 }
 
-// colorBucket is a bucket with its place in the cube of colors.
 type colorBucket struct {
 	key uint16
-	at  rgbColor // Five bits per channel.
+	at  rgbColor // 5-bit-per-channel RGB coordinates.
 	sum colorSum
 }
 
-// bucketOf returns the bucket of a color.
+// bucketOf maps an 8-bit RGB triple to its 15-bit histogram key.
 func bucketOf(r, g, b uint8) uint16 {
 	return uint16(r>>3)<<10 | uint16(g>>3)<<5 | uint16(b>>3)
 }
 
-// colorBox is a range of buckets that become one color.
+// colorBox represents a slice of buckets to be collapsed into one palette color.
 type colorBox struct {
 	start, end int
-	axis       int   // Channel in which they are the furthest apart.
-	span       uint8 // How far that is.
+	axis       int   // RGB channel with the widest range.
+	span       uint8 // Range along axis.
 	n          uint64
 }
 
@@ -142,7 +142,7 @@ func (e *sixelEncoder) release() {
 	sixelPool.Put(e)
 }
 
-// quantize sets the palette and the indices for px.
+// quantize builds e.palette and maps every pixel in px to e.indices.
 func (e *sixelEncoder) quantize(px pixels) {
 	n := px.w * px.h
 	if cap(e.indices) < n {
@@ -173,7 +173,7 @@ func (e *sixelEncoder) quantize(px pixels) {
 	}
 }
 
-// exact gives every color a place in the palette, and reports whether there was one for each.
+// exact maps each visible color directly into e.palette, returning false if more than sixelColors unique colors exist.
 func (e *sixelEncoder) exact(pix []byte) bool {
 	for i := range e.indices {
 		c := pix[i*4:][:4]
@@ -220,8 +220,8 @@ func (e *sixelEncoder) fillBuckets(pix []byte) {
 	}
 }
 
-// splitBoxes puts the buckets into as many boxes as there can be colors. It starts with one for all, and goes on
-// splitting the one with the largest span into halves with about as many pixels.
+// splitBoxes partitions e.buckets into up to sixelColors boxes via median cut,
+// repeatedly splitting the box with the widest channel span at its pixel median.
 func (e *sixelEncoder) splitBoxes() {
 	e.boxes = append(e.boxes[:0], e.box(0, len(e.buckets)))
 	for len(e.boxes) < sixelColors {
@@ -239,8 +239,8 @@ func (e *sixelEncoder) splitBoxes() {
 		inside := e.buckets[box.start:box.end]
 		slices.SortStableFunc(inside, func(a, b colorBucket) int { return cmp.Compare(a.at[box.axis], b.at[box.axis]) })
 
-		// If the last bucket outweighs all others, the cut is right ahead of it. A cut behind the first one would take
-		// off one bucket at a time, and use up the palette without ever dividing the colors that matter.
+		// Default to splitting before the last bucket so a dominant trailing bucket
+		// gets isolated in one cut rather than peeling off leading buckets one by one.
 		mid := box.end - 1
 		var n uint64
 		for i, b := range inside[:len(inside)-1] {
@@ -255,7 +255,7 @@ func (e *sixelEncoder) splitBoxes() {
 	}
 }
 
-// box returns the box of the buckets from start to end.
+// box computes bounding metadata for e.buckets[start:end].
 func (e *sixelEncoder) box(start, end int) colorBox {
 	box := colorBox{start: start, end: end}
 	low, high := rgbColor{31, 31, 31}, rgbColor{}
@@ -265,7 +265,7 @@ func (e *sixelEncoder) box(start, end int) colorBox {
 		}
 		box.n += b.sum.n
 	}
-	// Of channels with the same span the eye tells green best and blue worst.
+	// Break equal-span ties by perceptual sensitivity: green, then red, then blue.
 	for _, axis := range [...]int{1, 0, 2} {
 		if span := high[axis] - low[axis]; span > box.span {
 			box.axis, box.span = axis, span
@@ -274,7 +274,7 @@ func (e *sixelEncoder) box(start, end int) colorBox {
 	return box
 }
 
-// append appends the quantized image of w by h pixels.
+// append encodes the quantized w-by-h image as a Sixel DCS sequence.
 func (e *sixelEncoder) append(dst []byte, w, h int) []byte {
 	dst = append(dst, "\x1bP0;1;0q\"1;1;"...)
 	dst = strconv.AppendInt(dst, int64(w), 10)
@@ -303,7 +303,7 @@ func (e *sixelEncoder) append(dst []byte, w, h int) []byte {
 	return append(dst, stringEnd...)
 }
 
-// appendBand appends one row of sixels, color after color. masks is all zero before and after.
+// appendBand encodes one 6-row Sixel band. e.masks must be zeroed on entry and is zeroed on return.
 func (e *sixelEncoder) appendBand(dst []byte, indices []int16, w int) []byte {
 	e.band = e.band[:0]
 	for i, color := range indices {
@@ -334,7 +334,7 @@ func (e *sixelEncoder) appendBand(dst []byte, indices []int16, w int) []byte {
 	return dst
 }
 
-// appendRuns appends sixels, with a count in place of those that repeat.
+// appendRuns encodes Sixel bitmasks using RLE (!<count><char>) for runs longer than 3.
 func appendRuns(dst, masks []byte) []byte {
 	for len(masks) > 0 {
 		n := 1

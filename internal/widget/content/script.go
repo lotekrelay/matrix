@@ -12,11 +12,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// script is the texts that are on the screen in something, in the order of the tree. That is the order they are read
-// in, also where they stand in columns.
+// script lists visible text DOM nodes in tree order, which defines reading and selection order
+// even across multi-column layouts.
 type script []*dom.Node
 
-// scriptOf returns the texts in n, less those that are an ornament.
+// scriptOf collects visible, non-ornament text nodes under n in tree order.
 func scriptOf(n *dom.Node) (all script) {
 	if n == nil {
 		return nil
@@ -33,7 +33,7 @@ func scriptOf(n *dom.Node) (all script) {
 	return all
 }
 
-// spot is a place in the text of a node: ahead of the byte at. The zero spot is none.
+// spot identifies a byte offset boundary within a text node. The zero value represents no position.
 type spot struct {
 	node *dom.Node
 	at   int
@@ -41,12 +41,13 @@ type spot struct {
 
 func (s script) index(p spot) int { return slices.Index(s, p.node) }
 
-// compare returns whether a is before b in s, which have to be in it.
+// compare orders two spots within s, returning -1, 0, or +1.
 func (s script) compare(a, b spot) int {
 	return cmp.Or(cmp.Compare(s.index(a), s.index(b)), cmp.Compare(a.at, b.at))
 }
 
-// settle returns p as it is by now, since the text of its node can be another one. It is false if the node is gone.
+// settle validates p against s and clamps p.at to the node's current text length.
+// It returns false if p.node is no longer in s.
 func (s script) settle(p spot) (spot, bool) {
 	if p.node == nil || s.index(p) < 0 {
 		return spot{}, false
@@ -57,13 +58,14 @@ func (s script) settle(p spot) (spot, bool) {
 
 func textOf(n *dom.Node) string { return plain(n.Attrs().Text) }
 
-// rowOf returns the row of the screen that p is in.
+// rowOf returns the screen row containing p.
 func rowOf(p spot) int {
 	cell, _, _ := p.node.TextCell(p.at)
 	return cell.Y
 }
 
-// lineAt returns the line of n in a row of the screen, or the closest one, and the column that it begins in.
+// lineAt returns the typeset line of n at screen row (clamped to the nearest line)
+// and its starting screen column.
 func lineAt(n *dom.Node, row int) (l *typeset.Line, column int) {
 	lines := n.Lines()
 	if len(lines) == 0 {
@@ -74,7 +76,7 @@ func lineAt(n *dom.Node, row int) (l *typeset.Line, column int) {
 	return l, box.X - scroll.X + l.Indent(box.W, n.TextAlign())
 }
 
-// endOf returns the byte that a line ends at, with what its ellipsis stands for.
+// endOf returns the end byte offset of l, including any text elided behind an ellipsis.
 func endOf(l *typeset.Line) int {
 	if l.Cut {
 		return l.Rest
@@ -82,8 +84,8 @@ func endOf(l *typeset.Line) int {
 	return l.End
 }
 
-// at returns the character that shows in a cell of the screen, from its first byte to the one after it. Where there is
-// none, both are the closest place in the text that shows.
+// at maps screen cell to the grapheme cluster byte range [from, to) rendered there.
+// If no character occupies cell, from and to collapse to the closest visible text boundary.
 func (s script) at(cell style.Point) (from, to spot, ok bool) {
 	var node *dom.Node
 	var view style.Rect
@@ -124,13 +126,13 @@ func (s script) at(cell style.Point) (from, to spot, ok bool) {
 			return spot{node, c.Start}, spot{node, c.End}, true
 		}
 	}
-	return spot{node, l.End}, spot{node, endOf(l)}, true // On the ellipsis.
+	return spot{node, l.End}, spot{node, endOf(l)}, true // hit the truncation ellipsis
 }
 
-// beside returns how far at is outside of the range from lo up to hi.
+// beside returns the distance from at to the half-open interval [lo, hi), or 0 if inside.
 func beside(at, lo, hi int) int { return max(lo-at, at-hi+1, 0) }
 
-// unit is what a press selects, and a drag goes on by.
+// unit specifies the selection granularity for clicks and drags.
 type unit uint8
 
 const (
@@ -140,7 +142,8 @@ const (
 	unitCount
 )
 
-// unitAt returns the unit that a cell of the screen is in. For a word or a line it is empty where there is none.
+// unitAt returns the character, word, or line range containing screen cell.
+// For word selection outside a word, it returns an empty range.
 func (s script) unitAt(cell style.Point, by unit) (from, to spot, ok bool) {
 	from, to, ok = s.at(cell)
 	if !ok || by == byCharacter {
@@ -160,7 +163,7 @@ func (s script) unitAt(cell style.Point, by unit) (from, to spot, ok bool) {
 	} else {
 		to.at = len(content)
 	}
-	// Texts beside each other in one box are one line, such as the parts of an entry in a log.
+	// Treat sibling text nodes on the same row (e.g. parts of a log entry) as one line.
 	joins := func(n *dom.Node) bool {
 		box := n.Content()
 		return n.Parent() == from.node.Parent() && cell.Y >= box.Y && cell.Y < box.Bottom()
@@ -175,7 +178,7 @@ func (s script) unitAt(cell style.Point, by unit) (from, to spot, ok bool) {
 	return from, to, true
 }
 
-// before returns the character or the word ahead of p, or the end of the text before that.
+// before steps p backward by one grapheme cluster or word, crossing into the previous node if needed.
 func (s script) before(p spot, words bool) spot {
 	i, content := s.index(p), textOf(p.node)
 	if p.at == 0 {
@@ -196,7 +199,7 @@ func (s script) before(p spot, words bool) spot {
 	return p
 }
 
-// after returns the place after the character or the word at p, or the start of the text that follows.
+// after steps p forward by one grapheme cluster or word, crossing into the next node if needed.
 func (s script) after(p spot, words bool) spot {
 	i, content := s.index(p), textOf(p.node)
 	if p.at == len(content) {
@@ -217,7 +220,7 @@ func (s script) after(p spot, words bool) spot {
 	return p
 }
 
-// down returns the place that is rows further down than p, or up if they are negative, and closest to column.
+// down moves p vertically by rows (negative moves up) toward the target screen column.
 func (s script) down(p spot, column, rows int) spot {
 	from := rowOf(p)
 	step := 1
@@ -228,7 +231,7 @@ func (s script) down(p spot, column, rows int) spot {
 	for _, n := range s {
 		first, last = min(first, n.Content().Y), max(last, n.Content().Bottom()-1)
 	}
-	// What is between two texts belongs to one of them, so it can take more to get to the other one.
+	// Advance past vertical gaps between text nodes that resolve back to the starting row.
 	for row := min(max(from+rows, first), last); row >= first && row <= last; row += step {
 		to, _, ok := s.near(style.Point{X: column, Y: row})
 		if at := rowOf(to); ok && (at-from)*step > 0 {
@@ -238,7 +241,7 @@ func (s script) down(p spot, column, rows int) spot {
 	return p
 }
 
-// near is [script.at] for a cell that may be out of view.
+// near behaves like [script.at] without clipping to visible bounds.
 func (s script) near(cell style.Point) (from, to spot, ok bool) {
 	var node *dom.Node
 	nearest := style.Point{}
@@ -260,7 +263,7 @@ func (s script) near(cell style.Point) (from, to spot, ok bool) {
 	return spot{node, at}, spot{node, at}, true
 }
 
-// line returns where the row that p is in starts and ends.
+// line returns the start and end spots of the visual line containing p.
 func line(p spot) (from, to spot) {
 	l, _ := lineAt(p.node, rowOf(p))
 	if l == nil {
@@ -269,7 +272,7 @@ func line(p spot) (from, to spot) {
 	return spot{p.node, l.Start}, spot{p.node, endOf(l)}
 }
 
-// each calls visit with the texts between two spots, and the part of each that is.
+// each invokes visit for each non-empty slice of text nodes between from and to.
 func (s script) each(from, to spot, visit func(n *dom.Node, start, end int)) {
 	first, last := s.index(from), s.index(to)
 	for i := first; i <= last; i++ {
@@ -286,20 +289,20 @@ func (s script) each(from, to spot, visit func(n *dom.Node, start, end int)) {
 	}
 }
 
-// piece is a part of a text that is selected, and where it shows.
+// piece holds a selected text slice along with its screen bounds.
 type piece struct {
 	text        string
-	top, bottom int  // The rows of its first and its last character,
-	left, right int  // and the columns that these start and end in.
-	margin      int  // The column that all of the text starts in.
-	whole       bool // It has lines of its own, such as code, which are not to be indented one by one.
+	top, bottom int  // screen rows of the first and last characters
+	left, right int  // starting and ending screen columns
+	margin      int  // left edge column of the owning node
+	whole       bool // true for multi-line text (e.g. code blocks) that preserves its own indentation
 }
 
-// text returns what is between two spots. Each text of a node is in one piece, however it is wrapped or cut off. Those
-// beside each other have the blanks between them that they have on the screen, and those below each other are lines,
-// indented as they are on the screen.
+// text extracts the selected string between from and to. Text within a single node stays
+// unsplit regardless of wrapping or truncation; separate nodes are joined with spaces on
+// the same row or newlines with relative screen indentation across rows.
 func (s script) text(from, to spot) string {
-	const mostBreaks = 2 // However much space there is, it does not say more than an empty line does.
+	const mostBreaks = 2 // cap vertical gaps between nodes at one blank line
 	var pieces []piece
 	s.each(from, to, func(n *dom.Node, start, end int) {
 		content := textOf(n)
@@ -344,15 +347,15 @@ func (s script) text(from, to spot) string {
 	return sb.String()
 }
 
-// mark is a part of a row that is drawn again, over what is there, because it is selected.
+// mark is a contiguous run of highlighted cells overlaid on a single row.
 type mark struct {
-	at    style.Point // Its first cell.
+	at    style.Point // top-left cell coordinate
 	cells []graphics.Cell
 }
 
 func (m mark) equal(o mark) bool { return m.at == o.at && slices.Equal(m.cells, o.cells) }
 
-// marks returns the characters between two spots that show, in ink.
+// marks builds overlay cell runs in ink for the visible selected text between from and to.
 func (s script) marks(from, to spot, ink style.Ink) (all []mark) {
 	s.each(from, to, func(n *dom.Node, start, end int) {
 		view := n.Content().Intersect(n.Visible())
@@ -366,7 +369,7 @@ func (s script) marks(from, to spot, ink style.Ink) (all []mark) {
 	return all
 }
 
-// appendMarks adds the marks for the characters of l, which begins at the cell corner, from the byte start up to end.
+// appendMarks appends highlight marks for bytes [start, end) of line l, positioned at corner and clipped to view.
 func appendMarks(
 	all []mark, n *dom.Node, l *typeset.Line, corner style.Point, view style.Rect, start, end int, ink style.Ink,
 ) []mark {

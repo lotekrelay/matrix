@@ -9,27 +9,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// need is the space that an item takes across its tracks and the gaps between them: at least lo, and ideally hi.
+// need records a grid item's minimum (lo) and preferred (hi) size across its spanned tracks and gaps.
 type need struct {
 	span
 	lo, hi int
-	rank   int // Items of a lower rank are fitted first, and those of one rank independently of each other.
+	rank   int // Lower ranks resolve first; items within the same rank resolve against the same baseline.
 }
 
-// flexRank is the rank of items across several tracks one of which is flexible. The others rank by their span.
+// flexRank orders multi-track spans containing a flexible track after all non-flexible spans.
 const flexRank = math.MaxInt
 
-// gridAxis sizes the columns or the rows of a grid.
+// gridAxis holds track definitions, sizing state, and offsets for either columns or rows.
 type gridAxis struct {
 	columns  bool
-	definite bool // avail is the size of the grid, not only the space that it may take.
-	scrolls  bool // Tracks sized by their content go over the end of the grid rather than give way.
+	definite bool // avail is the fixed grid size rather than an upper bound.
+	scrolls  bool // Content-sized tracks overflow the grid instead of shrinking.
 	avail    int
 	gap      int
-	gaps     int // Cells in all the gaps together.
+	gaps     int // Total cells occupied by gaps between active tracks.
 
-	defs   []track // The tracks of the template.
-	auto   track   // Those after it.
+	defs   []track // Explicit template tracks.
+	auto   track   // Implicit track definition beyond the template.
 	repeat repeated
 	tracks []sizedTrack
 	needs  []need
@@ -37,23 +37,23 @@ type gridAxis struct {
 	sizes, offsets []int
 	total          int
 
-	ideal, before, after, area []int // Scratch space.
+	ideal, before, after, area []int // Reusable scratch buffers.
 	flags, filled              []bool
 }
 
-// grid is a grid while it is being laid out.
+// grid holds pooled state for a single grid measurement or layout pass.
 type grid struct {
 	node       *Node
 	mode       measureMode
 	items      []gridItem
 	placer     placer
 	cols, rows gridAxis
-	dependsH   bool // The space for the height has a say in the sizes, though it is not definite.
+	dependsH   bool // Available height affected track sizing even when indefinite.
 }
 
 var grids = sync.Pool{New: func() any { return new(grid) }}
 
-// newGrid takes up the children of n that take up space, in a grid to give back with release.
+// newGrid obtains a pooled grid populated with n's in-flow children; callers must call release.
 func newGrid(n *Node) *grid {
 	g := grids.Get().(*grid)
 	g.node = n
@@ -71,16 +71,15 @@ func (g *grid) release() {
 	grids.Put(g)
 }
 
-// resize returns s with n elements that are zero.
+// resize returns s resized to length n with all elements zeroed.
 func resize[T any](s []T, n int) []T {
 	s = slices.Grow(s[:0], n)[:n]
 	clear(s)
 	return s
 }
 
-// setUp places the items, sizes the columns for a content box of w by h, and settles the tracks of the rows, which
-// sizeRows then sizes. Rows that repeat fill a definite height, or else the maximum height of the grid, and are there
-// once if it has neither.
+// setUp places grid items, resolves column sizes for a w-by-h content box, and initializes
+// row tracks for sizeRows. Repeated rows fill definite height, max-height, or repeat once.
 func (g *grid) setUp(w, h int, definiteW, definiteH bool, mode measureMode) {
 	n := g.node
 	s, b := n.look.style, &n.look.box
@@ -109,16 +108,14 @@ func (g *grid) setUp(w, h int, definiteW, definiteH bool, mode measureMode) {
 		return g.cols.itemNeed(n, it.node, w, h, flex, mode)
 	})
 	stretch := stretchesTracks(s)
-	// Without a definite width the grid is as wide as its content, up to the space there is, and flexible columns do
-	// not fill that.
+	// An indefinite-width grid sizes to its content up to w without expanding flexible columns.
 	g.cols.resolve(!definiteW, stretch)
 	if !definiteW && w > 0 && g.cols.total > w {
 		g.cols.resolve(false, stretch)
 	}
 }
 
-// stretchesTracks reports whether columns that are sized by their content take the space that is left over. With any
-// other alignment it stays free.
+// stretchesTracks reports whether auto-sized columns expand to fill leftover space.
 func stretchesTracks(s *style.Style) bool {
 	return s.JustifyContent == style.AlignAuto || s.JustifyContent == style.Stretch
 }
@@ -133,8 +130,8 @@ func (g *grid) sizeRows(h int) {
 	g.rows.resolve(!g.rows.definite, true)
 }
 
-// layOut sizes the grid for a content box of w by h. If the height is only that of the content, the rows stay as they
-// were measured, except that percentages are a share of it now.
+// layOut resolves column and row tracks for a w-by-h content box.
+// For content-sized heights, rows keep their intrinsic sizing while resolving percentage tracks against h.
 func (g *grid) layOut(w, h int) {
 	n := g.node
 	g.setUp(w, h, true, true, 0)
@@ -157,7 +154,7 @@ func (g *grid) layOut(w, h int) {
 	}
 }
 
-// start readies a for another grid, whose memory it uses again.
+// start resets a's configuration for a new pass while retaining its backing slices.
 func (a *gridAxis) start(columns, definite bool, avail, gap int) {
 	a.columns, a.definite, a.scrolls, a.avail, a.gap = columns, definite, false, avail, gap
 }
@@ -169,7 +166,7 @@ func (a *gridAxis) of(it *gridItem) span {
 	return it.row
 }
 
-// sharesAvail reports whether avail is a size to divide among the tracks.
+// sharesAvail reports whether avail is a definite positive size to distribute across tracks.
 func (a *gridAxis) sharesAvail() bool { return a.definite && a.avail > 0 }
 
 func (a *gridAxis) setTracks(count int, items []gridItem) {
@@ -202,7 +199,7 @@ func (a *gridAxis) setTracks(count int, items []gridItem) {
 	a.gaps = max(0, active-1) * a.gap
 }
 
-// addNeeds measures the items that have a say in the size of a track.
+// addNeeds measures items that contribute to intrinsic or flexible track sizing.
 func (a *gridAxis) addNeeds(
 	items []gridItem, measure func(it *gridItem, flex bool) (lo, hi int, dependsH bool),
 ) (dependsH bool) {
@@ -235,8 +232,8 @@ func (a *gridAxis) addNeeds(
 	return dependsH
 }
 
-// fitItems returns dst with the tracks grown from their base until each item has the space it needs, as far as the
-// limits allow. Items in fewer tracks come first. Those of one rank each see the sizes that the rank before has left.
+// fitItems grows tracks from their base sizes into dst to satisfy item needs within track limits.
+// Items are processed in rank order; items of the same rank read sizes left by the previous rank.
 func (a *gridAxis) fitItems(
 	dst []int, space func(need) int, rule func(i int, flexSpan bool) (limit int, weight float64),
 ) []int {
@@ -247,7 +244,7 @@ func (a *gridAxis) fitItems(
 	sizes := append(a.before[:0], next...)
 	area := a.area
 	a.filled = resize(a.filled, len(a.tracks))
-	first := 0 // The first item of the current rank.
+	first := 0 // Start index of the current rank group.
 	for i, nd := range a.needs {
 		if a.needs[first].rank != nd.rank {
 			copy(sizes, next)
@@ -265,7 +262,7 @@ func (a *gridAxis) fitItems(
 		}
 		grow := func(j int) (int, float64) { return rule(nd.start+j, nd.rank == flexRank) }
 		if nd.count > 1 && nd.rank != flexRank && a.hasEmpty(nd.span, grow) {
-			// Tracks that nothing else is in take all of it. The others have the size that suits what is in them.
+			// Give all growth to tracks with no lower-rank items so already-sized tracks keep their fit.
 			growTracks(area, free, func(j int) (int, float64) {
 				if a.filled[nd.start+j] {
 					return 0, 0
@@ -283,7 +280,7 @@ func (a *gridAxis) fitItems(
 	return next
 }
 
-// hasEmpty reports whether area has a track that can grow and that no item has had a say in so far.
+// hasEmpty reports whether area contains an unbounded track not yet sized by any lower-rank item.
 func (a *gridAxis) hasEmpty(area span, grow func(j int) (limit int, weight float64)) bool {
 	for j := range area.count {
 		if limit, weight := grow(j); !a.filled[area.start+j] && weight > 0 && limit == math.MaxInt {
@@ -293,7 +290,7 @@ func (a *gridAxis) hasEmpty(area span, grow func(j int) (limit int, weight float
 	return false
 }
 
-// idealSizes returns the sizes at which every item in tracks that are sized by content has the space that it likes.
+// idealSizes computes track sizes that satisfy every item's preferred size on content-sized tracks.
 func (a *gridAxis) idealSizes() []int {
 	a.ideal = a.fitItems(a.ideal, func(nd need) int { return nd.hi }, func(i int, flexSpan bool) (int, float64) {
 		if t := &a.tracks[i]; !flexSpan && (t.autoMin || t.autoMax) {
@@ -304,8 +301,8 @@ func (a *gridAxis) idealSizes() []int {
 	return a.ideal
 }
 
-// minSizes returns the sizes at which every item has the space that it cannot do without, up to the ideal sizes, if
-// they are given, of the tracks that are not flexible. Items across flexible tracks only make those larger.
+// minSizes computes track sizes satisfying each item's minimum size, capped by ideal on
+// non-flexible tracks when ideal is non-nil. Flexible spans grow only their flexible tracks.
 func (a *gridAxis) minSizes(ideal []int, flexSpans bool) []int {
 	return a.fitItems(a.after, func(nd need) int { return nd.lo }, func(i int, flexSpan bool) (int, float64) {
 		t := &a.tracks[i]
@@ -321,9 +318,9 @@ func (a *gridAxis) minSizes(ideal []int, flexSpans bool) []int {
 	})
 }
 
-// resolve sizes the tracks and gives them their places. They share the space there is: those that are sized by content
-// give way if it is too little, and fill it, if stretch is true, when it is more. With toContent they are as large as
-// their items like instead.
+// resolve computes final track sizes and offsets. When toContent is true, tracks size to
+// content; otherwise they distribute avail, shrinking content tracks on overflow and
+// expanding auto tracks when stretch is true.
 func (a *gridAxis) resolve(toContent, stretch bool) {
 	share := !toContent && a.avail > 0
 	ideal := a.idealSizes()
@@ -364,7 +361,7 @@ func (a *gridAxis) resolve(toContent, stretch bool) {
 	a.setOffsets()
 }
 
-// fitFlexible makes the flexible tracks as large as their items like, in proportion to each other.
+// fitFlexible sizes flexible tracks proportionally to satisfy their items' preferred sizes.
 func (a *gridAxis) fitFlexible() {
 	unit := 0.0
 	for i := range a.tracks {
@@ -382,10 +379,10 @@ func (a *gridAxis) fitFlexible() {
 	}
 }
 
-// unitFor returns the cells that a weight of 1 has to come to for the tracks of area to have the given space.
+// unitFor returns the cell size per 1fr required for area's tracks to span space cells.
 func (a *gridAxis) unitFor(area span, space int) float64 {
 	tracks, sizes := a.tracks[area.start:area.start+area.count], a.sizes[area.start:area.start+area.count]
-	frozen := resize(a.flags, len(tracks)) // These are larger by themselves than their weight would make them.
+	frozen := resize(a.flags, len(tracks)) // Tracks whose base size already exceeds their proportional fr share.
 	a.flags = frozen
 	for {
 		left, weights := float64(space), 0.0
@@ -412,8 +409,7 @@ func (a *gridAxis) unitFor(area span, space int) float64 {
 	}
 }
 
-// expandFlexible divides what the other tracks leave of the space among the flexible ones. Each keeps at least the size
-// that it has.
+// expandFlexible distributes remaining available space across flexible tracks without shrinking any track.
 func (a *gridAxis) expandFlexible() {
 	left := a.avail - a.gaps
 	frozen := resize(a.flags, len(a.tracks))
@@ -467,7 +463,7 @@ func (a *gridAxis) setOffsets() {
 	}
 }
 
-// justify moves the tracks apart, or away from the start, by the space that they leave.
+// justify shifts track offsets to distribute leftover space according to justify.
 func (a *gridAxis) justify(justify style.Align) {
 	free := a.avail - a.total
 	if free <= 0 {
@@ -487,20 +483,20 @@ func (a *gridAxis) justify(justify style.Align) {
 	}
 }
 
-// extent returns the size of the area of an item. There are no collapsed tracks in it, since those have no item.
+// extent returns the total cell span of area, including interior gaps.
 func (a *gridAxis) extent(area span) int {
 	last := area.start + area.count - 1
 	return a.offsets[last] + a.sizes[last] - a.offsets[area.start]
 }
 
-// justifyOf returns where a child goes inside the column that it has in a grid.
+// justifyOf resolves ch's inline-axis alignment within its grid column.
 func justifyOf(parent, ch *Node) style.Align {
 	return resolveAlign(ch.look.style.JustifySelf, parent.look.style.JustifyItems)
 }
 
-// itemNeed returns the space that ch takes along the axis with its margins: hi with its content laid out as it likes,
-// and lo at the least. An item with a minimum of its own, or one that clips its content, has no automatic minimum.
-// availW is the width of the grid or, along the rows, that of the area of the item.
+// itemNeed returns ch's minimum (lo) and preferred (hi) outer size along a's axis.
+// Items with an explicit minimum or clipping overflow have no automatic minimum.
+// availW is the grid width for columns, or the item's column span width for rows.
 func (a *gridAxis) itemNeed(
 	parent, ch *Node, availW, availH int, flex bool, mode measureMode,
 ) (lo, hi int, dependsH bool) {
@@ -513,7 +509,7 @@ func (a *gridAxis) itemNeed(
 	b := &ch.look.box
 	innerW, innerH := max(0, availW-b.x.margins()), max(0, availH-b.y.margins())
 	automatic := isOpen(along.min) && !b.clips
-	// While the columns are sized, the rows have no height yet that a percentage could be a share of.
+	// Ignore percentage heights while sizing columns because row heights are not yet known.
 	var stash sizeStash
 	stash.withoutShare(ch, a.columns, true, false)
 	if a.columns {
@@ -539,7 +535,7 @@ func (a *gridAxis) itemNeed(
 	return along.clamp(lo, 0) + along.margins(), along.clamp(hi, 0) + along.margins(), dependsH
 }
 
-// itemHeight returns the height that ch has in an area that is width cells wide without its margins.
+// itemHeight measures ch's height within an inner column width of width cells.
 func itemHeight(parent, ch *Node, width, maxH int, mode measureMode) (h int, dependsH bool) {
 	x := &ch.look.box.x
 	if own, ok := whole(x.size, width); ok {
@@ -555,8 +551,7 @@ func itemHeight(parent, ch *Node, width, maxH int, mode measureMode) (h int, dep
 	return m.h, m.dependsH
 }
 
-// measureGrid measures the children of n in a grid inside a content box of maxW by maxH, each of which is its size if
-// it is definite.
+// measureGrid measures n's grid children within a content box of maxW by maxH cells.
 func (n *Node) measureGrid(maxW, maxH int, definiteW, definiteH bool, mode measureMode) measurement {
 	g := newGrid(n)
 	defer g.release()
@@ -570,8 +565,8 @@ func (n *Node) measureGrid(maxW, maxH int, definiteW, definiteH bool, mode measu
 	return m
 }
 
-// leastGridWidth returns the fewest columns of cells that n needs inside its padding: for each column of the grid its
-// size if that is fixed, and otherwise the least width of its items.
+// leastGridWidth returns n's minimum content width, using fixed column sizes where set
+// and minimum item widths otherwise.
 func (n *Node) leastGridWidth() int {
 	g := newGrid(n)
 	defer g.release()
@@ -582,7 +577,7 @@ func (n *Node) leastGridWidth() int {
 	for _, d := range s.GridTemplateColumns {
 		t := newTrack(d)
 		if t.repeat != repeatNone {
-			t = track{min: style.Zero, max: style.Zero} // In a grid that is narrow it is one that gives way.
+			t = track{min: style.Zero, max: style.Zero} // Auto-repeated tracks collapse to zero in minimum-width calculations.
 		}
 		a.defs = append(a.defs, t)
 	}
@@ -599,7 +594,7 @@ func (n *Node) leastGridWidth() int {
 	return a.total
 }
 
-// placeGrid places the children of n in a grid, and returns the extent of all its tracks.
+// placeGrid positions n's grid children and returns the total track extent.
 func (p *pass) placeGrid(n *Node, clip style.Rect) (extent style.Size) {
 	g := newGrid(n)
 	defer g.release()
@@ -664,8 +659,7 @@ func (p *pass) placeGrid(n *Node, clip style.Rect) (extent style.Size) {
 	return extent
 }
 
-// roomFor returns the most that a box of the given size could have had, if room is what there was in the directions in
-// which it is as large as its content.
+// roomFor returns the maximum offered size for a grid item, using room along content-sized axes.
 func roomFor(n *Node, size, room style.Size) style.Size {
 	if n.tree.roomy == 0 {
 		return size

@@ -1,5 +1,6 @@
-// Package ansi reads and writes the escape sequences in text that programs write to a terminal: colors, attributes and
-// links as a [style.Ink], and everything else only to tell it from what is shown.
+// Package ansi scans, strips, and emits ANSI terminal escape sequences.
+// It decodes SGR styling and OSC 8 hyperlinks into [style.Ink] values and
+// recognizes other escape sequences so callers can separate them from visible text.
 package ansi
 
 import (
@@ -7,25 +8,25 @@ import (
 	"unicode/utf8"
 )
 
-// Kind is what a [Token] is.
+// Kind classifies a [Token] returned by [Next].
 type Kind uint8
 
-// Kinds of tokens.
+// Token kinds produced by [Next].
 const (
-	Text    Kind = iota // A run of valid UTF-8 without control characters.
-	Invalid             // One byte that is not UTF-8.
-	Control             // One C0 or C1 control character, or DEL.
-	SGR                 // An escape sequence that sets colors and attributes.
-	Link                // An escape sequence that starts or ends a hyperlink.
-	Other               // Any other escape sequence, or one cut short.
+	Text    Kind = iota // Valid UTF-8 run without control characters.
+	Invalid             // Single invalid UTF-8 byte.
+	Control             // Single C0/C1 control character or DEL.
+	SGR                 // SGR escape sequence setting colors or text attributes.
+	Link                // OSC 8 escape sequence starting or ending a hyperlink.
+	Other               // Any other or truncated escape sequence.
 )
 
-// Token is one piece of a text with escape sequences.
+// Token represents one scanned unit of terminal text.
 type Token struct {
 	Kind   Kind
-	Raw    string // The bytes of it.
-	Arg    string // The parameters of an SGR, or the URL of a Link, which is empty for the end of one.
-	Params string // The key=value parameters of a Link.
+	Raw    string // Raw bytes of the token in the input string.
+	Arg    string // SGR parameter string, or OSC 8 URL (empty when closing a link).
+	Params string // OSC 8 key=value parameters for a Link token.
 }
 
 // IsEscape reports whether t is an escape sequence or a C1 control character.
@@ -33,7 +34,8 @@ func (t Token) IsEscape() bool {
 	return t.Kind >= SGR || (t.Kind == Control && t.Raw[0] >= utf8.RuneSelf)
 }
 
-// Next returns the first token of s, which must not be empty, and what follows it.
+// Next scans and returns the leading [Token] from a non-empty string s along
+// with the remaining suffix.
 func Next(s string) (tok Token, rest string) {
 	n := textRun(s)
 	if n == 0 {
@@ -43,7 +45,7 @@ func Next(s string) (tok Token, rest string) {
 	return tok, s[n:]
 }
 
-// HasEscape reports whether s has any escape sequence or C1 control character.
+// HasEscape reports whether s contains any escape sequence or C1 control character.
 func HasEscape(s string) bool {
 	for s = s[textRun(s):]; s != ""; s = s[textRun(s):] {
 		var tok Token
@@ -55,7 +57,8 @@ func HasEscape(s string) bool {
 	return false
 }
 
-// IsClean reports whether s is valid UTF-8 without control characters other than those in keep.
+// IsClean reports whether s is valid UTF-8 with no control characters other than
+// the bytes in keep.
 func IsClean(s, keep string) bool {
 	for {
 		s = s[textRun(s):]
@@ -69,8 +72,8 @@ func IsClean(s, keep string) bool {
 	}
 }
 
-// Strip returns s without escape sequences and control characters other than line breaks (\n) and tabs. It is s itself
-// if there are none.
+// Strip removes escape sequences and control characters other than '\n' and '\t'
+// from s. It returns s unchanged if nothing needs to be removed.
 func Strip(s string) string {
 	if IsClean(s, "\n\t") {
 		return s
@@ -86,7 +89,8 @@ func Strip(s string) string {
 	return sb.String()
 }
 
-// StripLines is [Strip] for each line of s on its own, so that a sequence without an end hides no other line.
+// StripLines applies [Strip] to each newline-separated line independently so
+// an unterminated escape sequence cannot swallow subsequent lines.
 func StripLines(s string) string {
 	if IsClean(s, "\n\t") {
 		return s
@@ -98,8 +102,9 @@ func StripLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// Scrub returns s fit to be put inside of an escape sequence: without escape sequences, control characters, invalid
-// UTF-8, and every occurrence of drop. Line breaks and tabs become spaces.
+// Scrub sanitizes s for safe embedding inside an escape sequence by removing
+// escape sequences, control characters, invalid UTF-8, and all occurrences of
+// drop. Line breaks and tabs are replaced with spaces.
 func Scrub(s, drop string) string {
 	if IsClean(s, "") && (drop == "" || !strings.Contains(s, drop)) {
 		return s
@@ -121,12 +126,13 @@ func Scrub(s, drop string) string {
 	return sb.String()
 }
 
-// isShown reports whether t is part of the text that s is without its escape sequences.
+// isShown reports whether t is preserved by [Strip] and [Runs].
 func (t Token) isShown() bool {
 	return t.Kind <= Invalid || t.Kind == Control && (t.Raw == "\n" || t.Raw == "\t")
 }
 
-// decodeC1 returns the C1 control character that s starts with, encoded as UTF-8 or as a single byte.
+// decodeC1 decodes a leading C1 control character (0x80-0x9F) encoded either as
+// UTF-8 or as a raw single byte.
 func decodeC1(s string) (c1 byte, size int, ok bool) {
 	b := s[0]
 	if b == 0xc2 && len(s) > 1 && s[1] >= 0x80 && s[1] <= 0x9f {
@@ -135,7 +141,8 @@ func decodeC1(s string) (c1 byte, size int, ok bool) {
 	return b, 1, b >= 0x80 && b <= 0x9f
 }
 
-// textRun returns the length of the valid UTF-8 without control characters that s starts with.
+// textRun returns the byte length of the leading valid UTF-8 prefix of s that
+// contains no control characters.
 func textRun(s string) int {
 	for i := 0; i < len(s); {
 		b := s[i]
@@ -155,7 +162,8 @@ func textRun(s string) int {
 	return len(s)
 }
 
-// scanControl returns the control character, escape sequence or invalid byte at the start of s, and where it ends.
+// scanControl scans a leading control character, escape sequence, or invalid
+// byte from s and returns the token and its byte length.
 func scanControl(s string) (Token, int) {
 	c, i, kind := s[0], 1, Control
 	switch {
@@ -164,7 +172,7 @@ func scanControl(s string) (Token, int) {
 		i = skipRange(s, 1, 0x20, 0x2f)
 		if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
 			if i == 1 {
-				c = s[i] + 0x40 // ESC with a byte from @ to _ stands for a C1 control.
+				c = s[i] + 0x40 // Map ESC + '@'..'_' to its corresponding C1 control byte.
 			}
 			i++
 		}
@@ -185,7 +193,7 @@ func scanControl(s string) (Token, int) {
 	return Token{Kind: kind}, i
 }
 
-// skipRange returns the index of the first byte of s from i on that is not in lo to hi.
+// skipRange advances i past consecutive bytes in the inclusive range [lo, hi].
 func skipRange(s string, i int, lo, hi byte) int {
 	for i < len(s) && s[i] >= lo && s[i] <= hi {
 		i++
@@ -205,7 +213,8 @@ func scanCSI(s string, start int) (Token, int) {
 	return Token{Kind: Other}, end + 1
 }
 
-// scanString scans the rest of an OSC, or of a DCS, SOS, PM or APC, whose payload begins at start.
+// scanString scans the payload and terminator of an OSC, DCS, SOS, PM, or APC
+// control string starting at start.
 func scanString(s string, start int, osc bool) (Token, int) {
 	for i := start; i < len(s); {
 		b := s[i]

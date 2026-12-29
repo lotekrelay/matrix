@@ -9,35 +9,35 @@ import (
 )
 
 const (
-	// maxWaiting is how much input may wait for a program that is busy, in bytes.
+	// maxWaiting is the maximum buffered input weight, in bytes, before backpressure applies.
 	maxWaiting = 4 << 20
-	// messageWeight is what a message counts for, beside its text.
+	// messageWeight is the fixed byte overhead charged per queued message.
 	messageWeight = 64
-	// keptMessages is for how many messages the memory is kept.
+	// keptMessages is the maximum backing slice capacity retained after draining.
 	keptMessages = 4096
 )
 
-// call is a message that has the root call it.
+// call is a queued callback executed on the root's goroutine.
 type call func()
 
-// queue has what is still to be handled: what the terminal has sent, and calls from other goroutines.
+// queue buffers terminal messages and cross-goroutine callbacks for the main loop.
 type queue struct {
 	mu     sync.Mutex
 	items  []any
 	head   int
 	weight int
-	since  time.Time // When the first of them came to be that.
+	since  time.Time // Time the current head message has been waiting.
 
 	waiting atomic.Int32
-	ready   chan struct{} // Has a token in it when there is something.
-	space   chan struct{} // Has a token in it when something was taken.
+	ready   chan struct{} // Signaled when at least one message is queued.
+	space   chan struct{} // Signaled when popping frees queue capacity.
 }
 
 func newQueue() *queue {
 	return &queue{ready: make(chan struct{}, 1), space: make(chan struct{}, 1)}
 }
 
-// notify puts a token into ch if it has none.
+// notify performs a non-blocking send on ch.
 func notify(ch chan struct{}) {
 	select {
 	case ch <- struct{}{}:
@@ -52,7 +52,7 @@ func weigh(msg any) int {
 	return messageWeight
 }
 
-// push adds msg, whatever is waiting.
+// push enqueues msg unconditionally without applying backpressure.
 func (q *queue) push(msg any) {
 	q.mu.Lock()
 	q.add(msg)
@@ -60,7 +60,8 @@ func (q *queue) push(msg any) {
 	notify(q.ready)
 }
 
-// offer adds msg as soon as there is room. If nothing is taken for as long as patience it drops msg and returns false.
+// offer enqueues msg when capacity is available, waiting up to patience.
+// It drops msg and returns false if patience expires or stop is closed.
 func (q *queue) offer(msg any, patience time.Duration, stop <-chan struct{}) bool {
 	for {
 		q.mu.Lock()
@@ -98,7 +99,6 @@ func (q *queue) add(msg any) {
 	q.waiting.Add(1)
 }
 
-// pop returns the next message.
 func (q *queue) pop() (msg any, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -121,18 +121,17 @@ func (q *queue) pop() (msg any, ok bool) {
 	return msg, true
 }
 
-// empty reports whether nothing is waiting.
 func (q *queue) empty() bool { return q.waiting.Load() == 0 }
 
-// stuck reports whether a message has been waiting for longer than d.
+// stuck reports whether the oldest queued message has waited longer than d.
 func (q *queue) stuck(d time.Duration) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.head < len(q.items) && time.Since(q.since) > d
 }
 
-// merge returns the one message that takes the place of two in a row. The mouse may move, and the terminal may change
-// its size, more often than anyone looks.
+// merge coalesces consecutive mouse-move or resize events into a single event
+// to avoid backlog during rapid pointer movement or window resizing.
 func merge(prev, next any) (merged any, ok bool) {
 	switch next := next.(type) {
 	case *event.MouseEvent:

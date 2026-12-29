@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// interruptSignals are those that keys send to every program on the console.
+// interruptSignals are console-generated signals delivered to attached processes.
 var interruptSignals = []os.Signal{os.Interrupt}
 
 func open(address string) error {

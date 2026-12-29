@@ -7,7 +7,7 @@ import (
 	"github.com/lotekrelay/matrix/graphics"
 )
 
-// show returns what is on a screen for a message, without the blank rows at the end of it.
+// show formats screen for failure output with trailing blank lines trimmed.
 func show(screen *graphics.Buffer) string {
 	text := strings.TrimRight(screen.String(), "\n")
 	if text == "" {
@@ -16,12 +16,12 @@ func show(screen *graphics.Buffer) string {
 	return "The screen:\n" + indent(text, "  | ")
 }
 
-// indent returns text with prefix ahead of every line.
+// indent prefixes every line of text with prefix.
 func indent(text, prefix string) string {
 	return prefix + strings.ReplaceAll(text, "\n", "\n"+prefix)
 }
 
-// trace returns where an error comes from, to follow after it.
+// trace formats the component and goroutine stacks from info for error messages.
 func trace(info element.ErrorInfo) string {
 	text := ""
 	for _, part := range [...]string{info.ComponentStack, info.Stack} {

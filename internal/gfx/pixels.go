@@ -1,5 +1,6 @@
-// Package gfx encodes images for terminals that can show them: with the Kitty graphics protocol, as Sixel, and as
-// inline images of iTerm2. The functions append to a buffer, and an image is drawn where the cursor is.
+// Package gfx encodes framebuffers for terminal graphics protocols: the Kitty
+// graphics protocol, Sixel, and iTerm2 inline images. Functions append encoded
+// escape sequences to a byte slice and draw at the current cursor position.
 package gfx
 
 import (
@@ -8,19 +9,19 @@ import (
 	"github.com/lotekrelay/matrix/graphics"
 )
 
-// keepPixels is the largest buffer for pixels to keep for the next image.
+// keepPixels is the maximum pixel buffer capacity retained in pixelPool.
 const keepPixels = 4 << 20
 
 var pixelPool = sync.Pool{New: func() any { return new([]byte) }}
 
-// pixels are those of an image without gaps between the rows.
+// pixels holds tightly packed image rows with no stride padding.
 type pixels struct {
 	w, h   int
 	pix    []byte
-	pooled *[]byte // Where pix is, unless it is that of the image.
+	pooled *[]byte // Backing buffer from pixelPool, or nil when pix aliases the source framebuffer.
 }
 
-// valid reports whether fb has any pixels, and all that it says it has.
+// valid reports whether fb is non-empty and its pixel slice covers its bounds and stride.
 func valid(fb *graphics.Framebuffer) bool {
 	if fb == nil || fb.Rect.Empty() || fb.Stride < fb.Rect.Dx()*4 {
 		return false
@@ -28,7 +29,7 @@ func valid(fb *graphics.Framebuffer) bool {
 	return len(fb.Pix) >= (fb.Rect.Dy()-1)*fb.Stride+fb.Rect.Dx()*4
 }
 
-// rgba returns the pixels of fb, which has to be valid, with four channels.
+// rgba returns tightly packed RGBA bytes for a valid framebuffer.
 func rgba(fb *graphics.Framebuffer) pixels {
 	p := pixels{w: fb.Rect.Dx(), h: fb.Rect.Dy()}
 	if fb.Stride == p.w*4 {
@@ -42,7 +43,7 @@ func rgba(fb *graphics.Framebuffer) pixels {
 	return p
 }
 
-// rgb returns p, which has four channels, without alpha.
+// rgb strips the alpha channel from 4-channel RGBA pixels p.
 func (p pixels) rgb() pixels {
 	out := pixels{w: p.w, h: p.h}
 	out.grab(p.w * p.h * 3)
@@ -61,7 +62,7 @@ func (p pixels) rgb() pixels {
 	return out
 }
 
-// opaque reports whether no pixel of p, which has four channels, lets anything through.
+// opaque reports whether every pixel in 4-channel RGBA pixels p has alpha 255.
 func (p pixels) opaque() bool {
 	for i := 3; i < len(p.pix); i += 4 {
 		if p.pix[i] != 0xff {
@@ -71,7 +72,7 @@ func (p pixels) opaque() bool {
 	return true
 }
 
-// grab takes a buffer of n bytes from the pool.
+// grab borrows an n-byte buffer from pixelPool.
 func (p *pixels) grab(n int) {
 	p.pooled = pixelPool.Get().(*[]byte)
 	if cap(*p.pooled) < n {
@@ -80,7 +81,7 @@ func (p *pixels) grab(n int) {
 	p.pix = (*p.pooled)[:n]
 }
 
-// release gives the buffer back, after which p is of no use.
+// release returns any pooled buffer to pixelPool; p must not be used afterward.
 func (p pixels) release() {
 	if p.pooled != nil && cap(*p.pooled) <= keepPixels {
 		pixelPool.Put(p.pooled)

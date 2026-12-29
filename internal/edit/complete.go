@@ -6,14 +6,15 @@ import (
 	"github.com/lotekrelay/matrix/internal/uni"
 )
 
-// pick is which of the values that complete a text the user has gone to.
+// pick tracks the currently cycled completion index for a specific input value.
 type pick struct {
-	value string // The text. With any other, the pick is the first one.
+	value string // Input value when index was chosen; mismatches reset to 0.
 	index int
 }
 
-// Completion returns what the one of values that completes the text adds to it, to show after it. It is empty if there
-// is none, if the caret is not at the end, or if the text cannot be completed. Upper and lower case are the same.
+// Completion returns the remaining suffix of the active candidate in values that matches
+// the current text as a case-insensitive prefix. It returns "" when no candidate matches,
+// the caret is not at the end, a selection is active, or the editor is read-only or masked.
 func (e *Editor) Completion(values []string) string {
 	found := e.completions(values)
 	if len(found) == 0 {
@@ -22,8 +23,8 @@ func (e *Editor) Completion(values []string) string {
 	return found[e.picked(len(found))].rest
 }
 
-// PickCompletion goes on by a number of completions, or back, and starts over at the end. It reports whether there are
-// any.
+// PickCompletion shifts the active completion index by a signed offset (wrapping around)
+// and reports whether any matching candidates exist.
 func (e *Editor) PickCompletion(values []string, by int) bool {
 	n := len(e.completions(values))
 	if n > 0 {
@@ -32,7 +33,8 @@ func (e *Editor) PickCompletion(values []string, by int) bool {
 	return n > 0
 }
 
-// Complete replaces the text with its completion, and reports whether there is one.
+// Complete replaces the current text with the active matching candidate from values
+// and reports whether a completion was applied.
 func (e *Editor) Complete(values []string) bool {
 	found := e.completions(values)
 	if len(found) == 0 {
@@ -51,7 +53,7 @@ func (e *Editor) picked(n int) int {
 
 type completion struct {
 	value string
-	rest  string // What it has after the text.
+	rest  string // Suffix of value following the matched prefix.
 }
 
 func (e *Editor) completions(values []string) []completion {
@@ -75,7 +77,8 @@ func (e *Editor) completions(values []string) []completion {
 	return found
 }
 
-// prefixEnd returns where prefix ends in s, or -1 if s does not start with it.
+// prefixEnd returns the byte offset in s after a case-insensitive match of prefix,
+// or -1 if s does not begin with prefix on a grapheme cluster boundary.
 func prefixEnd(prefix, s string) int {
 	at := 0
 	for _, r := range prefix {

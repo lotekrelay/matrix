@@ -10,7 +10,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Toast is component.Toast.
+// Toast mirrors component.Toast for internal use within overlay.
 type Toast struct {
 	app.Notification
 	Detail   string
@@ -23,7 +23,8 @@ type Toast struct {
 	Unread   bool
 }
 
-// ToastShape is what component.Toast looks like, with component.Icon as I.
+// ToastShape constrains types structurally identical to component.Toast,
+// parameterized by icon type I.
 type ToastShape[I ~string] interface {
 	~struct {
 		app.Notification
@@ -38,7 +39,7 @@ type ToastShape[I ~string] interface {
 	}
 }
 
-// ToastOf returns a component.Toast as a [Toast].
+// ToastOf converts a component.Toast value into a [Toast].
 func ToastOf[S ToastShape[I], I ~string](toast S) Toast {
 	t := struct {
 		app.Notification
@@ -56,7 +57,7 @@ func ToastOf[S ToastShape[I], I ~string](toast S) Toast {
 	}
 }
 
-// toastAs returns t as a component.Toast.
+// toastAs converts a [Toast] back into a component.Toast value of type S.
 func toastAs[S ToastShape[I], I ~string](t Toast) S {
 	return S(struct {
 		app.Notification
@@ -71,7 +72,8 @@ func toastAs[S ToastShape[I], I ~string](t Toast) S {
 	}{t.Notification, t.Detail, I(t.Icon), t.Action, t.Duration, t.Count, t.Time, t.Active, t.Unread})
 }
 
-// RenderAs returns render, which draws a component.Toast, for a [Toast]. It is nil if render is.
+// RenderAs adapts a component.Toast render callback to accept [Toast]. It
+// returns nil if render is nil.
 func RenderAs[S ToastShape[I], I ~string](
 	render func(toast S, dismiss func()) element.Node,
 ) func(toast Toast, dismiss func()) element.Node {
@@ -81,12 +83,12 @@ func RenderAs[S ToastShape[I], I ~string](
 	return func(toast Toast, dismiss func()) element.Node { return render(toastAs[S](toast), dismiss) }
 }
 
-// says reports whether t has the same message as o.
+// says reports whether t and o carry identical visible message content.
 func (t *Toast) says(o *Toast) bool {
 	return t.Tone == o.Tone && t.Title == o.Title && t.Body == o.Body && t.Detail == o.Detail && t.Icon == o.Icon
 }
 
-// tone returns the tone that t is drawn in.
+// tone returns the effective display tone for t, defaulting neutral or unset to Primary.
 func (t *Toast) tone() style.Tone {
 	if t.Tone <= style.Neutral {
 		return style.Primary
@@ -94,14 +96,16 @@ func (t *Toast) tone() style.Tone {
 	return t.Tone
 }
 
-// glyph returns the icon of t. Each tone has one of its own, so that they can be told apart without colors.
+// glyph returns t's icon glyph, falling back to a distinct per-tone default so
+// tones remain distinguishable without color.
 func (t *Toast) glyph() string {
 	return cmp.Or(t.Icon, map[style.Tone]widget.Icon{
 		style.Success: widget.IconCheck, style.Warning: "▲", style.Danger: "!",
 	}[t.Tone], "●").Glyph()
 }
 
-// lasts returns how long t is on the screen if nothing is said about it. What went wrong takes longer to read.
+// lasts returns the default display duration for t based on its tone; warnings
+// and errors stay longer.
 func (t *Toast) lasts() time.Duration {
 	switch t.Tone {
 	case style.Danger:
@@ -112,7 +116,7 @@ func (t *Toast) lasts() time.Duration {
 	return 4 * time.Second
 }
 
-// urgency returns how much t asks for attention.
+// urgency returns a numeric priority for t's tone (higher is more urgent).
 func (t *Toast) urgency() int {
 	switch t.Tone {
 	case style.Danger:
@@ -125,5 +129,5 @@ func (t *Toast) urgency() int {
 	return 0
 }
 
-// isIssue reports whether t tells of something that is not as it should be.
+// isIssue reports whether t represents a warning or error.
 func (t *Toast) isIssue() bool { return t.Tone == style.Danger || t.Tone == style.Warning }

@@ -2,8 +2,8 @@ package dom
 
 import "github.com/lotekrelay/matrix/style"
 
-// appearance is what the look of a node comes from. One is taken before a change, to tell afterwards what to repaint
-// and which colors to fade from.
+// appearance snapshots a node's visual inputs before a mutation to detect repaint needs
+// and compute starting colors for transitions.
 type appearance struct {
 	style *style.Style
 	state style.State
@@ -14,7 +14,7 @@ func (n *Node) appearance() appearance {
 	return appearance{style: n.shown.style, state: n.State(), theme: n.inherits.theme}
 }
 
-// around returns what n inherits. A node that is not in the tree yet inherits nothing.
+// around returns the inherited values from n's logical parent, or the zero value if detached.
 func (n *Node) around() inherited {
 	switch {
 	case n == n.tree.root:
@@ -27,8 +27,8 @@ func (n *Node) around() inherited {
 	return n.logical.inherits
 }
 
-// inherit brings n and what is inside of it up to date with what is around it. The node looked like before, ahead of
-// whatever has changed. It reports whether anything can be seen of that or changes the layout.
+// inherit updates inherited theme and disabled state for n and its subtree, comparing
+// against before. It reports whether any visual or layout change occurred.
 func (n *Node) inherit(before appearance) (changed bool) {
 	around := n.around()
 	theme := around.theme
@@ -47,13 +47,13 @@ func (n *Node) inherit(before appearance) (changed bool) {
 	return n.refresh(before, down)
 }
 
-// restyle brings the look of n up to date with its state. It reports whether that can be seen or changes the layout.
+// restyle recomputes n's resolved style against before and reports whether appearance or layout changed.
 func (n *Node) restyle(before appearance) (changed bool) {
 	return n.refresh(before, false)
 }
 
-// refresh applies the cascade to n. If down is true, or if it turns out that they inherit something else, it goes on to
-// the nodes inside.
+// refresh re-evaluates n's style cascade and invalidates layout or paint as needed.
+// It recurses into children when down is true or inherited text properties change.
 func (n *Node) refresh(before appearance, down bool) (changed bool) {
 	n.room = n.fits
 	n.look = n.cascade(n.room)
@@ -70,14 +70,13 @@ func (n *Node) refresh(before appearance, down bool) (changed bool) {
 	return n.passOn(down) || c != 0
 }
 
-// show makes the look that n has been given the one on the screen, and returns what that changes. Only what has to be
-// painted is marked.
+// show commits n.look to n.shown, marks paint invalidations, and returns the resulting change flags.
 func (n *Node) show(before appearance) (c change) {
 	prev, next := n.shown, n.look
 	if prev != next {
 		c = compare(prev.style, next.style)
 		if n.relative && prev.box != next.box {
-			c |= changesSize // The same shares of another length are other margins or another padding.
+			c |= changesSize // Relative margins or padding resolve differently at a new parent size.
 		}
 		if prev.style.Display == style.DisplayNone != (next.style.Display == style.DisplayNone) {
 			n.tree.focusChanged = true
@@ -85,7 +84,7 @@ func (n *Node) show(before appearance) (c change) {
 		n.shown = next
 	}
 	if c&changesSize != 0 && n.attrs.Kind != Box {
-		c |= changesPaint // Its content can look different inside of the same bounds.
+		c |= changesPaint // Non-box content may redraw differently even if outer bounds match.
 	}
 	state, theme := n.State(), n.inherits.theme
 	if state != before.state && n.drawsState() || theme != before.theme {
@@ -106,8 +105,8 @@ func (n *Node) show(before appearance) (c change) {
 	return c
 }
 
-// passOn brings the direction and the alignment of the text in n up to date, and then what is inside of n if either
-// has changed or down is true.
+// passOn updates inherited text direction and alignment on n, then propagates changes
+// to logical children and portals if either changed or down is true.
 func (n *Node) passOn(down bool) (changed bool) {
 	around := n.around()
 	direction, align := around.direction, around.align

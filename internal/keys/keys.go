@@ -1,4 +1,4 @@
-// Package keys has the patterns that keys are written in, such as "ctrl+k", "shift+tab" or "?".
+// Package keys parses, formats, and matches key binding patterns such as "ctrl+k", "shift+tab", and "?".
 package keys
 
 import (
@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Modifier keys, with the values that package event has for them.
+// Modifier bit flags matching event.ModMask values.
 const (
 	Shift uint8 = 1 << iota
 	Alt
@@ -16,7 +16,7 @@ const (
 	Super
 )
 
-// Keys, with the values that package event has for them. Those between F1 and F24 follow each other.
+// Key codes matching event.Key values. Function keys F1 through F24 are contiguous.
 const (
 	Unknown uint16 = iota
 	Rune
@@ -41,17 +41,17 @@ const (
 	F24 = F1 + 23
 )
 
-// Key is a key as a terminal reports it. Its fields are those of a key event.
+// Key represents a terminal key press with the same fields as event.KeyEvent.
 type Key struct {
-	Code    uint16 // One of the keys above.
-	Rune    rune   // Character of a Rune.
-	Shifted rune   // Character it has with Shift, or 0.
-	Base    rune   // Character it has in the standard layout, or 0.
-	Text    string // Text it enters, or "".
-	Mod     uint8  // Modifier keys that are held.
+	Code    uint16 // Key code constant.
+	Rune    rune   // Unshifted character when Code is Rune.
+	Shifted rune   // Shifted character, or 0 if unknown.
+	Base    rune   // Standard US-layout character for non-Latin layouts, or 0.
+	Text    string // Committed text entered by the key, or "".
+	Mod     uint8  // Bitmask of held modifier keys.
 }
 
-// Matches reports whether k is the key that pattern stands for.
+// Matches reports whether k matches the key pattern.
 func Matches(pattern string, k Key) bool {
 	want, ok := parse(pattern)
 	if !ok {
@@ -64,7 +64,7 @@ func Matches(pattern string, k Key) bool {
 		return false
 	}
 	if k.Mod&Shift != 0 {
-		// Shift and another key can be told by either character of that key: ctrl+shift+/ is ctrl+? too.
+		// Accept shifted punctuation with or without explicit Shift (e.g. "ctrl+shift+/" and "ctrl+?").
 		if want == (chord{mod: k.Mod, code: Rune, char: k.Rune}) {
 			return true
 		}
@@ -75,12 +75,12 @@ func Matches(pattern string, k Key) bool {
 	if k.Base == 0 || k.Rune < utf8.RuneSelf {
 		return false
 	}
-	// A layout without Latin letters has no key for ctrl+c other than the one in its place.
+	// Fall back to the base Latin key on non-Latin keyboard layouts (e.g. for ctrl+c).
 	return Key{Code: Rune, Rune: k.Base, Mod: k.Mod}.chord() == want
 }
 
-// Parse returns the key that pattern stands for, with the modifiers that it names and no more, or false if it is not a
-// pattern. A letter that is typed with Shift comes in lower case with that modifier.
+// Parse parses a key pattern into a normalized [Key].
+// It returns false if pattern is invalid. Uppercase letters normalize to lowercase with [Shift].
 func Parse(pattern string) (Key, bool) {
 	c, ok := parse(pattern)
 	if !ok {
@@ -89,7 +89,7 @@ func Parse(pattern string) (Key, bool) {
 	return Key{Code: c.code, Rune: c.char, Mod: c.mod}, true
 }
 
-// Format returns the pattern that stands for k.
+// Format returns the canonical pattern string for k.
 func Format(k Key) string {
 	c := k.chord()
 	var sb strings.Builder
@@ -111,15 +111,16 @@ func Format(k Key) string {
 	return sb.String()
 }
 
-// chord is a key with modifiers in the one form that patterns are compared in: Shift goes with letters, always in lower
-// case, and with keys that have no character, but not with a character that it takes Shift to type.
+// chord is the canonical form used to compare key presses and patterns:
+// letters are lowercase with Shift explicit, non-character keys keep Shift,
+// and shifted non-letter symbols fold Shift into char.
 type chord struct {
 	mod  uint8
 	code uint16
-	char rune // Of a Rune.
+	char rune // Character value when code is Rune.
 }
 
-// chord returns what k is without regard to how the terminal reported it.
+// chord normalizes k into its canonical comparison form.
 func (k Key) chord() chord {
 	c := chord{mod: k.Mod, code: k.Code}
 	switch {
@@ -141,7 +142,8 @@ func (k Key) chord() chord {
 	return c
 }
 
-// char returns the character that k stands for. Without other modifiers that is the one it types.
+// char resolves the effective character for a Rune key, preferring Text or Shifted
+// when no non-Shift modifier is held.
 func (k Key) char() rune {
 	if k.Mod&^Shift != 0 {
 		return k.Rune
@@ -158,13 +160,13 @@ func (k Key) char() rune {
 	return unicode.ToUpper(k.Rune)
 }
 
-// isUpper reports whether r is the upper case of a letter that leads back to it.
+// isUpper reports whether r is an uppercase letter that round-trips through lowercase.
 func isUpper(r rune) bool {
 	lower := unicode.ToLower(r)
 	return lower != r && unicode.ToUpper(lower) == r
 }
 
-// modifiers are the modifier keys in the order that a pattern has them.
+// modifiers lists modifier flags in canonical formatting order.
 var modifiers = [...]struct {
 	mod  uint8
 	name string
@@ -175,7 +177,7 @@ var modifiers = [...]struct {
 	{Shift, "shift"},
 }
 
-// names are the names of the keys that have no character.
+// names maps non-character key codes to their canonical pattern names.
 var names = func() map[uint16]string {
 	names := map[uint16]string{
 		Enter:     "enter",
@@ -201,7 +203,7 @@ var names = func() map[uint16]string {
 	return names
 }()
 
-// codes are the keys that a pattern can name, by all of their names.
+// codes maps all accepted key names and aliases to their key codes.
 var codes = func() map[string]uint16 {
 	codes := map[string]uint16{
 		"escape":   Escape,
@@ -219,12 +221,13 @@ var codes = func() map[string]uint16 {
 	return codes
 }()
 
-// parse reads a pattern. Case does not count, except that an upper case letter by itself is one typed with Shift.
+// parse parses pattern into a canonical chord. Names are case-insensitive, except
+// that a bare uppercase letter implies Shift.
 func parse(pattern string) (chord, bool) {
 	var c chord
 	rest := pattern
 	for {
-		// A plus sign at the end is the key.
+		// A trailing "+" is the key itself rather than a modifier separator.
 		name, after, found := strings.Cut(rest, "+")
 		if !found || name == "" || after == "" {
 			break
@@ -260,7 +263,6 @@ func parse(pattern string) (chord, bool) {
 	return c, ok
 }
 
-// parseModifier returns the modifier key with a name, or 0.
 func parseModifier(name string) uint8 {
 	for _, m := range modifiers {
 		if strings.EqualFold(m.name, name) {

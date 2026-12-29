@@ -8,21 +8,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Signs of something that is checked: what a box stands for, and what an option of a list has before it.
+// Check state symbols used by [CheckBox] and selectable list options.
 const (
 	SignOff   = ""
 	SignOn    = "✓"
 	SignMixed = "−"
 )
 
-// markStates are the states that the box of a control shows in what it is filled with.
+// markStates masks the interactive states reflected in checkbox and switch fills.
 const markStates = style.Invalid | style.FocusVisible
 
-// block is what the box of a control is drawn with: three quarters of a cell from the bottom up. So a box is about
-// as high as the text beside it, as on a page, and boxes right below each other stay apart.
+// block draws checkbox and switch fills at 3/4 cell height so they match adjacent
+// text height and stay visually separated on consecutive rows.
 const block = "▆"
 
-// blocks returns cells of the box of a control in the color c, or in idle while the control takes no input.
+// blocks renders cells copies of block in color c, switching to idle when disabled.
 func blocks(cells int, c, idle style.Color) element.Node {
 	if cells == 0 {
 		return nil
@@ -33,13 +33,13 @@ func blocks(cells int, c, idle style.Color) element.Node {
 	})
 }
 
-// CheckBox returns the box of something that is checked, in Text Mode: a filled square of two cells, as a checkbox on
-// a page is a box and not a character. It has the tone while sign is [SignOn], half of it has while sign is
-// [SignMixed], and it is a bare panel otherwise. The states in s that show are that it is wrong, and that it has the
-// focus from the keyboard.
+// CheckBox returns a 2-cell Text Mode checkbox indicator. Both cells use tone
+// when sign is [SignOn], the left cell uses tone when sign is [SignMixed], and
+// both use a neutral fill otherwise. Validation and keyboard-focus states in s
+// tint the fill colors.
 //
-// What tells the states apart is the color alone: a sign in the box would need all of the height of its cell, and
-// then boxes right below each other run into a bar.
+// States are distinguished by color rather than an embedded glyph because a
+// full-height cell box merges adjacent rows into a solid vertical bar.
 func CheckBox(th *style.Theme, tone style.Tone, sign string, s style.State) *element.Element {
 	bare := style.Surface{Material: style.Tint, Tone: style.Neutral, Elevation: 2}
 	full := style.Surface{Material: style.Solid, Tone: cmp.Or(tone, style.Primary)}
@@ -57,8 +57,9 @@ func CheckBox(th *style.Theme, tone style.Tone, sign string, s style.State) *ele
 		blocks(1, first, idle), blocks(1, second, idle))
 }
 
-// SwitchTrack returns a switch in Text Mode: a track of four cells with a knob of two, which is at the end that it is
-// switched to, or in the middle if it is neither on nor off. The track has the tone while it is on.
+// SwitchTrack returns a 4-cell Text Mode toggle switch with a 2-cell knob placed
+// at the left (off), center (mixed), or right (on). The track uses tone when on
+// or mixed.
 func SwitchTrack(th *style.Theme, tone style.Tone, s style.State) *element.Element {
 	on, mixed := s.Has(style.Selected), s.Has(style.Mixed)
 	track := style.Surface{Material: style.Panel, Elevation: -1}

@@ -1,4 +1,4 @@
-// Package vt is a terminal emulator, and compares screens.
+// Package vt implements a virtual terminal emulator and screen differ for tests.
 package vt
 
 import (
@@ -11,7 +11,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Screen is where a [Machine] keeps what a terminal shows. All of it has to be set, and can be read at any time.
+// Screen holds the terminal state pointers updated by a [Machine].
+// All fields must be non-nil and may be inspected between calls.
 type Screen struct {
 	*graphics.Buffer
 	Cursor        *style.Point
@@ -30,21 +31,21 @@ type Screen struct {
 	KeepBottom    *bool
 }
 
-// Machine reads output and does to a [Screen] what a terminal does.
+// Machine interprets ANSI/VT escape sequences and applies them to a [Screen].
 type Machine struct {
 	Screen
-	partial   string            // Start of an escape sequence that the next Feed goes on with.
-	last      string            // Grapheme that was printed last, for REP.
-	noWrap    bool              // Whether characters pile up in the last column.
-	alt       bool              // Whether the alternate screen is on.
-	main      []graphics.Cell   // The main screen while the alternate one is on.
-	saved     cursorState       // What DECSC has saved.
-	savedMain cursorState       // The cursor of the main screen while the alternate one is on.
-	past      [][]graphics.Cell // Cells of the last lines in History, which a larger size can bring back.
+	partial   string            // Incomplete escape sequence carried over to the next Feed call.
+	last      string            // Most recently printed grapheme, used by CSI b (REP).
+	noWrap    bool              // Auto-wrap disabled (DECAWM off); characters overwrite the last column.
+	alt       bool              // Alternate screen buffer is active.
+	main      []graphics.Cell   // Saved main screen cells while the alternate screen is active.
+	saved     cursorState       // Cursor state saved by DECSC.
+	savedMain cursorState       // Main screen cursor state saved while the alternate screen is active.
+	past      [][]graphics.Cell // Scrollback cell rows matching History, recalled on vertical growth when KeepBottom is set.
 	damage    style.Rect
 }
 
-// New returns a machine for screen, which it makes a blank one of the given size.
+// New returns a [Machine] backed by screen, initializing its buffer to a blank screen of the given size.
 func New(size style.Size, screen Screen) *Machine {
 	size = atLeastOneCell(size)
 	*screen.Buffer = *graphics.NewBuffer(size)
@@ -53,7 +54,7 @@ func New(size style.Size, screen Screen) *Machine {
 	return &Machine{Screen: screen}
 }
 
-// Feed has v show raw.
+// Feed parses terminal output raw and applies it to v.
 func (v *Machine) Feed(raw string) {
 	rest := v.partial + raw
 	for rest != "" {
@@ -80,17 +81,17 @@ func (v *Machine) Feed(raw string) {
 	v.partial = rest
 }
 
-// TypeLine has v show a line that a shell has written before.
+// TypeLine feeds s followed by CRLF to simulate a prior shell output line.
 func (v *Machine) TypeLine(s string) {
 	v.Feed(s + "\r\n")
 }
 
-// Resize gives v another size.
+// Resize changes v's terminal dimensions, updating scrollback and clamping the cursor.
 func (v *Machine) Resize(size style.Size) {
 	size = atLeastOneCell(size)
 	cursor := v.Cursor
 	if v.alt {
-		// Only the main screen has a history to keep rows in.
+		// Alternate screen rows are clipped directly; only the main screen uses scrollback history.
 		v.Cells = fit(v.Cells, v.Size, size, max(v.Cursor.Y-(size.H-1), 0))
 		v.Cursor.Y = min(v.Cursor.Y, size.H-1)
 		cursor = &v.savedMain.at
@@ -122,14 +123,14 @@ func (v *Machine) Resize(size style.Size) {
 	v.damage = style.Rect{Size: size}
 }
 
-// Damage returns the smallest box around everything that has changed since the last call.
+// Damage returns the bounding rectangle of all cells modified since the last call and resets it.
 func (v *Machine) Damage() style.Rect {
 	damage := v.damage
 	v.damage = style.Rect{}
 	return damage
 }
 
-// cursorState is what DECSC saves.
+// cursorState holds the terminal cursor state saved by DECSC.
 type cursorState struct {
 	at          style.Point
 	wrapPending bool
@@ -140,7 +141,7 @@ func atLeastOneCell(size style.Size) style.Size {
 	return style.Size{W: max(size.W, 1), H: max(size.H, 1)}
 }
 
-// put sets one cell, and notes whether that has changed it.
+// put writes cell at (x, y) and expands v.damage if the cell changed.
 func (v *Machine) put(x, y int, cell graphics.Cell) {
 	at := &v.Cells[y*v.W+x]
 	if *at == cell {
@@ -150,8 +151,9 @@ func (v *Machine) put(x, y int, cell graphics.Cell) {
 	v.damage = v.damage.Union(style.Rect{Point: style.Point{X: x, Y: y}, Size: style.Size{W: 1, H: 1}})
 }
 
-// split blanks both halves of a wide character that reaches across the left side of column x. Terminals do not agree
-// on the background that is left behind. This one leaves none, so that output which counts on it does not pass.
+// split clears both halves of a double-width character spanning columns x-1 and x.
+// Because terminals disagree on the resulting background color, split leaves the default
+// background so tests fail if output relies on a preserved background.
 func (v *Machine) split(x, y int) {
 	if x > 0 && x < v.W && v.Cells[y*v.W+x-1].Width == 2 {
 		v.put(x-1, y, graphics.Cell{})
@@ -159,7 +161,7 @@ func (v *Machine) split(x, y int) {
 	}
 }
 
-// erase blanks the cells of row y between two columns in the background of the pen.
+// erase clears cells in row y over [from, to) using the current pen background.
 func (v *Machine) erase(y, from, to int) {
 	from, to = max(from, 0), min(to, v.W)
 	if from >= to {
@@ -176,12 +178,12 @@ func (v *Machine) erased() graphics.Cell {
 	return graphics.Cell{Ink: style.Ink{BG: v.Pen.BG}}
 }
 
-// shift moves the rows from top to bottom up by n, or down if n is negative.
+// shift scrolls rows in [top, bottom] up by n lines (or down if n is negative), filling vacated rows with erased cells.
 func (v *Machine) shift(top, bottom, n int) {
 	for i := range bottom - top + 1 {
 		y := top + i
 		if n < 0 {
-			y = bottom - i // From the end that the rows move to, so that none is overwritten before it is read.
+			y = bottom - i // Copy bottom-up when shifting down to avoid overwriting unread rows.
 		}
 		for x := range v.W {
 			cell := v.erased()
@@ -193,7 +195,7 @@ func (v *Machine) shift(top, bottom, n int) {
 	}
 }
 
-// scroll is [Machine.shift] within the margins. What leaves the top of the main screen goes to the history.
+// scroll shifts rows within the scroll margins, recording lines scrolled off the top of the main screen in History.
 func (v *Machine) scroll(n int) {
 	n = min(n, *v.MarginBottom-*v.MarginTop+1)
 	if n > 0 && *v.MarginTop == 0 && !v.alt {
@@ -202,7 +204,7 @@ func (v *Machine) scroll(n int) {
 	v.shift(*v.MarginTop, *v.MarginBottom, n)
 }
 
-// keep adds rows as wide as the screen to the history.
+// keep appends full-width cell rows to scrollback history.
 func (v *Machine) keep(cells []graphics.Cell) {
 	rows := graphics.Buffer{Size: style.Size{W: v.W, H: len(cells) / v.W}, Cells: cells}
 	for y := range rows.H {
@@ -211,7 +213,7 @@ func (v *Machine) keep(cells []graphics.Cell) {
 	}
 }
 
-// recall takes the last n lines out of the history, as rows as wide as the screen.
+// recall pops the last n rows from scrollback history, resized to the current screen width.
 func (v *Machine) recall(n int) []graphics.Cell {
 	var cells []graphics.Cell
 	for _, row := range v.past[len(v.past)-n:] {
@@ -222,7 +224,7 @@ func (v *Machine) recall(n int) []graphics.Cell {
 	return cells
 }
 
-// fit returns the cells of a screen from row top on, cut off or filled up with blanks to the size to.
+// fit resizes a cell grid starting at row top to size to, truncating or blank-padding as needed.
 func fit(cells []graphics.Cell, from, to style.Size, top int) []graphics.Cell {
 	out := make([]graphics.Cell, to.W*to.H)
 	for y := range min(from.H-top, to.H) {
@@ -258,13 +260,13 @@ func (v *Machine) reverseLineFeed() {
 	}
 }
 
-// moveTo moves the cursor to a cell, or to the closest one on the screen.
+// moveTo moves the cursor to (x, y), clamped to the screen bounds, and clears WrapPending.
 func (v *Machine) moveTo(x, y int) {
 	*v.Cursor = style.Point{X: min(max(x, 0), v.W-1), Y: min(max(y, 0), v.H-1)}
 	*v.WrapPending = false
 }
 
-// moveRows moves the cursor down by n rows, or up if n is negative. It does not leave the margins.
+// moveRows moves the cursor vertically by n rows, clamped to the scroll margins when inside them.
 func (v *Machine) moveRows(n int) {
 	first, last := 0, v.H-1
 	if v.Cursor.Y >= *v.MarginTop {
@@ -278,7 +280,7 @@ func (v *Machine) moveRows(n int) {
 
 func (v *Machine) print(text string) {
 	if !utf8.ValidString(text) {
-		text = string([]rune(text)) // Turns every byte that is not a part of a character into U+FFFD.
+		text = string([]rune(text)) // Replace invalid UTF-8 bytes with U+FFFD.
 	}
 	for state := -1; text != ""; {
 		var cluster string
@@ -319,7 +321,7 @@ func (v *Machine) printCluster(cluster string, width int) {
 	}
 }
 
-// combine adds a character without a width to the one before the cursor, if the two are one grapheme.
+// combine appends a zero-width mark to the preceding cell if the result forms a single grapheme of the same width.
 func (v *Machine) combine(mark string) {
 	x, y := v.Cursor.X, v.Cursor.Y
 	if !*v.WrapPending {
@@ -386,7 +388,7 @@ func (v *Machine) escape(intermediates string, final byte) {
 	}
 }
 
-// reset undoes everything that changes how output is shown.
+// reset restores default pen attributes (preserving hyperlinks), cursor visibility, auto-wrap, margins, and saved cursor state.
 func (v *Machine) reset() {
 	*v.Pen = style.Ink{Link: v.Pen.Link}
 	*v.CursorVisible, v.noWrap = true, false
@@ -404,7 +406,7 @@ func (v *Machine) restore(c cursorState) {
 	*v.Pen = c.pen
 }
 
-// setAlt turns the alternate screen on, which is blank then, or off.
+// setAlt switches between the main screen and a fresh blank alternate screen.
 func (v *Machine) setAlt(on bool) {
 	if on == v.alt {
 		return
@@ -455,7 +457,6 @@ func (v *Machine) csi(body string, final byte) {
 	}
 }
 
-// setMode turns a private mode on or off.
 func (v *Machine) setMode(mode string, on bool) {
 	switch mode {
 	case "7":
@@ -474,7 +475,7 @@ func (v *Machine) setMode(mode string, on bool) {
 	}
 }
 
-// command does what a control sequence without a prefix and intermediates says.
+// command executes a standard CSI sequence with no private prefix or intermediate bytes.
 func (v *Machine) command(params string, args sim.Params, final byte) {
 	x, y := v.Cursor.X, v.Cursor.Y
 	n := max(args.At(0, 1), 1)
@@ -578,7 +579,7 @@ func (v *Machine) eraseDisplay(part int) {
 	}
 }
 
-// shiftCells moves what is from the cursor on n cells to the left, or to the right if n is negative.
+// shiftCells shifts cells from the cursor to the end of the row left by n columns (or right if n is negative).
 func (v *Machine) shiftCells(n int) {
 	x, y := v.Cursor.X, v.Cursor.Y
 	v.split(x, y)
@@ -597,7 +598,7 @@ func (v *Machine) shiftCells(n int) {
 	*v.WrapPending = false
 }
 
-// selectGraphics applies the parameters of an SGR sequence to the pen.
+// selectGraphics parses SGR parameters and updates the pen.
 func (v *Machine) selectGraphics(params string) {
 	list := strings.Split(params, ";")
 	for len(list) > 0 {
@@ -610,7 +611,7 @@ func (v *Machine) selectGraphics(params string) {
 				v.Pen.Underline = underlineOf(sim.Number(args[0], 1))
 			case "38", "48", "58":
 				if args[0] == "2" && len(args) > 4 {
-					args = append(args[:1], args[2:]...) // Without the color space.
+					args = append(args[:1], args[2:]...) // Drop optional ITU T.416 color-space ID.
 				}
 				v.setColor(code, args)
 			}
@@ -625,12 +626,12 @@ func (v *Machine) selectGraphics(params string) {
 	}
 }
 
-// setAttribute applies an SGR parameter that stands on its own.
+// setAttribute applies a single SGR parameter to the pen.
 func (v *Machine) setAttribute(n int) {
 	pen := v.Pen
 	switch {
 	case n == 0:
-		*pen = style.Ink{Link: pen.Link} // A link is not a part of SGR.
+		*pen = style.Ink{Link: pen.Link} // SGR 0 does not clear OSC 8 hyperlinks.
 	case n == 1:
 		pen.Attrs |= style.Bold
 	case n == 2:
@@ -676,7 +677,7 @@ func (v *Machine) setAttribute(n int) {
 	}
 }
 
-// setColor sets the color that code stands for to the one that args begins with, and returns how many of args it takes.
+// setColor applies an extended SGR color (38, 48, or 58) from args and returns the number of arguments consumed.
 func (v *Machine) setColor(code string, args []string) int {
 	var c style.Color
 	var used int
@@ -703,7 +704,7 @@ func channel(param string) uint8 {
 	return uint8(min(sim.Number(param, 0), 255))
 }
 
-// underlineOf returns the kind of underline that a sub-parameter of SGR 4 asks for.
+// underlineOf maps an SGR 4 sub-parameter to a [style.Underline] style.
 func underlineOf(n int) style.Underline {
 	switch n {
 	case 1:

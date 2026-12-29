@@ -12,24 +12,24 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// rule is a style that applies under conditions, all of which have to be met.
+// rule pairs a conditional style override with the conjunction of conditions that activate it.
 type rule struct {
 	conditions []any
-	over       style.Style // Without its When, which has become rules of its own.
+	over       style.Style // Style override with nested When rules flattened out.
 	rank       rank
 }
 
-// rank is where a rule stands among those that apply. A higher one is laid over a lower one. The fields are compared
-// from the first to the last.
+// rank orders matching rules in cascade precedence (higher rank wins).
+// Fields are compared in declaration order.
 type rank struct {
-	states     int         // How many states the conditions name.
-	mask       style.State // The states. Of as many, those that are declared last make the greater number.
-	height     bool        // Rows of the parent count,
-	heightRare int         // and this is how seldom the conditions on them are met.
-	width      bool        // The same for columns.
-	widthRare  int
-	theme      int  // How many conditions there are on the theme.
-	strict     bool // All of the conditions have to be met, without a choice between some.
+	states     int         // Number of style states matched.
+	mask       style.State // Bitmask of states; higher-bit states break ties.
+	height     bool        // Depends on parent height.
+	heightRare int         // Negated width of the matched height range (narrower ranges rank higher).
+	width      bool        // Depends on parent width.
+	widthRare  int         // Negated width of the matched width range (narrower ranges rank higher).
+	theme      int         // Number of theme conditions.
+	strict     bool        // True when all conditions are conjunctive (no AnyOf or NotOf).
 }
 
 func (r *rank) compare(o *rank) int {
@@ -55,18 +55,18 @@ func compareBool(a, b bool) int {
 	return 1
 }
 
-// lengths is a range of lengths, both ends included.
+// lengths is an inclusive range of cell lengths [lo, hi].
 type lengths struct{ lo, hi int }
 
 var anyLength = lengths{0, math.MaxInt}
 
-// rarity returns a number that is greater for a smaller range.
+// rarity returns a higher score for narrower ranges.
 func (l lengths) rarity() int { return -max(l.hi-l.lo, 0) }
 
 func (l lengths) and(o lengths) lengths { return lengths{max(l.lo, o.lo), min(l.hi, o.hi)} }
 func (l lengths) or(o lengths) lengths  { return lengths{min(l.lo, o.lo), max(l.hi, o.hi)} }
 
-// not returns the lengths outside of l, or all if they are on both sides of it.
+// not returns the complement of l, or anyLength when the complement is disjoint.
 func (l lengths) not() lengths {
 	switch {
 	case l == anyLength:
@@ -79,7 +79,7 @@ func (l lengths) not() lengths {
 	return anyLength
 }
 
-// subject is what a condition is about.
+// subject summarizes the dimensions and states constrained by a rule's conditions.
 type subject struct {
 	states        style.State
 	width, height bool
@@ -144,7 +144,7 @@ func rankOf(conditions []any) rank {
 	}
 }
 
-// spell appends a notation of condition to dst, to tell apart those that nothing else puts in an order.
+// spell appends a canonical binary encoding of condition to dst for deterministic tie-breaking.
 func spell(dst []byte, condition any) []byte {
 	word := func(kind byte, value int) {
 		dst = binary.BigEndian.AppendUint64(append(dst, kind), uint64(value))
@@ -178,7 +178,7 @@ func spellAll(conditions []any) (dst []byte) {
 	return dst
 }
 
-// rulesOf returns what when comes to, in the order in which it applies.
+// rulesOf flattens when into rules sorted in ascending cascade order.
 func rulesOf(when style.When) []rule {
 	rules := appendRules(nil, when, nil)
 	slices.SortFunc(rules, func(a, b rule) int {
@@ -204,10 +204,10 @@ func appendRules(rules []rule, when style.When, around []any) []rule {
 	return rules
 }
 
-// dependsOnRoom reports whether r applies by what the parent offers.
+// dependsOnRoom reports whether r matches against the parent's offered size.
 func (r *rule) dependsOnRoom() bool { return r.rank.width || r.rank.height }
 
-// surroundings is what conditions are checked against.
+// surroundings holds the node context evaluated against rule conditions.
 type surroundings struct {
 	state style.State
 	theme *style.Theme
@@ -255,20 +255,20 @@ func (s *surroundings) meetAll(conditions []any) bool {
 	return true
 }
 
-// look is what the cascade comes to under certain conditions.
+// look caches a resolved cascade result for a specific set of matched rules and parent size.
 type look struct {
-	id    uint32       // Tells the looks of a node apart.
-	style *style.Style // The styles that apply, laid over each other.
+	id    uint32       // Unique per-node identifier for measurement cache keys.
+	style *style.Style // Merged style from base and all matched rules.
 	box   box
 
-	met  []uint64   // The rules that are met, one bit for each.
-	room style.Size // What the parent offers, if lengths in style are a share of that.
+	met  []uint64   // Bitset of matched rules.
+	room style.Size // Parent offered size when style has relative spacing.
 }
 
-// maxLooks is how many looks a node remembers.
+// maxLooks limits the per-node look cache size.
 const maxLooks = 16
 
-// setBase makes base the style that the cascade of n starts from.
+// setBase sets n's base style, recompiles its conditional rules, and clears cached looks.
 func (n *Node) setBase(base *style.Style) {
 	n.base = base
 	n.rules, n.looks = nil, nil
@@ -291,7 +291,7 @@ func (n *Node) setBase(base *style.Style) {
 	}
 }
 
-// cascade returns the look that n has in what is around it, if its parent offers room.
+// cascade resolves and caches n's active look for its current state, theme, and parent room.
 func (n *Node) cascade(room style.Size) *look {
 	if len(n.rules) == 0 && !n.relative {
 		if len(n.looks) == 0 {
@@ -348,8 +348,8 @@ func (n *Node) keepLook(l *look) {
 	n.tree.sticky = n.tree.sticky || l.box.sticky
 }
 
-// offer tells n what room its parent has for it, before its style is read. While a layout tries out sizes, that can
-// change its look back and forth.
+// offer updates n's provisional look for a candidate parent room before reading its style.
+// During layout probing, n.look may switch repeatedly without mutating n.shown.
 func (n *Node) offer(room style.Size) {
 	if n.roomy && room != n.room {
 		n.room = room
@@ -357,7 +357,7 @@ func (n *Node) offer(room style.Size) {
 	}
 }
 
-// offerAll offers room to the children of n.
+// offerAll propagates room to n's children if any node in the tree is size-dependent.
 func (n *Node) offerAll(room style.Size) {
 	if n.tree.roomy == 0 {
 		return

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// systemClock is the clock of the system.
+// systemClock implements [Clock] using the standard time package.
 type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }

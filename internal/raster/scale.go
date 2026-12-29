@@ -10,17 +10,17 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Fit is how an image fills a space of another shape.
+// Fit controls how an image scales to a destination rectangle of a different aspect ratio.
 type Fit uint8
 
-// Ways to fit an image.
+// Supported [Fit] modes.
 const (
-	FitContain Fit = iota // All of it shows, with space left over on two sides.
-	FitCover              // It fills the space, cut off on two sides.
-	FitFill               // It fills the space, stretched.
+	FitContain Fit = iota // Preserve aspect ratio and fit completely inside the target.
+	FitCover              // Preserve aspect ratio and cover the target, cropping excess.
+	FitFill               // Stretch to fill the target without preserving aspect ratio.
 )
 
-// DrawImage lays img over fb, scaled to its size.
+// DrawImage scales img according to fit and composites it over fb.
 func DrawImage(fb *image.NRGBA, img image.Image, fit Fit) {
 	if img == nil || fb.Rect.Empty() {
 		return
@@ -44,8 +44,9 @@ func DrawImage(fb *image.NRGBA, img image.Image, fit Fit) {
 	}
 }
 
-// CellSize returns the most cells within room that show an image of the given size in pixels undistorted, for cells of
-// cell pixels, or twice as tall as wide if that is not known.
+// CellSize returns the largest cell dimensions within room that display an
+// image of size pixels without distortion, given cell dimensions in pixels
+// (defaulting to a 1:2 aspect ratio when cell is non-positive).
 func CellSize(size, cell image.Point, room style.Size) style.Size {
 	if size.X <= 0 || size.Y <= 0 || room.W <= 0 || room.H <= 0 {
 		return style.Size{}
@@ -53,13 +54,13 @@ func CellSize(size, cell image.Point, room style.Size) style.Size {
 	if cell.X <= 0 || cell.Y <= 0 {
 		cell = image.Pt(1, 2)
 	}
-	// The size of the image in cells, up to a scale.
+	// Image dimensions expressed in cell units.
 	w, h := float64(size.X)/float64(cell.X), float64(size.Y)/float64(cell.Y)
 	scale := min(float64(room.W)/w, float64(room.H)/h)
 	return style.Size{W: roundWithin(w*scale, room.W), H: roundWithin(h*scale, room.H)}
 }
 
-// roundWithin returns v rounded to a whole number between 1 and limit.
+// roundWithin rounds v to an integer in [1, limit].
 func roundWithin(v float64, limit int) int {
 	if v >= float64(limit) {
 		return limit
@@ -67,17 +68,17 @@ func roundWithin(v float64, limit int) int {
 	return min(max(int(math.Round(v)), 1), limit)
 }
 
-// scaler holds the memory that drawing an image takes.
+// scaler holds pooled scratch buffers for separable image scaling.
 type scaler struct {
-	copied image.NRGBA // The image to draw, where it cannot be read as it is.
+	copied image.NRGBA // Converted copy when the source cannot be read directly.
 	cols   []scaleSpan
-	lines  [2][]uint64 // The last source rows, scaled horizontally.
+	lines  [2][]uint64 // Two-row cache of horizontally scaled premultiplied source rows.
 	sum    []uint64
 }
 
 var scalers = sync.Pool{New: func() any { return new(scaler) }}
 
-// source returns the pixels of img, in the memory of img if it has them in the right form and is no part of dst.
+// source returns img directly if it is an *image.NRGBA not aliasing dst; otherwise it copies img into s.copied.
 func (s *scaler) source(img image.Image, dst *image.NRGBA) *image.NRGBA {
 	if src, ok := img.(*image.NRGBA); ok && !sameMemory(src.Pix, dst.Pix) {
 		return src
@@ -86,12 +87,12 @@ func (s *scaler) source(img image.Image, dst *image.NRGBA) *image.NRGBA {
 	return &s.copied
 }
 
-// sameMemory reports whether a and b are parts of one allocation, as the pixels of an image and of its SubImage are.
+// sameMemory reports whether a and b share the same backing array (e.g., an image and its SubImage).
 func sameMemory(a, b []uint8) bool {
 	return cap(a) > 0 && cap(b) > 0 && &a[:cap(a)][cap(a)-1] == &b[:cap(b)][cap(b)-1]
 }
 
-// fitted returns the size in which an image of size src shows in a space of size room.
+// fitted computes the scaled image dimensions for src within room under fit.
 func fitted(src, room image.Point, fit Fit) image.Point {
 	if fit == FitFill {
 		return room
@@ -103,16 +104,16 @@ func fitted(src, room image.Point, fit Fit) image.Point {
 	return image.Pt(max(1, int(math.Round(float64(src.X)*y))), room.Y)
 }
 
-// scaleSpan is the source pixels from first to last that one scaled pixel is made of on one axis, and the weights of
-// the first, of the last, and of each between them.
+// scaleSpan describes the source pixel range [first, last] contributing to one
+// output pixel along an axis, with integer weights for first, last, and interior pixels.
 type scaleSpan struct {
 	first, last     int
 	head, tail, mid uint64
 }
 
-// scaleSpanAt returns the span of pixel i of an axis that is scaled from n to m pixels. An axis that shrinks averages
-// the area that each new pixel covers, one that grows interpolates linearly. The weights of a span add up to
-// [spanWeight].
+// scaleSpanAt computes the contributing source span for output pixel i when
+// scaling from n to m pixels: box filtering when shrinking, bilinear
+// interpolation when growing. Span weights sum to [spanWeight].
 func scaleSpanAt(i, n, m int) scaleSpan {
 	at, n64, m64 := int64(i), int64(n), int64(m)
 	if n >= m {
@@ -132,7 +133,7 @@ func scaleSpanAt(i, n, m int) scaleSpan {
 	return scaleSpan{first: int(first), last: int(first) + 1, head: uint64(unit - tail), tail: uint64(tail)}
 }
 
-// spanWeight returns the weight of all source pixels of a [scaleSpan] together.
+// spanWeight returns the total integer weight of a [scaleSpan] scaling from n to m.
 func spanWeight(n, m int) uint64 {
 	if n >= m {
 		return uint64(n)
@@ -140,7 +141,7 @@ func spanWeight(n, m int) uint64 {
 	return 2 * uint64(m)
 }
 
-// draw scales src to size and lays a part of the result over win in fb: the one that begins at from.
+// draw scales src to size and composites the sub-rectangle starting at from over win in fb.
 func (s *scaler) draw(fb *image.NRGBA, src *image.NRGBA, size image.Point, win image.Rectangle, from image.Point) {
 	w, h := src.Rect.Dx(), src.Rect.Dy()
 	s.cols = s.cols[:0]
@@ -178,7 +179,7 @@ func (s *scaler) draw(fb *image.NRGBA, src *image.NRGBA, size image.Point, win i
 	}
 }
 
-// scaleLine sums the pixels of a source row, multiplied by their alpha, for each scaled column.
+// scaleLine horizontally filters row into premultiplied channel sums in line.
 func (s *scaler) scaleLine(line []uint64, row []uint8) {
 	for i, span := range s.cols {
 		p := row[span.first*4 : span.last*4+4]
@@ -200,7 +201,7 @@ func (s *scaler) scaleLine(line []uint64, row []uint8) {
 	}
 }
 
-// drawSum lays the row of pixels in s.sum over pix, where total is the weight that went into each.
+// drawSum un-premultiplies s.sum using total filter weight and composites the row over pix.
 func (s *scaler) drawSum(pix []uint8, total uint64) {
 	perPixel := 1 / float64(total)
 	for sum := s.sum; len(sum) >= 4 && len(pix) >= 4; sum, pix = sum[4:], pix[4:] {

@@ -8,80 +8,81 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Box lays out children, below each other unless its style says otherwise. A Material turns it into a surface, and an
-// Overflow of [style.OverflowScroll] lets it scroll.
+// Box lays out children vertically unless its style sets another direction. Setting Material renders it as a surface,
+// and setting Overflow to [style.OverflowScroll] enables scrolling.
 func Box(props Props, children ...element.Node) *element.Element {
 	return widget.Box(widget.Props(props), children...)
 }
 
-// Row is a [Box] with children side by side.
+// Row returns a [Box] that lays out children horizontally.
 func Row(props Props, children ...element.Node) *element.Element {
 	return widget.Row(widget.Props(props), children...)
 }
 
-// Col is a [Box] with children below each other.
+// Col returns a [Box] that lays out children vertically.
 func Col(props Props, children ...element.Node) *element.Element {
 	return widget.Col(widget.Props(props), children...)
 }
 
-// Grid is a [Box] with children in rows and columns.
+// Grid returns a [Box] that arranges children in rows and columns.
 func Grid(props Props, children ...element.Node) *element.Element {
 	return widget.Grid(widget.Props(props), children...)
 }
 
-// Spacer takes up the space left over in a [Row] or [Col].
+// Spacer expands to fill remaining space in a [Row] or [Col].
 func Spacer() *element.Element {
 	return widget.Spacer()
 }
 
-// Divider is a line, horizontal unless its FlexDirection is [style.Column], with its Label in the middle.
+// Divider renders a separator line with an optional centered Label. It is horizontal unless FlexDirection is
+// [style.Column].
 func Divider(props Props) *element.Element {
 	return widget.Divider(widget.Props(props))
 }
 
-// Text shows content in the given styles, laid over each other. [RichText] takes other props, and several styles in one
-// text.
+// Text renders content with styles merged in order. Use [RichText] when you need full [Props] or mixed styles within
+// a single text block.
 func Text(content string, styles ...style.Style) *element.Element {
 	return widget.Text(content, styles...)
 }
 
-// RichText shows spans as one paragraph.
+// RichText renders spans as a single paragraph.
 func RichText(props Props, spans ...text.Span) *element.Element {
 	return widget.RichText(widget.Props(props), spans...)
 }
 
-// Responsive shows what render returns for the size it is given. If only styles differ, [style.When] does it without
-// rendering.
+// Responsive invokes render with the element's allocated size. When only styles vary by size, prefer [style.When] to
+// avoid re-rendering.
 func Responsive(props Props, render func(size style.Size) element.Node) *element.Element {
 	return widget.Responsive(widget.ResponsiveProps{Props: widget.Props(props), Render: render})
 }
 
-// SplitPaneProps are the props of a [SplitPane].
+// SplitPaneProps configures a [SplitPane].
 type SplitPaneProps struct {
 	Props
-	Ratio     state.Prop[float64] // Share of the space that the first pane has, from 0 to 1. Nil starts at a half.
-	MinFirst  int                 // Fewest cells for the first pane.
-	MinSecond int                 // Fewest cells for the second pane.
+	Ratio     state.Prop[float64] // Fraction of space given to the first pane, in [0, 1]; defaults to 0.5 when nil.
+	MinFirst  int                 // Minimum size in cells for the first pane.
+	MinSecond int                 // Minimum size in cells for the second pane.
 }
 
-// SplitPane shows two panes, side by side unless its FlexDirection is [style.Column]. The user moves the line between
-// them with the mouse or the arrow keys. Panes that are side by side keep a cell of space toward the line, so that what
-// is in them is not up against it. With a Material of [style.Plain] there is only a cell of space between the panes,
-// and the line shows while the user is at it. A pane that is nil leaves the room to the other one, which keeps its
-// state.
+// SplitPane displays two resizable panes separated by a divider, arranged side by side unless FlexDirection is
+// [style.Column]. Users drag the divider with the mouse or move it with the arrow keys. Horizontal panes keep a
+// one-cell margin next to the divider. With Material set to [style.Plain], only a one-cell gap separates the panes and
+// the divider appears while interacting with it. Passing nil for one pane gives all space to the other without losing
+// its state.
 func SplitPane(props SplitPaneProps, first, second element.Node) *element.Element {
 	return widget.SplitPane(widget.SplitPaneProps{
 		Props: widget.Props(props.Props), Ratio: props.Ratio, MinFirst: props.MinFirst, MinSecond: props.MinSecond,
 	}, first, second)
 }
 
-// DockProps are the props of a [Dock].
+// DockProps configures a [Dock].
 type DockProps struct {
 	Props
-	Ratios state.Prop[map[string]float64] // Ratio of each split pane, by its ID.
+	Ratios state.Prop[map[string]float64] // Split-pane ratios keyed by pane ID.
 }
 
-// Dock keeps the ratios of the split panes inside it that have an ID, to save and restore a layout.
+// Dock tracks and restores the ratios of descendant [SplitPane] elements that have an ID.
 func Dock(props DockProps, children ...element.Node) *element.Element {
 	return widget.Dock(widget.DockProps{Props: widget.Props(props.Props), Ratios: props.Ratios}, children...)
 }

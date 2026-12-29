@@ -12,12 +12,12 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// matches is the lines of a log that have a query in them. It does not change once it is made.
+// matches is an immutable bitset index of log lines matching query.
 type matches struct {
 	log    *history
 	query  string
-	words  []uint64 // A bit for each line.
-	before []int    // Matches ahead of each word, and at the end all of them.
+	words  []uint64 // one bit per line index
+	before []int    // prefix sums of set bits per word; before[len(words)] is the total count
 }
 
 func (m *matches) index(words []uint64) *matches {
@@ -35,7 +35,7 @@ func (m *matches) count() int {
 	return m.before[len(m.words)]
 }
 
-// at returns the line that is match number rank, from 0.
+// at returns the line index of the 0-based rank-th match.
 func (m *matches) at(rank int) int {
 	i := sort.Search(len(m.words), func(i int) bool { return m.before[i+1] > rank })
 	word := m.words[i]
@@ -45,7 +45,7 @@ func (m *matches) at(rank int) int {
 	return i*64 + bits.TrailingZeros64(word)
 }
 
-// rank returns how many matches there are before line i, and whether that is one.
+// rank returns the number of matches before line i and whether line i itself matches.
 func (m *matches) rank(i int) (rank int, found bool) {
 	if i < 0 {
 		return 0, false
@@ -57,7 +57,8 @@ func (m *matches) rank(i int) (rank int, found bool) {
 	return m.before[i/64] + bits.OnesCount64(word&(mask-1)), word&mask != 0
 }
 
-// carry returns what m knows of the lines of a later log, and the lines that are still to be searched.
+// carry shifts m's bitset to align with a newer log snapshot and returns the line ranges
+// that still need to be searched.
 func (m *matches) carry(log *history) (words []uint64, todo []stretch) {
 	n, dropped := len(log.lines), log.first-m.log.first
 	words = make([]uint64, (n+63)/64)
@@ -86,9 +87,9 @@ func (m *matches) carry(log *history) (words []uint64, todo []stretch) {
 	return words, todo
 }
 
-// search returns the matches in log, once the lines that carry has left are searched as well.
+// search scans the remaining todo ranges in log and returns the completed match index.
 func (m *matches) search(ctx context.Context, log *history, words []uint64, todo []stretch) (*matches, error) {
-	const between = 256 // Lines between two looks at ctx.
+	const between = 256 // lines scanned between cancellation checks
 	query := uni.NewQuery(m.query)
 	for _, s := range todo {
 		for i := s.lo; i < s.hi; i++ {
@@ -103,11 +104,13 @@ func (m *matches) search(ctx context.Context, log *history, words []uint64, todo
 	return (&matches{log: log, query: m.query}).index(words), nil
 }
 
-// searchedAtOnce is how many lines are searched while rendering. More are left to a goroutine.
+// searchedAtOnce is the maximum line count searched synchronously during render;
+// larger searches run asynchronously in a resource.
 const searchedAtOnce = 4096
 
-// useMatches returns the lines of log that query is in. Only those are searched that have not been before. Where that
-// takes time it reports that it is pending, and the matches are those that are known so far.
+// useMatches incrementally finds lines in log matching query, reusing prior results.
+// When the unscanned range exceeds searchedAtOnce, it returns partial matches and pending=true
+// while the rest runs asynchronously.
 func useMatches(c *state.Ctx, log *history, query string) (found *matches, pending bool) {
 	last := state.UseRef(c, &matches{log: &history{}})
 	base := last.Current
@@ -124,7 +127,7 @@ func useMatches(c *state.Ctx, log *history, query string) (found *matches, pendi
 	}
 	look()
 
-	// The search goes on while lines are added, since base stays the same until it is done.
+	// Keep the in-flight search running while new lines arrive by keying the resource on base.
 	var job *matches
 	if pending {
 		job = base

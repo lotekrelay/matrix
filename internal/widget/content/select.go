@@ -17,26 +17,26 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// SelectableProps are the props of a component.Selectable.
+// SelectableProps configures a [Selectable] container.
 type SelectableProps struct {
 	widget.Props
 	CopyOnRelease bool
 	OnSelect      func(text string)
 }
 
-// Selectable is component.Selectable.
+// Selectable enables mouse and keyboard text selection across its descendant elements.
 func Selectable(p SelectableProps, children ...element.Node) *element.Element {
 	return widget.Render("Selectable", p.Key, renderSelectable, p, children...)
 }
 
-// selection is what lies between anchor and head. Without an anchor there is none, and with both at the same place it
-// is a caret that keys can extend.
+// selection tracks an anchor-to-head range. A zero anchor means no selection;
+// equal anchor and head represent a collapsed caret extendable by keyboard.
 type selection struct {
 	anchor, head spot
-	from, to     spot // The unit that it was begun with, which stays selected on both sides of it.
+	from, to     spot // initial click unit, kept selected when dragging past either end
 	by           unit
-	column       int  // The column that moves from row to row aim for,
-	aims         bool // if there is one.
+	column       int  // sticky target column for vertical cursor movement
+	aims         bool // true when column is active
 }
 
 func caretAt(p spot) selection { return selection{anchor: p, head: p, from: p, to: p} }
@@ -44,24 +44,25 @@ func caretAt(p spot) selection { return selection{anchor: p, head: p, from: p, t
 func (s *selection) isPlaced() bool { return s.anchor.node != nil }
 func (s *selection) isEmpty() bool  { return s.anchor == s.head }
 
-// selector is a mounted Selectable. It belongs to the goroutine that has the tree.
+// selector holds mutable state for a mounted [Selectable].
+// It is accessed only on the runtime's tree goroutine.
 type selector struct {
 	root     *runtime.Root
 	host     *state.RefObject[*element.Host]
-	layer    *state.RefObject[*element.Host] // The box that the marks are in.
+	layer    *state.RefObject[*element.Host] // overlay container holding highlight marks
 	refresh  func()
 	onSelect func(text string)
 
 	selection
-	told    string // The text that OnSelect was called with last.
-	held    bool   // The mouse holds the head.
-	dragged bool   // The mouse has moved since it was pressed.
+	told    string // last text value passed to OnSelect
+	held    bool   // left mouse button is dragging the selection
+	dragged bool   // pointer moved since mouse-down
 
-	marks    []mark // At places that are counted from the corner of layer.
-	revision uint64 // Another number means other marks.
+	marks    []mark // highlight runs positioned relative to layer's top-left corner
+	revision uint64 // incremented when marks change to invalidate cached drawings
 }
 
-// inSelectable is whether there is a Selectable around a component.
+// inSelectable reports whether an ancestor [Selectable] is mounted.
 var inSelectable = state.NewContext(false)
 
 func renderSelectable(c *state.Ctx, p SelectableProps) element.Node {
@@ -96,7 +97,7 @@ func renderSelectable(c *state.Ctx, p SelectableProps) element.Node {
 			return
 		}
 		if inner {
-			ev.StopPropagation() // The text belongs to this one, not to the one around it.
+			ev.StopPropagation() // Claim the selection in the innermost Selectable.
 		}
 		s.press(ev.Point, ev.Clicks, ev.Mod.Has(event.ModShift))
 	})
@@ -119,7 +120,7 @@ func renderSelectable(c *state.Ctx, p SelectableProps) element.Node {
 	})
 	props.Capture.OnClick = widget.Then(p.Capture.OnClick, func(ev *event.MouseEvent) {
 		if s.dragged && !s.isEmpty() {
-			ev.StopPropagation() // The mouse has selected some text. What it is on by now was not meant.
+			ev.StopPropagation() // Suppress click events after a text-selection drag.
 		}
 	})
 	if p.Focusable {
@@ -141,7 +142,7 @@ func renderSelectable(c *state.Ctx, p SelectableProps) element.Node {
 	}
 	var keys element.Node
 	if s.isPlaced() {
-		// Mounted when the selection begins, it hears of keys before whatever else listens to them at the root.
+		// Mount root listeners when a selection starts so copy and escape take precedence over earlier root listeners.
 		keys = widget.Render("SelectionKeys", "", renderSelectionKeys, s)
 	}
 	return widget.Host("Selectable", props,
@@ -153,7 +154,7 @@ func renderSelectable(c *state.Ctx, p SelectableProps) element.Node {
 		keys)
 }
 
-// renderSelectionKeys listens at the root as long as there is a selection, since the focus is mostly elsewhere.
+// renderSelectionKeys attaches root-level keyboard and outside-click listeners while a selection is active.
 func renderSelectionKeys(c *state.Ctx, s *selector) element.Node {
 	var at event.Listeners
 	at.OnKeyDown = func(ev *event.KeyEvent) {
@@ -172,7 +173,7 @@ func renderSelectionKeys(c *state.Ctx, s *selector) element.Node {
 
 func (s *selector) node() *dom.Node { return handle.NodeOf(s.host.Current) }
 
-// pressed returns the node that the selection has begun in, or that of all.
+// pressed returns the node where the drag started, or the container node if that node was released.
 func (s *selector) pressed() *dom.Node {
 	if n := s.from.node; n != nil && !n.Released() {
 		return n
@@ -180,7 +181,7 @@ func (s *selector) pressed() *dom.Node {
 	return s.node()
 }
 
-// script returns the texts there are. If those that the selection begins and ends in are gone, so is the selection.
+// script collects current text nodes and clears the selection if any endpoint node disappeared.
 func (s *selector) script() script {
 	all := scriptOf(s.node())
 	if !s.isPlaced() {
@@ -197,7 +198,7 @@ func (s *selector) script() script {
 	return all
 }
 
-// ends returns the start and the end of the selection.
+// ends returns anchor and head ordered by their position in all.
 func (s *selector) ends(all script) (from, to spot) {
 	if all.compare(s.anchor, s.head) > 0 {
 		return s.head, s.anchor
@@ -213,7 +214,7 @@ func (s *selector) text() string {
 	return all.text(s.ends(all))
 }
 
-// set changes the selection, and tells whoever wants to know if that is of another text.
+// set updates the selection, triggers a re-render, and calls onSelect if the selected text changed.
 func (s *selector) set(next selection) {
 	if next == s.selection {
 		return
@@ -229,7 +230,7 @@ func (s *selector) set(next selection) {
 	}
 }
 
-// copy puts the selection on the clipboard, and reports whether there is one.
+// copy writes the selected text to the clipboard and reports whether non-empty text was copied.
 func (s *selector) copy() bool {
 	text := s.text()
 	if text == "" {
@@ -239,7 +240,8 @@ func (s *selector) copy() bool {
 	return true
 }
 
-// press begins a selection in a cell of the screen, or with more extends the one there is to it.
+// press starts a new selection at screen cell (selecting characters, words, or lines by click count),
+// or extends the existing selection when more is true.
 func (s *selector) press(cell style.Point, clicks int, more bool) {
 	s.held, s.dragged = true, false
 	all := s.script()
@@ -260,7 +262,7 @@ func (s *selector) press(cell style.Point, clicks int, more bool) {
 	}
 }
 
-// drag extends the selection to a cell of the screen.
+// drag extends an active mouse selection to screen cell.
 func (s *selector) drag(cell style.Point) {
 	all := s.script()
 	if !s.held || !s.isPlaced() {
@@ -271,7 +273,7 @@ func (s *selector) drag(cell style.Point) {
 	}
 }
 
-// extend takes the head to the far end of a unit.
+// extend moves the selection head to the outer boundary of [from, to) relative to the initial anchor unit.
 func (s *selector) extend(all script, from, to spot) {
 	next := s.selection
 	next.anchor, next.head, next.aims = next.from, to, false
@@ -281,7 +283,7 @@ func (s *selector) extend(all script, from, to spot) {
 	s.set(next)
 }
 
-// inView returns the cell of what shows that is closest to cell.
+// inView clamps cell to the visible content bounds of the container.
 func (s *selector) inView(cell style.Point) style.Point {
 	r := s.node().Content().Intersect(s.node().Visible())
 	return style.Point{
@@ -289,7 +291,8 @@ func (s *selector) inView(cell style.Point) style.Point {
 	}
 }
 
-// key does what a key is for. Without the focus that is only what has to do with a selection there is.
+// key handles copy, escape, and cursor-navigation keys.
+// When unfocused, only active-selection shortcuts (Ctrl+C, Escape, Shift+navigation) apply.
 func (s *selector) key(ev *event.KeyEvent, focused bool) {
 	all := s.script()
 	switch {
@@ -321,7 +324,7 @@ func (s *selector) key(ev *event.KeyEvent, focused bool) {
 	}
 }
 
-// move returns the selection after a key that moves the caret, which extends the selection if it is with Shift.
+// move computes the updated selection for a navigation key, extending from the anchor when Shift is held.
 func (s *selector) move(all script, at selection, ev *event.KeyEvent) (next selection, ok bool) {
 	more, plain := ev.Mod.Has(event.ModShift), *ev
 	plain.Mod &^= event.ModShift
@@ -376,7 +379,7 @@ func (s *selector) move(all script, at selection, ev *event.KeyEvent) (next sele
 	return next, true
 }
 
-// look finds out what of the selection shows and where, after anything that may have changed that.
+// look recomputes overlay marks for the current selection or caret and refreshes if they changed.
 func (s *selector) look(th *style.Theme, focused bool) {
 	var marks []mark
 	if s.isPlaced() || focused {
@@ -404,7 +407,7 @@ func (s *selector) look(th *style.Theme, focused bool) {
 	}
 }
 
-// caretMark returns the mark for a caret at p, which is on the character that follows.
+// caretMark returns a single-character overlay mark for the caret at p.
 func caretMark(p spot, ink style.Ink) []mark {
 	cell, width, ok := p.node.TextCell(p.at)
 	if !ok || !p.node.Visible().Contains(cell) {

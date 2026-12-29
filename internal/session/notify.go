@@ -10,21 +10,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Notification is a message to the user. It has the fields of app.Notification, so that one converts.
+// Notification describes a desktop notification sent through the terminal.
+// Its struct layout matches app.Notification for direct conversion.
 type Notification struct {
-	ID    string     // Identity of the message. It replaces an earlier one with the same ID.
-	Title string     // What it is about, in a few words.
-	Body  string     // What it says.
-	Tone  style.Tone // What it means. [style.Danger] is urgent.
+	ID    string     // Optional identifier; replaces an earlier notification with the same ID.
+	Title string     // Short notification heading.
+	Body  string     // Notification body text.
+	Tone  style.Tone // Severity; [style.Danger] maps to urgent.
 }
 
-// notifyProtocol is a way to have a terminal show a notification.
 type notifyProtocol uint8
 
 const (
-	notifyOSC9   notifyProtocol = iota // One line of text, of iTerm2.
-	notifyOSC99                        // Title, body, urgency and identity, of kitty.
-	notifyOSC777                       // Title and body, of rxvt.
+	notifyOSC9   notifyProtocol = iota // iTerm2 single-line notification (OSC 9).
+	notifyOSC99                        // Kitty notification with title, body, urgency, and ID (OSC 99).
+	notifyOSC777                       // rxvt notification with title and body (OSC 777).
 )
 
 func notifyProtocolOf(caps Caps) notifyProtocol {
@@ -40,15 +40,15 @@ func notifyProtocolOf(caps Caps) notifyProtocol {
 	return notifyOSC9
 }
 
-// notifications counts those without an ID, to tell them apart.
+// notifications generates unique fallback IDs for OSC 99 notifications without an explicit ID.
 var notifications atomic.Uint64
 
-// sequence returns what shows n on a terminal with caps, or "" if n says nothing.
+// sequence encodes n using the notification escape sequence supported by caps, or "" if n is empty.
 func (n Notification) sequence(caps Caps) string {
 	protocol := notifyProtocolOf(caps)
 	drop := ";"
 	if protocol == notifyOSC99 {
-		drop = "" // Here only the first semicolon counts.
+		drop = "" // OSC 99 splits only on the first semicolon.
 	}
 	title, body := ansi.Scrub(n.Title, drop), ansi.Scrub(n.Body, drop)
 	if title == "" && body == "" {

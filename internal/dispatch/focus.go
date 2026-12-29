@@ -9,44 +9,44 @@ import (
 )
 
 const (
-	// waitingKept is how many nodes that have asked for the focus behind a trap are remembered.
+	// waitingKept caps the queue of nodes that requested focus while blocked by a trap.
 	waitingKept = 8
 
-	// maxFocusMoves is how often handlers may answer a move of the focus with another one.
+	// maxFocusMoves limits chained focus changes triggered by OnFocus/OnBlur handlers.
 	maxFocusMoves = 100
 )
 
-// focus is which node has the focus, and what is to become of it.
+// focus holds the active focus target, focus-trap stack, and pending focus transitions.
 type focus struct {
 	active   *dom.Node
-	around   []*dom.Node // The active node and those around it, which are in style.FocusWithin.
-	visible  bool        // The focus is to be seen, as opposed to one that the mouse has placed.
-	keyboard bool        // The user last pressed a key and not a button of the mouse.
+	around   []*dom.Node // Active node and its logical ancestors holding style.FocusWithin.
+	visible  bool        // Whether style.FocusVisible is active (true for keyboard, false for mouse).
+	keyboard bool        // True when the last input was a key rather than a mouse button.
 
 	order
-	outdated  bool   // The order is that of an earlier tree.
-	unsettled bool   // The focus has not been checked against the order yet.
-	vacant    bool   // Nothing has the focus because nothing could, and not because it was taken away.
-	placed    uint64 // How often something has asked to place the focus.
+	outdated  bool   // True when order needs rebuilding from the current tree.
+	unsettled bool   // True when focus must be revalidated against order.
+	vacant    bool   // True when no node holds focus because no focusable node existed, not because of Blur.
+	placed    uint64 // Monotonic counter of explicit focus/blur calls.
 
-	asks    []*dom.Node // Nodes that ask for the focus as they mount, the most pressing last.
-	wish    *dom.Node   // Node that the focus was asked for while a trap or a commit was in the way.
-	waiting []*dom.Node // Nodes whose turn may come when the last trap closes, the newest last.
+	asks    []*dom.Node // Newly mounted AutoFocus nodes, highest priority last.
+	wish    *dom.Node   // Explicit Focus target deferred by an active trap or pending layout.
+	waiting []*dom.Node // Deferred focus requests eligible once all focus traps close, newest last.
 	traps   []trapped
-	restore *dom.Node   // Where the focus is to return to, as the trap around it has gone.
-	line    []*dom.Node // What came before the active node in the last order that had it.
+	restore *dom.Node   // Target to restore focus to after a trap closes.
+	line    []*dom.Node // Focusable nodes preceding active in the last order that contained it.
 
-	moves   []focusMove // Moves that handlers have still to be told about.
+	moves   []focusMove // Queued focus transitions waiting for OnBlur/OnFocus dispatch.
 	telling bool
 
-	reveal bool // The active node is to be scrolled into view.
+	reveal bool // Scroll the active node into view on the next commit.
 	anchor anchor
 }
 
-// trapped is a trap that has taken the focus.
+// trapped records an active focus trap and the node focused before it opened.
 type trapped struct {
-	trap   *dom.Node // Nil once it has gone under a newer one, whose target may be in it.
-	target *dom.Node // What had the focus before.
+	trap   *dom.Node // Cleared if this trap closes while superseded by a newer trap.
+	target *dom.Node // Node to restore focus to when this trap closes.
 }
 
 type focusMove struct{ from, to *dom.Node }
@@ -55,11 +55,12 @@ func (f *focus) init() {
 	f.visible, f.keyboard, f.vacant, f.outdated = true, true, true, true
 }
 
-// Active returns the node that has the focus, or nil.
+// Active returns the currently focused node, or nil if no node has focus.
 func (d *Dispatcher) Active() *dom.Node { return d.active }
 
-// Focus moves the focus to n, and reports whether it has it. If a trap keeps it away, or a commit is under way, n gets
-// the focus when that is over, unless something else has done so by then.
+// Focus moves focus to n and reports whether n now has focus.
+// If a focus trap or pending layout blocks immediate focus, n is queued to
+// receive focus once the blocker clears unless another focus call supersedes it.
 func (d *Dispatcher) Focus(n *dom.Node) bool {
 	if n == nil || n.Released() {
 		return false
@@ -76,14 +77,14 @@ func (d *Dispatcher) Focus(n *dom.Node) bool {
 		d.wish, d.unsettled = n, true
 		return false
 	}
-	// A node under the mouse must not move away from it.
+	// Avoid scrolling a hovered node out from under the pointer.
 	d.place(n, d.keyboard, d.keyboard || !d.isHovered(n))
 	d.tellFocus()
 	return d.active == n
 }
 
-// FocusIn moves the focus to the first node in nodes that can have it, or with last to the last one, and reports
-// whether there is one.
+// FocusIn moves focus to the first focusable descendant in nodes (or the last
+// when last is true) and reports whether focus moved.
 func (d *Dispatcher) FocusIn(nodes []*dom.Node, last bool) bool {
 	d.look()
 	var able []*dom.Node
@@ -104,7 +105,7 @@ func (d *Dispatcher) FocusIn(nodes []*dom.Node, last bool) bool {
 	return len(able) > 0 && d.Focus(able[0])
 }
 
-// Blur takes the focus away from n, if it has it.
+// Blur removes focus from n if it is currently focused.
 func (d *Dispatcher) Blur(n *dom.Node) {
 	if n == nil || n != d.active {
 		return
@@ -114,15 +115,15 @@ func (d *Dispatcher) Blur(n *dom.Node) {
 	d.tellFocus()
 }
 
-// BlurIn takes the focus away from whatever has it in nodes.
+// BlurIn removes focus if the active node lies within any subtree in nodes.
 func (d *Dispatcher) BlurIn(nodes []*dom.Node) {
 	if slices.ContainsFunc(nodes, func(n *dom.Node) bool { return n.Contains(d.active) || within(n, d.active) }) {
 		d.Blur(d.active)
 	}
 }
 
-// look brings the order up to date, and reports whether that was possible. It is not in the middle of a commit, when
-// the tree has changed but is not laid out yet.
+// look refreshes the focus order if needed and reports whether it is up to date.
+// It returns false while a commit is pending layout.
 func (d *Dispatcher) look() bool {
 	d.outdated = d.tree.TakeFocusChanged() || d.outdated
 	if !d.outdated {
@@ -137,8 +138,9 @@ func (d *Dispatcher) look() bool {
 	return true
 }
 
-// followTraps notes which traps have opened and closed, before the focus moves. A trap that hands over to another, such
-// as a palette that opens a dialog, leaves it the place to return to.
+// followTraps updates the stack of open focus traps and records the restore target
+// when a trap closes. When one trap hands off to another (such as a command palette
+// opening a dialog), the original focus target is preserved.
 func (d *Dispatcher) followTraps() {
 	if d.trap == nil {
 		if len(d.traps) > 0 {
@@ -162,7 +164,7 @@ func (d *Dispatcher) followTraps() {
 	}
 }
 
-// holds reports whether trap still keeps the focus inside.
+// holds reports whether trap is still active and visible.
 func holds(trap *dom.Node) bool {
 	if trap.Released() || !trap.Attrs().FocusTrap || trap.Hidden() {
 		return false
@@ -173,7 +175,8 @@ func holds(trap *dom.Node) bool {
 	return trap.Shown()
 }
 
-// place gives the focus to n because something has asked for that, which is the end of all that was to become of it.
+// place assigns focus to n in response to an explicit focus request, discarding
+// any queued waiting targets.
 func (d *Dispatcher) place(n *dom.Node, visible, reveal bool) {
 	d.placed++
 	d.waiting = nil
@@ -181,7 +184,8 @@ func (d *Dispatcher) place(n *dom.Node, visible, reveal bool) {
 	d.reveal = d.reveal || reveal
 }
 
-// activate makes n, which may be nil, the active node.
+// activate sets n (which may be nil) as the active node, updates focus states,
+// and queues the transition for OnBlur/OnFocus dispatch.
 func (d *Dispatcher) activate(n *dom.Node, visible bool) {
 	d.asks, d.wish, d.restore, d.line = nil, nil, nil, nil
 	d.vacant, d.visible = false, visible
@@ -213,7 +217,7 @@ func (d *Dispatcher) activate(n *dom.Node, visible bool) {
 	}
 }
 
-// showActive brings the states of the active node up to date.
+// showActive synchronizes Focused, FocusVisible, and Editing states on the active node.
 func (d *Dispatcher) showActive() {
 	if d.active == nil {
 		return
@@ -223,8 +227,8 @@ func (d *Dispatcher) showActive() {
 	d.setState(d.active, style.Editing, d.active.Attrs().CaretAt != nil && !isDisabled(d.active))
 }
 
-// showFocus has the focus show after the user has used the keyboard on the active node, even if the mouse has put it
-// there.
+// showFocus marks the active focus visible and requests scrolling it into view
+// after keyboard interaction, even if focus was initially set by a mouse click.
 func (d *Dispatcher) showFocus() {
 	if d.active != nil {
 		d.visible, d.reveal = true, true
@@ -232,7 +236,8 @@ func (d *Dispatcher) showFocus() {
 	}
 }
 
-// tellFocus sends the events for the moves of the focus. Moves that handlers make in answer to one come after it.
+// tellFocus flushes queued focus transitions as OnBlur and OnFocus events in FIFO order.
+// Re-entrant focus moves triggered by handlers append to the queue.
 func (d *Dispatcher) tellFocus() {
 	if d.telling {
 		return
@@ -250,7 +255,6 @@ func (d *Dispatcher) tellFocus() {
 	d.moves, d.telling = d.moves[:0], false
 }
 
-// sendFocus sends an event to the node to, unless that is gone.
 func (d *Dispatcher) sendFocus(to, related *dom.Node, pick func(*event.Handlers) func(*event.FocusEvent)) {
 	if to == nil || to.Released() {
 		return
@@ -260,8 +264,8 @@ func (d *Dispatcher) sendFocus(to, related *dom.Node, pick func(*event.Handlers)
 	send(d, to, ev, &ev.Propagation, nil, pick, urgent)
 }
 
-// repairFocus finds another node for the focus if the active one cannot have it any longer, and gives it to those that
-// have asked for it.
+// repairFocus settles pending focus requests and moves focus if the active node
+// is no longer eligible.
 func (d *Dispatcher) repairFocus() {
 	if d.look() && d.unsettled {
 		d.unsettled = false
@@ -283,7 +287,7 @@ func (d *Dispatcher) settleFocus() {
 		return
 	}
 	if d.trap != nil {
-		// What mounts under a dialog cannot take the focus from it, but may get it when that closes.
+		// Nodes mounting behind an active trap cannot steal focus, so queue them until the trap closes.
 		for _, n := range asks {
 			d.waiting = append(slices.DeleteFunc(d.waiting, func(w *dom.Node) bool { return w == n }), n)
 		}
@@ -310,13 +314,13 @@ func (d *Dispatcher) settleFocus() {
 	d.vacant = next == nil
 }
 
-// moveTo moves the focus without anyone having asked for it, so whether it shows stays as it is.
+// moveTo moves focus automatically (such as on trap restore or node removal), preserving d.visible.
 func (d *Dispatcher) moveTo(n *dom.Node) {
 	d.activate(n, d.visible)
 	d.reveal = d.visible
 }
 
-// newestOf returns the last of nodes that can have the focus, or nil.
+// newestOf returns the last reachable node in nodes, or nil.
 func (d *Dispatcher) newestOf(nodes []*dom.Node) *dom.Node {
 	for _, n := range slices.Backward(nodes) {
 		if d.reachable(n) {
@@ -326,7 +330,8 @@ func (d *Dispatcher) newestOf(nodes []*dom.Node) *dom.Node {
 	return nil
 }
 
-// nextInLine returns the stop that is now where the active node was, or the one before that if it was the last.
+// nextInLine returns the tab stop following the removed active node's former position,
+// or the preceding stop if it was last.
 func (d *Dispatcher) nextInLine() *dom.Node {
 	if d.trap == nil {
 		for _, n := range slices.Backward(d.line) {

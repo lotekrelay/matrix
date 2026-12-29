@@ -7,18 +7,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// WindowProps are the props of a [Window]. What is not set stays as the window around it has it.
+// WindowProps configures a [Window]. Unset fields inherit values from the
+// enclosing [Window].
 type WindowProps struct {
-	Title string // Title of the terminal window or tab.
+	Title string // Terminal window or tab title.
 	Modes
-	FG     style.Color // Color of the terminal's own foreground.
-	BG     style.Color // Color of the terminal's own background.
-	Status *Status     // What the program is doing.
-	Resume *Resume     // How the terminal can start the program again.
+	FG     style.Color // Terminal default foreground color.
+	BG     style.Color // Terminal default background color.
+	Status *Status     // Application status reported to the terminal.
+	Resume *Resume     // Command metadata for restarting the session.
 }
 
-// Window configures the terminal from anywhere in the tree, for as long as it is mounted. Of several, the one mounted
-// last wins. The outermost one is part of the [Options] of the root.
+// Window applies terminal configuration while mounted anywhere in the component
+// tree. When multiple Window elements are mounted, the most recently mounted
+// one takes precedence. The outermost defaults come from [Options].
 func Window(props WindowProps, children ...element.Node) *element.Element {
 	return element.New[runtime.Window](nil, runtime.Window{
 		Title: props.Title, Modes: session.ModesOf(props.Modes), FG: props.FG, BG: props.BG,
@@ -26,72 +28,75 @@ func Window(props WindowProps, children ...element.Node) *element.Element {
 	}, children...)
 }
 
-// Modes are how the terminal works for a program.
+// Modes configures terminal screen, input, and feature modes.
 type Modes struct {
-	Screen   Screen    // Where the program is drawn.
-	Mouse    MouseMode // What the terminal reports of the mouse.
-	Keyboard Keyboard  // What the terminal reports of keys, other than that they are pressed.
-	Without  Feature   // Features not to use. All others are used where the terminal has them.
+	Screen   Screen    // Screen buffer mode.
+	Mouse    MouseMode // Mouse tracking mode.
+	Keyboard Keyboard  // Extended keyboard reporting flags.
+	Without  Feature   // Terminal features to disable; all other supported features stay enabled.
 }
 
-// Screen is where a program is drawn.
+// Screen selects which terminal screen buffer the application renders into.
 type Screen uint8
 
-// Screens.
+// Screen buffer modes.
 const (
-	ScreenAuto   Screen = iota // Not set. At the root it is ScreenAlt.
-	ScreenAlt                  // On a screen of its own.
-	ScreenInline               // Below the shell prompt, as part of the scrollback.
+	ScreenAuto   Screen = iota // Inherit from enclosing window; defaults to ScreenAlt at the root.
+	ScreenAlt                  // Alternate screen buffer.
+	ScreenInline               // Inline below the shell prompt, preserved in scrollback.
 )
 
-// MouseMode is what the terminal reports of the mouse.
+// MouseMode selects which mouse events the terminal reports.
 type MouseMode uint8
 
-// Mouse modes.
+// Mouse tracking modes.
 const (
-	MouseAuto    MouseMode = iota // Not set. At the root it is MouseAll, or MouseOff on ScreenInline.
-	MouseOff                      // Nothing, so that the user can select text as in any other program.
-	MouseButtons                  // Buttons, the wheel, and moves while a button is held.
-	MouseAll                      // All moves as well.
+	MouseAuto    MouseMode = iota // Inherit from enclosing window; defaults to MouseAll (or MouseOff in ScreenInline).
+	MouseOff                      // Disable mouse tracking so native terminal text selection works.
+	MouseButtons                  // Report button presses, releases, wheel events, and drags.
+	MouseAll                      // Report all button, wheel, drag, and pointer motion events.
 )
 
-// Keyboard is a set of things that the terminal reports of keys, if it can.
+// Keyboard is a bitmask of extended keyboard reporting options supported by the
+// terminal.
 type Keyboard uint8
 
-// Things to report of keys.
+// Extended keyboard reporting flags.
 const (
-	KeyboardPlain      Keyboard = 1 << iota // Nothing, whatever the window around it asks for.
-	KeyboardReleases                        // That they repeat and are released.
-	KeyboardAlternates                      // Their characters with Shift and in the standard layout.
-	KeyboardText                            // The text that they enter.
-	KeyboardAll                             // All of that for the keys that enter text as well.
+	KeyboardPlain      Keyboard = 1 << iota // Disable extended key reporting, overriding enclosing windows.
+	KeyboardReleases                        // Report key repeat and release events.
+	KeyboardAlternates                      // Report shifted and base-layout characters.
+	KeyboardText                            // Report associated text produced by key events.
+	KeyboardAll                             // Enable extended reporting for text-producing keys as well.
 )
 
-// Feature is a set of terminal features.
+// Feature is a bitmask of optional terminal features that can be disabled via
+// [Modes.Without].
 type Feature uint8
 
 // Terminal features.
 const (
-	FeatureSignals        Feature = 1 << iota // Handling the signals of the process. This counts only in Options.
-	FeatureSyncOutput                         // Showing a frame only when all of it is there.
-	FeatureScrollRegions                      // Letting the terminal move what it shows already.
-	FeatureBracketedPaste                     // Telling pasted text from typed text.
-	FeatureFocusReporting                     // Reporting whether the window has the focus.
+	FeatureSignals        Feature = 1 << iota // OS signal handling (only takes effect in [Options]).
+	FeatureSyncOutput                         // Synchronized frame output (DEC mode 2026).
+	FeatureScrollRegions                      // Terminal scroll region optimization.
+	FeatureBracketedPaste                     // Bracketed paste mode to distinguish pasted text from typing.
+	FeatureFocusReporting                     // Terminal window focus and blur notifications.
 )
 
-// Status is what the program is doing, for the terminal to show on a tab, in the dock or in a list of sessions.
+// Status describes the application's current activity for terminal tabs, docks,
+// or session lists.
 type Status struct {
-	ID       string      // Identity, for a program that has several.
-	State    StatusState // What the program is doing.
-	Reason   BlockReason // What it waits for, if it is StatusBlocked.
-	Message  string      // What it is doing in a few words.
-	Progress float64     // Share that is done, from 0 to 1, if it is StatusWorking. Zero is not known.
+	ID       string      // Identifier distinguishing multiple statuses from one application.
+	State    StatusState // Current activity state.
+	Reason   BlockReason // Why the application is waiting when State is [StatusBlocked].
+	Message  string      // Short status description.
+	Progress float64     // Completion fraction in [0, 1] when State is [StatusWorking]; 0 means indeterminate.
 }
 
-// StatusState is what a program is doing.
+// StatusState identifies the high-level activity state in a [Status].
 type StatusState string
 
-// States of a program.
+// Application status states.
 const (
 	StatusIdle    StatusState = "idle"
 	StatusWorking StatusState = "working"
@@ -100,20 +105,22 @@ const (
 	StatusError   StatusState = "error"
 )
 
-// BlockReason is what a program that is blocked needs from the user.
+// BlockReason specifies the user action required when [Status.State] is
+// [StatusBlocked].
 type BlockReason string
 
-// Reasons to be blocked.
+// Reasons an application is blocked on user input.
 const (
 	BlockPermission BlockReason = "permission"
 	BlockQuestion   BlockReason = "question"
 	BlockAuth       BlockReason = "auth"
 )
 
-// Resume is how the terminal can start the program again, such as after a restart.
+// Resume describes how the terminal can relaunch the application (for example,
+// after a session restart).
 type Resume struct {
-	Command string   // Program to run.
-	Args    []string // Arguments for it.
-	Dir     string   // Directory to run it in.
-	Label   string   // Name of the session.
+	Command string   // Executable to launch.
+	Args    []string // Command-line arguments.
+	Dir     string   // Working directory.
+	Label   string   // Human-readable session name.
 }

@@ -10,13 +10,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Panel is component.Panel.
+// Panel defines a labeled content section, matching component.Panel.
 type Panel struct {
 	widget.Item
 	Content element.Node
 }
 
-// TabsProps are the props of a component.Tabs.
+// TabsProps holds the properties for component.Tabs.
 type TabsProps struct {
 	widget.Props
 	Panels      []Panel
@@ -24,14 +24,14 @@ type TabsProps struct {
 	KeepMounted bool
 }
 
-// Tabs is component.Tabs.
+// Tabs implements component.Tabs.
 func Tabs(p TabsProps) *element.Element { return widget.Render("Tabs", p.Key, renderTabs, p) }
 
 func renderTabs(c *state.Ctx, p TabsProps) element.Node {
 	th := widget.UseTheme(c)
 	selected := state.UseBinding(c, p.Selected)
-	current := state.UseRef[*element.Host](c, nil) // The tab that is selected.
-	moved := state.UseRef(c, false)                // The keys have moved to another tab, so the focus follows.
+	current := state.UseRef[*element.Host](c, nil) // Currently selected tab element.
+	moved := state.UseRef(c, false)                // Set on keyboard navigation so focus moves to the new tab.
 
 	disabled := func(i int) bool { return p.Panels[i].Disabled }
 	at := slices.IndexFunc(p.Panels, func(o Panel) bool { return o.Key() == selected.Get() })
@@ -101,27 +101,25 @@ func renderTabs(c *state.Ctx, p TabsProps) element.Node {
 		panels = append(panels, panel)
 	}
 	if ruled {
-		tabs = append(tabs, widget.Host("Rule", widget.Props{Style: ruleStyle(th, 0, 1)})) // The rest of the line.
+		tabs = append(tabs, widget.Host("Rule", widget.Props{Style: ruleStyle(th, 0, 1)})) // Fill remaining width with the bottom rule.
 	}
 	bar := widget.Props{ID: widget.SuffixID(p.ID, "bar"), Role: "tablist", Style: stripStyle(th)}
 	bar.OnKeyDown = keys
 	if p.Role == "" {
-		bar.Label, p.Label = p.Label, "" // The bar is what has a role, so it is what goes by the name.
+		bar.Label, p.Label = p.Label, "" // Assign the accessible label to the tablist bar.
 	}
 	top := widget.Host("Bar", bar, tabs...)
-	// The gap between the strip and what shows is a part of the tabs, so that a caller can set it.
+	// Apply the default bar-to-panel gap on the root so callers can override it via Style.Gap.
 	return widget.Host("Tabs", p.Props.Dress(style.Style{Gap: widget.Gap(th)}), append([]element.Node{top}, panels...)...)
 }
 
-// tabGap is the cells between the labels of two tabs.
+// tabGap is the horizontal spacing in cells between ruled tabs.
 const tabGap = 3
 
-// underline is a line at the very top of the row below the labels, which is right under them.
+// underline is a bottom border frame drawn along the top edge of the row directly below tab labels.
 const underline style.Frame = "     ▔▔▔"
 
-// stripStyle returns how the bar of tabs looks: a row of labels on a line that runs below all of them, as on a page.
-// The part of the line below the tab that shows has the tone of the tabs. Where space is short there is no line, and
-// the tabs are a row of text.
+// stripStyle returns the container style for the tab bar.
 func stripStyle(th *style.Theme) style.Style {
 	strip := style.Style{
 		FlexDirection: style.Row, FlexWrap: style.On, FlexShrink: style.Off, Overflow: style.OverflowHidden,
@@ -132,7 +130,7 @@ func stripStyle(th *style.Theme) style.Style {
 	return strip
 }
 
-// ruleStyle returns a piece of the line below the tabs, as wide as cells, or as the room that is left with grow.
+// ruleStyle returns a bottom-rule segment of fixed width cells or flex-grow weight grow.
 func ruleStyle(th *style.Theme, cells int, grow float64) style.Style {
 	return style.Style{
 		Width: style.Cells(cells), Height: 2, FlexGrow: grow, FlexShrink: style.Off, Ornament: style.On,
@@ -140,8 +138,8 @@ func ruleStyle(th *style.Theme, cells int, grow float64) style.Style {
 	}
 }
 
-// tabStyle returns how a tab looks: its label, and with ruled its part of the line below. The one that shows has the
-// accent in both, and without a line it is underlined.
+// tabStyle returns the style for a tab button. Active tabs use accent color,
+// highlighting either the bottom rule (when ruled) or a text underline (in compact density).
 func tabStyle(th *style.Theme, accent style.Color, ruled, shown bool) style.Style {
 	look := style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1, FlexShrink: style.Off, Height: 1,
@@ -169,7 +167,7 @@ func tabStyle(th *style.Theme, accent style.Color, ruled, shown bool) style.Styl
 	return look
 }
 
-// itemContent returns the icon, the label and the badge of a panel.
+// itemContent renders a panel's icon, label, and badge, bolding the active item.
 func itemContent(th *style.Theme, o *widget.Item, selected bool) element.Node {
 	ink := style.Ink{}
 	if selected {

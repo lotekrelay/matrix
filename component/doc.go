@@ -1,4 +1,4 @@
-// Package component has everything that shows something, and makes components of your own.
+// Package component provides Matrix's built-in UI components and constructors for custom components.
 //
 //	var Counter = component.View(func(c *state.Ctx) element.Node {
 //		n, setN := state.UseState(c, 0)
@@ -8,31 +8,31 @@
 //		)
 //	})
 //
-// All props are made of the same few parts. They are embedded, so their fields are written straight into the literal:
+// Component prop structs embed a small set of shared base types, so their fields can be set directly in struct literals:
 //
-//   - [Props] is what every component has: identity, a [style.Style], focus, and [event.Listeners].
-//   - [Field] is a form control: Props with a value of some type, an error and a hint. A [Form] is one as well.
-//   - [Collection] is a view of many items: Props with the items, a selection and a [Filter].
-//   - [Item] is what there is to say about one of many: an option, a tab, a command.
+//   - [Props] holds common attributes for every component: identity, [style.Style], focus, and [event.Listeners].
+//   - [Field] extends Props for form controls and [Form] with a typed value, validation error, and hint.
+//   - [Collection] extends Props for multi-item views with items, selection, and a [Filter].
+//   - [Item] describes an individual entry such as an option, tab, or command.
 //
-// State that a component shares with its caller is a [state.Prop]. Most have one of four names: Value for what a
-// control edits, Selected for the current one of many, Expanded for what shows its content, and Open for what is on top.
+// Shared state between a component and its caller uses [state.Prop], typically named Value (control value), Selected
+// (active item), Expanded (visible sections or nodes), or Open (overlay visibility).
 //
-// What HTML has built in is here too:
+// Equivalents for common HTML elements and attributes:
 //
 //	<div>, <span>                        Box, Row, Col, Grid, Text
-//	<button>, and with a formAction      Button, and with Submit and an Action
-//	<input>, by its type                 Input, NumberInput, Slider, Checkbox, Switch, RadioGroup, FilePicker
+//	<button>, formAction                 Button, Submit, Action
+//	<input>                              Input, NumberInput, Slider, Checkbox, Switch, RadioGroup, FilePicker
 //	<select>, <textarea>                 Select, MultiSelect, TextArea
 //	<form action>, useFormStatus         Form, FormStatus
-//	requestSubmit, requestFormReset      Submit and Reset of a FormHandle
-//	value, checked, selected             Value, on every control
-//	required, setCustomValidity          Required, and Validate or Err, on every control
-//	<dialog>, popover, title             Dialog, Popover, and Tooltip on everything
+//	requestSubmit, requestFormReset      FormHandle.Submit, FormHandle.Reset
+//	value, checked, selected             Value (on every control)
+//	required, setCustomValidity          Required, Validate, Err (on every control)
+//	<dialog>, popover, title             Dialog, Popover, Tooltip (on every component)
 //	<details>, <progress>, <hr>          Accordion, Progress, Divider
 //	<img>, <canvas>                      Image, Canvas
-//	role, aria-label, aria-busy          Role, Label and State, on everything
-//	accesskey                            Command, with UseCommands
-//	draggable, ondrop                    Drag and OnDrop, on everything
-//	hidden, inert                        Display of style.DisplayNone, and Disabled
+//	role, aria-label, aria-busy          Role, Label, State (on every component)
+//	accesskey                            Command with UseCommands
+//	draggable, ondrop                    Drag, OnDrop (on every component)
+//	hidden, inert                        style.DisplayNone, Disabled
 package component

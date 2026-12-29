@@ -9,18 +9,19 @@ import (
 	"github.com/lotekrelay/matrix/event"
 )
 
-// maxDropped is how long a text can be that is taken for the paths of files.
+// maxDropped caps the byte length of pasted text considered for file-drop detection.
 const maxDropped = 64 << 10
 
-// droppedFiles returns the files that text names, or nil if it is anything else. A terminal pastes the paths of files
-// that are dropped on it, quoted as for a shell. Nothing else tells such a paste from one of text, so all of it has to
-// be paths of files that are there.
+// droppedFiles parses pasted text as shell-quoted file paths when a terminal
+// reports drag-and-drop via paste. Because dropped files are indistinguishable
+// from ordinary pasted text, every token must resolve to an existing absolute
+// path; otherwise droppedFiles returns nil.
 func droppedFiles(text string) (files []event.File) {
 	text = strings.TrimSpace(text)
 	if text == "" || len(text) > maxDropped || !looksLikePath(text) {
 		return nil
 	}
-	words := []string{text} // Some terminals quote nothing, also if there is a space in a path.
+	words := []string{text} // Some terminals paste unquoted paths even when they contain spaces.
 	if _, err := os.Stat(text); err != nil {
 		if words = shellWords(text); len(words) == 0 {
 			return nil
@@ -48,7 +49,8 @@ func looksLikePath(text string) bool {
 		len(text) > 2 && text[1] == ':'
 }
 
-// shellWords returns the words of text as a shell has them, or nil if a quote in it does not end.
+// shellWords splits text using POSIX-like shell quoting rules, returning nil
+// if text contains an unterminated quote or trailing escape.
 func shellWords(text string) (words []string) {
 	var word strings.Builder
 	var quote rune

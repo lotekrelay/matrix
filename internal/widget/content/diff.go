@@ -16,7 +16,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// DiffViewProps are the props of a component.DiffView.
+// DiffViewProps configures a [DiffView].
 type DiffViewProps struct {
 	widget.Props
 	Patch         string
@@ -32,17 +32,17 @@ type DiffViewProps struct {
 }
 
 const (
-	usualContext = 3  // Lines around a change if nothing is said about them.
-	splitColumns = 80 // Columns that two texts beside each other need if nothing else is said.
+	usualContext = 3  // default context lines around each change
+	splitColumns = 80 // default minimum column width for side-by-side mode
 )
 
-// DiffView is component.DiffView.
+// DiffView renders a unified or side-by-side diff from a patch or two text inputs.
 func DiffView(p DiffViewProps) *element.Element {
 	return widget.Render("DiffView", p.Key, renderDiffView, p).Memo()
 }
 
-// sheet is what all changes of a view are drawn with. As long as it is the same, those that are the same as well do
-// not render again.
+// sheet holds shared styling and options for all hunks in a [DiffView].
+// Passing a memoized pointer lets unchanged hunks skip re-rendering.
 type sheet struct {
 	th          *style.Theme
 	split       bool
@@ -51,10 +51,10 @@ type sheet struct {
 	numbers     bool
 	wrap        style.TextWrap
 
-	added, addedWord     style.Color // Behind inserted lines, and behind what differs in them.
-	deleted, deletedWord style.Color
-	heading, over        style.Color // Behind the heading of a change, and with the mouse over that.
-	gap                  style.Color // Where only the other text has a line.
+	added, addedWord     style.Color // line and word-diff backgrounds for insertions
+	deleted, deletedWord style.Color // line and word-diff backgrounds for deletions
+	heading, over        style.Color // hunk heading background, normal and hovered
+	gap                  style.Color // placeholder background on the empty side of a split diff
 }
 
 func newSheet(th *style.Theme, p *DiffViewProps, split bool) *sheet {
@@ -124,7 +124,6 @@ func renderNoChanges(c *state.Ctx, _ struct{}) element.Node {
 	})
 }
 
-// file returns the changes to a file under its name.
 func (s *sheet) file(f *diff.File, named, id string) element.Node {
 	name := cmp.Or(named, f.Name())
 	nodes := make([]element.Node, 0, len(f.Hunks)+2)
@@ -143,7 +142,7 @@ func (s *sheet) file(f *diff.File, named, id string) element.Node {
 	seen := make(map[string]int, len(f.Hunks))
 	for i := range f.Hunks {
 		h := &f.Hunks[i]
-		// A change goes by where it is, so that it stays hidden while others come and go.
+		// Key hunks by header so collapsed state persists when surrounding hunks change.
 		header := h.Header()
 		key := header
 		if n := seen[header]; n > 0 {
@@ -160,7 +159,6 @@ func (s *sheet) file(f *diff.File, named, id string) element.Node {
 	}}, nodes...)
 }
 
-// title returns the heading of a file, with how many lines have changed in it.
 func (s *sheet) title(name string, f *diff.File) element.Node {
 	var counts []text.Span
 	count := func(sign string, n int, color style.Color) {
@@ -176,7 +174,7 @@ func (s *sheet) title(name string, f *diff.File) element.Node {
 	switch {
 	case f == nil:
 	case f.Binary:
-		counts = []text.Span{{Text: "Bin", Ink: widget.Quiet(s.th)}} // As git has it among its counts.
+		counts = []text.Span{{Text: "Bin", Ink: widget.Quiet(s.th)}} // match git diff --stat
 	default:
 		count("+", f.Added, s.th.Success)
 		count("-", f.Deleted, s.th.Danger)
@@ -193,12 +191,11 @@ func (s *sheet) title(name string, f *diff.File) element.Node {
 		}}, counts...))
 }
 
-// hunk is the props of a single change.
 type hunk struct {
 	*diff.Hunk
 	sheet    *sheet
 	language string
-	wide     [2]int // Digits that a line number has at the most, in the old and in the new text.
+	wide     [2]int // max line-number digit width for old and new sides
 	header   string
 	id       string
 }
@@ -253,8 +250,8 @@ func renderHunkLines(c *state.Ctx, h hunk) element.Node {
 	return widget.Host("Lines", widget.Props{Style: style.Style{FlexShrink: style.Off}}, rows(lines)...)
 }
 
-// highlight returns the text of each line in its colors. Each side is read as a text of its own, since a line can only
-// be made sense of among those that it stands with.
+// highlight syntax-highlights the old and new sides separately so multi-line tokens
+// parse in context, then overlays word-diff highlights.
 func (h *hunk) highlight() [][]text.Span {
 	var sides [2]strings.Builder
 	for i := range h.Lines {
@@ -289,7 +286,7 @@ func (h *hunk) highlight() [][]text.Span {
 			at[1]++
 		}
 		if words != nil && tells(words[i], h.Lines[i].Text) {
-			// Most colors of a syntax cannot be read on the stronger background.
+			// Override syntax foreground for contrast against the stronger word-diff background.
 			ink := style.Ink{FG: h.sheet.th.FGHighlight, BG: color}
 			ranges := make([]text.Range, len(words[i]))
 			for k, r := range words[i] {
@@ -301,8 +298,8 @@ func (h *hunk) highlight() [][]text.Span {
 	return lines
 }
 
-// tells reports whether it says anything to highlight ranges in line, which differ from the line that it was compared
-// with. If that is most of it, the two have nothing to do with each other.
+// tells reports whether word-diff ranges are narrow enough to be informative.
+// If more than 75% of the trimmed line differs, the whole line is effectively rewritten.
 func tells(ranges []diff.Range, line string) bool {
 	covered := 0
 	for _, r := range ranges {
@@ -311,8 +308,8 @@ func tells(ranges []diff.Range, line string) bool {
 	return covered > 0 && 4*covered <= 3*len(strings.TrimSpace(line))
 }
 
-// unified returns the lines below each other. Lines in a row that have had the same done to them are one element with
-// one background, unless they can be of any height.
+// unified renders lines in a single column, grouping consecutive lines with the same op
+// into one element unless wrapping allows lines to vary in height.
 func (h *hunk) unified(lines [][]text.Span) []element.Node {
 	var rows []element.Node
 	for start := 0; start < len(h.Lines); {
@@ -333,7 +330,7 @@ func (h *hunk) unified(lines [][]text.Span) []element.Node {
 	return rows
 }
 
-// beside returns the old text beside the new one.
+// beside renders the old and new sides side by side.
 func (h *hunk) beside(lines [][]text.Span) []element.Node {
 	var rows []element.Node
 	all := h.Rows()
@@ -387,7 +384,7 @@ func (h *hunk) beside(lines [][]text.Span) []element.Node {
 	return rows
 }
 
-// run returns lines that the same has been done to, with their numbers and signs before them.
+// run renders a contiguous group of lines sharing the same op, with line numbers and +/- markers.
 func (h *hunk) run(op diff.Op, numbers string, lines [][]text.Span) element.Node {
 	s, th := h.sheet, h.sheet.th
 	sign, st := "  ", style.Style{FlexDirection: style.Row}
@@ -420,7 +417,7 @@ func (h *hunk) run(op diff.Op, numbers string, lines [][]text.Span) element.Node
 		}}, joinLines(lines)...))
 }
 
-// number returns a line number that takes up wide cells. Zero is none.
+// number right-aligns n to wide columns, returning spaces when n is 0.
 func number(n, wide int) string {
 	if n == 0 {
 		return strings.Repeat(" ", wide)

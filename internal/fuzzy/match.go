@@ -1,4 +1,4 @@
-// Package fuzzy matches what a user types against the names of things.
+// Package fuzzy implements case-insensitive subsequence matching and scoring.
 package fuzzy
 
 import (
@@ -9,18 +9,16 @@ import (
 	"github.com/lotekrelay/matrix/internal/uni"
 )
 
-// What a character that matches adds to a score, and what it adds more at the start of a word, and right behind the
-// match before it.
+// Scoring weights for matched characters, word-boundary bonuses, and consecutive runs.
 const (
 	hitScore       = 10
 	wordStartScore = 15
 	runScore       = 12
 )
 
-// Match reports whether candidate has the characters of query in the same order, in upper or lower case, and returns a
-// score and the parts that match.
-//
-// It takes, of all the ways that query matches, the one with the highest score, and of those the leftmost.
+// Match performs a case-insensitive subsequence match of query against candidate.
+// When query matches, it returns ok=true, the highest alignment score (breaking
+// ties in favor of the leftmost match), and the matched byte ranges in candidate.
 func Match[R span.RangeOf](query, candidate string) (score int, parts []R, ok bool) {
 	q := uni.NewQuery(query)
 	if len(q) == 0 {
@@ -41,8 +39,8 @@ func Match[R span.RangeOf](query, candidate string) (score int, parts []R, ok bo
 		}
 		return hitScore
 	}
-	// best[i*n+j] is the highest score of the first i+1 characters of the query with the last of them at text[j], or 0 if
-	// it cannot be there.
+	// best[i*n+j] stores the maximum score for matching q[:i+1] ending at text[j],
+	// or 0 if no such match exists.
 	var small [512]int
 	best := small[:]
 	if len(q)*n > len(best) {
@@ -50,7 +48,7 @@ func Match[R span.RangeOf](query, candidate string) (score int, parts []R, ok bo
 	}
 	last := 0
 	for i, r := range q {
-		before := 0 // The best of the row above, up to the column before the last.
+		before := 0 // Maximum score in row i-1 across columns < j.
 		for j := i; j < n; j++ {
 			run := 0
 			if i > 0 && j > 0 {
@@ -88,10 +86,10 @@ func Match[R span.RangeOf](query, candidate string) (score int, parts []R, ok bo
 	return score, runsOf[R](candidate, hits), true
 }
 
-// runsOf returns the parts of s that the characters at the given indexes make up, which have to be in order.
+// runsOf converts sorted rune indexes in s into contiguous byte-offset ranges.
 func runsOf[R span.RangeOf](s string, indexes []int) []R {
 	var parts []R
-	first, start := 0, 0 // Where the open part and the character start.
+	first, start := 0, 0 // Byte offsets of the current run start and current rune start.
 	for i := 0; len(indexes) > 0; i++ {
 		_, size := utf8.DecodeRuneInString(s[start:])
 		end := start + size

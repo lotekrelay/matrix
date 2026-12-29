@@ -8,29 +8,29 @@ import (
 	"github.com/lotekrelay/matrix/internal/keys"
 )
 
-// ModMask is a set of modifier keys.
+// ModMask is a bitmask of keyboard modifier keys.
 type ModMask uint8
 
-// Modifier keys.
+// Modifier key flags.
 const (
 	ModShift ModMask = 1 << iota
-	ModAlt           // Alt, or Option.
+	ModAlt           // Alt or Option.
 	ModCtrl
 	ModSuper // Super, Command, or Windows.
 )
 
-// Has reports whether m includes every key in o.
+// Has reports whether m contains all modifiers in o.
 func (m ModMask) Has(o ModMask) bool {
 	return m&o == o
 }
 
-// Key is a key by what it does.
+// Key identifies a logical keyboard key.
 type Key uint16
 
-// Keys.
+// Logical key codes.
 const (
 	KeyUnknown Key = iota
-	KeyRune        // A key for a character, which is in KeyEvent.Rune.
+	KeyRune        // Character key; see [KeyEvent.Rune].
 	KeyEnter
 	KeyTab
 	KeyBackTab
@@ -47,7 +47,7 @@ const (
 	KeyPageDown
 	KeyInsert
 	KeyDelete
-	KeyMenu // The key for a context menu.
+	KeyMenu // Context menu key.
 	KeyF1
 	KeyF2
 	KeyF3
@@ -74,25 +74,25 @@ const (
 	KeyF24
 )
 
-// KeyEvent is a key going down, repeating or coming up.
+// KeyEvent represents a key press, repeat, or release.
 type KeyEvent struct {
-	Key         Key     // The key.
-	Rune        rune    // Character of a [KeyRune].
-	ShiftedRune rune    // Character it has with Shift, where the terminal tells.
-	BaseRune    rune    // Character it has in the standard layout, where the terminal tells.
-	Text        string  // Text it enters, where the terminal tells.
-	Mod         ModMask // Modifier keys that are held.
-	Repeat      bool    // Whether it repeats because it is held.
-	Release     bool    // Whether it came up.
+	Key         Key
+	Rune        rune    // Character for a [KeyRune] event.
+	ShiftedRune rune    // Shifted character, when reported by the terminal.
+	BaseRune    rune    // Base-layout character, when reported by the terminal.
+	Text        string  // Associated text produced by the key, when reported by the terminal.
+	Mod         ModMask // Active modifier keys.
+	Repeat      bool    // True for auto-repeated key presses.
+	Release     bool    // True for key release events.
 	Propagation
 }
 
-// KeyName returns the pattern of a key, such as "ctrl+k", as the key is written on a keyboard: Ctrl K. That is how a
-// key is shown to the user.
+// KeyName formats a key pattern such as "ctrl+k" as a human-readable label
+// (for example, "Ctrl K").
 func KeyName(pattern string) string {
 	var parts []string
 	for rest := pattern; rest != ""; {
-		// A plus at the start is the key itself.
+		// A leading '+' is the literal plus key, not a separator.
 		i := strings.IndexByte(rest[1:], '+')
 		if i < 0 {
 			parts = append(parts, rest)
@@ -107,14 +107,15 @@ func KeyName(pattern string) string {
 	return strings.Join(parts, " ")
 }
 
-// Matches reports whether k is the key that pattern stands for, such as "ctrl+k", "shift+tab" or "?".
+// Matches reports whether k matches pattern, such as "ctrl+k", "shift+tab", or
+// "?".
 func (k *KeyEvent) Matches(pattern string) bool {
 	return keys.Matches(pattern, keys.Key{
 		Code: uint16(k.Key), Rune: k.Rune, Shifted: k.ShiftedRune, Base: k.BaseRune, Text: k.Text, Mod: uint8(k.Mod),
 	})
 }
 
-// String returns the pattern that stands for k.
+// String formats k as a canonical key pattern.
 func (k *KeyEvent) String() string {
 	return keys.Format(keys.Key{
 		Code: uint16(k.Key), Rune: k.Rune, Shifted: k.ShiftedRune, Text: k.Text, Mod: uint8(k.Mod),

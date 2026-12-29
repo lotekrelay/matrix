@@ -8,28 +8,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// axis is what a style says about the width or the height of its box, and about its place along that.
+// axis holds resolved sizing, margin, and inset properties for one layout axis.
 type axis struct {
 	size, min, max style.Dimension
 	before, after  int // Margins.
 	start, end     style.Dimension
 }
 
-// margins returns the cells of both margins.
 func (a *axis) margins() int { return a.before + a.after }
 
 func (a *axis) isRelative() bool {
 	return isRelative(a.size) || isRelative(a.min) || isRelative(a.max)
 }
 
-// indefinite returns a without what depends on a parent whose length is not known yet.
+// indefinite returns a with parent-relative sizing dimensions cleared.
 func (a axis) indefinite() axis {
 	a.size, a.min, a.max = indefinite(a.size), indefinite(a.min), indefinite(a.max)
 	return a
 }
 
-// bounds returns the range that the length is kept in. The minimum wins over the maximum, and both over the bounds of a
-// [style.Clamp] around [style.Auto].
+// bounds returns the [lo, hi] length constraints for a in a parent of length parent.
+// Explicit min overrides max, and both override bounds from a [style.Clamp] around [style.Auto].
 func (a *axis) bounds(parent int) (lo, hi float64) {
 	lo, hi = openBounds(a.size, parent)
 	least, _ := exact(a.min, parent)
@@ -45,13 +44,13 @@ func (a *axis) clamp(length, parent int) int {
 	return roundCells(within(float64(length), lo, hi))
 }
 
-// sides is a number of cells on each side of a box.
+// sides stores cell counts for each edge of a box.
 type sides struct{ top, right, bottom, left int }
 
 func (s sides) across() int { return s.left + s.right }
 func (s sides) down() int   { return s.top + s.bottom }
 
-// box is what the layout reads of a style again and again, taken apart.
+// box caches frequently read layout properties unpacked from a [style.Style].
 type box struct {
 	x, y    axis
 	basis   style.Dimension
@@ -59,11 +58,11 @@ type box struct {
 	shrinks bool
 
 	display style.Display // Never [style.DisplayAuto].
-	row     bool          // The main axis is the horizontal one,
-	reverse bool          // and its start is on the right or at the bottom.
+	row     bool          // Main axis is horizontal.
+	reverse bool          // Main axis starts at the right or bottom.
 	wrap    bool
-	clips   bool // What does not fit is cut off,
-	scrolls bool // and can be scrolled to.
+	clips   bool // Clips overflowing content.
+	scrolls bool // Allows scrolling clipped content.
 
 	absolute bool
 	sticky   bool
@@ -72,7 +71,7 @@ type box struct {
 	padding sides
 }
 
-// newBox returns the box of s inside a parent that offers room.
+// newBox unpacks layout properties from s given the parent's offered room.
 func newBox(s *style.Style, room style.Size) box {
 	direction := s.FlexDirection
 	b := box{
@@ -110,7 +109,7 @@ func newBox(s *style.Style, room style.Size) box {
 	return b
 }
 
-// borderOf returns the cells that b takes up on each side.
+// borderOf returns the border thickness in cells on each side.
 func borderOf(b *style.Border) (cells sides) {
 	if b.Frame == "" || b.Frame == style.FrameNone {
 		return cells
@@ -124,7 +123,6 @@ func borderOf(b *style.Border) (cells sides) {
 	return sides{top: has(style.Top), right: has(style.Right), bottom: has(style.Bottom), left: has(style.Left)}
 }
 
-// axis returns the horizontal or the vertical axis.
 func (b *box) axis(horizontal bool) *axis {
 	if horizontal {
 		return &b.x
@@ -132,7 +130,7 @@ func (b *box) axis(horizontal bool) *axis {
 	return &b.y
 }
 
-// insets returns the cells that border and padding take off the width and the height.
+// insets returns the total horizontal and vertical border plus padding in cells.
 func (b *box) insets() (w, h int) {
 	return b.border.across() + b.padding.across(), b.border.down() + b.padding.down()
 }
@@ -144,7 +142,7 @@ func (b *box) shrink() float64 {
 	return 0
 }
 
-// hasRelativeSpace reports whether the margins or the padding of s depend on the room that the parent offers.
+// hasRelativeSpace reports whether s has parent-relative margins or padding.
 func hasRelativeSpace(s *style.Style) bool {
 	for _, e := range [...]*style.Edges{&s.Margin, &s.Padding} {
 		if isRelative(e.Top) || isRelative(e.Right) || isRelative(e.Bottom) || isRelative(e.Left) {
@@ -154,19 +152,19 @@ func hasRelativeSpace(s *style.Style) bool {
 	return false
 }
 
-// change is what a new style costs, as a set of flags.
+// change is a bitmask describing which layout or paint phases a style change invalidates.
 type change uint8
 
 const (
-	changesSize  change = 1 << iota // The node, or what is around it, may take up another size.
-	changesPlace                    // It only moves.
-	changesPaint                    // It looks different.
-	changesReach                    // It paints further out, or less far, or is no longer on its way to its place.
+	changesSize  change = 1 << iota // Affects node, sibling, or child dimensions.
+	changesPlace                    // Affects position only, not size.
+	changesPaint                    // Affects visual appearance only.
+	changesReach                    // Affects shadow/ripple extent or cancels an active position transition.
 )
 
-// compare returns what it costs to go from the style a to b. Between them, the functions that it calls look at every
-// field of a style except When, whose outcome a and b are, Transition, and what is only looked up: PointerEvents,
-// MouseShape, TextAlign and TextDirection.
+// compare returns the invalidation flags required to transition from style a to b.
+// Its helpers inspect every style field except When (already resolved into a and b),
+// Transition, and lookup-only fields (PointerEvents, MouseShape, TextAlign, TextDirection).
 func compare(a, b *style.Style) (c change) {
 	if a == b {
 		return 0
@@ -186,7 +184,7 @@ func compare(a, b *style.Style) (c change) {
 	return c
 }
 
-// sameSize reports whether a and b lead to the same sizes, of the node itself, of its siblings and of its children.
+// sameSize reports whether a and b produce identical sizing for the node, its siblings, and its children.
 func sameSize(a, b *style.Style) bool {
 	return a.Width == b.Width && a.Height == b.Height &&
 		a.MinWidth == b.MinWidth && a.MaxWidth == b.MaxWidth &&
@@ -207,16 +205,16 @@ func sameSize(a, b *style.Style) bool {
 		borderOf(&a.Border) == borderOf(&b.Border)
 }
 
-// samePlace reports whether a and b, which lead to the same sizes, lead to the same place as well.
+// samePlace reports whether a and b produce the same position assuming equal sizes.
 func samePlace(a, b *style.Style) bool {
 	return a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom && a.Left == b.Left &&
 		a.Translate == b.Translate
 }
 
-// samePaint reports whether a and b look the same in the same place.
+// samePaint reports whether a and b render identically at the same position.
 func samePaint(a, b *style.Style) bool {
 	return a.ZIndex == b.ZIndex && a.Layer == b.Layer &&
-		(a.Position == style.PositionSticky) == (b.Position == style.PositionSticky) && // It stacks above the others.
+		(a.Position == style.PositionSticky) == (b.Position == style.PositionSticky) && // Sticky nodes stack above non-sticky siblings.
 		a.Border.Frame == b.Border.Frame && a.Border.Sides == b.Border.Sides &&
 		a.Border.Color == b.Border.Color && a.Border.Colors == b.Border.Colors &&
 		slices.Equal(a.Border.Gradient, b.Border.Gradient) && a.Border.GradientOffset == b.Border.GradientOffset &&
@@ -226,7 +224,7 @@ func samePaint(a, b *style.Style) bool {
 		a.Ornament == b.Ornament && a.Caret == b.Caret && a.Pixel == b.Pixel
 }
 
-// sameStyle reports whether a and b say the same, conditions included.
+// sameStyle reports whether a and b are equivalent, including nested When rules.
 func sameStyle(a, b *style.Style) bool {
 	if a == b {
 		return true
@@ -236,7 +234,7 @@ func sameStyle(a, b *style.Style) bool {
 		len(a.When) != len(b.When) {
 		return false
 	}
-	// Laid over another style, a list that is empty takes that one's away, and one that is not set does not.
+	// During style merging, an empty non-nil slice clears an inherited slice, while nil leaves it intact.
 	for _, lists := range [...][2][]style.Color{{a.Gradient, b.Gradient}, {a.Border.Gradient, b.Border.Gradient}} {
 		if (lists[0] == nil) != (lists[1] == nil) {
 			return false
@@ -254,7 +252,7 @@ func sameStyle(a, b *style.Style) bool {
 	return true
 }
 
-// lengthIn returns a gap in cells inside a box of the given length.
+// lengthIn resolves a gap dimension (falling back to fallback) in cells relative to length.
 func lengthIn(gap, fallback style.Dimension, length int) int {
 	if gap == style.Auto {
 		gap = fallback
@@ -266,7 +264,7 @@ func lengthIn(gap, fallback style.Dimension, length int) int {
 	return max(cells, 0)
 }
 
-// gaps returns the cells between columns and between rows inside a content box of w by h.
+// gaps returns the column and row gaps in cells for a content box of size w by h.
 func gaps(s *style.Style, w, h int) (columns, rows int) {
 	return lengthIn(s.ColumnGap, s.Gap, w), lengthIn(s.RowGap, s.Gap, h)
 }

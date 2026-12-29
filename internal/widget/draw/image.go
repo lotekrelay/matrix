@@ -14,10 +14,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// usualCell is the size of a cell in pixels where the terminal does not tell.
+// usualCell is the assumed cell size in pixels when the terminal does not report one.
 var usualCell = image.Pt(10, 20)
 
-// ImageProps are the props of a component.Image.
+// ImageProps configures [Image].
 type ImageProps struct {
 	widget.Props
 	Source image.Image
@@ -25,7 +25,7 @@ type ImageProps struct {
 	Detail graphics.Detail
 }
 
-// Image is component.Image.
+// Image implements component.Image.
 func Image(p ImageProps) *element.Element { return widget.Render("Image", p.Key, renderImage, p) }
 
 func renderImage(c *state.Ctx, p ImageProps) element.Node {
@@ -50,8 +50,8 @@ func renderImage(c *state.Ctx, p ImageProps) element.Node {
 	return widget.Drawing("Image", p.Dress(bounded(picture.Size, &p.Style)).As("img"), picture)
 }
 
-// ownSize returns the cells in which an image has its own size, or if own gives it nothing but a height, those that go
-// with that.
+// ownSize returns an image's intrinsic size in cells. When own specifies only a
+// fixed height, it scales the width proportionally to match that height.
 func ownSize(size, cell image.Point, own *style.Style) style.Size {
 	room := style.Size{W: (size.X + cell.X - 1) / cell.X, H: (size.Y + cell.Y - 1) / cell.Y}
 	if own.Width == style.Auto && own.Height != style.Auto {
@@ -62,7 +62,7 @@ func ownSize(size, cell image.Point, own *style.Style) style.Size {
 	return graphics.CellSize(size, cell, room)
 }
 
-// fixed returns how many cells d is, or false if that depends on the parent.
+// fixed resolves d to a cell count if it is independent of parent size.
 func fixed(d style.Dimension) (cells int, ok bool) {
 	const some, other = 1 << 10, 1 << 11
 	cells, ok = d.Resolve(some)
@@ -72,7 +72,7 @@ func fixed(d style.Dimension) (cells int, ok bool) {
 	return cells, ok
 }
 
-// frameOf returns how much larger padding and border make an element with the style own.
+// frameOf returns the total width and height added by own's padding and border.
 func frameOf(own *style.Style) style.Size {
 	const side = 1 << 10
 	inside := style.Rect{Size: style.Size{W: side, H: side}}.Inset(own.Padding)
@@ -93,7 +93,8 @@ func frameOf(own *style.Style) style.Size {
 	return frame
 }
 
-// bounded returns a style that lets a parent shrink an image, but not stretch it past size unless own asks for it.
+// bounded returns default style constraints that allow shrinking an image while
+// preventing parents from stretching it beyond size unless own requests it.
 func bounded(size style.Size, own *style.Style) style.Style {
 	look := style.Style{MinHeight: style.Zero}
 	if own.Width != style.Auto || own.FlexGrow > 0 || own.FlexBasis != style.Auto || own.AlignSelf == style.Stretch {

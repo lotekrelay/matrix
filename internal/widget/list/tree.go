@@ -18,7 +18,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// TreeProps are the props of a component.Tree.
+// TreeProps holds the properties for component.Tree.
 type TreeProps[T any, E widget.EntryShape[T]] struct {
 	Collection[T, E]
 	Children   func(item T) []T
@@ -30,47 +30,48 @@ type TreeProps[T any, E widget.EntryShape[T]] struct {
 	ClosedIcon widget.Icon
 }
 
-// Tree is component.Tree.
+// Tree implements component.Tree.
 func Tree[T any, E widget.EntryShape[T]](p TreeProps[T, E]) *element.Element {
 	return widget.Render("Tree", p.Key, renderTree[T, E], p)
 }
 
-// renderTree hands the props on by their address, by which those of another render can be told apart: the children of
-// an item can be others then, although nothing in the props says so.
+// renderTree forwards a fresh pointer to p so renderBranches sees a new
+// dependency value on every parent render, since Children(item) may return
+// updated results even when top-level props appear unchanged.
 func renderTree[T any, E widget.EntryShape[T]](_ *state.Ctx, p TreeProps[T, E]) element.Node {
 	return widget.Render("Branches", "", renderBranches[T, E], &p)
 }
 
-// node is an item of a tree that shows.
+// node represents a visible flattened item in a [tree].
 type node[T any] struct {
 	item   T
 	key    string
-	index  int // Among those with the same parent.
-	parent int // Its row, or -1.
+	index  int // Position among siblings.
+	parent int // Parent's row index, or -1 for root items.
 	depth  int
 	open   bool
-	last   bool   // It is the last one with the same parent.
-	before string // What is in front of it: a space, or a line where one passes by, for each level above.
+	last   bool   // True if this is the final sibling under its parent.
+	before string // Ancestor guide markers: '|' for continuing branches, ' ' otherwise.
 
 	below []T
-	asked bool // The children are in below.
+	asked bool // True once Children has been evaluated and cached in below.
 }
 
-// tree is the items of a tree that show, from the top down.
+// tree holds the flattened list of visible nodes in display order.
 type tree[T any] struct {
 	children func(item T) []T
 	leaf     func(item T) bool
 	keyOf    func(item T) string
 	nodes    []node[T]
 
-	matching int // How many items match what was searched for,
-	lead     int // and the row of the first.
+	matching int // Count of nodes directly matching the active search query.
+	lead     int // Row index of the first directly matching node.
 
-	asked string // The key that row was called with last, and the result.
+	asked string // Single-entry cache for the last key passed to row.
 	found int
 }
 
-// row returns the row of the node with a key, or -1. The one near is where to look first.
+// row returns the row index of key, or -1 if absent, checking hint index near first.
 func (t *tree[T]) row(key string, near int) int {
 	if key == "" {
 		return -1
@@ -84,7 +85,7 @@ func (t *tree[T]) row(key string, near int) int {
 	return t.found
 }
 
-// childrenOf returns the children of n.
+// childrenOf lazily loads and caches the children of n.
 func (t *tree[T]) childrenOf(n *node[T]) []T {
 	if !n.asked {
 		n.asked = true
@@ -95,7 +96,7 @@ func (t *tree[T]) childrenOf(n *node[T]) []T {
 	return n.below
 }
 
-// isBranch reports whether there is or may be something below n.
+// isBranch reports whether n has or can have child items.
 func (t *tree[T]) isBranch(n *node[T]) bool {
 	if t.leaf != nil && !n.asked {
 		return t.children != nil && !t.leaf(n.item)
@@ -103,8 +104,8 @@ func (t *tree[T]) isBranch(n *node[T]) bool {
 	return len(t.childrenOf(n)) > 0
 }
 
-// keyIn returns the key of the item at index i below the one with the key parent. Without a function for it that is
-// the way there, as an index alone stands for one item on each branch.
+// keyIn returns the key for the i-th child under parent. When keyOf is nil,
+// keys use dotted index paths ("parent.i") so sibling indices stay unique across branches.
 func (t *tree[T]) keyIn(item T, parent string, i int) string {
 	if t.keyOf == nil && parent != "" {
 		return parent + "." + strconv.Itoa(i)
@@ -112,8 +113,9 @@ func (t *tree[T]) keyIn(item T, parent string, i int) string {
 	return keyIn(t.keyOf, item, i)
 }
 
-// grow adds items and what shows below them. The function shows reports whether an item is to show, and whether that is
-// for something below it, in which case it is open. A nil one shows all.
+// grow appends visible items and their expanded descendants to t.nodes.
+// If shows is non-nil, it filters which keys appear and forces ancestor nodes
+// open when matching descendants exist.
 func (t *tree[T]) grow(
 	items []T, parent, depth int, expanded map[string]bool, shows func(key string) (show, open bool),
 ) {
@@ -144,7 +146,7 @@ func (t *tree[T]) grow(
 	}
 }
 
-// connect works out what is in front of each node.
+// connect computes the ancestor guide-line strings for every node.
 func (t *tree[T]) connect() {
 	for i := range t.nodes {
 		n := &t.nodes[i]
@@ -162,8 +164,8 @@ func (t *tree[T]) connect() {
 	}
 }
 
-// search returns a function that tells which items show for a query: those that match, and those with one below them.
-// It is called for them from the top down.
+// search walks roots to find items matching query and their ancestors, returning
+// a predicate called in top-down order during [tree.grow].
 func (t *tree[T]) search(roots []T, query string, textOf func(item T) string) func(key string) (show, open bool) {
 	const matches, leads = 1, 2
 	q, found, path := uni.NewQuery(query), make(map[string]int), make(map[string]bool)
@@ -172,7 +174,7 @@ func (t *tree[T]) search(roots []T, query string, textOf func(item T) string) fu
 		for i, item := range items {
 			key := t.keyIn(item, above, i)
 			if path[key] {
-				continue // It is below itself.
+				continue // Break reference cycles.
 			}
 			path[key] = true
 			n := node[T]{item: item}
@@ -207,7 +209,7 @@ func renderBranches[T any, E widget.EntryShape[T]](c *state.Ctx, p *TreeProps[T,
 	v := p.pane(c, "Tree")
 	v.Props, v.rowRole = v.As("tree"), "treeitem"
 	if p.Branches != "" && p.Branches != style.FrameHidden && p.Branches != style.FrameNone {
-		v.pad = 0 // The lines go from one row to the next, so there is no space between the rows.
+		v.pad = 0 // Keep branch guide lines continuous between rows.
 	}
 	if widget.Fills(&p.Style) {
 		v.FlexGrow = 1
@@ -264,7 +266,7 @@ func renderBranches[T any, E widget.EntryShape[T]](c *state.Ctx, p *TreeProps[T,
 	return v.render(c)
 }
 
-// toggle has a node show what is below it, or hide that.
+// toggle expands or collapses branch node n.
 func (t *tree[T]) toggle(n *node[T], expanded state.Binding[[]string]) {
 	if !t.isBranch(n) {
 		return
@@ -272,7 +274,7 @@ func (t *tree[T]) toggle(n *node[T], expanded state.Binding[[]string]) {
 	expanded.Update(func(keys []string) []string { return toggled(keys, n.key) })
 }
 
-// toggled returns keys without key, or with it if it is not among them.
+// toggled returns a copy of keys with key removed if present or appended if absent.
 func toggled(keys []string, key string) []string {
 	if i := slices.Index(keys, key); i >= 0 {
 		return slices.Delete(slices.Clone(keys), i, i+1)
@@ -280,8 +282,8 @@ func toggled(keys []string, key string) []string {
 	return append(slices.Clip(keys), key)
 }
 
-// press deals with the keys of a tree while the row at is selected. The arrows to the sides go into a branch and out of
-// it again: they first open or close it.
+// press handles tree-specific keys for the selected row at: Space activates,
+// Right expands or moves to the first child, and Left collapses or moves to the parent.
 func (t *tree[T]) press(v *pane, ev *event.KeyEvent, at int, toggle func(row int)) bool {
 	if ev.Mod != 0 || v.isIdle(at) {
 		return false
@@ -318,12 +320,12 @@ func (t *tree[T]) press(v *pane, ev *event.KeyEvent, at int, toggle func(row int
 	return true
 }
 
-// branches is what the front of the rows of a tree is drawn with. Without lines they are empty.
+// branches holds the guide-line glyphs and expand/collapse icons drawn before tree rows.
 type branches struct {
 	across, down  string
-	joint, corner string // Where a line turns to a node with others after it, and to the last one.
+	joint, corner string // Tee glyph for non-last children and corner glyph for the last child.
 	open, closed  string
-	step          int // Cells of a level: those of the icon and a space, so that a line starts below its icon.
+	step          int // Indent width per level: icon width plus 1 space, aligning child guides under parent icons.
 }
 
 func branchesOf(frame style.Frame, open, closed widget.Icon) *branches {
@@ -351,16 +353,16 @@ func branchesOf(frame style.Frame, open, closed widget.Icon) *branches {
 	return b
 }
 
-// twig is what a row of a tree has in front of it.
+// twig captures the per-row inputs needed to render branch guides and disclosure icons.
 type twig struct {
-	before       string // As of a node.
+	before       string // Ancestor guide string copied from node.before.
 	depth        int
 	last         bool
 	branch, open bool
 }
 
-// draw returns what is in front of a node: the lines that lead to it, and its icon if it is a branch. The lines go on
-// beside a node that has several lines.
+// draw renders the guide lines and disclosure icon for a row, extending vertical
+// guides down across all lines of multi-line rows.
 func (b *branches) draw(th *style.Theme, t twig) element.Node {
 	id := fnv.New64a()
 	_, _ = fmt.Fprint(id, t, *b)
@@ -390,7 +392,7 @@ func (b *branches) draw(th *style.Theme, t twig) element.Node {
 					turn = b.corner
 				}
 				if !t.branch {
-					length += b.step - 1 // It takes the place of the icon.
+					length += b.step - 1 // Extend horizontal connector into the unused icon slot for leaf nodes.
 				}
 				put(t.depth-1, 0, turn+strings.Repeat(b.across, length), th.Border)
 			}

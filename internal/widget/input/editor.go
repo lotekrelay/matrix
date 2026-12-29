@@ -17,70 +17,71 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// pullTime is how often a selection goes on that the mouse holds past the edge of the text.
+// pullTime is the auto-scroll interval while dragging a selection past the viewport edge.
 const pullTime = 50 * time.Millisecond
 
-// editor is a mounted text field. It belongs to the goroutine that has the tree.
+// editor holds mutable state for a mounted text field. All access must occur
+// on the runtime tree goroutine.
 type editor struct {
 	root     *runtime.Root
 	urgently func(update func())
-	refresh  func(struct{}) // Has the component render again.
-	pull     func(on bool)  // Has the selection go on by itself, or not.
+	refresh  func(struct{}) // Schedules a re-render of the field.
+	pull     func(on bool)  // Starts or stops edge auto-scroll during drag selection.
 
-	host *state.RefObject[*element.Host] // The element that has the focus.
-	view *state.RefObject[*element.Host] // The box in it that the text is in.
+	host *state.RefObject[*element.Host] // Focusable outer field element.
+	view *state.RefObject[*element.Host] // Clipped inner text viewport.
 
-	live  edit.Editor // What the handlers read and change.
+	live  edit.Editor // Live model mutated by event handlers ahead of render.
 	calls calls
-	held  style.Point // Cell of the screen that the mouse holds the end of the selection at.
-	told  Caret       // The caret that was reported last,
-	knows bool        // if there was any.
+	held  style.Point // Last screen cell during an active mouse drag.
+	told  Caret       // Last caret reported via OnCaretMove.
+	knows bool        // True once told holds an initial caret report.
 }
 
-// calls are the functions that an editor calls, as of the last commit.
+// calls stores the latest committed callbacks for an [editor].
 type calls struct {
-	set    func(value string)      // Takes a new value.
-	accept func(value string) bool // Reports whether something is worth typing. Nil takes anything.
-	moved  func(Caret)             // Hears of the caret. It can be nil.
+	set    func(value string)
+	accept func(value string) bool // Optional filter rejecting invalid edits; nil accepts all values.
+	moved  func(Caret)             // Optional caret-movement callback.
 }
 
-// options is what a text field is made of.
+// options configures [useEditor] for a single render.
 type options struct {
-	props  widget.Props // Those of the element that has the focus. Its keys go to [field.press].
+	props  widget.Props // Outer focusable element props; key handlers delegate to [field.press].
 	theme  *style.Theme
 	value  string
 	rules  edit.Rules
 	calls  calls
-	values []string                      // Values to complete the text to.
-	keys   func(ev *event.KeyEvent) bool // Handles the keys that the field has a use of its own for. It can be nil.
-	clean  func(pasted string) string    // Returns what is to be taken of a text that is pasted. Nil is all of it.
+	values []string                      // Autocomplete candidates.
+	keys   func(ev *event.KeyEvent) bool // Optional widget-specific key handler run before default editing keys.
+	clean  func(pasted string) string    // Optional sanitizer for pasted text; nil keeps text unchanged.
 
 	wrap        bool
-	rows        func(all int) int // Returns how many rows to show before that is measured. Nil is one.
+	rows        func(all int) int // Computes initial visible rows before layout measurement; nil means 1.
 	placeholder string
 	highlights  func(line int, content string) []text.Range
 }
 
-// place is where the text of a field is.
+// place describes the measured geometry of a field's text viewport.
 type place struct {
 	size    style.Size
-	at      style.Point // Its first cell, in the content of the host.
-	screen  style.Point // The same on the screen,
-	visible style.Rect  // and what shows of it. Both are empty unless someone wants to know where the caret is.
+	at      style.Point // Top-left cell relative to the host's content box.
+	screen  style.Point // Top-left cell in screen coordinates (populated only when OnCaretMove is set).
+	visible style.Rect  // Clipped screen rect (populated only when OnCaretMove is set).
 }
 
-// field is a text field in one render.
+// field holds the derived state of a text field for a single render pass.
 type field struct {
 	*editor
-	press   func(ev *event.KeyEvent) // Deals with a key.
-	props   widget.Props             // Those of the element that has the focus.
+	press   func(ev *event.KeyEvent) // Dispatches key events through widget, completion, and editor handlers.
+	props   widget.Props             // Outer focusable element props with editor listeners attached.
 	caretAt style.Point
 	focused bool
-	off     bool // It takes no input.
+	off     bool // True when disabled directly or via ancestor state.
 	rows    []edit.Row
-	all     int    // How many rows there are, in view or not.
-	lines   int    // How many lines.
-	marks   uint64 // Another number means that rows that are painted by hand have changed.
+	all     int    // Total wrapped row count, visible or scrolled out of view.
+	lines   int    // Logical line count.
+	marks   uint64 // Revision counter bumped when visually painted rows change.
 	static  bool
 	theme   *style.Theme
 }
@@ -115,7 +116,7 @@ func useEditor(c *state.Ctx, o options) *field {
 		}
 		next.Fit(size)
 	}
-	// A field that nobody is editing shows its text from the start, not the end where the caret is.
+	// Unfocused fields scroll back to the beginning rather than staying at the caret.
 	resting := !states.Has(style.Focused)
 	next.Rest(resting)
 	state.UseLayoutEffect(c, func() state.Cleanup {
@@ -133,7 +134,7 @@ func useEditor(c *state.Ctx, o options) *field {
 	}
 	look := edit.Look{
 		Text: style.Ink{Attrs: o.props.Attrs, Underline: o.props.Underline, UnderlineColor: o.props.UnderlineColor},
-		// This also shows on a surface that the focus has given some of the accent.
+		// Alpha-blended so selection remains legible over focus-tinted surfaces.
 		Selected: style.Ink{
 			FG: o.theme.FGHighlight, BG: widget.Accent(o.theme, o.props.Tone, style.Primary).Alpha(selectedAlpha),
 		},
@@ -147,7 +148,7 @@ func useEditor(c *state.Ctx, o options) *field {
 	}
 	f.rows = next.Draw(look)
 	f.marks = widget.UseRevision(c, state.On(visual(f.rows)))
-	f.caretAt = style.Point{X: -1, Y: -1} // Out of sight, but the keys are still text.
+	f.caretAt = style.Point{X: -1, Y: -1} // Sentinel when caret is scrolled out of view while still marking a text target.
 	if x, y, ok := next.CaretCell(); ok {
 		f.caretAt = where.at.Add(style.Point{X: x, Y: y})
 	}
@@ -160,10 +161,10 @@ func useEditor(c *state.Ctx, o options) *field {
 	return f
 }
 
-// selectedAlpha is how much of the accent is laid over what is behind selected text.
+// selectedAlpha is the accent opacity used for selected text backgrounds.
 const selectedAlpha = 0.32
 
-// pulled returns the time between two steps of a selection that goes on by itself.
+// pulled returns the drag auto-scroll interval when on is true, or 0 otherwise.
 func pulled(on bool) time.Duration {
 	if on {
 		return pullTime
@@ -171,7 +172,8 @@ func pulled(on bool) time.Duration {
 	return 0
 }
 
-// visual returns the content of the rows that are painted by hand.
+// visual collects spans from rows that require direct cell painting (such as
+// bidi or visual-order rows) for revision tracking.
 func visual(rows []edit.Row) (spans [][]text.Span) {
 	for i := range rows {
 		if rows[i].Visual {
@@ -190,7 +192,8 @@ func (m *editor) placeOf(l *element.Layout, screen bool) place {
 	return p
 }
 
-// element returns the element that has the focus, with the look of the field under the style of the user.
+// element wraps children in the focusable textbox host element, merging look
+// underneath caller styles and providing the [editor] context for handles.
 func (f *field) element(tag string, look style.Style, children ...element.Node) *element.Element {
 	look.Caret = style.Caret{
 		Shape: style.CaretBar, Blink: style.On, Color: widget.Accent(f.theme, f.props.Tone, style.Primary),
@@ -201,13 +204,13 @@ func (f *field) element(tag string, look style.Style, children ...element.Node) 
 	return element.Provide(mounted, f.editor, host)
 }
 
-// box returns the element that the text is in, which cuts it off and tells how much room there is.
+// box renders the clipped text viewport element whose layout drives editor sizing.
 func (f *field) box(st style.Style, rows ...element.Node) *element.Element {
 	st.Overflow, st.MinWidth = style.OverflowHidden, style.Zero
 	return widget.Host("Text", widget.Props{Ref: f.view, Style: st}, rows...)
 }
 
-// row returns the element that shows a row, on the background of ground.
+// row renders a single visual text row with background color ground.
 func (f *field) row(r *edit.Row, ground style.Color) *element.Element {
 	p := widget.Props{Key: strconv.Itoa(r.Index), Style: style.Style{
 		Height: 1, FlexShrink: style.Off, TextWrap: style.WrapNone, TextDirection: style.DirLTR,
@@ -215,7 +218,7 @@ func (f *field) row(r *edit.Row, ground style.Color) *element.Element {
 	}}
 	switch {
 	case f.static:
-		// What is only printed is not measured, so it has to find its rows by itself.
+		// Static prints skip interactive layout feedback, so let text wrap natively.
 		p.Height, p.TextWrap = style.Auto, style.WrapWord
 		p.MinHeight = 1
 	case r.Visual:
@@ -226,7 +229,8 @@ func (f *field) row(r *edit.Row, ground style.Color) *element.Element {
 	return widget.RichText(p, r.Spans...)
 }
 
-// act does something to the text, and reports the value if that is another one.
+// act applies do to a copy of the live editor, committing the result and
+// invoking the change callback if accepted.
 func (m *editor) act(do func(e *edit.Editor)) {
 	next := m.live
 	do(&next)
@@ -241,7 +245,7 @@ func (m *editor) act(do func(e *edit.Editor)) {
 	}
 }
 
-// listen returns the props of o with the handlers of the field in them.
+// listen returns o.props augmented with clipboard and mouse selection handlers.
 func (m *editor) listen(o *options) widget.Props {
 	p := o.props
 	p.Ref = state.JoinRefs[*element.Host](p.Ref, m.host)
@@ -262,7 +266,7 @@ func (m *editor) listen(o *options) widget.Props {
 		}
 		hold(ev)
 		l := m.view.Current.Layout().Content
-		x, y := ev.X-l.X, min(max(ev.Y-l.Y, 0), max(l.H-1, 0)) // What is around the text belongs to the nearest row.
+		x, y := ev.X-l.X, min(max(ev.Y-l.Y, 0), max(l.H-1, 0)) // Clamp clicks in vertical padding to the nearest row.
 		m.act(func(e *edit.Editor) { e.Press(max(x, 0), y, ev.Clicks, ev.Mod.Has(event.ModShift)) })
 	})
 	p.OnMouseMove = widget.Then(p.OnMouseMove, func(ev *event.MouseEvent) {
@@ -279,14 +283,15 @@ func (m *editor) listen(o *options) widget.Props {
 	return p
 }
 
-// hold gives the focus to the control that ev has pressed, and keeps what is around from being dragged by it.
+// hold focuses the target control and prevents default drag behavior on ancestors.
 func hold(ev *event.MouseEvent) {
 	ev.PreventDefault()
 	ev.CurrentTarget.Focus()
 }
 
-// drag takes the end of the selection to a cell of the screen. Past the edge of the text it goes on from there for as
-// long as the mouse stays, since a mouse that does not move is not heard of.
+// drag extends the active selection to screen cell to. When the pointer is
+// past the viewport edge, it enables timer-driven auto-scroll because a
+// stationary pointer emits no further move events.
 func (m *editor) drag(to style.Point) {
 	m.held = to
 	l := m.view.Current.Layout().Content
@@ -297,11 +302,12 @@ func (m *editor) drag(to style.Point) {
 	m.pull(pressed && (x < 0 || y < 0 || x >= l.W || y >= l.H))
 }
 
-// goOn takes the selection further to where the mouse is.
+// goOn advances an edge-held drag selection on each auto-scroll tick.
 func (m *editor) goOn() { m.urgently(func() { m.drag(m.held) }) }
 
-// beyond returns where at is in a view of size cells from start on. The mouse cannot leave the screen, so its outermost
-// cells count as past an edge that is there.
+// beyond maps screen coordinate at into a viewport spanning [start, start+size).
+// When the viewport touches a screen edge, the outermost screen cell is treated
+// as past that edge so drag auto-scroll can still trigger.
 func beyond(at, start, size, screen int) int {
 	switch {
 	case at == 0 && start == 0:

@@ -8,31 +8,31 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// measureMode says what a measurement is to find out. Without a flag that is the size a node likes to have in the
-// space that is given.
+// measureMode controls how a node's size is measured.
+// Zero measures the node's preferred size within the available space.
 type measureMode uint8
 
 const (
-	exactWidth  measureMode = 1 << iota // The given width is the width of the node.
-	leastHeight                         // Boxes that clip their content and have no height of their own count as empty.
-	anyHeight                           // The height that the style of the node gives it does not count.
+	exactWidth  measureMode = 1 << iota // Treat maxW as the node's exact width.
+	leastHeight                         // Treat clipping boxes without a fixed height as empty.
+	anyHeight                           // Ignore the node's styled height.
 )
 
-// measures are the sizes that are known of a node. They hold until something in it changes.
+// measures caches measurement results for a node until its inputs change.
 type measures struct {
-	measured bool // What follows is up to date.
+	measured bool // Cache fields below are valid.
 	entries  [4]measureEntry
 	count    uint8
 	next     uint8
-	spill    []measureEntry // Entries that a layout has had no room for, kept until the next one.
-	spilled  uint64         // The layout that spill is from.
+	spill    []measureEntry // Evicted entries retained for the current layout generation.
+	spilled  uint64         // Layout generation that spill belongs to.
 	collapse collapse
-	least    int  // Fewest columns, if hasLeast.
-	hasLeast bool // The node has been asked for them.
-	offers   bool // The look of a child depends on the room that the node offers.
+	least    int // Cached minimum width in columns when hasLeast is true.
+	hasLeast bool
+	offers   bool // A child's style depends on the container size offered by this node.
 }
 
-// collapse is what is known about the answer of canCollapse.
+// collapse caches the result of canCollapse.
 type collapse uint8
 
 const (
@@ -41,8 +41,8 @@ const (
 	collapsePossible
 )
 
-// measureEntry is the size that a node takes up for any width from lo to hi, and any height or, if it depends on that,
-// for maxH.
+// measureEntry caches a measured size valid for widths in [lo, hi] and, when
+// dependsH is true, only for maxH.
 type measureEntry struct {
 	look     uint32
 	lo, hi   int32
@@ -85,7 +85,7 @@ func newMeasureEntry(look uint32, maxW, maxH int, m measurement, mode measureMod
 	}, true
 }
 
-// widthRange is the widths for which a measurement stays the same.
+// widthRange is the inclusive range of widths for which a measurement remains valid.
 type widthRange struct{ lo, hi int }
 
 var anyWidth = widthRange{math.MinInt, math.MaxInt}
@@ -96,7 +96,7 @@ func (r widthRange) intersect(o widthRange) widthRange {
 	return widthRange{max(r.lo, o.lo), min(r.hi, o.hi)}
 }
 
-// side cuts r at t, and keeps the side that w is on.
+// side splits r at threshold t and returns the half containing w.
 func (r widthRange) side(w, t int) widthRange {
 	if w >= t {
 		return r.intersect(widthRange{t, math.MaxInt})
@@ -116,14 +116,14 @@ func (r widthRange) shift(d int) widthRange {
 
 func (r widthRange) has(w int) bool { return r.lo <= w && w <= r.hi }
 
-// measurement is a size, and what it depends on.
+// measurement holds a node's measured size and its validity bounds.
 type measurement struct {
 	w, h     int
-	dependsH bool       // Another height to be in may change it.
-	widths   widthRange // The widths to be in that do not change it.
+	dependsH bool       // Result depends on the available height.
+	widths   widthRange // Available widths that produce the same size.
 }
 
-// validate drops what is known about n if it has changed since.
+// validate resets n's measurement cache if it has been invalidated.
 func (n *Node) validate() {
 	if n.measured {
 		return
@@ -136,13 +136,13 @@ func (n *Node) validate() {
 	}
 }
 
-// gone reports whether n takes no part in the layout of its parent.
+// gone reports whether n is excluded from layout.
 func (n *Node) gone() bool { return n.hidden || n.look.box.display == style.DisplayNone }
 
-// flows reports whether n takes up space in its parent.
+// flows reports whether n participates in its parent's normal flow.
 func (n *Node) flows() bool { return !n.look.box.absolute && !n.gone() }
 
-// measure returns the size that n takes up with maxW by maxH cells to be in, with its own bounds applied.
+// measure returns n's size within maxW by maxH cells, clamped to its min/max constraints.
 func (n *Node) measure(maxW, maxH int, mode measureMode) measurement {
 	m := n.measureContent(maxW, maxH, mode)
 	m.w = n.look.box.x.clamp(m.w, maxW)
@@ -150,7 +150,7 @@ func (n *Node) measure(maxW, maxH int, mode measureMode) measurement {
 	return m
 }
 
-// measureAt returns the height that n has at the width w.
+// measureAt returns n's height at exact width w and whether it depends on maxH.
 func (n *Node) measureAt(w, maxH int, mode measureMode) (h int, dependsH bool) {
 	m := n.measureContent(w, maxH, mode|exactWidth)
 	return n.clampHeight(m.h, maxH, mode), m.dependsH
@@ -164,7 +164,7 @@ func (n *Node) clampHeight(h, maxH int, mode measureMode) int {
 	return vertical.clamp(h, maxH)
 }
 
-// axis returns an axis of n as measurements in the given mode see it.
+// axis returns n's horizontal or vertical axis adjusted for mode.
 func (n *Node) axis(horizontal bool, mode measureMode) axis {
 	a := *n.look.box.axis(horizontal)
 	switch {
@@ -179,7 +179,7 @@ func (n *Node) axis(horizontal bool, mode measureMode) axis {
 	return a
 }
 
-// collapses reports whether n is a box that clips its content and has no height of its own.
+// collapses reports whether n is a clipping box without a fixed height.
 func (n *Node) collapses() bool {
 	if n.attrs.Kind != Box || !n.look.box.clips {
 		return false
@@ -188,8 +188,8 @@ func (n *Node) collapses() bool {
 	return !fixed
 }
 
-// canCollapse reports whether the least height of n may be less than its usual one, because a box in it that counts for
-// its height collapses.
+// canCollapse reports whether n's leastHeight measurement may be smaller than
+// its normal height because n or a contributing descendant collapses.
 func (n *Node) canCollapse() bool {
 	if n.attrs.Kind != Box || n.look.box.clips {
 		return n.collapses()
@@ -206,13 +206,13 @@ func (n *Node) canCollapse() bool {
 			}
 		}
 		if n.offers || n.roomy {
-			n.collapse = collapsePossible // With another look it may.
+			n.collapse = collapsePossible // A different container size could resolve to a collapsible style.
 		}
 	}
 	return n.collapse == collapsePossible
 }
 
-// measureContent is measure without the bounds that the style of n sets.
+// measureContent returns n's cached or computed measurement before applying n's min/max bounds.
 func (n *Node) measureContent(maxW, maxH int, mode measureMode) measurement {
 	n.validate()
 	if mode&leastHeight != 0 && !n.canCollapse() {
@@ -256,7 +256,7 @@ func (n *Node) keepMeasure(entry measureEntry) {
 	n.entries[at] = entry
 }
 
-// compute measures n. It is what measureContent remembers the results of.
+// compute calculates n's uncached measurement for measureContent.
 func (n *Node) compute(maxW, maxH int, mode measureMode) measurement {
 	b := &n.look.box
 	vertical := n.axis(false, mode)
@@ -329,7 +329,7 @@ func (n *Node) compute(maxW, maxH int, mode measureMode) measurement {
 func (n *Node) measureText(width int, exact bool) (m measurement) {
 	m.widths = onlyWidth(width)
 	if exact && width <= 0 {
-		// There is no column to show anything in, and wrapping at one would only add empty rows.
+		// Zero width cannot display text, and wrapping at width 1 would invent extra rows.
 		m.h = 1
 		return m
 	}
@@ -345,7 +345,7 @@ func (n *Node) measureText(width int, exact bool) (m measurement) {
 	return m
 }
 
-// measurePicture returns the cells that a drawing likes to have in width columns, which are its own if fixed is true.
+// measurePicture returns a drawing's size within width columns, or at exact width when fixed is true.
 func (n *Node) measurePicture(width int, fixed bool) (m measurement) {
 	m.widths = anyWidth
 	pic := n.attrs.Drawing
@@ -364,8 +364,8 @@ func (n *Node) measurePicture(width int, fixed bool) (m measurement) {
 	return m
 }
 
-// leastWidth returns the fewest columns that n can have, with border and padding, without a break inside of a word.
-// Text that is cut off instead of wrapped needs none, and neither does a box that clips its content.
+// leastWidth returns n's minimum width in columns, including border and padding,
+// without breaking inside words. Truncated text and clipping boxes contribute zero inner width.
 func (n *Node) leastWidth() int {
 	n.validate()
 	if n.hasLeast {
@@ -378,7 +378,7 @@ func (n *Node) leastWidth() int {
 		least += n.leastTextWidth(n.look.style.TextWrap)
 	case n.attrs.Kind == Drawing || b.clips:
 	default:
-		// The narrowest that it can be is what its children are offered.
+		// Evaluate children's conditional styles at zero width (minimum container width).
 		n.offerAll(style.Size{H: math.MaxInt32})
 		if b.display == style.DisplayGrid {
 			least += n.leastGridWidth()
@@ -414,8 +414,8 @@ func (n *Node) leastFlexWidth() int {
 	return sum
 }
 
-// leastShare returns the fewest columns that n takes up inside of its parent: its width if that is fixed, or else its
-// least one, and the margins.
+// leastShare returns the minimum columns n occupies in its parent, using its
+// fixed width or leastWidth clamped by min/max bounds plus margins.
 func (n *Node) leastShare() int {
 	x := &n.look.box.x
 	w, ok := fixedCells(x.size)
@@ -426,7 +426,7 @@ func (n *Node) leastShare() int {
 	return free.clamp(w, 0) + x.margins()
 }
 
-// savedSizes are the sizes of a node that is measured as if it had others.
+// savedSizes holds a node's original sizing fields and measurement cache while temporarily overridden.
 type savedSizes struct {
 	node     *Node
 	look     *look
@@ -435,8 +435,7 @@ type savedSizes struct {
 	measures measures
 }
 
-// sizeStash has the sizes and the measurements of nodes that are measured as if they had other sizes, until restore
-// gives them back.
+// sizeStash temporarily overrides node sizing fields during measurement and restores them via restore.
 type sizeStash struct{ saved *[]savedSizes }
 
 var stashes = sync.Pool{New: func() any { return new([]savedSizes) }}
@@ -473,9 +472,10 @@ func (st *sizeStash) restore() {
 	st.saved = nil
 }
 
-// withoutShares has the children of n measured without the sizes that are a share of it, along each axis on which the
-// size of n is not settled yet. The layout then takes them from the final size of n. Measuring them as a share of the
-// space there is would come to another result.
+// withoutShares replaces percentage sizes on n's children with indefinite
+// dimensions along each axis where n's size is not yet definite. Resolving
+// percentages against the outer available space would skew intrinsic sizing;
+// final layout resolves them against n's settled size.
 func (st *sizeStash) withoutShares(n *Node, openW, openH bool) {
 	if !openW && !openH {
 		return

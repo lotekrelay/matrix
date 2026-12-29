@@ -6,29 +6,31 @@ import (
 	"unicode/utf8"
 )
 
-// Kind is what a piece of terminal output is.
+// Kind identifies the token type of a terminal output [Sequence].
 type Kind uint8
 
+// Sequence kinds produced by [Next].
 const (
-	Broken  Kind = iota // An escape sequence that was broken off.
-	Text                // Characters to print.
-	Control             // A single control character.
-	Escape              // ESC, any intermediate bytes, and a final byte.
-	CSI                 // ESC [, parameters, and a final byte.
-	String              // OSC, DCS, APC, PM or SOS, up to its terminator.
+	Broken  Kind = iota // malformed or truncated escape sequence
+	Text                // printable UTF-8 text
+	Control             // single C0 or C1 control character
+	Escape              // ESC, optional intermediate bytes, and a final byte
+	CSI                 // ESC [, parameter/intermediate bytes, and a final byte
+	String              // OSC, DCS, APC, PM, or SOS string through its terminator
 )
 
-// TabWidth is the number of cells from one tab stop of a terminal to the next.
+// TabWidth is the default terminal tab-stop width in cells.
 const TabWidth = 8
 
-// Sequence is the smallest piece of output that a terminal acts on.
+// Sequence is a single parsed token from terminal output.
 type Sequence struct {
 	Kind  Kind
-	Final byte   // The final byte, or the one after ESC that tells the kind of a String.
-	Body  string // What is between the introducer and the end, or the text itself.
+	Final byte   // final byte for Escape/CSI, or introducer byte after ESC for String
+	Body  string // payload between introducer and terminator, or raw text/control bytes
 }
 
-// Next returns the first sequence of s and its length. The length is 0 if s ends before the sequence does.
+// Next parses the leading [Sequence] from s and returns its byte length.
+// It returns length 0 when s is empty or contains an incomplete sequence.
 func Next(s string) (Sequence, int) {
 	if s == "" {
 		return Sequence{}, 0
@@ -50,18 +52,18 @@ func Next(s string) (Sequence, int) {
 	return Sequence{Kind: Text, Body: s[:end]}, end
 }
 
-// controlLen returns the length of the control character that s starts with, or 0.
+// controlLen returns the byte length of a leading C0/C1 control character in s, or 0.
 func controlLen(s string) int {
 	switch {
 	case s[0] < ' ', s[0] == 0x7f:
 		return 1
-	case s[0] == 0xc2 && len(s) > 1 && s[1] >= 0x80 && s[1] < 0xa0: // U+0080 to U+009F.
+	case s[0] == 0xc2 && len(s) > 1 && s[1] >= 0x80 && s[1] < 0xa0: // UTF-8 C1 controls U+0080..U+009F
 		return 2
 	}
 	return 0
 }
 
-// nextEscape is [Next] for an s that starts with ESC.
+// nextEscape parses a sequence beginning with ESC (0x1b).
 func nextEscape(s string) (Sequence, int) {
 	if len(s) < 2 {
 		return Sequence{}, 0
@@ -95,10 +97,10 @@ func nextEscape(s string) (Sequence, int) {
 	return Sequence{Kind: Escape, Final: s[i], Body: s[1:i]}, i + 1
 }
 
-// nextString is [Next] for an s that starts with the introducer of a String.
+// nextString parses a control string (OSC, DCS, APC, PM, or SOS) starting at s.
 func nextString(s string) (Sequence, int) {
 	seq := Sequence{Kind: String, Final: s[1]}
-	wrapped := strings.HasPrefix(s, "\x1bPtmux;") // Every ESC in it is doubled.
+	wrapped := strings.HasPrefix(s, "\x1bPtmux;") // tmux passthrough doubles embedded ESC bytes
 	for i := 2; i < len(s); i++ {
 		switch {
 		case s[i] == 0x07 && s[1] == ']':
@@ -119,18 +121,19 @@ func nextString(s string) (Sequence, int) {
 	return Sequence{}, 0
 }
 
-// TitleOf returns the title that the OSC sequence body sets, if it sets one.
+// TitleOf extracts the window title from an OSC 0 or OSC 2 payload.
 func TitleOf(body string) (title string, ok bool) {
 	code, title, ok := strings.Cut(body, ";")
 	return title, ok && (code == "0" || code == "2")
 }
 
-// maxParam is the largest parameter of a control sequence.
+// maxParam is the upper bound for parsed CSI numeric parameters.
 const maxParam = 65535
 
-// Params are the numbers of a control sequence. One that is left out is -1.
+// Params holds semicolon-separated CSI numeric parameters, with omitted parameters represented as -1.
 type Params []int
 
+// ParamsOf parses a semicolon-separated CSI parameter string into [Params].
 func ParamsOf(params string) Params {
 	var args Params
 	for param := range strings.SplitSeq(params, ";") {
@@ -139,7 +142,7 @@ func ParamsOf(params string) Params {
 	return args
 }
 
-// At returns parameter i, or def if it is left out.
+// At returns parameter i, or def if i is out of range or omitted.
 func (p Params) At(i, def int) int {
 	if i >= len(p) || p[i] < 0 {
 		return def
@@ -147,7 +150,7 @@ func (p Params) At(i, def int) int {
 	return p[i]
 }
 
-// Number reads a parameter, which is def if it is left out or not a number.
+// Number parses a non-negative decimal CSI parameter clamped to maxParam, returning def if empty or non-numeric.
 func Number(param string, def int) int {
 	if param == "" || strings.Trim(param, "0123456789") != "" {
 		return def

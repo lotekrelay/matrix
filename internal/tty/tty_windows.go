@@ -18,29 +18,29 @@ const (
 	outputPath = "CONOUT$"
 )
 
-// utf8Page is the code page for UTF-8.
+// utf8Page is Windows CP_UTF8.
 const utf8Page = 65001
 
-// sizeInterval is how often to look at the size if no console input tells of its changes.
+// sizeInterval is the polling interval for window size changes when console input events are unavailable.
 const sizeInterval = 250 * time.Millisecond
 
-// system is what a terminal needs on Windows.
+// system holds Windows-specific terminal state.
 type system struct {
-	screen *os.File // The console output, which has the size. It is nil if there is none.
+	screen *os.File // Console output handle used for size queries, or nil.
 	cooked *consoleModes
 
 	signalMu sync.Mutex
-	stop     chan struct{} // Closed to end what StartSignals has started, nil if nothing is.
-	last     Size          // The size that was reported last.
+	stop     chan struct{} // Closed by StopSignals; nil when signal watching is inactive.
+	last     Size          // Most recently reported terminal size.
 }
 
-// consoleModes is how a console was before it was raw for the first time.
+// consoleModes stores the original console modes and code pages saved before raw mode.
 type consoleModes struct {
 	in, out         uint32
-	inPage, outPage uint32 // Code pages, or 0 for one that is not known.
+	inPage, outPage uint32 // Saved code pages, or 0 if unknown.
 }
 
-// resized is the signal for another size, for which Windows has none.
+// resized is a synthetic os.Signal sent on Resize because Windows has no SIGWINCH.
 type resized struct{}
 
 func (resized) Signal()        {}
@@ -62,8 +62,8 @@ func setConsoleMode(f *os.File, mode uint32) error {
 	return windows.SetConsoleMode(windows.Handle(f.Fd()), mode)
 }
 
-// open returns the source for input from a console. The console has the modes for input at one end, and the size at the
-// other, so if only one of them is among the streams, open adds the other one.
+// open creates the console input source and opens CONIN$ or CONOUT$ as needed
+// when only one side of the terminal is attached to a console.
 func (t *Terminal) open() (source, error) {
 	if t.ttyIn == nil && t.ttyOut == nil {
 		return nil, nil
@@ -94,7 +94,7 @@ func (t *Terminal) open() (source, error) {
 	return src, nil
 }
 
-// inputMode returns the mode for raw input. Without quick edit, a click does not stop the program to select text.
+// inputMode computes raw console input flags, disabling quick-edit mode so clicks do not pause output.
 func inputMode(cooked uint32, m Mode) uint32 {
 	mode := cooked &^ (windows.ENABLE_ECHO_INPUT | windows.ENABLE_LINE_INPUT | windows.ENABLE_PROCESSED_INPUT |
 		windows.ENABLE_QUICK_EDIT_MODE | windows.ENABLE_MOUSE_INPUT)
@@ -108,7 +108,6 @@ func inputMode(cooked uint32, m Mode) uint32 {
 	return mode
 }
 
-// outputMode returns the mode for raw output.
 func outputMode(cooked uint32, m Mode) uint32 {
 	mode := cooked | windows.ENABLE_PROCESSED_OUTPUT | windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
 	if !m.Newline {
@@ -146,8 +145,8 @@ func (t *Terminal) setRaw(m Mode) error {
 			return fmt.Errorf("tty: raw console output: %w", err)
 		}
 	}
-	// Input and output of this package are Unicode anyway. The code pages are for libraries that write to the console
-	// by themselves, so it does no harm if they cannot be set.
+	// Best-effort switch to UTF-8 code pages for code that writes directly to the console;
+	// this package uses Unicode APIs directly.
 	if t.sys.cooked.inPage != 0 {
 		_ = windows.SetConsoleCP(utf8Page)
 	}
@@ -174,7 +173,7 @@ func (t *Terminal) setCooked() error {
 	return errors.Join(errs...)
 }
 
-// window returns the part of the screen buffer that the console shows. The caller keeps the files open.
+// window returns the visible viewport within the console screen buffer. Caller must hold t.fileMu.
 func (t *Terminal) window() (windows.SmallRect, error) {
 	if t.sys.screen == nil {
 		return windows.SmallRect{}, ErrNoTerminal
@@ -195,7 +194,7 @@ func (t *Terminal) size() (Size, error) {
 	return size, nil
 }
 
-// checkSize sends a signal if the size is not the one reported last.
+// checkSize emits a resize signal if the terminal dimensions changed since the last check.
 func (t *Terminal) checkSize() {
 	size, err := t.Size()
 	if err != nil {
@@ -213,8 +212,9 @@ func (t *Terminal) checkSize() {
 	}
 }
 
-// StartSignals has [Terminal.Signals] report signals from now on, in place of what the system does with them. Those to
-// end are Ctrl+C, if it is a signal, Ctrl+Break, and the window being closed. None are sent for Suspend and Resume.
+// StartSignals delivers termination and resize notifications on [Terminal.Signals].
+// End receives interrupt and termination signals (Ctrl+C when signals are enabled, Ctrl+Break, and console close).
+// Suspend and Resume are never sent on Windows.
 func (t *Terminal) StartSignals() {
 	size, _ := t.Size()
 	t.sys.signalMu.Lock()
@@ -229,7 +229,7 @@ func (t *Terminal) StartSignals() {
 	}
 }
 
-// watchSize reports changes of the size where no console input is read that tells of them.
+// watchSize polls the console size periodically when console resize records are not being read.
 func (t *Terminal) watchSize(stop <-chan struct{}) {
 	tick := time.NewTicker(sizeInterval)
 	defer tick.Stop()
@@ -243,7 +243,7 @@ func (t *Terminal) watchSize(stop <-chan struct{}) {
 	}
 }
 
-// StopSignals undoes [Terminal.StartSignals].
+// StopSignals stops signal delivery and any size-polling goroutine started by [Terminal.StartSignals].
 func (t *Terminal) StopSignals() {
 	t.sys.signalMu.Lock()
 	defer t.sys.signalMu.Unlock()
@@ -255,11 +255,11 @@ func (t *Terminal) StopSignals() {
 	signal.Stop(t.signals.End)
 }
 
-// CanSuspend reports whether [Terminal.Suspend] works, which it does not on Windows.
+// CanSuspend always returns false on Windows.
 func (t *Terminal) CanSuspend() bool { return false }
 
-// Suspend returns [ErrUnsupported].
+// Suspend always returns [ErrUnsupported] on Windows.
 func (t *Terminal) Suspend() error { return ErrUnsupported }
 
-// Raise returns [ErrUnsupported], and the caller has to exit.
+// Raise always returns [ErrUnsupported] on Windows.
 func Raise(os.Signal) error { return ErrUnsupported }

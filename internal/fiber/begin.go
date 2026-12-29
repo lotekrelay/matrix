@@ -5,13 +5,13 @@ import (
 	"time"
 )
 
-// The children of a Suspense are in elements that nobody has made.
+// contentType and fallbackType are sentinel element types for synthetic Suspense wrappers.
 type (
 	contentType  struct{}
 	fallbackType struct{}
 )
 
-// beginTimed is [Root.beginWork], which also takes the time if a profiler wants to know it.
+// beginTimed runs [Root.beginWork] and records component render duration when profiling is enabled.
 func (r *Root) beginTimed(w *work) *work {
 	if w.node.mode&modeProfile == 0 || w.node.kind != KindComponent {
 		return r.beginWork(w)
@@ -25,8 +25,8 @@ func (r *Root) beginTimed(w *work) *work {
 	return next
 }
 
-// beginWork renders w and returns its first child, or nil if there is none to render. If w is as it was, that is only
-// for the sake of something further inside.
+// beginWork renders w and returns its first child to process, or nil when the
+// subtree needs no work. Unchanged fibers are skipped unless descendants have pending lanes.
 func (r *Root) beginWork(w *work) *work {
 	f, current := w.node, w.node.current
 	captured := w.flags&flagCaptured != 0
@@ -40,7 +40,7 @@ func (r *Root) beginWork(w *work) *work {
 	same := current != nil && w.elem == current.elem && !captured
 	hasWork := w.lanes&r.subtreeLanes != noLanes || w.force
 	if f.kind == KindSuspense && !hasWork && same && current.suspended {
-		// An update of what it hides may be what that was waiting for.
+		// Pending updates inside hidden content may resolve the suspension.
 		content := current.child
 		hasWork = (content.lanes|content.childLanes)&r.subtreeLanes != noLanes
 	}
@@ -88,7 +88,7 @@ func (r *Root) beginWork(w *work) *work {
 	return r.reconcile(w, current, w.elem.Children, w.elem.Slots)
 }
 
-// passOver leaves w as it is on the screen, and returns its first child if something inside of it has work in l.
+// passOver reuses w unchanged and returns its first child if any descendant has work in l.
 func (r *Root) passOver(w, current *work, l lanes) *work {
 	if w.childLanes&l == noLanes {
 		return nil
@@ -100,7 +100,7 @@ func (r *Root) provide(w *work) {
 	r.contexts = append(r.contexts, provided{id: w.elem.Type, value: w.elem.Props})
 }
 
-// leave undoes for what is around w what beginWork has done for what is inside of it.
+// leave pops context and lane state pushed while entering w.
 func (r *Root) leave(w *work) {
 	switch w.node.kind {
 	case KindProvider:
@@ -117,14 +117,14 @@ func (r *Root) leave(w *work) {
 	}
 }
 
-// catchUp renders what is inside of w with all that it has missed while it was hidden.
+// catchUp expands subtreeLanes to allLanes so descendants of w process updates deferred while hidden.
 func (r *Root) catchUp(w *work) {
 	r.laneStack = append(r.laneStack, w.node)
 	r.subtreeLanes = allLanes
 }
 
-// beginComponent calls the function of a component. If it is skippable, its props are the same, so that what it returns
-// matters only if its state or something that it reads is different.
+// beginComponent renders a component fiber. When skippable is true, props are
+// unchanged and the subtree is bypassed if state and external sources also did not change.
 func (r *Root) beginComponent(w, current *work, skippable bool) *work {
 	c := &r.render
 	el, fail, wait := r.renderComponent(w, current)
@@ -152,7 +152,7 @@ func (r *Root) beginComponent(w, current *work, skippable bool) *work {
 	case fail != nil:
 		return r.throw(w, fail)
 	case skippable && !changed && !r.sourcesChanged(current):
-		// Effects stay those that are on the screen.
+		// Preserve committed effect hooks when bailing out.
 		for i := range w.hooks.items {
 			if h := &w.hooks.items[i]; h.kind == HookEffect {
 				h.State = current.hooks.items[i].State
@@ -166,7 +166,7 @@ func (r *Root) beginComponent(w, current *work, skippable bool) *work {
 	return r.reconcileOne(w, current, el)
 }
 
-// renderComponent calls the function of a component until that no longer sets its own state.
+// renderComponent invokes the component render function, repeating if it updates its own state during render.
 func (r *Root) renderComponent(w, current *work) (el *Elem, fail *failure, wait *suspension) {
 	f := w.node
 	r.scope.owner = f
@@ -209,7 +209,7 @@ func (r *Root) renderComponent(w, current *work) (el *Elem, fail *failure, wait 
 	}
 }
 
-// call calls the function of the component once.
+// call invokes the component's Render method once, converting panics into a failure or suspension.
 func (r *Render) call() (el *Elem, fail *failure, wait *suspension) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -231,7 +231,7 @@ func (r *Root) beginErrorBoundary(w, current *work) *work {
 	w.fallback = w.failure != nil
 	from := current
 	if current != nil && current.fallback != w.fallback {
-		// What is in the fallback must not get the state of what it takes the place of.
+		// Unmount previous children so fallback and normal content never share state.
 		w.deleteChildren(current)
 		from = nil
 	}
@@ -265,8 +265,8 @@ func (r *Root) beginSuspense(w, current *work) *work {
 	return r.reconcile(w, current, []*Elem{content, fallback}, nil)
 }
 
-// beginHideable renders the children of an Activity or a Suspense. Those that are hidden are left as they are, but for
-// those of an Activity in a render of their own, when nothing else is to be done.
+// beginHideable renders children of an Activity or Suspense content fiber.
+// Hidden subtrees are deferred, except Activity children rendered on offscreenLane.
 func (r *Root) beginHideable(w, current *work) *work {
 	activity := w.node.kind == KindActivity
 	captured := w.flags&flagCaptured != 0
@@ -300,13 +300,14 @@ func (r *Root) beginHideable(w, current *work) *work {
 	return r.reconcile(w, current, w.elem.Children, w.elem.Slots)
 }
 
-// suspend has w wait for on, which can be nil to wait forever. What is around it goes on to render, so that everything
-// that has to be loaded is asked for at once. Its result is thrown away when it comes to the boundary.
+// suspend pauses w until on becomes ready (or indefinitely when on is nil).
+// Siblings continue rendering so concurrent loads start together; the enclosing
+// boundary discards the partial subtree when it completes.
 func (r *Root) suspend(w *work, on Waiter) *work {
 	w.child = nil
 	for p := w.node.parent; p != nil; p = p.parent {
 		b := p.rendered(r.pass)
-		// Children that are hidden have no place on the screen for a fallback, and just stay as they are.
+		// Hidden Activity subtrees cannot display a fallback; keep their previous output.
 		if !(p.kind == KindSuspense && !b.suspended || p.kind == KindActivity && b.hidden) {
 			continue
 		}
@@ -329,14 +330,14 @@ func (r *Root) suspend(w *work, on Waiter) *work {
 	return nil
 }
 
-// keeps reports whether the boundary b leaves on the screen what is there, rather than to show its fallback.
+// keeps reports whether boundary b should preserve its committed content instead of showing its fallback.
 func (r *Root) keeps(b *work) bool {
 	current := b.node.current
 	return b.node.kind == KindSuspense && current != nil && !current.suspended && !b.forever &&
 		r.wipLanes&blockingLanes == noLanes
 }
 
-// await has the boundary f render again when on is ready, or the lanes l go on if f is nil.
+// await registers a callback on on to reschedule boundary f when ready, or resume lanes l if f is nil.
 func (r *Root) await(f *Fiber, l lanes, on Waiter) {
 	key := wait{f, on}
 	r.mu.Lock()
@@ -364,8 +365,8 @@ func (r *Root) await(f *Fiber, l lanes, on Waiter) {
 	})
 }
 
-// complete finishes w once everything inside of it is. It reports whether w has to render again after all, to show a
-// fallback.
+// complete finishes w after its children complete. It returns true if w must
+// re-render to display a fallback.
 func (r *Root) complete(w *work) (again bool) {
 	r.leave(w)
 	if w.flags&flagCapture != 0 {
@@ -393,10 +394,10 @@ func (r *Root) complete(w *work) (again bool) {
 		}
 	}
 	if w.hidden && w.node.kind == kindContent && len(r.laneStack) > 0 {
-		// It has been left out of a render that was to catch up with everything.
+		// Recompute pending lanes because this hidden subtree was skipped during a catch-up pass.
 		w.childLanes = r.uncommitted(w)
 	} else if w.hidden && w.deferred != noLanes {
-		// What was left out is caught up with when the children show, or before that if they are those of an Activity.
+		// Clear lanes deferred while hidden; they catch up on reveal, or via offscreenLane for Activity.
 		if left := w.childLanes & w.deferred; left != noLanes {
 			w.childLanes &^= left
 			if w.node.kind == KindActivity && w.flags&flagCaptured == 0 && !r.config.Static {
@@ -428,7 +429,7 @@ func (r *Root) complete(w *work) (again bool) {
 	return false
 }
 
-// uncommitted returns the lanes of the updates inside of w that the rest of the tree does not have yet either.
+// uncommitted returns the lanes of pending updates under w that have not been committed elsewhere in the tree.
 func (r *Root) uncommitted(w *work) lanes {
 	var l lanes
 	for ch := w.child; ch != nil; ch = ch.sibling {
@@ -454,7 +455,7 @@ func (r *Root) uncommitted(w *work) lanes {
 	return l
 }
 
-// completeProfile adds up the times of what is inside of w.
+// completeProfile aggregates render durations across w's children.
 func (r *Root) completeProfile(w, current *work) {
 	if current == nil || current.child != w.child {
 		w.treeTime = w.self

@@ -7,21 +7,21 @@ import (
 	"github.com/lotekrelay/matrix/internal/uni"
 )
 
-// content is a value, and where the characters, words and lines in it begin. A place in it is a byte offset. Methods
-// that take one expect it to be a cluster boundary, which snap makes of any number.
+// content holds an editor's text along with grapheme, word, and line boundary helpers.
+// Offset arguments are byte offsets and must lie on grapheme cluster boundaries (see snap).
 type content struct {
 	value    string
-	single   bool // It is one line whatever is in it.
-	returns  bool // It has a \r, so that not every line break is a \n.
-	length   int  // How many characters it has, if that is known.
-	measured bool // It is.
+	single   bool // Treats value as a single line regardless of embedded line breaks.
+	returns  bool // Reports whether value contains '\r'.
+	length   int  // Cached grapheme cluster count when measured is true.
+	measured bool // Reports whether length is valid.
 }
 
 func newContent(value string, single bool) content {
 	return content{value: value, single: single, returns: strings.IndexByte(value, '\r') >= 0}
 }
 
-// lineStart returns where the line that holds at starts.
+// lineStart returns the starting byte offset of the logical line containing at.
 func (c *content) lineStart(at int) int {
 	switch {
 	case c.single:
@@ -32,7 +32,7 @@ func (c *content) lineStart(at int) int {
 	return strings.LastIndexByte(c.value[:at], '\n') + 1
 }
 
-// lineEnd returns where the line that holds at ends, before its line break.
+// lineEnd returns the byte offset of the end of the line containing at, excluding its line break.
 func (c *content) lineEnd(at int) int {
 	end := -1
 	switch {
@@ -48,7 +48,7 @@ func (c *content) lineEnd(at int) int {
 	return at + end
 }
 
-// afterBreak returns where the line after the one that ends at end starts, or end if it is the last.
+// afterBreak returns the starting byte offset of the line after end, or end if at EOF.
 func (c *content) afterBreak(end int) int {
 	if strings.HasPrefix(c.value[end:], "\r\n") {
 		return end + 2
@@ -56,7 +56,7 @@ func (c *content) afterBreak(end int) int {
 	return min(end+1, len(c.value))
 }
 
-// next returns the place one character or line break after at.
+// next returns the byte offset of the next grapheme cluster or line break after at.
 func (c *content) next(at int) int {
 	start, end := c.lineStart(at), c.lineEnd(at)
 	if at == end {
@@ -65,7 +65,7 @@ func (c *content) next(at int) int {
 	return start + uni.NextClusterOffset(c.value[start:end], at-start)
 }
 
-// prev returns the place one character or line break before at.
+// prev returns the byte offset of the previous grapheme cluster or line break before at.
 func (c *content) prev(at int) int {
 	start := c.lineStart(at)
 	if at > start {
@@ -77,7 +77,7 @@ func (c *content) prev(at int) int {
 	return max(0, at-1)
 }
 
-// snap returns at if a character starts there, and otherwise the end of the one around it.
+// snap clamps at to [0, len(c.value)] and rounds interior offsets up to the next cluster or CRLF boundary.
 func (c *content) snap(at int) int {
 	at = min(max(at, 0), len(c.value))
 	if at > 0 && at < len(c.value) && c.value[at-1] == '\r' && c.value[at] == '\n' {
@@ -91,8 +91,8 @@ func (c *content) snap(at int) int {
 	return start + to
 }
 
-// word returns where the word that surrounds at starts and ends, or the white space if there is no word. At the end of
-// a line that is the last word of it.
+// word returns the [from, to) byte range of the word or whitespace run containing at.
+// At a line end, it selects the line's final run.
 func (c *content) word(at int) (from, to int) {
 	start, end := c.lineStart(at), c.lineEnd(at)
 	line := c.value[start:end]
@@ -118,7 +118,7 @@ func (c *content) word(at int) (from, to int) {
 	return start + from, start + to
 }
 
-// measure counts the characters.
+// measure computes and caches the grapheme cluster count of c.value.
 func (c *content) measure() int {
 	if !c.measured {
 		c.length, c.measured = count(c.value), true
@@ -126,7 +126,7 @@ func (c *content) measure() int {
 	return c.length
 }
 
-// splice returns the content with text in place of the bytes from one place to another.
+// splice returns a copy of c with byte range [from, to) replaced by text.
 func (c *content) splice(from, to int, text string) content {
 	next := newContent(c.value[:from]+text+c.value[to:], c.single)
 	if c.measured {
@@ -135,12 +135,12 @@ func (c *content) splice(from, to int, text string) content {
 	return next
 }
 
-// growth returns by how many characters value is longer, which differs from c only between the places from and to. It
-// reads no more than what is around them. Characters can merge with the ones beside them, or come apart, so counting
-// what is put in is not enough.
+// growth returns the net change in grapheme cluster count between c.value and value,
+// assuming they differ only within [from, to). It scans only the edited region plus adjacent
+// clusters because boundary edits can merge or split neighboring grapheme clusters.
 func (c *content) growth(value string, from, to int) int {
 	start := c.prev(from)
-	same := len(c.value) - to // Bytes at the end that both have.
+	same := len(c.value) - to // Unchanged trailing byte count shared by both strings.
 	n := 0
 	before, after := c.value[start:], value[start:]
 	stateBefore, stateAfter := -1, -1
@@ -156,7 +156,7 @@ func (c *content) growth(value string, from, to int) int {
 	return n
 }
 
-// limit returns as much of the start of text as rules leave room for in place of the bytes from one place to another.
+// limit truncates text to the longest prefix allowed by rules when replacing [from, to).
 func (c *content) limit(rules Rules, from, to int, text string) string {
 	if rules.MaxLines > 0 && !c.single && strings.IndexByte(text, '\n') >= 0 {
 		kept := strings.Count(c.value[:from], "\n") + strings.Count(c.value[to:], "\n")
@@ -164,8 +164,7 @@ func (c *content) limit(rules Rules, from, to int, text string) string {
 	}
 	if rules.MaxLength > 0 && text != "" {
 		room := rules.MaxLength - c.measure() + count(c.value[from:to])
-		// Characters that merge with the ones beside them leave room for a few more, and the exact count is what
-		// decides.
+		// Over-fetch slightly because inserted clusters may merge with neighbors, then trim to exact MaxLength.
 		text = firstClusters(text, room+3)
 		for text != "" {
 			value := c.value[:from] + text + c.value[to:]
@@ -178,7 +177,7 @@ func (c *content) limit(rules Rules, from, to int, text string) string {
 	return text
 }
 
-// count returns how many characters s has.
+// count returns the number of grapheme clusters in s.
 func count(s string) int {
 	if n, ok := uni.NarrowWidth(s); ok {
 		return n
@@ -190,7 +189,7 @@ func count(s string) int {
 	return n
 }
 
-// firstClusters returns the first n characters of s.
+// firstClusters returns the prefix of s containing at most n grapheme clusters.
 func firstClusters(s string, n int) string {
 	rest := s
 	for state := -1; n > 0 && rest != ""; n-- {
@@ -199,7 +198,7 @@ func firstClusters(s string, n int) string {
 	return s[:len(s)-len(rest)]
 }
 
-// firstLines returns the first n lines of s.
+// firstLines returns the prefix of s containing at most n LF-delimited lines.
 func firstLines(s string, n int) string {
 	at := 0
 	for ; n > 0; n-- {
@@ -212,10 +211,10 @@ func firstLines(s string, n int) string {
 	return s[:max(0, at-1)]
 }
 
-// common returns how many bytes a and b have in common at their starts and, of the rest, at their ends. Neither part
-// ends inside of a character.
+// common returns the lengths of the common prefix and non-overlapping common suffix of a and b,
+// backed off to valid UTF-8 rune boundaries.
 func common(a, b string) (prefix, suffix int) {
-	const block = 1 << 10 // Comparing whole blocks is many times as fast as comparing bytes.
+	const block = 1 << 10 // Compare 1 KiB chunks before byte-by-byte scanning.
 	n := min(len(a), len(b))
 	for prefix+block <= n && a[prefix:prefix+block] == b[prefix:prefix+block] {
 		prefix += block
@@ -244,7 +243,7 @@ func runeStart(s string, at int) bool {
 	return at == len(s) || utf8.RuneStart(s[at])
 }
 
-// unixBreaks turns all line breaks in s into \n.
+// unixBreaks normalizes CRLF and CR line endings in s to LF.
 func unixBreaks(s string) string {
 	if strings.IndexByte(s, '\r') < 0 {
 		return s
@@ -252,7 +251,7 @@ func unixBreaks(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
-// oneLine returns s without the line breaks around it, and with a space for each of the others.
+// oneLine trims leading and trailing line breaks from s and replaces internal line breaks with spaces.
 func oneLine(s string) string {
 	return strings.ReplaceAll(strings.Trim(unixBreaks(s), "\n"), "\n", " ")
 }

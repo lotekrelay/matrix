@@ -9,35 +9,39 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Surroundings of a component, for [state.Use].
+// Environment contexts and reactive sources readable via [state.Use].
 var (
-	// Current is the program.
+	// Current provides the active [*App] instance.
 	Current *state.Context[*App] = state.NewContext[*App](nil)
 
-	// Theme is the theme that the component is drawn with.
+	// Theme provides the active [style.Theme] for rendering.
 	Theme *state.Context[style.Theme] = runtime.Theme
 
-	// ThemeSeed is what that theme has grown from, to change it: that of the nearest theme provider, or of the root.
+	// ThemeSeed provides a mutable binding to the [style.Seed] from the nearest
+	// theme provider or root.
 	//
 	//	seed := state.Use(c, app.ThemeSeed)
 	//	density := seed.Field(func(s *style.Seed) *style.Density { return &s.Density })
 	ThemeSeed *state.Context[state.Binding[style.Seed]] = runtime.ThemeSeed
 
-	// Viewport is the size of the terminal.
+	// Viewport reports the current terminal dimensions in cells.
 	Viewport state.Usable[style.Size] = runtime.Viewport
 
-	// WindowFocused is whether the terminal window has the focus.
+	// WindowFocused reports whether the terminal window currently has OS focus.
 	WindowFocused state.Usable[bool] = runtime.WindowFocused
 
-	// ActiveElement is the element that has the focus, or nil.
+	// ActiveElement reports the currently focused host element, or nil.
 	ActiveElement state.Usable[*element.Host] = runtime.ActiveElement
 
-	// Live marks what needs a running program. In one it can be used without effect. In what is only printed, a
-	// component that uses it is left out: the nearest Suspense shows its fallback, and without one there is an error.
+	// Live marks a component as requiring a running application. During a live
+	// session it is a no-op. During static rendering ([RenderString], [Fprint]),
+	// reading Live suspends the component so the nearest [element.Suspense]
+	// renders its fallback (or errors if none is present).
 	Live state.Usable[struct{}] = runtime.Live
 )
 
-// Idle is whether the user has not touched the keyboard or the mouse for a time.
+// Idle returns a reactive source that reports whether no keyboard or mouse
+// input has occurred for at least after.
 func Idle(after time.Duration) state.Usable[bool] {
 	return runtime.Idle(after)
 }

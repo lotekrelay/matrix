@@ -8,11 +8,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// defaultCell is the size of a cell in pixels where the terminal does not tell.
+// defaultCell is the assumed cell size in pixels when the terminal does not report one.
 var defaultCell = image.Pt(10, 20)
 
-// stamp is an image that was drawn into the cells of the terminal, as Sixel and iTerm2 do. Text that is printed there
-// replaces it.
+// stamp tracks a cell-resident image (Sixel or iTerm2), which subsequent text
+// writes overwrite in place.
 type stamp struct {
 	rect   style.Rect
 	hash   uint64
@@ -24,8 +24,8 @@ func stampOf(p *place) stamp {
 	return stamp{rect: p.Rect, hash: p.Hash, source: p.source(), opaque: p.Opaque}
 }
 
-// matchStamps compares the images in the cells with those that are to be there, and has the cells printed again that
-// have one to get rid of.
+// matchStamps reconciles previous and current cell-resident images, skipping cell
+// updates under persistent opaque stamps and invalidating cells exposed by removed stamps.
 func (w *Writer) matchStamps() {
 	clear(w.newStamps)
 	if w.Graphics() > GraphicsKitty {
@@ -48,8 +48,8 @@ func (w *Writer) matchStamps() {
 	}
 }
 
-// covers reports whether there is to be an opaque image at r, and one that was not there before if fresh is true. Drawn
-// anew, it leaves nothing of what was there.
+// covers reports whether an opaque image will occupy r in the current frame.
+// If fresh is true, the covering image must be new (so redrawing it overwrites old pixels).
 func (w *Writer) covers(r style.Rect, fresh bool) bool {
 	for next := range w.newStamps {
 		if next.opaque && next.rect == r && !(fresh && w.stamps[next]) {
@@ -59,20 +59,22 @@ func (w *Writer) covers(r style.Rect, fresh bool) bool {
 	return false
 }
 
-// skipCovered takes the cells of r for shown, since the image that is over them stays there.
+// skipCovered syncs front to back inside r so unchanged opaque stamps suppress
+// redundant cell redraws underneath.
 func (w *Writer) skipCovered(r style.Rect) {
 	for y := r.Y; y < min(r.Bottom(), w.front.H); y++ {
 		back, front := cellsOf(&w.back, y), cellsOf(&w.front, y)
 		from, to := r.X, min(r.Right(), len(front))
 		if from >= to || isWide(&back[to-1]) || isWide(&front[to-1]) ||
 			from > 0 && (isWide(&back[from-1]) || isWide(&front[from-1])) {
-			continue // A wide character may be cut by the edge.
+			continue // Leave rows where r's edges split a wide character.
 		}
 		copy(front[from:to], back[from:to])
 	}
 }
 
-// drawStamps draws the images into the cells that are new, or that something was drawn over.
+// drawStamps emits Sixel or iTerm2 sequences for stamps that are new, forced,
+// overlapped by cell writes, or overlapped by a newly drawn stamp below them.
 func (w *Writer) drawStamps() {
 	protocol := w.Graphics()
 	cell := w.term.Cell

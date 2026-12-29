@@ -9,11 +9,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// surrounds is what the theme follows of the terminal.
+// surrounds holds the terminal properties that affect theme resolution.
 type surrounds struct {
 	scheme style.Scheme
-	images bool // It can show images,
-	under  bool // also under its text.
+	images bool // Terminal supports any graphics protocol.
+	under  bool // Terminal supports graphics layered beneath text (Kitty).
 }
 
 func surroundsOf(caps session.Caps, graphics screen.Graphics) surrounds {
@@ -24,7 +24,8 @@ func surroundsOf(caps session.Caps, graphics screen.Graphics) surrounds {
 	}
 }
 
-// grow returns the theme that seed grows into on a terminal, with nothing left open.
+// grow resolves seed against the terminal's surrounds into a concrete theme
+// with no auto settings remaining.
 func (r *Root) grow(seed style.Seed, at surrounds) style.Theme {
 	if seed.Scheme == style.SchemeAuto {
 		seed.Scheme = at.scheme
@@ -37,7 +38,8 @@ func (r *Root) grow(seed style.Seed, at surrounds) style.Theme {
 	return style.NewTheme(seed)
 }
 
-// terminalOf returns what the writer has to know about a terminal, without the features that are not to be used.
+// terminalOf builds the [screen.Terminal] configuration from caps, omitting
+// features disabled in without.
 func terminalOf(caps session.Caps, without session.Feature) screen.Terminal {
 	t := screen.Terminal{
 		Sync:          caps.SyncOutput && without&session.FeatureSyncOutput == 0,
@@ -65,23 +67,27 @@ func terminalOf(caps session.Caps, without session.Feature) screen.Terminal {
 	return t
 }
 
-// capsChanged brings everything up to date with what the terminal can do and which colors it has.
+// capsChanged updates the screen writer and reactive surrounds store after
+// terminal capabilities or window colors change.
 func (r *Root) capsChanged() {
 	r.writer.SetTerminal(terminalOf(r.shownCaps(), r.windows.modes.Without))
 	r.surrounds.Set(surroundsOf(r.Caps(), r.writer.Graphics()))
 	r.redraw = true
 }
 
-// Contexts of what is around a component.
+// Theme contexts provided at the root of the component tree.
 var (
-	Theme     = state.NewContext(style.NewTheme(style.Seed{Settings: style.Settings{Render: style.TextMode}}))
+	// Theme provides the resolved [style.Theme] for the current root.
+	Theme = state.NewContext(style.NewTheme(style.Seed{Settings: style.Settings{Render: style.TextMode}}))
+	// ThemeSeed provides a mutable binding to the root's [style.Seed].
 	ThemeSeed = state.NewContext(state.Bind(style.Seed{}, nil))
 )
 
-// top is the component at the top of the tree, around what the program shows. It has the theme.
+// top is the internal root component that manages theme state and wraps user
+// content with runtime context providers.
 type top struct{}
 
-// topOf returns the element for node to be the tree of a root.
+// topOf wraps node in a [top] root component and converts it to a [*fiber.Elem].
 func topOf(node element.Node) *fiber.Elem {
 	var t fiber.Taker
 	element.New[*fiber.Taker](nil, &t, element.New[top](nil, top{}, node))
@@ -114,11 +120,11 @@ func (r *Root) setTheme(seed style.Seed, theme style.Theme) {
 	r.seed = seed
 	r.mu.Unlock()
 	r.tree.SetTheme(&theme)
-	r.windows.changed = true // Its colors may depend on the scheme.
+	r.windows.changed = true // Window foreground/background colors may depend on light/dark scheme.
 	r.redraw = true
 }
 
-// current provides the value of app.Current, whose type this package cannot name.
+// current provides the app.Current context value without importing package app.
 type current struct{ root *Root }
 
 // Build implements [fiber.Builder].
@@ -129,7 +135,8 @@ func (p current) Build() fiber.Elem {
 	return fiber.Elem{Kind: fiber.KindProvider, Type: p.root.opts.Current, Props: p.root.app}
 }
 
-// inside is a fragment inside of everything that the root provides. Whoever reads something at the root reads it there.
+// inside is a fragment nested beneath all root providers so root-level reads
+// (such as [Read]) see the full provider context.
 type inside struct{ root *Root }
 
 // Build implements [fiber.Builder].

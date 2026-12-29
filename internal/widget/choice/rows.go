@@ -16,12 +16,13 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// typedKey is the key of the row that stands for what is typed. No item has it, as a label has no such character.
+// typedKey identifies the synthetic custom-value row. The leading NUL prevents
+// collisions with item keys derived from labels.
 const typedKey = "\x00typed"
 
-// source is the items that there are to choose from.
+// source adapts a typed option slice to indexed [widget.Item] access.
 type source struct {
-	first any // Address of the first one, which tells these items from others.
+	first any // Pointer to element 0 for memoization identity checks.
 	count int
 	item  func(i int) *widget.Item
 }
@@ -34,16 +35,17 @@ func sourceOf[I any](items []I, item func(i *I) *widget.Item) source {
 	return s
 }
 
-// rows is the items that a query has found, in the order in which they show.
+// rows holds the filtered, ranked items ready for display.
 type rows struct {
 	source
-	search string        // What was searched for.
-	typed  string        // What the last row offers to take as it is. If it is empty, there is no such row.
-	found  []list.Ranked // The Index of the last row is count if it is the one for typed.
-	keys   []string      // Key of each item.
+	search string        // Active local filter query (empty when filtering is manual).
+	typed  string        // Custom value offered by the trailing row, or "" if none.
+	found  []list.Ranked // Ranked matches; a trailing custom row uses Index == count.
+	keys   []string      // Disambiguated key for each source item.
 }
 
-// useRows returns the rows for what is in a search field. With custom they offer to take that as it is.
+// useRows ranks items from s against query. When custom is true and no item
+// matches query verbatim, a synthetic row is appended for the typed value.
 func useRows(c *state.Ctx, s source, filter *widget.Filter, query string, custom bool) *rows {
 	query = strings.TrimSpace(query)
 	search := query
@@ -73,7 +75,8 @@ func (r *rows) has(label string) bool {
 	return false
 }
 
-// keysOf returns the keys of all items. Those that share one are told apart by their number.
+// keysOf returns a unique key per item in s, appending a NUL-separated counter
+// to disambiguate duplicates.
 func keysOf(s source) []string {
 	keys, seen := make([]string, s.count), make(map[string]int, s.count)
 	for i := range keys {
@@ -87,7 +90,7 @@ func keysOf(s source) []string {
 	return keys
 }
 
-// key returns the key of a row, or "" for -1.
+// key returns the key for row, or "" if row is out of range.
 func (r *rows) key(row int) string {
 	switch {
 	case row < 0 || row >= len(r.found):
@@ -98,7 +101,7 @@ func (r *rows) key(row int) string {
 	return r.keys[r.found[row].Index]
 }
 
-// index returns the item in a row, or -1 for -1 and where there is none.
+// index returns the source item index for row, or -1 if out of range or the custom row.
 func (r *rows) index(row int) int {
 	if row < 0 || r.isTyped(r.found[row]) {
 		return -1
@@ -112,8 +115,8 @@ func (r *rows) isIdle(row int) bool {
 	return !r.isTyped(r.found[row]) && r.item(r.found[row].Index).Disabled
 }
 
-// at returns the row that is marked: the one with the key, or else the one of the item usual while nothing is searched
-// for, or else the first that can be chosen. It is -1 if there is none.
+// at resolves the highlighted row index: first by marked key, then by source
+// item usual when no search is active, and finally the first enabled row (or -1).
 func (r *rows) at(marked string, usual int) int {
 	if marked != "" {
 		if row := slices.IndexFunc(r.found, func(f list.Ranked) bool {
@@ -133,12 +136,13 @@ func (r *rows) at(marked string, usual int) int {
 	return widget.Step(len(r.found), -1, 1, false, r.isIdle)
 }
 
-// rowOf returns the row of an item, or -1.
+// rowOf returns the visible row index of source item i, or -1.
 func (r *rows) rowOf(i int) int {
 	return slices.IndexFunc(r.found, func(f list.Ranked) bool { return f.Index == i })
 }
 
-// lines returns how many lines all items take up in a list, with their headings and the space of the rows.
+// lines returns the total list height in lines for all source items, including
+// group headings and row spacing.
 func (r *rows) lines(th *style.Theme) int {
 	groups := make(map[string]bool)
 	headings := 0
@@ -152,25 +156,24 @@ func (r *rows) lines(th *style.Theme) int {
 	return list.Lines(th, r.count, headings, len(groups))
 }
 
-// rowList is how a list shows [rows].
+// rowList configures a [list.List] backed by [rows].
 type rowList struct {
 	widget.Props
 	handle   *state.RefObject[*element.Host]
-	marked   string // Key of the row that is.
+	marked   string // Key of the currently highlighted row.
 	mark     func(key string)
-	loading  bool   // Says at the end that there are more to come, where no search field above does.
-	passive  bool   // The focus is elsewhere, and so the keys come from there.
-	general  string // Heading of the items without a group. If it is empty, they have none.
-	flat     bool   // Leaves out the headings.
+	loading  bool   // Show a trailing loading indicator when no search bar displays one.
+	passive  bool   // Focus lives outside the list, which receives forwarded keys.
+	general  string // Fallback heading for ungrouped items; omitted when empty.
+	flat     bool   // Suppress group headings.
 	height   func(i int) int
 	draw     func(f list.Ranked, s style.State) element.Node
-	activate func(f list.Ranked) // Called on a click, and on Enter.
+	activate func(f list.Ranked) // Invoked on click or Enter.
 }
 
-// ranked is a row as the list draws it.
 type ranked = widget.Entry[list.Ranked]
 
-// element returns the list.
+// element builds the [list.List] element for r.
 func (p rowList) element(r *rows) *element.Element {
 	l := list.Props[list.Ranked, ranked]{}
 	l.Props, l.Passive, l.Wrap = p.Props, p.passive, true
@@ -214,7 +217,7 @@ func (p rowList) element(r *rows) *element.Element {
 	return list.List(l)
 }
 
-// useTop has a passive list show its marked row whenever something else is searched for.
+// useTop scrolls a passive list to keep marked in view whenever the search query changes.
 func useTop(c *state.Ctx, handle *state.RefObject[*element.Host], r *rows, marked string) {
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		list.ScrollToItem(handle.Current, marked, style.AlignAuto)
@@ -222,8 +225,8 @@ func useTop(c *state.Ctx, handle *state.RefObject[*element.Host], r *rows, marke
 	}, state.On(r.search))
 }
 
-// finder is the search field of a control that has the focus itself most of the time. The user comes to the field with
-// a slash, and leaves it with Enter or Escape.
+// finder manages an embedded filter input for controls that normally hold focus
+// themselves. Pressing "/" focuses the input; Enter or Escape returns focus.
 type finder struct {
 	*rows
 	field       *state.RefObject[*element.Host]
@@ -233,11 +236,11 @@ type finder struct {
 	query       state.Binding[string]
 	placeholder string
 	loading     bool
-	move        func(ev *event.KeyEvent) // Goes through the rows by a key.
-	take        func() bool              // Takes what is typed, if the mark is on the row for that. Nil never does.
+	move        func(ev *event.KeyEvent) // Forwards navigation keys to the list.
+	take        func() bool              // Commits the custom-typed row if highlighted; nil disables it.
 }
 
-// line returns the field, with how many items match what is in it.
+// line renders the search bar with match counts when filtering is active.
 func (f *finder) line(th *style.Theme, words *widget.Words) *element.Element {
 	p := widget.Props{ID: widget.SuffixID(f.id, "filter"), Ref: f.field}
 	p.OnKeyDown = func(ev *event.KeyEvent) {
@@ -264,13 +267,14 @@ func (f *finder) line(th *style.Theme, words *widget.Words) *element.Element {
 	if f.search != "" {
 		bar.Counts, bar.Found = true, len(f.found)
 		if f.typed != "" {
-			bar.Found-- // That row is no match.
+			bar.Found-- // Exclude the synthetic custom-value row from match count.
 		}
 	}
 	return bar.Element(th, *words)
 }
 
-// key deals with a key that was pressed on the control and is about the field. It reports whether it was one.
+// key handles filter-related shortcuts ("/" to focus, Escape to clear) pressed
+// on the parent control, reporting whether ev was consumed.
 func (f *finder) key(ev *event.KeyEvent) bool {
 	switch {
 	case ev.Matches("/"):
@@ -283,7 +287,8 @@ func (f *finder) key(ev *event.KeyEvent) bool {
 	return true
 }
 
-// nothing returns what shows in place of rows when there are none: node, or else a line that says so.
+// nothing renders the empty-state element: node if provided, otherwise a muted
+// status line displaying line.
 func nothing(th *style.Theme, node element.Node, line string) element.Node {
 	if !widget.IsNothing(node) {
 		return node

@@ -12,39 +12,39 @@ import (
 type scopeKind uint8
 
 const (
-	scopeRender     scopeKind = iota // Components render.
-	scopeLayout                      // Layout effects, refs and callbacks of a commit.
-	scopeCallback                    // Other effects, timers and events that are not urgent.
-	scopeEvent                       // An event handler.
-	scopeFlush                       // The function that FlushSync runs.
-	scopeTransition                  // The function that starts a transition, or an action.
-	scopeRun                         // The dispatch that Run makes.
+	scopeRender     scopeKind = iota // Component rendering.
+	scopeLayout                      // Layout effects, ref attachments, and commit callbacks.
+	scopeCallback                    // Passive effects, timers, and continuous events.
+	scopeEvent                       // Discrete event handlers.
+	scopeFlush                       // FlushSync callbacks.
+	scopeTransition                  // Transition update callbacks and actions.
+	scopeRun                         // Action dispatches created by Run.
 )
 
-// scope is what a goroutine is doing. It decides in which lane its updates are made, and it takes the place of an
-// argument for functions that have none. Scopes nest.
+// scope tracks the active goroutine's execution context as a nested stack,
+// determining update lanes and ambient root/owner context.
 type scope struct {
 	kind  scopeKind
 	outer *scope
 	gid   uint64
 
-	root       *Root       // Root that this happens in, unless it is none in particular.
-	owner      *Fiber      // Fiber that is rendering, or that the effect or event handler belongs to.
-	working    bool        // The root is in the middle of its work, so that no other can be done.
-	transition *Transition // For scopeTransition.
-	actor      *Fiber      // For scopeTransition: the component that errors of its actions belong to.
-	run        *actionRun  // For scopeRun, until a dispatch has taken it.
-	touched    []*Root     // For scopeFlush: roots with an update.
+	root       *Root       // Associated root, or nil if not bound to a specific root.
+	owner      *Fiber      // Fiber currently rendering or owning the active effect/handler.
+	working    bool        // True while the driver holds the root's active work turn.
+	transition *Transition // Active transition for scopeTransition.
+	actor      *Fiber      // Error-boundary owner for actions in scopeTransition.
+	run        *actionRun  // Pending actionRun for scopeRun until claimed by a dispatch.
+	touched    []*Root     // Roots updated during scopeFlush.
 }
 
-// scopes has the innermost scope of every goroutine that is in one.
+// scopes maps each active goroutine ID to its innermost scope.
 var scopes struct {
 	count atomic.Int32
 	mu    sync.Mutex
 	byGID map[uint64]*scope
 }
 
-// push enters s on this goroutine, until pop.
+// push pushes s onto the current goroutine's scope stack and returns s.
 func (s *scope) push() *scope {
 	s.gid = goroutineID()
 	scopes.mu.Lock()
@@ -69,7 +69,7 @@ func (s *scope) pop() {
 	scopes.count.Add(-1)
 }
 
-// currentScope returns the innermost scope that this goroutine is in, or nil.
+// currentScope returns the innermost scope for the current goroutine, or nil.
 func currentScope() *scope {
 	if scopes.count.Load() == 0 {
 		return nil
@@ -80,7 +80,7 @@ func currentScope() *scope {
 	return scopes.byGID[gid]
 }
 
-// deciding returns the scope from s outward that decides the lane of an update, or nil.
+// deciding walks outward from s past scopeRun frames to find the scope that determines update priority.
 func (s *scope) deciding() *scope {
 	for s != nil && s.kind == scopeRun {
 		s = s.outer
@@ -88,7 +88,7 @@ func (s *scope) deciding() *scope {
 	return s
 }
 
-// lane returns the lane for an update of r that is made in s, which may be nil.
+// lane returns the update lane for r when dispatched inside scope s (which may be nil).
 func (s *scope) lane(r *Root) lanes {
 	if t := s.transitionOf(r); t != nil {
 		return t.lane(r)
@@ -96,11 +96,12 @@ func (s *scope) lane(r *Root) lanes {
 	return s.urgentLane()
 }
 
-// transitionOf returns the transition that an update of r is part of when it is made in s, or nil. With a nil r it is
-// whatever transition s is in.
+// transitionOf returns the active [Transition] for updates to r in scope s, or
+// nil if none applies. A nil r returns any transition active in s.
 //
-// A root is no part of the transitions that it was made in. Nothing of it is on the screen that could stay there until
-// they end, and an action may well wait for what it shows, or run it as a program.
+// A root ignores transitions that were already active when the root was created
+// (r.outside), because the new root has no prior committed UI to keep visible
+// and the enclosing action may depend on it rendering.
 func (s *scope) transitionOf(r *Root) *Transition {
 	s = s.deciding()
 	if s == nil || s.kind != scopeTransition || r != nil && slices.Contains(r.outside, s.transition) {
@@ -109,12 +110,13 @@ func (s *scope) transitionOf(r *Root) *Transition {
 	return s.transition
 }
 
-// Origin is where a root was made.
+// Origin captures the transitions active on a goroutine when a [Root] or its
+// owner is created.
 type Origin struct {
-	transitions []*Transition // All that the goroutine was in.
+	transitions []*Transition // Enclosing transitions on the creating goroutine.
 }
 
-// Here returns the origin of what this goroutine makes now.
+// Here captures the current goroutine's active transitions as an [Origin].
 func Here() (o Origin) {
 	for s := currentScope(); s != nil; s = s.outer {
 		if s.kind == scopeTransition && !slices.Contains(o.transitions, s.transition) {
@@ -124,7 +126,8 @@ func Here() (o Origin) {
 	return o
 }
 
-// urgentLane returns the lane for an update that must show before the transition that s may be in.
+// urgentLane returns the non-transition lane for s (syncLane for events,
+// flushes, and layout; defaultLane otherwise).
 func (s *scope) urgentLane() lanes {
 	if s = s.deciding(); s != nil {
 		switch s.kind {
@@ -135,7 +138,7 @@ func (s *scope) urgentLane() lanes {
 	return defaultLane
 }
 
-// touch tells every FlushSync around s that r has an update.
+// touch records r on every enclosing FlushSync scope so it will flush when the callback returns.
 func (s *scope) touch(r *Root) {
 	for ; s != nil; s = s.outer {
 		if s.kind == scopeFlush {
@@ -144,7 +147,8 @@ func (s *scope) touch(r *Root) {
 	}
 }
 
-// nearestRoot returns the root that s belongs to, or the one created last, or nil if there is none.
+// nearestRoot returns the closest root in s's scope chain, falling back to the
+// most recently created live root or nil.
 func (s *scope) nearestRoot() *Root {
 	for ; s != nil; s = s.outer {
 		if s.root != nil {
@@ -159,7 +163,7 @@ func (s *scope) nearestRoot() *Root {
 	return nil
 }
 
-// goroutineID returns the number of this goroutine, which the runtime tells only in a stack trace.
+// goroutineID parses the current goroutine's ID from runtime.Stack.
 func goroutineID() uint64 {
 	var buf [40]byte
 	head := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
@@ -168,8 +172,9 @@ func goroutineID() uint64 {
 	return id
 }
 
-// FlushSync runs update, and then renders the roots that it has updated. While one of them is in the middle of its work
-// on this goroutine, as when an effect calls this, it only runs update.
+// FlushSync runs update and synchronously renders any roots it modifies.
+// If called while this goroutine is already inside a root's work turn (such as
+// from an effect), FlushSync runs update without flushing.
 func FlushSync(update func()) {
 	s := &scope{kind: scopeFlush}
 	s.push()

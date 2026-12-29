@@ -2,8 +2,8 @@ package fiber
 
 import "slices"
 
-// commit has what the phases of a commit leave for the ones after them. The effects of passive and passiveCleanups wait
-// longer than that, for [Root.FlushEffects].
+// commit holds work lists passed between commit phases. Passive effects and
+// their cleanups remain queued until [Root.FlushEffects].
 type commit struct {
 	insertion       []*effect
 	layout          []*effect
@@ -11,24 +11,24 @@ type commit struct {
 	passive         []*effect
 	passiveCleanups []cleanup
 
-	parents     []*Fiber // Fibers whose instances have other children.
-	released    []any    // Instances that have gone.
-	refs        []*Fiber // Fibers with a ref to attach.
-	subscribers []*Fiber // Components that may use other sources.
-	caught      []*Fiber // Error boundaries that have caught something.
-	lists       []*Fiber // Suspense lists to arrange.
-	profilers   []*Fiber // Profilers with something to tell.
-	children    []any    // Scratch.
+	parents     []*Fiber // Host, portal, and root fibers whose child list changed.
+	released    []any    // Unmounted host instances to release.
+	refs        []*Fiber // Fibers with refs to attach.
+	subscribers []*Fiber // Components whose external subscriptions may have changed.
+	caught      []*Fiber // Error boundaries that caught an error in this commit.
+	lists       []*Fiber // Suspense lists whose reveal order needs updating.
+	profilers   []*Fiber // Profilers with render measurements to report.
+	children    []any    // Scratch slice for assembling host child lists.
 }
 
-// place is what a commit has to know of what is around a fiber.
+// place tracks inherited visibility and view-transition context during commit traversal.
 type place struct {
-	hidden  bool   // Something hides it.
-	covered bool   // Something hides it that is not itself inside of an instance that is hidden for that.
-	view    *Fiber // The nearest view transition.
+	hidden  bool   // Inside a hidden Suspense or Activity subtree.
+	covered bool   // Hidden with no already-hidden ancestor host instance above this fiber.
+	view    *Fiber // Nearest enclosing view transition fiber.
 }
 
-// commitRoot puts what was rendered on the screen.
+// commitRoot applies the finished work tree to the host and runs commit-phase effects.
 func (r *Root) commitRoot() {
 	finished, done := r.wipRoot, r.wipLanes
 	nested := r.cascading && done&syncLane != noLanes
@@ -95,13 +95,13 @@ func (r *Root) commitRoot() {
 	r.scope.kind = scopeRender
 }
 
-// drop empties list and keeps its memory.
+// drop clears and resets list while retaining its backing array.
 func drop[T any](list *[]T) {
 	clear(*list)
 	*list = (*list)[:0]
 }
 
-// prepare brings effect events up to date and collects insertion effects.
+// prepare updates effect events and collects insertion effects across w.
 func (r *Root) prepare(w *work) {
 	if w.childFlags&(flagInsertion|flagEvent) != 0 {
 		for ch := w.child; ch != nil; ch = ch.sibling {
@@ -126,7 +126,7 @@ func (r *Root) prepare(w *work) {
 	}
 }
 
-// mutate changes the host to what w is, and collects what is to be done after that.
+// mutate applies tree mutations from w to the host and queues post-mutation work.
 func (r *Root) mutate(w *work, at place) {
 	f, current := w.node, w.node.current
 	inside := at
@@ -199,7 +199,7 @@ func (r *Root) mutate(w *work, at place) {
 	drop(&w.effects)
 }
 
-// update does what flagUpdate stands for.
+// update creates or updates host/portal instances and queues suspense lists and profilers.
 func (r *Root) update(w *work, at place) {
 	f := w.node
 	switch f.kind {
@@ -232,7 +232,7 @@ func (r *Root) update(w *work, at place) {
 	}
 }
 
-// mutated notes that w comes or goes there. What is in a view further inside is a matter of that.
+// mutated marks at.view dirty if w contains host instances outside nested portals or view transitions.
 func (at place) mutated(w *work) {
 	if at.view != nil && !at.view.insideView && hasInstances(w) {
 		at.view.insideView = true
@@ -245,7 +245,7 @@ func (at place) mutatedInside(w *work) {
 	}
 }
 
-// hasInstances reports whether w has instances that are not in a portal or a view of their own.
+// hasInstances reports whether w contains any host instance not enclosed by a portal or nested view transition.
 func hasInstances(w *work) bool {
 	switch w.node.kind {
 	case KindHost:
@@ -261,7 +261,7 @@ func hasInstances(w *work) bool {
 	return false
 }
 
-// remove takes down f and everything in it, which leaves the tree.
+// remove unmounts f and its descendants, detaching refs, cleaning up effects, and queuing host releases.
 func (r *Root) remove(f *Fiber) {
 	w := f.latest()
 	f.unmounted = true
@@ -287,8 +287,9 @@ func (r *Root) remove(f *Fiber) {
 	}
 }
 
-// disconnect takes down what is inside of w, which stays in the tree but is hidden. For an Activity that is everything.
-// A Suspense that waits keeps passive effects and subscriptions going.
+// disconnect tears down refs and effects under a newly hidden subtree w.
+// When all is true (Activity), passive effects and subscriptions are also torn
+// down; otherwise (Suspense), they stay active.
 func (r *Root) disconnect(w *work, all bool) {
 	for ch := w.child; ch != nil; ch = ch.sibling {
 		f := ch.node
@@ -309,8 +310,9 @@ func (r *Root) disconnect(w *work, all bool) {
 	}
 }
 
-// reconnect sets up again what is inside of w, which shows again, unless it is still hidden by something further
-// inside. In a Suspense that waits, only passive effects and subscriptions are set up.
+// reconnect restores refs, subscriptions, and effects under a revealed subtree w,
+// stopping at nested hidden Activities. Inside a still-suspended Suspense (waiting),
+// only passive effects and subscriptions are restored.
 func (r *Root) reconnect(w *work, waiting bool) {
 	for ch := w.child; ch != nil; ch = ch.sibling {
 		f := ch.node
@@ -347,7 +349,7 @@ func (r *Root) reconnect(w *work, waiting bool) {
 	}
 }
 
-// cover tells the host what of w is hidden: the outermost instances in what is hidden, and all portals there.
+// cover updates host visibility flags for outermost host instances and all portals under w.
 func (r *Root) cover(w *work, at place) {
 	f := w.node
 	switch f.kind {
@@ -379,7 +381,7 @@ func (r *Root) hide(f *Fiber, hidden bool) {
 	}
 }
 
-// adopt makes w and everything inside of it that has rendered the version that is on the screen.
+// adopt promotes w and its updated descendants to be the committed current versions.
 func adopt(w *work) {
 	previous := w.node.current
 	if previous == w {
@@ -394,7 +396,7 @@ func adopt(w *work) {
 	}
 }
 
-// childrenChanged notes that the instance that has what is in f has other children.
+// childrenChanged marks the nearest enclosing host, portal, or root fiber for a child-list sync.
 func (r *Root) childrenChanged(f *Fiber) {
 	for ; f != nil; f = f.parent {
 		switch f.kind {
@@ -408,7 +410,7 @@ func (r *Root) childrenChanged(f *Fiber) {
 	}
 }
 
-// changeChildren hands instances their children, and then releases those that are gone.
+// changeChildren syncs updated child lists to the host and releases unmounted instances.
 func (r *Root) changeChildren() {
 	c := &r.commit
 	for _, f := range c.parents {
@@ -484,7 +486,7 @@ func (r *Root) tellProfilers(nested bool) {
 	drop(&r.commit.profilers)
 }
 
-// arrange has the boundaries of a suspense list wait for each other in the order that it asks for.
+// arrange coordinates child Suspense boundaries in list according to its [RevealOrder].
 func (r *Root) arrange(list *Fiber) {
 	if list.unmounted {
 		return
@@ -504,7 +506,7 @@ func (r *Root) arrange(list *Fiber) {
 	collect(list.current)
 	suspended := func(b *Fiber) bool { return b.current.suspended }
 	waiting := func(b *Fiber) bool { return b.current.suspended && !b.forced }
-	// To let one go changes what the others see, so it is decided for all of them first.
+	// Compute hold state for every boundary before mutating any forced flag.
 	hold := make([]bool, len(boundaries))
 	order, _ := list.current.elem.Props.(RevealOrder)
 	for i := range boundaries {
@@ -530,7 +532,7 @@ func (r *Root) arrange(list *Fiber) {
 	}
 }
 
-// removeAll takes everything off the host.
+// removeAll unmounts every fiber under the root and flushes all cleanups and effects.
 func (r *Root) removeAll() {
 	c := &r.commit
 	top := r.fiber.current

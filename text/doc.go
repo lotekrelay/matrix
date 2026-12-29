@@ -1,5 +1,7 @@
-// Package text measures, wraps, matches and highlights text the way a terminal shows it: in cells, by grapheme.
+// Package text measures, wraps, parses, reorders, fuzzy-matches, and
+// syntax-highlights terminal text by grapheme cluster and display cell width.
 //
-// A [Span] is text in one [style.Ink]. Everything here that returns styled text returns spans, and everything in
-// Matrix that shows styled text takes them.
+// Styled text is represented as slices of [Span], each pairing a text segment
+// with a [style.Ink]. Functions in this package produce spans, and Matrix
+// components consume them.
 package text

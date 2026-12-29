@@ -7,16 +7,17 @@ import (
 	"github.com/lotekrelay/matrix/internal/runtime/handle"
 )
 
-// host puts on the screen what the fibers ask for. An instance is a [*dom.Node].
+// host implements fiber.Host, translating fiber operations into DOM tree mutations.
+// Each host instance is a [*dom.Node].
 type host struct {
 	root    *Root
 	fibers  map[*dom.Node]*fiber.Fiber
-	portals []*portal    // In the order in which they came.
-	inside  *fiber.Fiber // The innermost of what the root puts around the tree of the program.
+	portals []*portal    // Portals in creation order.
+	inside  *fiber.Fiber // Innermost root wrapper fiber, where root-level reads evaluate.
 	scratch []*dom.Node
 }
 
-// portal is a portal with the place that its props ask for.
+// portal pairs a portal DOM node with its latest placement props.
 type portal struct {
 	node  *dom.Node
 	props element.PortalProps
@@ -24,7 +25,8 @@ type portal struct {
 
 func newHost(r *Root) *host { return &host{root: r, fibers: make(map[*dom.Node]*fiber.Fiber)} }
 
-// FiberOf returns the element that has put n in the tree, or nil if n is gone. It belongs to the goroutine of r.
+// FiberOf returns the fiber that created n, or nil if n has been released.
+// FiberOf must be called on r's goroutine.
 func (r *Root) FiberOf(n *dom.Node) *fiber.Fiber { return r.host.fibers[n] }
 
 func (h *host) Create(f *fiber.Fiber, el *fiber.Elem) any {
@@ -56,7 +58,7 @@ func (h *host) UpdatePortal(instance, props any) {
 	}
 }
 
-// place has the tree show a portal where its props say, if that is on the screen by now.
+// place updates the DOM portal target for p from its current props.
 func (h *host) place(p *portal) {
 	place := dom.Portal{Layer: p.props.Into == nil, ZIndex: p.props.ZIndex, FocusTrap: p.props.FocusTrap}
 	if !place.Layer {
@@ -67,7 +69,7 @@ func (h *host) place(p *portal) {
 	h.root.tree.SetPortal(p.node, place)
 }
 
-// placePortals finds the places of the portals again. A ref can hold something else after every commit.
+// placePortals re-resolves target-ref portals because refs may change after a commit.
 func (h *host) placePortals() {
 	for _, p := range h.portals {
 		if p.props.Into != nil {

@@ -11,17 +11,18 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// colors are what a chart is drawn in. All of them are settled for a scheme.
+// colors holds the scheme-resolved colors used to draw a chart.
 type colors struct {
-	line, fill style.Color // The fill may be [style.NoColor].
-	axis       style.Color // Its labels.
-	grid       style.Color // Dots level with the labels.
-	guide      style.Color // The line through the cursor.
-	gap        style.Color // What the cursor says where there is no value.
-	readout    style.Ink   // The value at the cursor.
+	line, fill style.Color // fill may be [style.NoColor]
+	axis       style.Color // axis tick labels
+	grid       style.Color // horizontal grid dots aligned with ticks
+	guide      style.Color // vertical cursor guide line
+	gap        style.Color // readout color at missing/non-finite points
+	readout    style.Ink   // cursor value readout
 }
 
-// colorsOf returns the colors of a chart whose line is in line. An active one has the attention of the user.
+// colorsOf resolves chart colors against th. When active is true (focused or
+// hovered), the cursor guide and readout use high-contrast styling.
 func colorsOf(th *style.Theme, line, fill style.Color, active bool) colors {
 	line, fill = resolved(th, line, th.FG), resolved(th, fill, th.BG)
 	k := colors{
@@ -36,18 +37,18 @@ func colorsOf(th *style.Theme, line, fill style.Color, active bool) colors {
 	return k
 }
 
-// fillAt returns the color of the area below the line a share down of the way from the top. It fades towards the
-// bottom.
+// fillAt returns the area-fill color at vertical fraction down in [0, 1] from
+// top to bottom, fading opacity toward the bottom.
 func (k *colors) fillAt(down float64) style.Color {
 	const fades = 0.68
 	return k.fill.Alpha(float64(k.fill.NRGBA().A) / 255 * (1 - fades*down))
 }
 
-// glyphs are the characters of a chart.
+// glyphs defines the text characters used to render a chart in Text Mode.
 type glyphs struct {
-	line               func(mask uint8) string // Shows the dots of a cell, whose bits go down the left column first.
+	line               func(mask uint8) string // renders a 2x4 dot mask (bits 0-3 left column, 4-7 right column)
 	grid, guide, point string
-	thick              int // Rows of dots that are added to the line where a chart is high.
+	thick              int // extra dot rows added to the line on tall charts
 }
 
 var (
@@ -55,7 +56,8 @@ var (
 	plain  = glyphs{line: letterOf, grid: ".", guide: "|", point: "o"}
 )
 
-// braille are the characters with the dots of a mask.
+// braille maps each 2x4 dot bitmask (left column in low nibble, right in high)
+// to its Unicode braille character.
 var braille = func() (out [256]string) {
 	order := [8]rune{0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80}
 	for mask := range out {
@@ -70,7 +72,7 @@ var braille = func() (out [256]string) {
 	return out
 }()
 
-// letterOf returns the ASCII character that is the most like the dots of mask.
+// letterOf approximates a 2x4 dot bitmask with a single ASCII character.
 func letterOf(mask uint8) string {
 	var middle [2]float64
 	count, rows, sum := [2]int{}, uint8(0), 0
@@ -103,10 +105,12 @@ func letterOf(mask uint8) string {
 	return "-"
 }
 
-// thickRows is the number of rows from which on a chart has a thicker line.
+// thickRows is the minimum chart height in cell rows at which extra line thickness applies.
 const thickRows = 5
 
-// drawCells draws all of a chart: the axis, the line and the cursor on value at, unless that is not among the values.
+// drawCells renders the axis, series line, area fill, and cursor into b.
+// A cursor is drawn only when at is a valid index in s.values; gap is shown
+// when the value at that index is non-finite.
 func (s *series) drawCells(b *graphics.Buffer, k *colors, g *glyphs, at int, gap string) {
 	c := s.scaleIn(b.Size)
 	room := c.chart()
@@ -165,7 +169,7 @@ func (s *series) drawCells(b *graphics.Buffer, k *colors, g *glyphs, at int, gap
 	b.Write(cur.at.Add(style.Point{X: c.margin}), text.Span{Text: cur.label, Ink: k.inkOf(&cur)})
 }
 
-// inkOf returns the ink of the label of cur.
+// inkOf returns the text ink for cur's readout label.
 func (k *colors) inkOf(cur *cursor) style.Ink {
 	ink := k.readout
 	if cur.gap {
@@ -174,7 +178,7 @@ func (k *colors) inkOf(cur *cursor) style.Ink {
 	return ink
 }
 
-// drawAxis draws the labels of c, against the line.
+// drawAxis writes c's tick labels right-aligned in the left margin of b.
 func drawAxis(b *graphics.Buffer, c *scale, k *colors) {
 	for _, t := range c.ticks {
 		at := style.Point{X: c.margin - 1 - len(t.label), Y: t.row}
@@ -182,7 +186,8 @@ func drawAxis(b *graphics.Buffer, c *scale, k *colors) {
 	}
 }
 
-// dots returns which of the four rows from top on the line covers, if it is made thick rows thicker.
+// dots returns a 4-bit mask of dot rows in [top, top+dotRows) covered by c,
+// extending each stretch downward by thick dot rows.
 func (c *column) dots(top, thick int) (mask uint8) {
 	mask = c.stretch.dots(top, thick)
 	for _, s := range c.before {
@@ -201,7 +206,8 @@ func (s stretch) dots(top, thick int) (mask uint8) {
 	return mask
 }
 
-// below returns how many of the four rows from top on are on the line or below it.
+// below returns how many dot rows in [top, top+dotRows) lie on or below the
+// highest line point in c.
 func (c *column) below(top int) int {
 	first := c.top
 	if c.bottom < c.top {
@@ -213,7 +219,7 @@ func (c *column) below(top int) int {
 	return min(max(top+dotRows-first, 0), dotRows)
 }
 
-// covered returns the background of a cell of which area covers some of the eight dots.
+// covered scales area's alpha by the fraction of the 8 cell dots covered.
 func covered(area style.Color, dots int) style.Color {
 	switch dots {
 	case 0:
@@ -224,13 +230,14 @@ func covered(area style.Color, dots int) style.Color {
 	return area.Alpha(float64(area.NRGBA().A) / 255 * float64(dots) / (2 * dotRows))
 }
 
-// drawPixels draws the line of a chart, and what is level with the labels of c. The size of that is only known once the
-// chart is on the screen. Until then it is empty.
+// drawPixels renders the grid dots, area fill, and antialiased series line into
+// fb. Before layout reports the chart's cell dimensions, c.size is zero and
+// grid dots are omitted.
 func (s *series) drawPixels(fb *graphics.Framebuffer, k *colors, c *scale) {
 	size := fb.Rect.Size()
 	const (
-		thin   = 8  // Pixels of a cell up to which nothing is finer than one.
-		perPen = 10 // Those for each width of the pen.
+		thin   = 8  // minimum vertical pixels per cell needed to draw grid dots
+		perPen = 10 // vertical pixels per cell per pixel of stroke width
 	)
 	pen, inset := 1.0, 0
 	if c.size.H > 0 {
@@ -242,7 +249,7 @@ func (s *series) drawPixels(fb *graphics.Framebuffer, k *colors, c *scale) {
 	}
 	inset = max(inset, int(pen/2))
 
-	// Coordinates are of the middle of pixels, which the raster has halfway between whole numbers.
+	// Offset by 0.5 so traced coordinates land on pixel centers.
 	const half = 0.5
 	var line []graphics.Vec
 	drawn := newStroke(size, pen)
@@ -265,19 +272,19 @@ func (s *series) drawPixels(fb *graphics.Framebuffer, k *colors, c *scale) {
 	drawn.paint(fb, k.line)
 }
 
-// stroke is a line of many pieces. They are put together before anything is painted, as each joint would be painted
-// twice otherwise, which shows wherever a pixel is only covered in part.
+// stroke accumulates per-pixel coverage across line segments before blending
+// into a framebuffer, preventing double-blending artifacts at segment joints.
 type stroke struct {
 	size   image.Point
-	reach  float64 // How far from the middle of the line a pixel is not covered any longer.
-	shares []uint8 // How much of each pixel is covered, row by row.
+	reach  float64 // distance from segment center where coverage drops to zero
+	shares []uint8 // row-major maximum coverage per pixel (0-255)
 }
 
 func newStroke(size image.Point, pen float64) *stroke {
 	return &stroke{size: size, reach: pen/2 + 0.5, shares: make([]uint8, size.X*size.Y)}
 }
 
-// add adds the line from a to b, which is short from left to right.
+// add rasterizes coverage for the segment from a to b using its bounding box.
 func (s *stroke) add(a, b graphics.Vec) {
 	d := graphics.Vec{X: b.X - a.X, Y: b.Y - a.Y}
 	length := d.X*d.X + d.Y*d.Y
@@ -298,7 +305,7 @@ func (s *stroke) add(a, b graphics.Vec) {
 	}
 }
 
-// paint lays the line over fb in the color c.
+// paint blends the accumulated stroke coverage onto fb using color c.
 func (s *stroke) paint(fb *graphics.Framebuffer, c style.Color) {
 	alpha := float64(c.NRGBA().A) / 255
 	var covered [256]style.Color
@@ -312,7 +319,7 @@ func (s *stroke) paint(fb *graphics.Framebuffer, c style.Color) {
 	}
 }
 
-// drawGrid draws dots level with the labels.
+// drawGrid draws horizontal dotted grid lines aligned with c's tick rows.
 func drawGrid(fb *graphics.Framebuffer, k *colors, c *scale) {
 	const apart = 6
 	size := fb.Rect.Size()
@@ -324,7 +331,7 @@ func drawGrid(fb *graphics.Framebuffer, k *colors, c *scale) {
 	}
 }
 
-// fillBelow fills the area between line and the bottom of fb.
+// fillBelow paints the vertical gradient area between line and the bottom of fb.
 func fillBelow(fb *graphics.Framebuffer, line []graphics.Vec, k *colors) {
 	if len(line) == 0 {
 		return

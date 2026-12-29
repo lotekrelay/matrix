@@ -9,15 +9,15 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// UseTheme returns the theme that a component is drawn with. It is not a hook.
+// UseTheme returns the active theme from context. UseTheme is not a hook.
 func UseTheme(c *state.Ctx) *style.Theme {
 	th := state.Use(c, app.Theme)
 	return &th
 }
 
-// Dress returns look with the user's own style over it. What own sets wins over the conditions of look as well: a
-// button that is given a background keeps it under the mouse, unless a condition in own says otherwise. The Material
-// alone does not, since look is made for it, and what it makes of that in a state is on purpose.
+// Dress merges own over look. Non-zero fields in own also override look's
+// conditional styles (look.When), except Material, because look's conditional
+// rules are computed for that material and own.When can override them explicitly.
 func Dress(look, own style.Style) style.Style {
 	under := own
 	under.When, under.Material = nil, style.MaterialAuto
@@ -31,19 +31,19 @@ func Dress(look, own style.Style) style.Style {
 	return style.Merge(look, own)
 }
 
-// Fills reports whether a component that likes to have all the room there is should grow into it, as own does not say
-// how large it is to be.
+// Fills reports whether own specifies no explicit size or flex growth, meaning
+// a stretchable component should grow to fill available space.
 func Fills(own *style.Style) bool {
 	return own.Width == style.Auto && own.Height == style.Auto && own.FlexBasis == style.Auto && own.FlexGrow == 0
 }
 
-// IsSingle reports whether a control that has rows to spare is to be drawn in a single one: if it is given that height,
-// or if it is given none and the theme is compact.
+// IsSingle reports whether a control should render as a single row, either
+// because own.Height is 1 or because own.Height is Auto under [style.Compact] density.
 func IsSingle(th *style.Theme, own *style.Style) bool {
 	return own.Height == 1 || own.Height == style.Auto && th.Density == style.Compact
 }
 
-// Spaced returns what th leaves of space that is compact, comfortable or spacious.
+// Spaced selects compact, comfortable, or spacious according to th.Density.
 func Spaced(th *style.Theme, compact, comfortable, spacious int) int {
 	switch th.Density {
 	case style.Compact:
@@ -54,13 +54,13 @@ func Spaced(th *style.Theme, compact, comfortable, spacious int) int {
 	return comfortable
 }
 
-// Gap returns the space between the parts of a component.
+// Gap returns the default spacing between parts of a component for th.Density.
 func Gap(th *style.Theme) style.Dimension { return style.Cells(Spaced(th, 0, 1, 1)) }
 
-// Quiet returns the ink of text that is of less weight, such as a hint.
+// Quiet returns the secondary foreground ink used for hints and de-emphasized text.
 func Quiet(th *style.Theme) style.Ink { return style.Ink{FG: th.FGSecondary} }
 
-// QuietIn is [Quiet] for a part of something that may be disabled. If it is, the part has the ink of the rest.
+// QuietIn returns [Quiet](th) when enabled, or a zero [style.Ink] when disabled so the element inherits disabled styling.
 func QuietIn(th *style.Theme, disabled bool) style.Ink {
 	if disabled {
 		return style.Ink{}
@@ -68,25 +68,25 @@ func QuietIn(th *style.Theme, disabled bool) style.Ink {
 	return Quiet(th)
 }
 
-// Accent returns the color of tone, or of fallback if there is none.
+// Accent returns th's color for tone, defaulting to fallback when tone is zero.
 func Accent(th *style.Theme, tone, fallback style.Tone) style.Color {
 	return th.Tone(cmp.Or(tone, fallback))
 }
 
-// ToneInk returns the color of the tone of the surface s for text that is to have it, such as a title. It can be read
-// on what s is filled with, which is a panel if s has no material of its own.
+// ToneInk returns a legible foreground color matching s's tone against its
+// surface fill, defaulting to [style.Panel] when s.Material is unset.
 func ToneInk(th *style.Theme, s style.Surface) style.Color {
 	s.Material = cmp.Or(s.Material, style.Panel)
 	_, ink, _ := th.Paint(s, 0)
 	return ink
 }
 
-// sides are the two sides of a control in a single row that its frame is on.
+// sides is the horizontal border mask for single-row controls.
 const sides = style.Left | style.Right
 
-// frameOf returns the frame that a surface has in Text Mode, if it is to have one. One that differs from what is around
-// it has no lines: its fill is what shows it, and that begins and ends half a row in, as the padding of a box on a page
-// does. One that does not differ has a line through the middle of the cells.
+// frameOf returns the Text Mode border frame for surface s. Surfaces that share
+// their background get a rounded line border; elevated or solid surfaces use
+// half-row fill padding ([style.FramePad]) without border lines.
 func frameOf(s style.Surface) style.Frame {
 	if s.Material == style.Plain || s.Elevation == style.Flat && s.Material != style.Solid {
 		return style.FrameRounded
@@ -94,14 +94,14 @@ func frameOf(s style.Surface) style.Frame {
 	return style.FramePad
 }
 
-// ButtonStyle returns how something looks that is pressed, on the surface s. The runtime gives it the colors of its
-// states. What is added here is what they need to show:
+// ButtonStyle returns the base style for a clickable control on surface s.
+// Interactive surface colors come from the runtime; this adds layout and state rules:
 //
-//   - With the focus from the keyboard it takes on the accent, as the runtime has it. There is no mark beside it.
-//   - One without a material looks like text in its tone. It shows a surface only while it is used, at the level of s,
-//     or selected, which stands out at any level.
-//   - It has a single row, or else three, of which the first and the last are half ones of its fill. Both are equally
-//     wide.
+//   - Keyboard focus uses the runtime's accent styling without an extra marker.
+//   - [style.Plain] buttons render as bare text in s.Tone and reveal a surface
+//     only when hovered, pressed, focused, or selected.
+//   - Single-row buttons have height 1 with hidden left/right borders; multi-row
+//     buttons have height 3 with half-row top/bottom fill padding so both widths match.
 func ButtonStyle(th *style.Theme, s style.Surface, single bool) style.Style {
 	look := style.Style{
 		Surface: s, FlexDirection: style.Row, JustifyContent: style.Center, AlignItems: style.Center,
@@ -109,7 +109,7 @@ func ButtonStyle(th *style.Theme, s style.Surface, single bool) style.Style {
 		Padding: style.XY(Spaced(th, 1, 1, 2), 0), Height: 3, Border: style.Border{Frame: frameOf(s)},
 	}
 	if s.Material == style.Plain {
-		look.Border.Frame = style.FramePad // Of what fills it while it is used. Without that there is nothing to see.
+		look.Border.Frame = style.FramePad // Use pad framing so the button stays borderless at rest and fills cleanly when active.
 	}
 	if single {
 		look.Height, look.Border = 1, style.Border{Frame: style.FrameHidden, Sides: sides}
@@ -131,9 +131,9 @@ func ButtonStyle(th *style.Theme, s style.Surface, single bool) style.Style {
 	return look
 }
 
-// WellStyle returns how something looks that is typed into, or that holds a value: a box sunk into what is around it,
-// as high as a button. The runtime gives it the colors of its states: it takes on the accent with the focus, and the
-// color of what is wrong. With a material of [style.Plain] it is nothing but the value.
+// WellStyle returns the base style for a recessed input or value container.
+// Focus and invalid state colors come from the runtime. When s.Material is
+// [style.Plain], the well renders without a recessed box.
 func WellStyle(th *style.Theme, s style.Surface, framed bool) style.Style {
 	if s.Material == style.Plain {
 		return style.Style{
@@ -156,9 +156,9 @@ func WellStyle(th *style.Theme, s style.Surface, framed bool) style.Style {
 	return look
 }
 
-// RowStyle returns how one of many looks, such as an option or a row of a list: a line that lights up under the mouse,
-// for which a component has the color of its [Band], and with that of a selection where it is [style.Selected]. A list
-// that has the focus itself puts the row that the keys are on into [style.Selected] as well.
+// RowStyle returns the base style for selectable list or option rows, with hover,
+// focus, selection, and disabled states. Lists that hold focus on the container
+// highlight the active row by setting [style.Selected].
 func RowStyle(th *style.Theme) style.Style {
 	selected := style.Style{Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}}
 	return style.Style{
@@ -167,7 +167,7 @@ func RowStyle(th *style.Theme) style.Style {
 		When: style.When{
 			style.Hovered:                  {Ink: style.Ink{BG: th.BGSecondary}},
 			style.Selected:                 selected,
-			style.Selected | style.Hovered: selected, // The mouse does not hide the selection.
+			style.Selected | style.Hovered: selected, // Keep selection highlight visible while hovered.
 			style.FocusVisible:             selected,
 			style.Disabled: {
 				Ink: style.Ink{BG: style.Transparent, FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed,
@@ -176,9 +176,9 @@ func RowStyle(th *style.Theme) style.Style {
 	}
 }
 
-// CardStyle returns how a panel looks whose own style is given, at the level raised unless that has another one. What
-// it is made of shows a tone, and so do its edge and its title, but the text in it is there to be read. A panel that is
-// [style.Plain] has nothing around it either, so that it is in line with what is above and below.
+// CardStyle returns the base style for a panel or card using elevation raised
+// when own.Elevation is unset. Non-solid toned cards keep body text in th.FG for
+// readability, and [style.Plain] cards omit borders and padding.
 func CardStyle(th *style.Theme, own *style.Style, raised style.Elevation) style.Style {
 	s := own.Surface
 	s.Material, s.Elevation = cmp.Or(s.Material, style.Panel), cmp.Or(s.Elevation, raised)
@@ -203,19 +203,20 @@ func CardStyle(th *style.Theme, own *style.Style, raised style.Elevation) style.
 	return look
 }
 
-// Still returns the conditions under which the surface s, which only holds other things, stays as it is while the mouse
-// is over them. A surface lights up by itself.
+// Still returns conditional styles that lock surface s to its resting colors on
+// hover and press, suppressing the runtime's default interactive highlight for
+// non-interactive containers.
 func Still(th *style.Theme, s style.Surface) style.When {
 	if s.Material == style.Plain || s.Material == style.Glass || s.Material == style.Skeleton {
-		return nil // Those have no opaque fill to stay at.
+		return nil // No opaque resting fill to lock.
 	}
 	var rest style.Style
 	rest.BG, rest.FG, rest.Border.Color = th.Paint(s, 0)
 	return style.When{style.Hovered: rest, style.Pressed: rest}
 }
 
-// split takes st apart into two styles: one with the fields that pick copies from its second argument to its first, and
-// one with all others, which drop clears. Conditions go to both sides, each with the fields that are for it.
+// split partitions st into picked (fields copied by pick) and rest (remaining
+// fields after drop), recursively splitting st.When entries into both results.
 func split(st style.Style, pick func(to, from *style.Style), drop func(st *style.Style)) (picked, rest style.Style) {
 	when := st.When
 	st.When = nil
@@ -231,8 +232,8 @@ func split(st style.Style, pick func(to, from *style.Style), drop func(st *style
 	return picked, rest
 }
 
-// SplitOuter takes the style of a component apart whose element is inside of another one: outer is its size and its
-// place among its siblings, for the element around, and inner is all else. The inner one is as wide as the outer one.
+// SplitOuter splits st into outer layout/positioning properties for a wrapper
+// element and inner styling properties for the wrapped control.
 func SplitOuter(st style.Style) (outer, inner style.Style) {
 	outer, inner = split(st, func(to, from *style.Style) {
 		to.Width, to.MinWidth, to.MaxWidth = from.Width, from.MinWidth, from.MaxWidth
@@ -264,8 +265,8 @@ func hiddenOnly(d style.Display) style.Display {
 	return 0
 }
 
-// SplitContent takes the style of a component apart that has something around its children: content is how they are
-// laid out, for the element that they are in, and box is all else.
+// SplitContent splits st into child-layout properties (flex, grid, gap, overflow)
+// for an inner content container and box styling properties for the outer shell.
 func SplitContent(st style.Style) (content, box style.Style) {
 	return split(st, func(to, from *style.Style) {
 		if from.Display != style.DisplayNone {

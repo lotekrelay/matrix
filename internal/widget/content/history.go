@@ -4,7 +4,7 @@ import (
 	"slices"
 )
 
-// stretch is the lines of a log from lo up to hi, by their index.
+// stretch represents a half-open line index range [lo, hi).
 type stretch struct{ lo, hi int }
 
 func countOf(stretches []stretch) (n int) {
@@ -18,16 +18,17 @@ func touches(stretches []stretch, lo, hi int) bool {
 	return slices.ContainsFunc(stretches, func(s stretch) bool { return s.lo < hi && lo < s.hi })
 }
 
-// history is an own copy of the lines of a log, so that a change to them is found even if they are changed in place.
-// It does not change. One that continues another shares what it can with it.
+// history holds an immutable snapshot of log lines so mutations to the caller's
+// slice are still detected. Successive snapshots share their unchanged prefix.
 type history struct {
 	lines []string
-	first int // How many lines were dropped ahead of these. Line i is number first+i for good.
-	start int // The number that counts as the first one, since all lines before it were replaced.
+	first int // total lines dropped from the front; line i has stable sequence number first+i
+	start int // sequence number displayed as line 1 (reset when the entire buffer is replaced)
 }
 
-// follow returns the log with lines as its next content, and those of them that stand where another line has been.
-// Lines that were dropped from the front are recognized by the run of lines that is left.
+// follow produces the next history snapshot for lines and returns the index ranges
+// whose content changed. It detects ring-buffer drops from the front by matching
+// the surviving run of lines.
 func (h *history) follow(lines []string) (next *history, changed []stretch) {
 	dropped := 0
 	changed = compareLines(h.lines, lines)
@@ -49,16 +50,16 @@ func (h *history) follow(lines []string) (next *history, changed []stretch) {
 		return h, nil
 	}
 	if keep < len(own) {
-		own = own[:keep:keep] // An older log still has what comes after.
+		own = own[:keep:keep] // Cap capacity so append does not overwrite older snapshots.
 	}
 	next = &history{lines: append(own, lines[keep:]...), first: h.first + dropped, start: h.start}
 	if countOf(changed) == min(len(h.lines)-dropped, len(lines)) {
-		next.start = next.first // Nothing is left of what was numbered.
+		next.start = next.first // All prior lines were replaced; restart displayed line numbering.
 	}
 	return next, changed
 }
 
-// compareLines returns where lines differ from old, as far as there are both.
+// compareLines returns contiguous index ranges where old and lines differ over their overlapping length.
 func compareLines(old, lines []string) (changed []stretch) {
 	for i := range min(len(old), len(lines)) {
 		if old[i] == lines[i] {
@@ -73,7 +74,7 @@ func compareLines(old, lines []string) (changed []stretch) {
 	return changed
 }
 
-// longestRun returns where in old the longest run of lines is that lines begins with.
+// longestRun returns the index in old where the longest matching prefix of lines starts.
 func longestRun(old, lines []string) (at int) {
 	if len(lines) == 0 {
 		return 0
@@ -84,8 +85,7 @@ func longestRun(old, lines []string) (at int) {
 	if at > 0 && len(compareLines(old[at:], lines)) == 0 {
 		return at
 	}
-	// This is the search by Knuth, Morris and Pratt: back[n-1] is how many of the first n lines are also the last ones
-	// of these, all n aside.
+	// Build the KMP failure table over lines to find the longest prefix match in old.
 	back := make([]int, len(lines))
 	extend := func(n int, line string) int {
 		for n > 0 && (n == len(lines) || lines[n] != line) {

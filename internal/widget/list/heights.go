@@ -2,27 +2,28 @@ package list
 
 import "sort"
 
-// blockSize is how many rows a [block] has.
+// blockSize is the number of rows covered by each [block].
 const blockSize = 1024
 
-// block is the heights of some rows next to each other.
+// block stores the total and optional per-row heights for up to blockSize contiguous rows.
 type block struct {
 	total int
-	each  []int32 // Nil if each has as many lines as the unit.
+	each  []int32 // Nil when every row in the block has the default unit height.
 }
 
-// heights is how many lines each of many rows has. The rows are in blocks, so that a million rows of the same height
-// take no memory of their own, and a row can get another height without the others being looked at.
+// heights tracks line heights for a sequence of rows in fixed-size blocks.
+// Uniform-height blocks allocate no per-row slice, and updating a row updates
+// only its block total.
 type heights struct {
 	count  int
-	unit   int // Lines of a row that nothing else is known about.
+	unit   int // Default height in lines for unmeasured rows.
 	blocks []block
 }
 
-// newHeights returns the heights of count rows, each of unit lines.
+// newHeights allocates a [heights] table for count rows with default height unit.
 func newHeights(count, unit int) *heights { return (&heights{unit: max(unit, 1)}).grow(count) }
 
-// grow returns h with rows of its unit added up to count. The two share the heights that they have in common.
+// grow returns a copy of h extended to count rows using h.unit, sharing existing block slices.
 func (h *heights) grow(count int) *heights {
 	next := &heights{count: count, unit: h.unit, blocks: make([]block, (count+blockSize-1)/blockSize)}
 	copy(next.blocks, h.blocks)
@@ -33,7 +34,7 @@ func (h *heights) grow(count int) *heights {
 	return next
 }
 
-// start returns the lines before row i, which may be the number of rows.
+// start returns the cumulative line offset before row i (i may equal h.count).
 func (h *heights) start(i int) (line int) {
 	at := i / blockSize
 	for _, b := range h.blocks[:at] {
@@ -53,7 +54,7 @@ func (h *heights) start(i int) (line int) {
 	return line
 }
 
-// of returns the height of row i.
+// of returns the height in lines of row i.
 func (h *heights) of(i int) int {
 	if each := h.blocks[i/blockSize].each; each != nil {
 		return int(each[i%blockSize])
@@ -61,7 +62,7 @@ func (h *heights) of(i int) int {
 	return h.unit
 }
 
-// set gives row i another height.
+// set updates the height of row i to lines.
 func (h *heights) set(i, lines int) {
 	b := &h.blocks[i/blockSize]
 	if b.each == nil {
@@ -74,7 +75,7 @@ func (h *heights) set(i, lines int) {
 	b.each[i%blockSize] = int32(lines)
 }
 
-// at returns the row that a line is in, or the closest one.
+// at returns the row containing line, clamped to the valid row range (or -1 if empty).
 func (h *heights) at(line int) int {
 	line = max(line, 0)
 	for i, b := range h.blocks {
@@ -94,25 +95,25 @@ func (h *heights) at(line int) int {
 	return h.count - 1
 }
 
-// group is the rows under a heading.
+// group describes a contiguous range of rows under an optional heading.
 type group struct {
 	title string
-	first int // Its first row.
-	lines int // Lines that this heading and those before it take up, with the space between groups.
+	first int // Index of the group's first row.
+	lines int // Cumulative lines consumed by headings and inter-group gaps up through this group.
 }
 
-// places is where rows and headings are, in lines from the top.
+// places maps between row indices and line offsets, accounting for group headings and gaps.
 type places struct {
 	*heights
-	groups []group // Nil if there are no headings.
+	groups []group // Nil when ungrouped.
 }
 
-// groupOf returns the index of the group that a row is in.
+// groupOf returns the group index containing row.
 func (p *places) groupOf(row int) int {
 	return sort.Search(len(p.groups), func(i int) bool { return p.groups[i].first > row }) - 1
 }
 
-// before returns the lines of the headings above a row.
+// before returns the cumulative heading and gap lines preceding row.
 func (p *places) before(row int) int {
 	if len(p.groups) == 0 {
 		return 0
@@ -120,7 +121,7 @@ func (p *places) before(row int) int {
 	return p.groups[p.groupOf(row)].lines
 }
 
-// top returns the line that group g starts in.
+// top returns the starting line offset of group g, or the total line count when g == len(p.groups).
 func (p *places) top(g int) int {
 	if g == len(p.groups) {
 		return p.total()
@@ -132,10 +133,10 @@ func (p *places) top(g int) int {
 	return top
 }
 
-// line returns the line that a row starts in.
+// line returns the starting line offset of row.
 func (p *places) line(row int) int { return p.start(row) + p.before(row) }
 
-// row returns the row in a line, or for a heading the first row under it. It is -1 if there are none.
+// row returns the row at line, mapping headings to their first row, or -1 when empty.
 func (p *places) row(line int) int {
 	if p.count == 0 || len(p.groups) == 0 {
 		return p.at(line)
@@ -148,7 +149,7 @@ func (p *places) row(line int) int {
 	return min(max(p.at(line-p.groups[g].lines), p.groups[g].first), last)
 }
 
-// total returns the number of lines.
+// total returns the total height in lines, including all headings and gaps.
 func (p *places) total() int {
 	total := p.start(p.count)
 	if n := len(p.groups); n > 0 {

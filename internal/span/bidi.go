@@ -8,7 +8,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Direction returns the direction of the first character of s that has one, or [style.DirLTR].
+// Direction returns the text direction of the first strong directional rune in
+// s, defaulting to [style.DirLTR].
 func Direction(s string) style.TextDirection { return directionOf(uni.BaseLevel(s)) }
 
 func directionOf(level uint8) style.TextDirection {
@@ -18,8 +19,10 @@ func directionOf(level uint8) style.TextDirection {
 	return style.DirLTR
 }
 
-// Reorder returns bidirectional text in the order that it is shown in, and the direction that it has. It orders each
-// paragraph on its own. With [style.DirAuto] each has its own direction, and the first one's is returned.
+// Reorder converts logical spans to visual left-to-right display order and
+// returns the resolved paragraph direction. Each paragraph is reordered
+// independently. With [style.DirAuto], each paragraph resolves its own
+// direction and the first paragraph's direction is returned.
 func Reorder[S Of](spans []S, dir style.TextDirection) ([]S, style.TextDirection) {
 	if dir != style.DirRTL && !slices.ContainsFunc(spans, func(s S) bool { return uni.HasRTL(span(s).Text) }) {
 		return spans, style.DirLTR
@@ -27,14 +30,14 @@ func Reorder[S Of](spans []S, dir style.TextDirection) ([]S, style.TextDirection
 	type cluster struct {
 		text  string
 		first rune
-		at    int // Where it begins in its paragraph,
-		span  int // and the span that it begins in.
+		at    int // Byte offset within the current paragraph.
+		span  int // Index of the source span containing the cluster start.
 	}
 	text := join(spans)
 	var out joiner[S]
 	var clusters []cluster
 	resolved := style.DirInherit
-	start := 0 // Where the open paragraph begins in text.
+	start := 0 // Byte offset of the current paragraph in text.
 	show := func(end int) {
 		if start == end {
 			return
@@ -61,7 +64,7 @@ func Reorder[S Of](spans []S, dir style.TextDirection) ([]S, style.TextDirection
 		clusters = clusters[:0]
 	}
 
-	in, from := 0, 0 // The span that the next cluster begins in, and where that one begins.
+	in, from := 0, 0 // Current span index and its starting byte offset in text.
 	for at, state := 0, -1; at < len(text); {
 		var c cluster
 		c.text, _, _, state = uni.NextCluster(text[at:], state)

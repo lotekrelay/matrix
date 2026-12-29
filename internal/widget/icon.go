@@ -1,9 +1,9 @@
 package widget
 
-// Icon is component.Icon, which converts to it.
+// Icon mirrors component.Icon and is directly convertible to it.
 type Icon string
 
-// Icons that components of the kit use by themselves. They are those of package component.
+// Built-in icon identifiers matching the constants in package component.
 const (
 	iconClose        Icon = ":close:"
 	IconCheck        Icon = ":check:"
@@ -31,7 +31,7 @@ var glyphs = map[Icon]string{
 	IconUp:           "↑",
 }
 
-// Glyph returns the characters that i is drawn with in Text Mode: those of a built-in icon, or else i itself.
+// Glyph returns the Text Mode glyph for a built-in icon, or string(i) if i is not built in.
 func (i Icon) Glyph() string {
 	if glyph, ok := glyphs[i]; ok {
 		return glyph

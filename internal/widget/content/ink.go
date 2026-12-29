@@ -8,13 +8,13 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// solidInk returns the ink of text on the full color of tone, which it can be read on.
+// solidInk returns foreground and background ink for text painted on a solid tone surface.
 func solidInk(th *style.Theme, tone style.Tone) style.Ink {
 	fill, ink, _ := th.Paint(style.Surface{Material: style.Solid, Tone: tone}, 0)
 	return style.Ink{FG: ink, BG: fill}
 }
 
-// markLine lays ranges over the spans of a line. Those that come without an ink get that of a match.
+// markLine overlays highlight ranges onto spans. Ranges with a zero Ink use the warning match highlight.
 func markLine(th *style.Theme, spans []text.Span, ranges []text.Range) []text.Span {
 	if len(ranges) == 0 {
 		return spans
@@ -40,7 +40,7 @@ func markLine(th *style.Theme, spans []text.Span, ranges []text.Range) []text.Sp
 	return marked
 }
 
-// plain returns the text of spans.
+// plain concatenates the text of spans without styling.
 func plain(spans []text.Span) string {
 	if len(spans) == 1 {
 		return spans[0].Text
@@ -52,7 +52,7 @@ func plain(spans []text.Span) string {
 	return sb.String()
 }
 
-// joinLines returns lines as the spans of a single text.
+// joinLines flattens lines into a single span slice separated by newlines.
 func joinLines(lines [][]text.Span) []text.Span {
 	count := len(lines)
 	for _, line := range lines {
@@ -68,12 +68,11 @@ func joinLines(lines [][]text.Span) []text.Span {
 	return joined
 }
 
-// breaks reports whether lines that do not fit go on in the next row.
+// breaks reports whether wrap can split a single line across multiple rows.
 func breaks(wrap style.TextWrap) bool { return wrap == style.WrapWord || wrap == style.WrapChar }
 
-// paperStyle returns how a surface looks that code is on: sunk into the page, and without any reaction to the mouse.
-// It begins and ends half a row in, as a block of code on a page has space around it. Where space is short, it is the
-// lines of the code alone.
+// paperStyle returns the default recessed, non-interactive surface style for code and diff blocks.
+// It adds a half-row pad border except in compact density or on plain surfaces.
 func paperStyle(th *style.Theme, s style.Surface) style.Style {
 	if s.Material == style.MaterialAuto {
 		s.Material = style.Panel
@@ -91,7 +90,7 @@ func paperStyle(th *style.Theme, s style.Surface) style.Style {
 	return look
 }
 
-// paperColor returns what the surface of a component is filled with whose own style is given.
+// paperColor resolves the effective background color for a component using paperStyle.
 func paperColor(th *style.Theme, own *style.Style) style.Color {
 	if own.BG != style.NoColor {
 		return own.BG
@@ -100,15 +99,14 @@ func paperColor(th *style.Theme, own *style.Style) style.Color {
 	return fill
 }
 
-// numberInk returns the ink of line numbers.
 func numberInk(th *style.Theme) style.Ink { return style.Ink{FG: th.FGDisabled} }
 
-// rail returns the style of a column that stands before text, and keeps off it by its space alone.
+// rail returns the style for a non-selectable gutter column padded on the right.
 func rail(*style.Theme) style.Style {
 	return style.Style{FlexShrink: style.Off, Padding: style.Edges{Right: 2}, Ornament: style.On}
 }
 
-// digits returns how many characters the decimal n has.
+// digits returns the base-10 digit count of non-negative n.
 func digits(n int) int {
 	count := 1
 	for ; n >= 10; n /= 10 {

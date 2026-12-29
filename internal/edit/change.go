@@ -5,8 +5,8 @@ import (
 	"unicode"
 )
 
-// Type puts text that was typed in place of the selection, or at the caret. If the rules have no room for all of it, it
-// does nothing.
+// Type inserts typed text at the caret, replacing any active selection.
+// If [Rules] do not permit the entire text, Type does nothing.
 func (e *Editor) Type(text string) {
 	from, to := e.selected()
 	if e.single {
@@ -17,8 +17,8 @@ func (e *Editor) Type(text string) {
 	e.change(from, to, text, true, runType)
 }
 
-// Newline breaks the line at the caret, if the rules have room for another one. It reports whether there can be line
-// breaks at all.
+// Newline inserts a line break at the caret (replacing any selection) if [Rules] allow it.
+// It returns false in single-line mode and true otherwise.
 func (e *Editor) Newline() bool {
 	if e.single {
 		return false
@@ -28,9 +28,9 @@ func (e *Editor) Newline() bool {
 	return true
 }
 
-// Paste puts as much of text from the clipboard as the rules have room for in place of the selection, or at the caret,
-// without control characters. In a single line, a space takes the place of a tab, and of a line break between two
-// lines.
+// Paste sanitizes clipboard text (stripping control characters) and inserts as much of it as
+// [Rules] allow at the caret, replacing any selection. In single-line mode, tabs and internal
+// line breaks are converted to spaces.
 func (e *Editor) Paste(text string) {
 	if text = e.clean(text); text != "" {
 		e.Insert(text)
@@ -56,15 +56,16 @@ func (e *Editor) clean(text string) string {
 	}, text)
 }
 
-// Insert puts as much of text as the rules have room for in place of the selection, or at the caret. With an empty text
-// it deletes the selection.
+// Insert replaces the selection (or inserts at the caret) with as much of text as [Rules] allow.
+// Passing an empty string deletes the selection.
 func (e *Editor) Insert(text string) {
 	from, to := e.selected()
 	e.change(from, to, text, false, runNone)
 }
 
-// Replace puts as much of text as the rules have room for in place of the bytes from start up to end, and the caret
-// after it. Characters that are only partly between the two are replaced as a whole.
+// Replace substitutes byte range [start, end) with as much of text as [Rules] allow and places
+// the caret after the inserted text. Grapheme clusters partially intersecting [start, end) are
+// replaced in full.
 func (e *Editor) Replace(start, end int, text string) {
 	from, to := e.snap(start), e.snap(end)
 	if end <= start {
@@ -75,8 +76,8 @@ func (e *Editor) Replace(start, end int, text string) {
 	e.change(from, to, text, false, runNone)
 }
 
-// Adopt replaces the value with what an external editor has made of it. Many of those put a line break at the end of a
-// text, which is dropped if the value has none.
+// Adopt replaces the value with text returned from an external editor.
+// A trailing newline added by the external editor is stripped unless the current value already ends with one.
 func (e *Editor) Adopt(text string) {
 	text, value := unixBreaks(text), unixBreaks(e.value)
 	if !strings.HasSuffix(value, "\n") {
@@ -87,8 +88,9 @@ func (e *Editor) Adopt(text string) {
 	}
 }
 
-// Delete deletes the selection, or if there is none, what is between the caret and where a motion takes it. A word does
-// not reach beyond the line: at the edge of that, only the line break goes. The same is true of the end of the line.
+// Delete removes the active selection, or if none exists, the text between the caret and the
+// destination of motion m. Word and line-end motions do not cross line boundaries; at a line
+// edge, they delete only the adjacent line break.
 func (e *Editor) Delete(m Motion) {
 	from, to := e.selected()
 	kind := runNone
@@ -121,8 +123,8 @@ func (e *Editor) deleteTo(m Motion) int {
 	return e.target(m)
 }
 
-// change puts text, or as much of it as the rules allow, in place of the bytes from one place to another, and the caret
-// after it. If whole is true, text that does not fit changes nothing.
+// change replaces byte range [from, to) with text (truncated to fit e.rules unless whole is true)
+// and moves the caret to the end of the inserted text.
 func (e *Editor) change(from, to int, text string, whole bool, kind run) {
 	if e.rules.ReadOnly {
 		return
@@ -138,7 +140,7 @@ func (e *Editor) change(from, to int, text string, whole bool, kind run) {
 		if now.returns {
 			from, to = len(unixBreaks(now.value[:from])), len(unixBreaks(now.value[:to]))
 			now = newContent(unixBreaks(now.value), false)
-			now.length, now.measured = e.length, e.measured // A \r\n is one character as well.
+			now.length, now.measured = e.length, e.measured // CRLF and LF both count as one cluster.
 		}
 	}
 	fit := now.limit(e.rules, from, to, text)
@@ -155,7 +157,7 @@ func (e *Editor) change(from, to int, text string, whole bool, kind run) {
 	}
 	before := e.content
 	e.content = now.splice(from, to, fit)
-	// What was put in can have become one character with what follows.
+	// Inserted bytes may combine into a single grapheme cluster with trailing text.
 	at := e.snap(from + len(fit))
 	after := selection{at, at}
 	if before.returns && !e.single {

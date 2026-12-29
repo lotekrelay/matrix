@@ -12,63 +12,64 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// CanvasProps are the props of a [Canvas].
+// CanvasProps configures a [Canvas].
 type CanvasProps struct {
 	Props
-	Cells  func(b *graphics.Buffer)       // Draws it in Text Mode.
-	Pixels func(fb *graphics.Framebuffer) // Draws it in Pixel Mode. Without Cells, Text Mode shows this as characters.
-	Deps   state.Deps                     // When to draw it again, other than for a new size or theme.
-	Detail graphics.Detail                // What to favor when Text Mode shows Pixels.
+	Cells  func(b *graphics.Buffer)       // Draws into the cell buffer in Text Mode.
+	Pixels func(fb *graphics.Framebuffer) // Draws into the framebuffer in Pixel Mode. When Cells is nil, Text Mode renders this output as characters.
+	Deps   state.Deps                     // Extra dependencies that trigger a redraw in addition to size and theme changes.
+	Detail graphics.Detail                // Detail mode used when converting Pixels output for Text Mode.
 }
 
-// Canvas is an element to draw on by hand. Start with Cells: Text Mode is what most users see.
+// Canvas renders custom graphics drawn by caller-supplied callbacks. Implement Cells first, since most users view Text
+// Mode.
 func Canvas(props CanvasProps) *element.Element {
 	return draw.Canvas(draw.CanvasProps{
 		Props: widget.Props(props.Props), Cells: props.Cells, Pixels: props.Pixels, Deps: props.Deps, Detail: props.Detail,
 	})
 }
 
-// ImageProps are the props of an [Image]. The Label describes it to those who cannot see it.
+// ImageProps configures an [Image]. Use Label to provide alternative text for accessibility.
 type ImageProps struct {
 	Props
-	Source image.Image     // The image.
-	Fit    graphics.Fit    // How to fit it into a space of another shape.
-	Detail graphics.Detail // What Text Mode favors.
+	Source image.Image     // Image to display.
+	Fit    graphics.Fit    // Scaling and cropping mode when aspect ratios differ.
+	Detail graphics.Detail // Detail mode used in Text Mode.
 }
 
-// Image shows an image.
+// Image renders an [image.Image].
 func Image(props ImageProps) *element.Element {
 	return draw.Image(draw.ImageProps{
 		Props: widget.Props(props.Props), Source: props.Source, Fit: props.Fit, Detail: props.Detail,
 	})
 }
 
-// ShaderProps are the props of a [Shader].
+// ShaderProps configures a [Shader].
 type ShaderProps struct {
 	Props
-	Sample func(at graphics.Vec, elapsed time.Duration) style.Color // Returns the color at a point between (0, 0) and (1, 1).
-	Every  time.Duration                                            // Time between frames; zero draws a single one.
-	Detail graphics.Detail                                          // What Text Mode favors.
+	Sample func(at graphics.Vec, elapsed time.Duration) style.Color // Computes the color at normalized coordinates in [0, 1] x [0, 1].
+	Every  time.Duration                                            // Frame interval; zero renders a single static frame.
+	Detail graphics.Detail                                          // Detail mode used in Text Mode.
 }
 
-// Shader is an image computed point by point.
+// Shader renders a procedural image evaluated per pixel by Sample.
 func Shader(props ShaderProps) *element.Element {
 	return draw.Shader(draw.ShaderProps{
 		Props: widget.Props(props.Props), Sample: props.Sample, Every: props.Every, Detail: props.Detail,
 	})
 }
 
-// PlotProps are the props of a [Plot].
+// PlotProps configures a [Plot].
 type PlotProps struct {
 	Props
-	Values   []float64       // Values from left to right. NaN and infinities leave gaps.
-	Color    style.Color     // Color of the line; unset goes by the Tone.
-	Fill     style.Color     // Color of the area below the line; unset leaves it empty.
-	Selected state.Prop[int] // Index of the value under the cursor.
-	Detail   graphics.Detail // What Text Mode favors.
+	Values   []float64       // Data points ordered left to right; NaN and infinite values produce gaps.
+	Color    style.Color     // Line color; defaults to the active Tone.
+	Fill     style.Color     // Fill color beneath the line; unset leaves the area unfilled.
+	Selected state.Prop[int] // Index of the highlighted data point under the cursor.
+	Detail   graphics.Detail // Detail mode used in Text Mode.
 }
 
-// Plot is a line chart with a cursor to read values with, which the mouse and the arrow keys move.
+// Plot renders a line chart with an interactive cursor controlled by the mouse and arrow keys.
 func Plot(props PlotProps) *element.Element {
 	return draw.Plot(draw.PlotProps{
 		Props: widget.Props(props.Props), Values: props.Values, Color: props.Color, Fill: props.Fill,

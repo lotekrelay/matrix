@@ -1,7 +1,9 @@
-// Package uni reads text the way a terminal shows it: grapheme cluster by grapheme cluster, each a number of cells
-// wide. It knows where lines can break, where words begin and end, and in what order bidirectional text is shown.
+// Package uni provides terminal-oriented Unicode text primitives: grapheme
+// cluster iteration and cell widths, line wrapping, word boundaries,
+// case-folded search, and UAX #9 bidirectional ordering.
 //
-// Nothing here knows about escape sequences; package ansi takes those out of a text.
+// Functions in this package operate on plain text; callers must strip or parse
+// ANSI escape sequences with package ansi first.
 package uni
 
 import (
@@ -10,17 +12,18 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-// TabWidth is the number of cells from one tab stop to the next.
+// TabWidth is the default tab stop interval in cells.
 const TabWidth = 4
 
-// TabStop returns the number of cells that a tab in column col takes up if there is a stop at every multiple of tab.
+// TabStop returns the cell width of a tab at column col for tab stops every tab cells.
 func TabStop(col, tab int) int {
 	tab = max(1, tab)
 	return tab - col%tab
 }
 
-// NextCluster returns the first grapheme cluster of s, what follows it, and the number of cells the cluster takes up.
-// The state is -1 for the start of a text, and the one returned for what follows.
+// NextCluster returns the leading grapheme cluster of s, the remaining suffix,
+// the cluster's cell width, and the updated parser state. Pass state -1 at the
+// start of a string and pass newState to subsequent calls.
 func NextCluster(s string, state int) (cluster, rest string, width, newState int) {
 	if size := narrowPrefix(s); size > 0 {
 		return s[:size], s[size:], 1, -1
@@ -28,7 +31,7 @@ func NextCluster(s string, state int) (cluster, rest string, width, newState int
 	return uniseg.FirstGraphemeClusterInString(s, state)
 }
 
-// Width returns the number of cells that s takes up.
+// Width returns the display width of s in terminal cells.
 func Width(s string) int {
 	if w, ok := NarrowWidth(s); ok {
 		return w
@@ -36,8 +39,8 @@ func Width(s string) int {
 	return uniseg.StringWidth(s)
 }
 
-// NarrowWidth is a fast [Width] for text in which every character is a cluster of its own and one cell wide. It is
-// false for any other text.
+// NarrowWidth computes [Width] on a fast path when every rune in s is a
+// standalone single-cell character, returning ok=false otherwise.
 func NarrowWidth(s string) (width int, ok bool) {
 	for i := 0; i < len(s); {
 		if c := s[i]; c < utf8.RuneSelf {
@@ -57,7 +60,8 @@ func NarrowWidth(s string) (width int, ok bool) {
 	return width, true
 }
 
-// Cut returns as much of the start of s as fits in width cells, and how many of them it takes up.
+// Cut returns the longest cluster-aligned prefix of s that fits within width
+// cells, along with its cell width.
 func Cut(s string, width int) (head string, taken int) {
 	rest := s
 	for state := -1; rest != ""; {
@@ -71,8 +75,8 @@ func Cut(s string, width int) (head string, taken int) {
 	return s[:len(s)-len(rest)], taken
 }
 
-// ClusterAt returns where the grapheme cluster that holds the byte at offset starts and ends. From the end of s on,
-// both are len(s).
+// ClusterAt returns the byte range [start, end) of the grapheme cluster
+// containing byte offset. For offset >= len(s), both values are len(s).
 func ClusterAt(s string, offset int) (start, end int) {
 	if offset >= len(s) {
 		return len(s), len(s)
@@ -91,20 +95,20 @@ func ClusterAt(s string, offset int) (start, end int) {
 	return start, end
 }
 
-// PrevCluster returns the last cluster boundary of s before offset, or 0.
+// PrevCluster returns the last grapheme cluster boundary in s before offset, or 0.
 func PrevCluster(s string, offset int) int {
 	start, _ := ClusterAt(s, min(offset, len(s))-1)
 	return start
 }
 
-// NextClusterOffset returns the first cluster boundary of s after offset, or len(s).
+// NextClusterOffset returns the first grapheme cluster boundary in s after offset, or len(s).
 func NextClusterOffset(s string, offset int) int {
 	_, end := ClusterAt(s, offset)
 	return end
 }
 
-// certainBoundary returns a cluster boundary at or before offset that shows from the two characters around it alone, so
-// that finding a cluster does not take reading s from its start.
+// certainBoundary scans backward from offset to a guaranteed cluster boundary
+// determined solely from adjacent runes, avoiding a full scan from index 0.
 func certainBoundary(s string, offset int) int {
 	for offset > 0 && !utf8.RuneStart(s[offset]) {
 		offset--
@@ -123,8 +127,9 @@ func certainBoundary(s string, offset int) int {
 
 func isPrintable(c byte) bool { return c >= 0x20 && c < 0x7f }
 
-// narrowPrefix returns the length of the first character of s if that and the one after it are narrow, and otherwise 0:
-// what follows a character decides whether its cluster ends there.
+// narrowPrefix returns the byte length of the first rune in s if both it and
+// the following rune are guaranteed standalone single-cell characters (or if it
+// is at the end of s), and 0 otherwise.
 func narrowPrefix(s string) int {
 	if s == "" {
 		return 0
@@ -147,7 +152,8 @@ func narrowPrefix(s string) int {
 	return size
 }
 
-// isNarrow reports whether r is sure to be one cell wide and to be a cluster of its own beside others like it.
+// isNarrow reports whether r is guaranteed to have width 1 and never combine
+// with adjacent narrow runes.
 func isNarrow(r rune) bool {
 	switch {
 	case r < 0x7f:
@@ -184,24 +190,27 @@ func isNarrow(r rune) bool {
 	return false
 }
 
-// NeverBinds reports whether r is sure not to share a cluster with a neighbor of which the same is true, other than in
-// a \r\n. It is a fast test that is false for some characters that do not bind either; see [BindMemo].
+// NeverBinds reports whether r is known not to join into a grapheme cluster
+// with another non-binding rune (excluding "\r\n"). This is a conservative fast
+// path that may return false for some non-binding runes; see [BindMemo].
 func NeverBinds(r rune) bool {
 	return r < 0x300 || (r >= 0x370 && r < 0x483) || (r >= 0x2100 && r < 0x2c00) ||
 		(r >= 0x3400 && r < 0xa000) || (r >= 0xac00 && r < 0xd7a4) || (r >= 0xe000 && r < 0xf900) ||
 		(r >= 0xff61 && r < 0xffa0) || (r >= 0x1f300 && r < 0x1f3fb) || (r >= 0x1f400 && r < 0x1fc00)
 }
 
-// BindMemo remembers which characters bind to a neighbor. Its zero value is ready to use.
+// BindMemo caches whether runes can combine into a grapheme cluster with an
+// adjacent rune. Its zero value is ready to use.
 type BindMemo [1024]uint32
 
-// Binds reports whether r can become one cluster with a letter before or after it, as combining marks and joiners do.
-// A terminal may then draw it into the cell beside its own.
+// Binds reports whether r can combine into a grapheme cluster with an adjacent
+// rune (such as combining marks, joiners, or Hangul jamo), causing a terminal
+// to render it into a neighboring cell.
 func (m *BindMemo) Binds(r rune) bool {
 	switch {
 	case NeverBinds(r):
 		return false
-	case r >= 0x1160 && r < 0x1200, r >= 0xd7b0 && r < 0xd800: // Hangul vowels and finals bind to other jamo only.
+	case r >= 0x1160 && r < 0x1200, r >= 0xd7b0 && r < 0xd800: // Hangul V/T jamo bind only to jamo, not to 'a'.
 		return true
 	}
 	slot := &m[r&1023]

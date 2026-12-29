@@ -16,20 +16,20 @@ import (
 )
 
 const (
-	selectRows  = 7  // Options of a select that show at the most.
-	valueCells  = 20 // Cells for the label in a select at the least, where it does not get all there is,
-	valueLimit  = 40 // and at the most.
-	optionExtra = 7  // Cells that a row has around its item: the frame, two marks, the padding and the scrollbar.
+	selectRows  = 7  // Maximum visible options in the dropdown menu.
+	valueCells  = 20 // Minimum intrinsic width in cells for the selected-value display.
+	valueLimit  = 40 // Maximum intrinsic width in cells for the selected-value display.
+	optionExtra = 7  // Horizontal overhead per option row: frame, check/icon marks, padding, and scrollbar.
 )
 
-// SelectProps are the props of a component.Select.
+// SelectProps holds the props for component.Select.
 type SelectProps[T comparable, C any, E widget.EntryShape[C]] struct {
 	widget.Field[T]
 	Choices[T, C, E]
 	Placeholder string
 }
 
-// Select is component.Select.
+// Select renders a component.Select.
 func Select[T comparable, C any, E widget.EntryShape[C]](p SelectProps[T, C, E]) *element.Element {
 	return widget.Render("Select", p.Key, renderSelect[T, C, E], p)
 }
@@ -67,7 +67,7 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 
 	listed := options
 	if !open {
-		listed = source{} // There is no need to look at any of them.
+		listed = source{} // Skip filtering and ranking while the dropdown is closed.
 	}
 	r := useRows(c, listed, &p.Filter, query.Get(), open && p.OnCustom != nil)
 	at := r.at(marked, chosen)
@@ -118,7 +118,8 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 				find(ev, content, chosen)
 			}
 		case !open || p.Filter.Show:
-			// The runtime clicks for Enter and Space, and an open search field has the keys itself.
+			// Closed selects rely on default click activation for Enter/Space;
+			// open filterable selects handle keys in the search input.
 		case widget.IsKey(ev, event.KeyEnter), space && !ahead.isActive(ev.TimeStamp):
 			widget.Take(ev)
 			if !ev.Repeat {
@@ -130,14 +131,14 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 			widget.Take(ev)
 			find(ev, content, r.index(at))
 		case ev.Mod == 0:
-			widget.Take(ev) // While the list is open, what is behind it does not get its keys.
+			widget.Take(ev) // Swallow unhandled keys while the dropdown is open.
 		}
 	}
 	k.Keys(keys)
 	left := k.OnBlur
 	k.OnBlur = func(ev *event.FocusEvent) {
 		if open && p.Filter.Show {
-			return // The focus has gone to the search field, which is a part of the control.
+			return // Focus moved into the embedded search input; keep the menu open.
 		}
 		left(ev)
 		show(false)
@@ -182,33 +183,34 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 		FlexDirection: style.Row, Gap: 1, FlexGrow: 1, Width: style.Cells(width), MinWidth: style.Zero,
 	}}, icon, label), widget.Text(chevron.Glyph(), style.Style{
 		Ink: arrow, FlexShrink: style.Off,
-		When: style.When{style.Disabled: {Ink: style.Ink{FG: th.FGDisabled}}}, // Also if something around it is.
+		When: style.When{style.Disabled: {Ink: style.Ink{FG: th.FGDisabled}}}, // Inherit disabled styling from ancestors too.
 	}))
 	return k.Frame(overlay.Popover(overlay.PopoverProps{
 		Props: popover, Open: state.Bind(open, show), Content: panel, NonModal: !p.Filter.Show,
 	}, trigger))
 }
 
-// selectMenu is the props of the list of a select that is open.
+// selectMenu holds props for an open [Select] dropdown menu.
 type selectMenu struct {
 	*rows
 	filter   *widget.Filter
-	field    state.Binding[string] // The query, for the search field.
+	field    state.Binding[string] // Search input binding that resets highlight on edit.
 	query    state.Binding[string]
 	marked   string
 	mark     func(key string)
 	handle   *state.RefObject[*element.Host]
-	measured bool // Every option has a single line.
+	measured bool // True when using default single-line option rendering.
 	tone     style.Tone
 	id       string
 	label    string
 	close    func()
-	enter    func() // Takes the row that is marked.
+	enter    func() // Selects the currently highlighted row.
 	take     func(f list.Ranked)
 	draw     func(f list.Ranked, s style.State) element.Node
 }
 
-// panel returns the props of the popover with the menu, which is as wide as the select or as its widest option.
+// panel builds popover props sized to at least the trigger width and, when
+// measured, wide enough for the longest option or group heading.
 func (m *selectMenu) panel(c *state.Ctx, well *state.RefObject[*element.Host]) (p widget.Props) {
 	p.ID, p.Label = widget.SuffixID(m.id, "menu"), m.label
 	p.Padding, p.Tone = style.XY(0, 0), m.tone
@@ -260,7 +262,7 @@ func renderSelectMenu(c *state.Ctx, m selectMenu) element.Node {
 	room := list.Lines(th, selectRows, 0, 1)
 	look := style.Style{MaxHeight: style.Cells(room), FlexGrow: -1}
 	if m.measured {
-		// The panel keeps its height while the user types, so that nothing jumps.
+		// Fix height to the unfiltered option count so the popover does not jump while filtering.
 		lines := m.lines(th)
 		if m.filter.Loading && !m.filter.Show {
 			lines++

@@ -72,11 +72,11 @@ func lexJSON(lines []string) [][]token {
 	return out
 }
 
-// matchYAMLBlockScalarHeader reports whether s starts (after optional leading spaces/tabs)
-// with a valid YAML 1.2 block scalar header such as |, >, |-, |+, |2, >2, |-2, |+2, |2-,
-// >2+, followed only by end-of-line or whitespace (and an optional # comment).
-// Returns the byte offset of the header token [hdrStart, hdrEnd) relative to s and any
-// explicit indentation indicator (1..9, or 0 if omitted).
+// matchYAMLBlockScalarHeader reports whether s starts (after optional spaces or tabs)
+// with a YAML 1.2 block scalar header (such as |, >, |-, |+, |2, >2, |-2, or |2-)
+// followed only by end-of-line or whitespace and an optional # comment.
+// It returns the header byte range [hdrStart, hdrEnd) within s and any explicit
+// indentation indicator (1..9, or 0 if omitted).
 func matchYAMLBlockScalarHeader(s string) (hdrStart, hdrEnd, explicitIndent int, ok bool) {
 	i := skipSpaces(s, 0)
 	if i >= len(s) || (s[i] != '|' && s[i] != '>') {
@@ -253,8 +253,8 @@ func lexYAML(lines []string) [][]token {
 }
 
 // scanTOMLTableHeader parses a line-leading TOML [table] or [[array_of_tables]] header
-// starting at line[lead] == '['. It rejects array syntax (commas, trailing tokens after ']')
-// and correctly handles quoted keys containing ']'.
+// starting at line[lead] == '['. It rejects array syntax (commas or trailing tokens after ']')
+// and handles quoted keys containing ']'.
 func scanTOMLTableHeader(line string, lead int) (int, bool) {
 	n := len(line)
 	if lead >= n || line[lead] != '[' {

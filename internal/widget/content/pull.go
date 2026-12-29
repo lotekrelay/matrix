@@ -10,18 +10,18 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// pullTime is the time between two steps of a selection that is held past an edge.
+// pullTime is the auto-scroll interval while dragging a selection past a container edge.
 const pullTime = 50 * time.Millisecond
 
-// pull has a selection go on while the mouse holds it past the edge of what scrolls. A mouse that rests there is not
-// heard of.
+// pull drives edge auto-scrolling while a selection drag is held outside a scroll container,
+// since a stationary pointer emits no further move events.
 type pull struct {
-	to  func(at style.Point) // The mouse has moved to a cell of the screen with the selection held.
-	end func()               // It has let go.
+	to  func(at style.Point) // updates the held pointer position during a drag
+	end func()               // stops auto-scrolling on mouse release
 }
 
-// usePull returns the pull for a selection in what the function node returns, which may be nil. After each step it
-// calls goOn with the cell that the mouse is on.
+// usePull manages edge auto-scrolling for the node returned by node (which may be nil).
+// After each scroll step, it calls goOn with the current pointer cell.
 func usePull(c *state.Ctx, node func() *dom.Node, goOn func(at style.Point)) pull {
 	pulling, setPulling := state.UseState(c, false)
 	held := state.UseRef(c, style.Point{})

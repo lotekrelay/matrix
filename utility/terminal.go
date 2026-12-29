@@ -7,7 +7,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Terminal is a terminal in memory. It records what it is told, and has everything that an [app.Terminal] can have.
+// Terminal is an in-memory test double implementing [app.Terminal], [app.CapabilityNegotiator], [app.ModeSetter], and
+// [app.ClipboardAccess].
 type Terminal struct{ t *term.Terminal }
 
 var (
@@ -17,17 +18,17 @@ var (
 	_ app.ClipboardAccess      = (*Terminal)(nil)
 )
 
-// NewTerminal returns a terminal of the given size, or of 80 by 24 cells if it is empty.
+// NewTerminal returns an in-memory [Terminal] sized to size, defaulting to 80x24 if size is empty.
 func NewTerminal(size style.Size) *Terminal {
 	return &Terminal{term.New(size)}
 }
 
-// EnterRaw puts t in raw mode.
+// EnterRaw switches t into raw mode.
 func (t *Terminal) EnterRaw() error {
 	return t.t.EnterRaw()
 }
 
-// Restore takes t out of raw mode.
+// Restore exits raw mode.
 func (t *Terminal) Restore() error {
 	return t.t.Restore()
 }
@@ -37,87 +38,87 @@ func (t *Terminal) Raw() bool {
 	return t.t.Raw()
 }
 
-// SetModes puts t in modes.
+// SetModes sets the active terminal modes on t.
 func (t *Terminal) SetModes(modes app.Modes) {
 	t.t.SetModes(modes)
 }
 
-// Modes returns the modes that t is in.
+// Modes returns the currently active terminal modes on t.
 func (t *Terminal) Modes() app.Modes {
 	return t.t.Modes()
 }
 
-// Size returns the number of cells.
+// Size returns t's current dimensions in cells.
 func (t *Terminal) Size() (style.Size, error) {
 	return t.t.Size()
 }
 
-// SetSize gives t another size and reports it.
+// SetSize updates t's dimensions and emits a resize event.
 func (t *Terminal) SetSize(size style.Size) {
 	t.t.SetSize(size)
 }
 
-// ResizeCh delivers every new size.
+// ResizeCh returns the channel delivering resize events for t.
 func (t *Terminal) ResizeCh() <-chan event.ResizeEvent {
 	return t.t.ResizeCh()
 }
 
-// Capabilities returns what t can do.
+// Capabilities returns t's configured terminal capabilities.
 func (t *Terminal) Capabilities() app.Capabilities {
 	return t.t.Capabilities()
 }
 
-// ApplyCapabilities has t be able to do what caps says.
+// ApplyCapabilities updates t's reported terminal capabilities to caps.
 func (t *Terminal) ApplyCapabilities(caps app.Capabilities) {
 	t.t.ApplyCapabilities(caps)
 }
 
-// PushInput has data be read next.
+// PushInput queues data to be returned by subsequent [Terminal.Read] calls.
 func (t *Terminal) PushInput(data []byte) {
 	t.t.PushInput(data)
 }
 
-// Read reads what was pushed. It returns [io.EOF] when t is closed and nothing is left.
+// Read reads queued input bytes. It returns [io.EOF] after t is closed and the queue is drained.
 func (t *Terminal) Read(p []byte) (int, error) {
 	return t.t.Read(p)
 }
 
-// Write records p, and pushes what the function given to [Terminal.Respond] answers.
+// Write records p to the output buffer and feeds any reply from [Terminal.Respond] back into the input queue.
 func (t *Terminal) Write(p []byte) (int, error) {
 	return t.t.Write(p)
 }
 
-// Respond has fn answer everything that is written.
+// Respond installs a callback that generates terminal replies for each [Terminal.Write] call.
 func (t *Terminal) Respond(fn func(written []byte) []byte) {
 	t.t.Respond(fn)
 }
 
-// Output returns everything that was written since the last [Terminal.TakeOutput].
+// Output returns all bytes written since the last [Terminal.TakeOutput] call without clearing the buffer.
 func (t *Terminal) Output() string {
 	return t.t.Output()
 }
 
-// TakeOutput returns what [Terminal.Output] does and forgets it.
+// TakeOutput returns all buffered output bytes and clears the buffer.
 func (t *Terminal) TakeOutput() string {
 	return t.t.TakeOutput()
 }
 
-// Title returns the title of the window.
+// Title returns the last window title set via escape sequences.
 func (t *Terminal) Title() string {
 	return t.t.Title()
 }
 
-// ReadClipboard returns the text on the clipboard.
+// ReadClipboard returns the current simulated clipboard text.
 func (t *Terminal) ReadClipboard() (string, error) {
 	return t.t.ReadClipboard()
 }
 
-// WriteClipboard puts text on the clipboard.
+// WriteClipboard stores text in the simulated clipboard.
 func (t *Terminal) WriteClipboard(text string) error {
 	return t.t.WriteClipboard(text)
 }
 
-// Close ends the input of t.
+// Close closes t's input stream.
 func (t *Terminal) Close() error {
 	return t.t.Close()
 }

@@ -13,8 +13,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Window is what a component asks of the terminal while it is mounted. It is the props of an element: give it to
-// element.New. The fields are those of app.WindowProps.
+// Window declares terminal window properties active while mounted. Pass it to
+// [element.New] as element props. Its fields mirror app.WindowProps.
 type Window struct {
 	Title  string
 	Modes  session.Modes
@@ -35,7 +35,8 @@ type windowType struct{}
 
 func renderWindow(c *state.Ctx, w Window) element.Node {
 	r := Of(c)
-	// Parents render before their children, but their effects run after those. So the order is settled here.
+	// Assign stacking order during render (parent before child) because layout
+	// effects run bottom-up.
 	place := state.UseMemo(c, r.windows.next, state.OnMount)
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		r.windows.set(place, w)
@@ -44,12 +45,12 @@ func renderWindow(c *state.Ctx, w Window) element.Node {
 	return element.Fragment(element.Children(c)...)
 }
 
-// windows are the windows that are mounted, and what has come of them.
+// windows tracks mounted [Window] elements and the resolved terminal modes.
 type windows struct {
 	last    int
-	mounted []mountedWindow // By their place.
-	changed bool            // They have to be put into effect.
-	modes   session.Modes   // The modes in effect, with nothing left open.
+	mounted []mountedWindow // Ordered by ascending place (outer to inner).
+	changed bool            // Pending window or theme change to apply to the terminal.
+	modes   session.Modes   // Currently active resolved terminal modes.
 }
 
 type mountedWindow struct {
@@ -57,7 +58,7 @@ type mountedWindow struct {
 	Window
 }
 
-// next returns the place of a window that is about to mount, after all others.
+// next allocates a monotonically increasing stacking order for a mounting window.
 func (s *windows) next() int {
 	s.last++
 	return s.last
@@ -76,7 +77,7 @@ func (s *windows) remove(place int) {
 	s.changed = true
 }
 
-// over returns w laid over what is around it.
+// over overlays non-zero fields of w onto around.
 func (w Window) over(around Window) Window {
 	overlay.Set(&around.Title, w.Title)
 	overlay.Set(&around.Modes.Screen, w.Modes.Screen)
@@ -90,7 +91,8 @@ func (w Window) over(around Window) Window {
 	return around
 }
 
-// applyWindows puts the windows into effect if they have changed.
+// applyWindows resolves stacked [Window] overrides and applies any mode or
+// window-property changes to the terminal session.
 func (r *Root) applyWindows() {
 	if !r.windows.changed || r.away || r.terminal == nil {
 		return
@@ -121,7 +123,7 @@ func (r *Root) applyWindows() {
 	r.capsChanged()
 }
 
-// switchScreen goes from the alternate screen to the one with the prompt, or back.
+// switchScreen transitions the terminal between alternate-screen and inline modes.
 func (r *Root) switchScreen(modes session.Modes) {
 	r.output.wait(outputPatience)
 	r.inline = modes.Screen == session.ScreenInline

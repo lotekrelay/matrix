@@ -11,38 +11,40 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Cells that a field likes to have for its text where it does not get all there is.
+// Default intrinsic text widths in cells when unconstrained by layout.
 const (
 	textCells   = 20
 	numberCells = 8
 )
 
-// TextProps is component.TextField.
+// TextProps holds shared props for text fields (component.TextField).
 type TextProps struct {
 	widget.Field[string]
-	Handle      state.Ref[*element.Host] // The Ref for a component.TextHandle, as of [widget.HandleRef].
+	Handle      state.Ref[*element.Host] // Host ref backing component.TextHandle, via [widget.HandleRef].
 	Placeholder string
 	MaxLength   int
 	OnSubmit    func(value string)
-	OnCaretMove func(Caret) // As of [CaretFunc].
+	OnCaretMove func(Caret) // Adapted via [CaretFunc].
 }
 
-// InputProps are the props of a component.Input.
+// InputProps holds the props for component.Input.
 type InputProps struct {
 	TextProps
 	Prefix      string
 	Suffix      string
-	Name        string // What it is called if that is not its Label, which shows.
+	Name        string // Accessible name when distinct from the visible Label.
 	Mask        rune
 	Suggestions []string
 }
 
-// Input is component.Input.
+// Input renders a component.Input.
 func Input(p InputProps) *element.Element { return widget.Render("Input", p.Key, renderInput, p) }
 
-// Search returns the field to search in something: an [Input] with an icon, for a component that has it inside. The
-// props are those of the element with the focus. A handler for keys in them comes before the field, so that a list can
-// have the arrows and Enter. The Label is only what it is called. It is no control of a form around the component.
+// Search renders an embedded searchbox [Input] with a leading search icon.
+// Props in p attach to the focusable input, with p.OnKeyDown running before
+// default editing keys so enclosing widgets can intercept arrows and Enter.
+// Label sets only the accessible name, and the field is detached from any
+// surrounding form.
 func Search(p widget.Props, query state.Prop[string], placeholder string) *element.Element {
 	in := InputProps{Prefix: widget.IconSearch.Glyph(), Name: p.Label}
 	p.Label = ""
@@ -50,28 +52,30 @@ func Search(p widget.Props, query state.Prop[string], placeholder string) *eleme
 	return widget.Apart(Input(in))
 }
 
-// SearchBar is the line with a [Search] above what is searched, and with what has come of it at its end.
+// SearchBar configures a filter bar combining a [Search] input with an optional
+// loading spinner or match count at the trailing edge.
 type SearchBar struct {
-	widget.Props // Those of the field. Without a Label it is called what the placeholder for a filter says.
+	widget.Props // Forwarded to the [Search] input; Label defaults to the localized filter label.
 	Tone         style.Tone
 	Query        state.Prop[string]
-	Placeholder  string // If it is empty, that is the one for a filter.
-	Loading      bool   // There is more to come, which shows in place of the count.
-	Counts       bool   // Says how many were found.
+	Placeholder  string // Defaults to the localized filter placeholder when empty.
+	Loading      bool   // Displays a spinner in place of the match count.
+	Counts       bool   // Displays the number of matching items.
 	Found        int
-	Under        int  // Cells at its end that something else is drawn over.
-	Framed       bool // It is as high as any other field, where the theme has the room, and not a single row.
+	Under        int  // Trailing cells reserved for overlapping sibling chrome.
+	Framed       bool // Uses standard field padding instead of a compact single row when theme density allows.
 }
 
-// Element returns the line.
+// Element renders the search bar using th and words.
 func (b SearchBar) Element(th *style.Theme, words widget.Words) *element.Element {
 	framed := b.Framed && th.Density != style.Compact
 	look := widget.WellStyle(th, style.Surface{Tone: b.Tone}, framed)
 	if look.Padding.Right = style.Cells(1 + b.Under); framed {
-		// The half rows of the field are characters, which what is drawn over its end would take away.
+		// Use right margin instead of padding so half-cell frame borders do not
+		// extend under overlapping trailing elements.
 		look.Padding.Right, look.Margin.Right = style.Zero, style.Cells(b.Under)
 	}
-	look.Padding.Left, look.FlexShrink = style.Zero, style.Off // The icon is in line with what is in the rows.
+	look.Padding.Left, look.FlexShrink = style.Zero, style.Off // Align search icon with list row content.
 	b.Material, b.FlexGrow, b.Label = style.Plain, 1, cmp.Or(b.Label, words.Filter)
 	var end element.Node
 	switch {
@@ -109,12 +113,11 @@ func renderInput(c *state.Ctx, p InputProps) element.Node {
 	return k.Frame(f.line("Input", p.Prefix, p.Suffix, textCells))
 }
 
-// line returns the element of a field with a single row, which has the text between two others. It likes to have as
-// many cells for the text as are given.
+// line renders a single-line text field with optional muted prefix and suffix
+// adornments and an intrinsic text width of cells.
 func (f *field) line(tag, prefix, suffix string, cells int) *element.Element {
 	th := f.theme
 	look := widget.WellStyle(th, f.props.Surface, !widget.IsSingle(th, &f.props.Style))
-	// What is around the text is a part of the field, and of less weight than what is typed.
 	var before, after element.Node
 	if prefix != "" {
 		before = widget.Fixed(prefix, widget.QuietIn(th, f.off))

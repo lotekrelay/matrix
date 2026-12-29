@@ -12,40 +12,41 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// asked is what a query asks for.
+// asked identifies the kind of terminal query.
 type asked uint8
 
 const (
-	askProbe asked = iota // What the terminal can do.
+	askProbe asked = iota
 	askCursor
 	askCursorColor
 	askClipboard
 	askSelection
 )
 
-// query is a question that the terminal was asked. The query for the device attributes always follows, which every
-// terminal answers. Since they answer in order, its reply tells that there will be no other.
+// query tracks an in-flight terminal query. Every query is followed by DA1
+// (queryAttributes); because terminals respond in order, the DA1 reply marks
+// the end of the response.
 type query struct {
 	about    asked
 	at       time.Time
-	reply    chan any      // Gets the answer.
-	over     chan struct{} // Closed when the device attributes have come.
+	reply    chan any      // Buffered (1); receives the parsed reply.
+	over     chan struct{} // Closed when the trailing DA1 sentinel arrives.
 	isOver   bool
 	answered bool
-	left     time.Time // When whoever asked has stopped waiting, or zero.
+	left     time.Time // Non-zero once the caller stops waiting.
 }
 
 const (
-	// lateGrace is how long the position of the cursor may still come in after nobody waits for it.
+	// lateGrace is how long abandoned cursor-position queries remain active to consume late replies.
 	lateGrace = 200 * time.Millisecond
-	// clipboardGrace is how long the clipboard may come in after the device attributes. A terminal gets it from the
-	// system, and some go on meanwhile.
+	// clipboardGrace is how long to wait for an OSC 52 reply after DA1, since some
+	// terminals fetch the system clipboard asynchronously while answering DA1.
 	clipboardGrace = 100 * time.Millisecond
-	// forgetAfter is when a query that was not answered is dropped.
+	// forgetAfter is the maximum age of an abandoned query before it is pruned.
 	forgetAfter = 10 * time.Second
 )
 
-// ask writes seq as a query.
+// ask enqueues a query and writes seq followed by DA1 to the terminal.
 func (s *Session) ask(about asked, seq string) (*query, error) {
 	q := &query{about: about, at: time.Now(), reply: make(chan any, 1), over: make(chan struct{})}
 	err := s.say(func(caps Caps) (string, error) {
@@ -75,7 +76,7 @@ func (s *Session) ask(about asked, seq string) (*query, error) {
 	return q, nil
 }
 
-// leaveQuery says that nobody waits for q any more. With forget it does not count at all.
+// leaveQuery marks q as abandoned by its caller, removing it immediately if forget is true or DA1 already arrived.
 func (s *Session) leaveQuery(q *query, forget bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -85,8 +86,8 @@ func (s *Session) leaveQuery(q *query, forget bool) {
 	}
 }
 
-// await waits for the answer to q. grace is how long that may come in after the device attributes. If it is negative,
-// only ctx limits it.
+// await waits for a reply to q. grace bounds how long to wait after DA1 arrives;
+// a negative grace waits until ctx is canceled or a reply arrives.
 func (s *Session) await(ctx context.Context, q *query, grace time.Duration) (any, error) {
 	defer s.leaveQuery(q, false)
 	over := q.over
@@ -114,7 +115,7 @@ func (s *Session) await(ctx context.Context, q *query, grace time.Duration) (any
 			err = ErrEnded
 		}
 		if err != nil {
-			// The answer may have come at the same time.
+			// Prefer a reply that arrived concurrently with the timeout or cancellation.
 			select {
 			case reply := <-q.reply:
 				return reply, nil
@@ -125,7 +126,7 @@ func (s *Session) await(ctx context.Context, q *query, grace time.Duration) (any
 	}
 }
 
-// answer gives msg to the query that it answers, if there is one.
+// answer routes a parsed query reply to the matching pending query.
 func (s *Session) answer(msg any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -139,14 +140,14 @@ func (s *Session) answer(msg any) {
 		if msg.Primary {
 			about, other = other, about
 		}
-		// Not every terminal says which one it is.
+		// Some terminals omit or normalize the selection target in OSC 52 replies.
 		if !s.reply(msg, about) {
 			s.reply(msg, other)
 		}
 	}
 }
 
-// reply answers the oldest query about something, and reports whether there is one. The caller holds mu.
+// reply delivers msg to the oldest unanswered query of kind about. The caller must hold mu.
 func (s *Session) reply(msg any, about asked) bool {
 	i := slices.IndexFunc(s.queries, func(q *query) bool { return q.about == about && !q.answered })
 	if i < 0 {
@@ -161,7 +162,7 @@ func (s *Session) reply(msg any, about asked) bool {
 	return true
 }
 
-// closeQuery takes the end of the answers to the oldest query. It reports whether there is something to adopt.
+// closeQuery completes the oldest open query on a DA1 reply and reports whether new capabilities are ready to adopt.
 func (s *Session) closeQuery(attrs input.DeviceAttributes) (news bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -177,14 +178,14 @@ func (s *Session) closeQuery(attrs input.DeviceAttributes) (news bool) {
 		s.learned = true
 		news = !s.probing
 	}
-	// One about the clipboard can still be answered, if the terminal asks the user first.
+	// Keep clipboard queries open past DA1 while waiting for user confirmation.
 	if q.answered || q.about < askClipboard || !q.left.IsZero() {
 		s.queries = slices.Delete(s.queries, i, i+1)
 	}
 	return news
 }
 
-// cursorQueries returns how many positions of the cursor can still come in.
+// cursorQueries returns the number of pending or recently abandoned cursor-position queries.
 func (s *Session) cursorQueries() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,8 +198,8 @@ func (s *Session) cursorQueries() int {
 	return n
 }
 
-// drain waits for a moment for answers that are still to come. Nobody would read them later, and the shell would take
-// them for something typed.
+// drain waits briefly for recent in-flight queries to finish so unread replies
+// do not leak into the shell as typed input.
 func (s *Session) drain() {
 	s.mu.Lock()
 	i := len(s.queries) - 1
@@ -220,7 +221,7 @@ func (s *Session) drain() {
 	}
 }
 
-// CursorPosition asks the terminal which cell its cursor is in.
+// CursorPosition queries the terminal for the current cursor cell.
 func (s *Session) CursorPosition(ctx context.Context) (style.Point, error) {
 	q, err := s.ask(askCursor, queryCursor)
 	if err != nil {
@@ -233,7 +234,7 @@ func (s *Session) CursorPosition(ctx context.Context) (style.Point, error) {
 	return reply.(input.CursorPosition).Point, nil
 }
 
-// CursorColor asks the terminal which color its cursor has.
+// CursorColor queries the terminal for the current cursor color.
 func (s *Session) CursorColor(ctx context.Context) (style.Color, error) {
 	q, err := s.ask(askCursorColor, queryCursorColor)
 	if err != nil {
@@ -246,12 +247,13 @@ func (s *Session) CursorColor(ctx context.Context) (style.Color, error) {
 	return reply.(input.CursorColor).Color, nil
 }
 
-// asksUser are names of terminals that ask the user before they let a program read the clipboard.
+// asksUser lists terminals that prompt the user before answering OSC 52 clipboard reads.
 var asksUser = []string{"kitty", "ghostty", "iterm", "xterm.js"}
 
-// ReadClipboard returns the text on the clipboard, or that selected last if primary is true. A clipboard that the
-// terminal has by itself comes first, and then the terminal is asked with OSC 52. If it has none or does not answer,
-// this returns what was written last, or else the error for no clipboard.
+// ReadClipboard reads the system clipboard, or the primary selection when primary
+// is true. It tries direct terminal clipboard access first (for non-primary reads),
+// then queries via OSC 52. If unsupported or unanswered, it returns the last text
+// written via [Session.WriteClipboard], or the configured NoClipboard error.
 func (s *Session) ReadClipboard(ctx context.Context, primary bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -287,8 +289,9 @@ func (s *Session) ReadClipboard(ctx context.Context, primary bool) (string, erro
 	return reply.(input.Clipboard).Text, nil
 }
 
-// WriteClipboard puts text on the clipboard, or makes it the text selected last if primary is true. If the terminal
-// cannot do that, it returns an error, and only ReadClipboard gets the text.
+// WriteClipboard writes text to the system clipboard, or to the primary selection
+// when primary is true. It always caches text locally for [Session.ReadClipboard],
+// even when the terminal lacks clipboard support and an error is returned.
 func (s *Session) WriteClipboard(text string, primary bool) error {
 	s.mu.Lock()
 	s.kept[keptIndex(primary)] = &text
@@ -306,7 +309,7 @@ func (s *Session) WriteClipboard(text string, primary bool) error {
 	return s.say(func(Caps) (string, error) { return "\x1b]52;" + target + ";" + base64Of(text) + "\x07", nil })
 }
 
-// keptText returns what was written to the clipboard last.
+// keptText returns the last locally cached clipboard text, or the configured NoClipboard error.
 func (s *Session) keptText(primary bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -8,7 +8,7 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// field returns the line with the search field and with how many rows match what is in it, or nil if p has none.
+// field renders the search bar and match count, or returns nil when filtering is hidden.
 func (p *pane) field(c *state.Ctx) element.Node {
 	if !p.filter.Show {
 		return nil
@@ -29,8 +29,9 @@ func (p *pane) field(c *state.Ctx) element.Node {
 	return bar.Element(p.theme, widget.UseWords(c))
 }
 
-// pressInField deals with a key that was pressed in the search field. The keys that go up and down move the selection.
-// Enter goes on to the rows with what was typed, and Escape without it.
+// pressInField handles key events inside the search input. Row navigation keys
+// move the selection, Enter returns focus to the list keeping the query, and
+// Escape clears the query and returns focus to the list.
 func (p *pane) pressInField(ev *event.KeyEvent) bool {
 	switch {
 	case ev.Mod != 0:

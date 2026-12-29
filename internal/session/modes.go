@@ -7,61 +7,61 @@ import (
 	"github.com/lotekrelay/matrix/event"
 )
 
-// Screen is where a program is drawn. The values are those of app.Screen.
+// Screen selects where output is rendered. Its values match app.Screen.
 type Screen uint8
 
-// Screens.
+// Screen modes.
 const (
-	ScreenAuto   Screen = iota // Not set.
-	ScreenAlt                  // On a screen of its own.
-	ScreenInline               // Below the shell prompt.
+	ScreenAuto   Screen = iota // Unset; resolves to ScreenAlt.
+	ScreenAlt                  // Alternate screen buffer.
+	ScreenInline               // Inline below the shell prompt.
 )
 
-// Mouse is what the terminal reports of the mouse. The values are those of app.MouseMode.
+// Mouse selects the level of mouse reporting. Its values match app.MouseMode.
 type Mouse uint8
 
-// Mouse modes.
+// Mouse reporting modes.
 const (
-	MouseAuto    Mouse = iota // Not set.
-	MouseOff                  // Nothing.
-	MouseButtons              // Buttons, the wheel, and moves while a button is held.
-	MouseAll                  // All moves as well.
+	MouseAuto    Mouse = iota // Unset; resolves to MouseAll on ScreenAlt and MouseOff on ScreenInline.
+	MouseOff                  // Disabled.
+	MouseButtons              // Button presses, wheel events, and motion while a button is held.
+	MouseAll                  // All button, wheel, and motion events.
 )
 
-// Keyboard is a set of things that the terminal reports of keys. The bits are those of app.Keyboard.
+// Keyboard is a bitmask of Kitty keyboard protocol reporting options. Its bits match app.Keyboard.
 type Keyboard uint8
 
-// Things to report of keys.
+// Keyboard reporting flags.
 const (
-	KeyboardPlain      Keyboard = 1 << iota // Nothing.
-	KeyboardReleases                        // That they repeat and are released.
-	KeyboardAlternates                      // Their characters with Shift and in the standard layout.
-	KeyboardText                            // The text that they enter.
-	KeyboardAll                             // All of that for the keys that enter text as well.
+	KeyboardPlain      Keyboard = 1 << iota // Basic disambiguated key presses only.
+	KeyboardReleases                        // Report key repeats and releases.
+	KeyboardAlternates                      // Report shifted and base-layout alternate keys.
+	KeyboardText                            // Report associated text for key events.
+	KeyboardAll                             // Report all keys as escape codes, including plain text keys.
 )
 
-// Feature is a set of terminal features. The bits are those of app.Feature.
+// Feature is a bitmask of optional terminal features. Its bits match app.Feature.
 type Feature uint8
 
-// Terminal features. Of FeatureSyncOutput and FeatureScrollRegions this package makes no use: they are for whoever
-// draws.
+// Optional terminal features. FeatureSyncOutput and FeatureScrollRegions are
+// consumed by the renderer rather than this package.
 const (
-	FeatureSignals        Feature = 1 << iota // Handling the signals of the process.
-	FeatureSyncOutput                         // Showing a frame only when all of it is there.
-	FeatureScrollRegions                      // Letting the terminal move what it shows already.
-	FeatureBracketedPaste                     // Telling pasted text from typed text.
-	FeatureFocusReporting                     // Reporting whether the window has the focus.
+	FeatureSignals        Feature = 1 << iota // Process signal handling.
+	FeatureSyncOutput                         // Synchronized output framing (mode 2026).
+	FeatureScrollRegions                      // Hardware scroll regions.
+	FeatureBracketedPaste                     // Bracketed paste mode (mode 2004).
+	FeatureFocusReporting                     // Window focus reporting (mode 1004).
 )
 
-// Modes are how the terminal works for a program.
+// Modes configures how a session uses the terminal.
 type Modes struct {
 	Screen   Screen
 	Mouse    Mouse
 	Keyboard Keyboard
-	Without  Feature // Features not to use.
+	Without  Feature // Features to disable.
 }
 
-// ModesShape is a struct laid out as app.Modes is.
+// ModesShape constrains types whose struct layout matches app.Modes.
 type ModesShape[S, M, K, F ~uint8] interface {
 	~struct {
 		Screen   S
@@ -71,7 +71,7 @@ type ModesShape[S, M, K, F ~uint8] interface {
 	}
 }
 
-// ModesOf returns m as Modes.
+// ModesOf converts a structurally compatible modes struct m to [Modes].
 func ModesOf[T ModesShape[S, M, K, F], S, M, K, F ~uint8](m T) Modes {
 	f := struct {
 		Screen   S
@@ -82,7 +82,7 @@ func ModesOf[T ModesShape[S, M, K, F], S, M, K, F ~uint8](m T) Modes {
 	return Modes{Screen(f.Screen), Mouse(f.Mouse), Keyboard(f.Keyboard), Feature(f.Without)}
 }
 
-// ModesAs returns m as the public type T.
+// ModesAs converts m to a structurally compatible modes type T.
 func ModesAs[T ModesShape[S, M, K, F], S, M, K, F ~uint8](m Modes) T {
 	return T(struct {
 		Screen   S
@@ -92,8 +92,8 @@ func ModesAs[T ModesShape[S, M, K, F], S, M, K, F ~uint8](m Modes) T {
 	}{S(m.Screen), M(m.Mouse), K(m.Keyboard), F(m.Without)})
 }
 
-// Resolve returns m with what is not set as it is at the root: a screen of its own, all of the mouse there but none of
-// it inline, and the releases of keys.
+// Resolve returns a copy of m with unset fields filled in: [ScreenAlt],
+// [MouseAll] on the alternate screen ([MouseOff] inline), and [KeyboardReleases].
 func (m Modes) Resolve() Modes {
 	if m.Screen == ScreenAuto {
 		m.Screen = ScreenAlt
@@ -110,7 +110,7 @@ func (m Modes) Resolve() Modes {
 	return m
 }
 
-// Flags of the Kitty keyboard protocol.
+// Kitty keyboard protocol flags.
 const (
 	kittyDisambiguate = 1 << iota
 	kittyReleases
@@ -119,7 +119,7 @@ const (
 	kittyText
 )
 
-// kittyFlags returns the flags to ask for. Keys that would otherwise send the same bytes are always told apart.
+// kittyFlags translates k into Kitty keyboard protocol flags, always enabling key disambiguation.
 func (k Keyboard) kittyFlags() int {
 	flags := kittyDisambiguate
 	if k&KeyboardReleases != 0 {
@@ -132,13 +132,13 @@ func (k Keyboard) kittyFlags() int {
 		flags |= kittyText
 	}
 	if k&KeyboardAll != 0 {
-		// Without its alternates and its text, a key does not say what it enters.
+		// Reporting all keys as escape codes requires alternates and text to preserve typed characters.
 		flags |= kittyReleases | kittyAlternates | kittyAllKeys | kittyText
 	}
 	return flags
 }
 
-// reportsRelease reports whether a terminal with caps says when key comes up.
+// reportsRelease reports whether the terminal emits key-release events for key.
 func (m Modes) reportsRelease(caps Caps, key event.Key) bool {
 	flags := m.Keyboard.kittyFlags()
 	if !caps.KittyKeyboard || caps.NoInput || flags&kittyReleases == 0 {
@@ -146,16 +146,16 @@ func (m Modes) reportsRelease(caps Caps, key event.Key) bool {
 	}
 	switch key {
 	case event.KeyEnter, event.KeyTab, event.KeyBackTab, event.KeyBackspace:
-		// These remain as they are in a shell, so that a user can get out of one that a program has left like this.
+		// Kitty leaves Enter, Tab, BackTab, and Backspace as legacy bytes unless kittyAllKeys is enabled.
 		return flags&kittyAllKeys != 0
 	}
 	return true
 }
 
-// Sequences for modes.
+// Terminal mode escape sequences.
 const (
 	enterAlt        = "\x1b[?1049h"
-	leaveAlt        = "\x1b[r\x1b[?1049l" // Scroll margins outlive the screen, and would stay for the shell.
+	leaveAlt        = "\x1b[r\x1b[?1049l" // Reset scroll margins before leaving alt screen so they do not leak to the shell.
 	hideCursor      = "\x1b[?25l"
 	showCursor      = "\x1b[0m\x1b[?25h"
 	mouseButtonsOn  = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
@@ -175,9 +175,9 @@ const (
 	endSyncOutput   = "\x1b[?2026l"
 )
 
-// tracker knows the modes that a terminal is to be in while it is raw, and those that it is in.
+// tracker diffs desired terminal modes against the modes currently active on the terminal.
 type tracker struct {
-	want Modes // Resolved.
+	want Modes // Always resolved via Modes.Resolve.
 	raw  bool
 
 	alt          bool
@@ -185,13 +185,13 @@ type tracker struct {
 	clusters     bool
 	paste        bool
 	focus        bool
-	mouse        Mouse // MouseAuto stands for off.
+	mouse        Mouse // MouseAuto represents disabled.
 	otherKeys    bool
 	schemeNotify bool
-	kitty        int // Flags that were pushed, or 0.
+	kitty        int // Currently pushed Kitty keyboard flags, or 0.
 }
 
-// wantsMouse returns what a terminal with caps is to report of the mouse.
+// wantsMouse returns the effective mouse mode for caps, or [MouseAuto] if disabled or unsupported.
 func (m Modes) wantsMouse(caps Caps) Mouse {
 	if !caps.MouseSGR || caps.NoInput || m.Mouse == MouseOff {
 		return MouseAuto
@@ -199,8 +199,8 @@ func (m Modes) wantsMouse(caps Caps) Mouse {
 	return m.Mouse
 }
 
-// sync returns what takes the terminal from the modes that it is in to those that it is to be in. While it is raw
-// these are the ones that are wanted, as far as caps has them, and otherwise none.
+// sync updates tracked state and returns the escape sequences needed to match
+// the desired modes (filtered by caps) while in raw mode, or to reset all modes otherwise.
 func (t *tracker) sync(caps Caps) string {
 	raw := t.raw && !caps.plain()
 	input := raw && !caps.NoInput
@@ -227,12 +227,12 @@ func (t *tracker) sync(caps Caps) string {
 	}
 	alt := raw && t.want.Screen != ScreenInline
 	if t.kitty != 0 && (keys != t.kitty || alt != t.alt) {
-		// Each screen has flags of its own.
+		// Kitty maintains separate keyboard flag stacks for main and alternate screens.
 		sb.WriteString(kittyPop)
 		t.kitty = 0
 	}
 	if set(&t.alt, alt, enterAlt, leaveAlt) && raw {
-		// Some terminals have a cursor for each screen as well.
+		// Some terminals track cursor visibility separately per screen buffer.
 		t.cursorHidden = false
 	}
 	set(&t.cursorHidden, raw, hideCursor, showCursor)
@@ -255,7 +255,7 @@ func (t *tracker) sync(caps Caps) string {
 		}
 		t.mouse = mouse
 	}
-	// Only a terminal that has answered is sure not to show this.
+	// Enable modifyOtherKeys only after probing confirms the terminal handles it cleanly.
 	set(&t.otherKeys, input && keys == 0 && caps.MouseSGR && !caps.InScreen && caps.Probed, otherKeysOn, otherKeysOff)
 	set(&t.schemeNotify, input && caps.ColorSchemeNotify, schemeNotifyOn, schemeNotifyOff)
 	if keys != t.kitty {

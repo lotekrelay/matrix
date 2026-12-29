@@ -1,9 +1,10 @@
-// Package typeset lays out paragraphs of styled text in lines of cells. It measures them for the layout, and tells the
-// painter what to draw and the mouse and the caret where in the text they are.
+// Package typeset lays out styled text paragraphs into wrapped lines of terminal
+// cells, providing measurement, visual span ordering, and caret/hit-test mapping.
 //
-// The text is a sequence of spans, and offsets into it are those of the bytes in all of them joined. A line break (\n)
-// ends a paragraph. Clusters do not reach from one span into the next. Text with escape sequences has to go through
-// text.Parse or text.Strip first.
+// Input text is a slice of [text.Span] values whose byte offsets are indexed
+// across the concatenated spans. Newlines ('\n') terminate paragraphs, and
+// grapheme clusters do not cross span boundaries. Callers must strip or parse
+// ANSI escape sequences with [text.Parse] or [text.Strip] before typesetting.
 package typeset
 
 import (
@@ -15,19 +16,21 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Options are how a text is laid out.
+// Options configures how [Wrap] breaks and orders text.
 type Options struct {
-	Width     int                 // Cells that a line has. It does not matter to style.WrapNone.
-	Wrap      style.TextWrap      // What becomes of a line that is wider; style.WrapAuto wraps at words.
-	Direction style.TextDirection // Base direction; style.DirInherit is left to right.
-	MaxLines  int                 // Lines that there is room for. Zero is no limit.
+	Width     int                 // Maximum cells per line (ignored for style.WrapNone).
+	Wrap      style.TextWrap      // Wrapping mode; style.WrapAuto wraps at word boundaries.
+	Direction style.TextDirection // Base paragraph direction; style.DirInherit defaults to LTR.
+	MaxLines  int                 // Maximum number of lines to return; 0 means unlimited.
 }
 
-// Wrap lays out spans. It returns at least one line, which is empty for a text without any characters. With more lines
-// than MaxLines it leaves out the rest and reports that there are more. The last line then ends in an ellipsis that
-// stands for all of them, unless text runs on with [style.WrapNone].
+// Wrap lays out spans into lines according to o. It always returns at least one
+// line (an empty line for empty input). When the text exceeds o.MaxLines, Wrap
+// drops the excess lines, returns more=true, and ellipsizes the final line
+// unless o.Wrap is [style.WrapNone].
 //
-// The lines refer to spans, which must not change while they are in use.
+// Returned lines reference spans directly; callers must not mutate spans while
+// the lines are in use.
 func Wrap(spans []text.Span, o Options) (lines []Line, more bool) {
 	l := newLayout(spans, o)
 	lines = make([]Line, 0, 1)
@@ -87,9 +90,10 @@ func Wrap(spans []text.Span, o Options) (lines []Line, more bool) {
 	return lines, more
 }
 
-// Measure returns the cells that the widest line of what [Wrap] returns takes up, and how many lines there are, without
-// a limit to them. A line that is cut off counts as width cells, though it takes up one less if the next character is a
-// wide one. Measure costs less than Wrap and allocates nothing.
+// Measure returns the widest line width in cells and total line count that
+// [Wrap] would produce with no line limit. Under [style.WrapTruncate], clipped
+// lines are counted as width cells (even if a wide grapheme at the cut point
+// would leave one cell unused). Measure does not allocate.
 func Measure(spans []text.Span, width int, wrap style.TextWrap) (widest, lines int) {
 	l := newLayout(spans, Options{Width: width, Wrap: wrap})
 	for l.next() {
@@ -110,15 +114,15 @@ func Measure(spans []text.Span, width int, wrap style.TextWrap) (widest, lines i
 	return widest, lines
 }
 
-// MaxWidth returns the cells that the widest paragraph of spans takes up on one line.
+// MaxWidth returns the single-line cell width of the widest paragraph in spans.
 func MaxWidth(spans []text.Span) int {
 	widest, _ := Measure(spans, 0, style.WrapNone)
 	return widest
 }
 
-// MinWidth returns the fewest cells that lines need to have if nothing is to be broken that can be kept whole: those of
-// the widest word, or of the widest character with [style.WrapChar]. Text that does not wrap has no such width, since
-// it is cut off at any, and gets 0.
+// MinWidth returns the minimum cell width needed to lay out spans without
+// breaking indivisible segments: the widest word for word wrapping, the widest
+// grapheme cluster for [style.WrapChar], or 0 for non-wrapping modes.
 func MinWidth(spans []text.Span, wrap style.TextWrap) int {
 	if wrap == style.WrapNone || wrap == style.WrapTruncate {
 		return 0
@@ -135,7 +139,7 @@ func MinWidth(spans []text.Span, wrap style.TextWrap) int {
 				run = 0
 			}
 			if cluster == "\t" {
-				width = 1 // It shrinks to that before it is too wide for a line.
+				width = 1 // Tabs clamp down to width 1 when the line width is narrow.
 			}
 			if !space || wrap == style.WrapChar {
 				run += width
@@ -146,10 +150,10 @@ func MinWidth(spans []text.Span, wrap style.TextWrap) int {
 	return widest
 }
 
-// place is an offset into a text, and the span that it is in.
+// place tracks a global byte offset together with its enclosing span.
 type place struct{ at, span, spanAt int }
 
-// forward returns the place of offset at, which is not before p.
+// forward advances p to global byte offset at (which must be >= p.at).
 func (p place) forward(spans []text.Span, at int) place {
 	for p.span < len(spans) && p.spanAt+len(spans[p.span].Text) <= at {
 		p.spanAt += len(spans[p.span].Text)
@@ -159,7 +163,7 @@ func (p place) forward(spans []text.Span, at int) place {
 	return p
 }
 
-// layout goes through the paragraphs of a text.
+// layout iterates over paragraphs in spans and measures each paragraph.
 type layout struct {
 	spans []text.Span
 	max   int
@@ -168,10 +172,10 @@ type layout struct {
 	chars bool
 
 	start, following place
-	end              int // Where the paragraph ends.
+	end              int // Exclusive byte offset of the current paragraph.
 	width            int
-	tabs             bool // The paragraph has tabs.
-	bidi             bool // It is not simply shown from left to right.
+	tabs             bool // Current paragraph contains tabs.
+	bidi             bool // Current paragraph requires bidirectional reordering.
 	done             bool
 }
 
@@ -184,14 +188,14 @@ func newLayout(spans []text.Span, o Options) layout {
 		l.chars = true
 	}
 	if l.word || l.chars {
-		l.tab = min(l.tab, l.max) // A tab cannot be broken, so it has to fit.
+		l.tab = min(l.tab, l.max) // Clamp tab width so a single tab never exceeds the line.
 	}
 	return l
 }
 
 func (l *layout) wraps() bool { return (l.word || l.chars) && l.width > l.max }
 
-// next measures the next paragraph, if there is one.
+// next advances to and measures the next paragraph, reporting whether one exists.
 func (l *layout) next() bool {
 	if l.done {
 		return false
@@ -223,7 +227,8 @@ func (l *layout) next() bool {
 	return true
 }
 
-// wrap puts the clusters of the paragraph into w. With a limit it stops when there are sure to be more lines.
+// wrap feeds the current paragraph's clusters into w. If limit > 0, it stops
+// early once the paragraph is guaranteed to exceed limit lines.
 func (l *layout) wrap(w *uni.Wrapper, limit int) {
 	for c := range clusters(l.spans, l.start, l.end, l.tab, 0) {
 		w.Put(c.at, c.width, c.text)
@@ -234,7 +239,8 @@ func (l *layout) wrap(w *uni.Wrapper, limit int) {
 	w.Finish(l.end)
 }
 
-// widthBetween returns the cells from p, in column col of the paragraph, up to the offset at.
+// widthBetween returns the cell width of text between p (at paragraph column
+// col) and byte offset at.
 func (l *layout) widthBetween(p place, at, col int) (width int) {
 	for c := range clusters(l.spans, p, at, l.tab, col) {
 		width += c.width
@@ -242,7 +248,7 @@ func (l *layout) widthBetween(p place, at, col int) (width int) {
 	return width
 }
 
-// tabbedWidth returns the column that s ends in if it begins in column col.
+// tabbedWidth returns the ending column after measuring s starting at column col.
 func tabbedWidth(s string, col, tab int) int {
 	for {
 		i := strings.IndexByte(s, '\t')

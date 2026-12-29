@@ -4,8 +4,9 @@ import (
 	"slices"
 )
 
-// match returns the indexes of the elements that a and b have in common, in order, so that as few as possible are left
-// out. If more than maxEdits are, it settles for few.
+// match returns ordered (i, j) index pairs of equal elements between a and b.
+// It finds an optimal longest common subsequence when the edit distance is within maxEdits,
+// and uses a greedy chunked match otherwise.
 func match(a, b []string, maxEdits int) [][2]int {
 	start := 0
 	for start < len(a) && start < len(b) && a[start] == b[start] {
@@ -21,7 +22,7 @@ func match(a, b []string, maxEdits int) [][2]int {
 		matches = append(matches, [2]int{i, i})
 	}
 	if start < endA && start < endB {
-		// Elements that only one side has match nothing, so they need not be searched.
+		// Filter out elements unique to one side before running the diff search.
 		ids := make(map[string]int, endA-start)
 		inBoth := make(map[int]bool)
 		for _, s := range a[start:endA] {
@@ -60,19 +61,18 @@ func match(a, b []string, maxEdits int) [][2]int {
 	return matches
 }
 
-// search returns the matches on the shortest way from a to b, and how far into both they are for. That is all of them,
-// unless the way takes more than maxEdits: then it is the one that gets the furthest with that many.
-//
-// It is the greedy algorithm by Myers. On each diagonal k = x-y it keeps the furthest x that can be reached with a
-// number of edits, which follows from the furthest ones on the diagonals next to it with one edit less.
+// search runs Myers' greedy O(ND) diff algorithm on a and b up to maxEdits edits.
+// It returns the matched index pairs along the shortest edit path and the prefix lengths
+// (endA, endB) covered. If the full edit distance exceeds maxEdits, it stops at the
+// furthest-reaching path found at maxEdits.
 func search(a, b []int, maxEdits int) (matches [][2]int, endA, endB int) {
 	n, m := len(a), len(b)
 	limit := min(n+m, maxEdits)
 	furthest := make([]int32, 2*limit+3)
 	center := limit + 1
-	var trace [][]int32 // For each number of edits, the furthest x on the diagonals from -edits to edits.
+	var trace [][]int32 // Furthest x per diagonal [-edits, edits] at each edit depth.
 
-	// Whether the best way to diagonal k is an insertion, from the one above, and not a deletion.
+	// inserts reports whether diagonal k is reached by inserting from k+1 rather than deleting from k-1.
 	inserts := func(row []int32, center, edits, k int) bool {
 		return k == -edits || k != edits && row[center+k-1] < row[center+k+1]
 	}
@@ -94,7 +94,7 @@ func search(a, b []int, maxEdits int) (matches [][2]int, endA, endB int) {
 			}
 			furthest[center+k] = int32(at)
 			if at > n || at-k > m {
-				continue // Past the end of one side.
+				continue
 			}
 			if done = at == n && at-k == m; done || at+at-k > best {
 				best, x, y = at+at-k, at, at-k

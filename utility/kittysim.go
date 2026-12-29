@@ -9,13 +9,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// KittyDialect is a terminal whose reading of the Kitty graphics protocol a [KittySim] follows.
+// KittyDialect selects which terminal's Kitty graphics protocol behavior a [KittySim] emulates.
 type KittyDialect uint8
 
-// Kitty graphics dialects.
+// Kitty graphics protocol dialects.
 const (
-	KittyDialectKitty   KittyDialect = iota // Kitty itself.
-	KittyDialectKonsole                     // Konsole, which has one store for all screens.
+	KittyDialectKitty   KittyDialect = iota // Standard Kitty behavior.
+	KittyDialectKonsole                     // Konsole behavior, sharing one image store across screens.
 )
 
 // String returns "kitty" or "konsole".
@@ -23,33 +23,33 @@ func (d KittyDialect) String() string {
 	return kitty.Dialect(d).String()
 }
 
-// KittySim is the terminal's side of the Kitty graphics protocol. It finds output that breaks the protocol.
+// KittySim emulates the terminal side of the Kitty graphics protocol and validates emitted sequences.
 type KittySim struct {
-	Dialect KittyDialect  // Terminal that it acts like.
-	Cell    image.Point   // Size of a cell in pixels.
-	Stats   KittySimStats // What it has counted.
+	Dialect KittyDialect  // Emulated terminal dialect.
+	Cell    image.Point   // Cell dimensions in pixels.
+	Stats   KittySimStats // Cumulative protocol statistics.
 
 	s *kitty.Sim
 }
 
-// KittySimPlacement is an image where a [KittySim] shows it.
+// KittySimPlacement describes an active image placement tracked by [KittySim].
 type KittySimPlacement struct {
-	ImageID     uint32          // ID of the image.
-	PlacementID int64           // ID of the placement, or 0 or -1 if it has none.
-	Rect        style.Rect      // Cells that it covers.
-	ZIndex      int32           // Place in front of or behind text and other images.
-	Source      image.Rectangle // Part of the image that shows, in pixels.
-	ImageSize   image.Point     // Size of the whole image, in pixels.
+	ImageID     uint32          // Uploaded image ID.
+	PlacementID int64           // Placement ID, or 0 / -1 when unassigned.
+	Rect        style.Rect      // Covered cell rectangle.
+	ZIndex      int32           // Stacking order relative to text and other images.
+	Source      image.Rectangle // Cropped source region in pixels.
+	ImageSize   image.Point     // Full uploaded image dimensions in pixels.
 
-	pix []byte // Pixels of the whole image.
+	pix []byte // Raw pixel buffer of the uploaded image.
 }
 
-// Pixels returns the part of the image that shows.
+// Pixels returns the visible cropped region of the placed image.
 func (p KittySimPlacement) Pixels() *graphics.Framebuffer {
 	return kitty.Crop(p.pix, p.ImageSize, p.Source)
 }
 
-// KittySimStats is what a [KittySim] has counted.
+// KittySimStats records protocol counters and high-water marks for a [KittySim].
 type KittySimStats struct {
 	Uploads           int
 	CompressedUploads int
@@ -69,7 +69,7 @@ type KittySimStats struct {
 	PeakPlacements    int
 }
 
-// NewKittySim returns a blank simulator.
+// NewKittySim creates an empty [KittySim] configured for dialect.
 func NewKittySim(dialect KittyDialect) *KittySim {
 	s := &KittySim{Dialect: dialect}
 	s.s = kitty.New(kitty.Settings{
@@ -80,55 +80,55 @@ func NewKittySim(dialect KittyDialect) *KittySim {
 	return s
 }
 
-// Feed has s take in raw.
+// Feed parses raw terminal output and updates simulator state.
 func (s *KittySim) Feed(raw string) {
 	s.s.Feed(raw)
 }
 
-// Err returns everything that has broken the protocol so far, or nil.
+// Err returns accumulated protocol violation errors, or nil if none occurred.
 func (s *KittySim) Err() error {
 	return s.s.Err()
 }
 
-// Require fails the test if there is an error, and says in which phase of it.
+// Require fails tb if s has recorded any protocol errors, annotating the failure with phase.
 func (s *KittySim) Require(tb TB, phase string) {
 	tb.Helper()
 	s.s.Require(tb, phase)
 }
 
-// TakeReplies returns what the terminal has answered since the last call.
+// TakeReplies drains and returns all terminal reply sequences generated since the previous call.
 func (s *KittySim) TakeReplies() string {
 	return s.s.TakeReplies()
 }
 
-// AltScreen reports whether the alternate screen is on.
+// AltScreen reports whether the alternate screen buffer is currently active.
 func (s *KittySim) AltScreen() bool {
 	return s.s.AltScreen()
 }
 
-// Placements returns the images on the screen, from the back to the front.
+// Placements returns active image placements ordered back to front.
 func (s *KittySim) Placements() []KittySimPlacement {
 	return kitty.PlacementsAs(s.s, func(p kitty.Placement) KittySimPlacement {
 		return KittySimPlacement{p.ImageID, p.PlacementID, p.Rect, p.ZIndex, p.Source, p.ImageSize, p.Pix}
 	})
 }
 
-// PlacementsAt returns those of them that cover any of rect.
+// PlacementsAt returns active image placements overlapping rect.
 func (s *KittySim) PlacementsAt(rect style.Rect) []KittySimPlacement {
 	return slices.DeleteFunc(s.Placements(), func(p KittySimPlacement) bool { return p.Rect.Intersect(rect).Empty() })
 }
 
-// Shown returns the images on the screen as text that does not depend on the dialect, to compare two simulators by.
+// Shown returns a dialect-independent text summary of active placements for cross-dialect comparison.
 func (s *KittySim) Shown() []string {
 	return s.s.Shown()
 }
 
-// StoredImages returns how many images the terminal keeps.
+// StoredImages returns the number of images currently stored in terminal memory.
 func (s *KittySim) StoredImages() int {
 	return s.s.StoredImages()
 }
 
-// StoredBytes returns how many bytes their pixels take up.
+// StoredBytes returns total pixel bytes currently stored in terminal memory.
 func (s *KittySim) StoredBytes() int {
 	return s.s.StoredBytes()
 }

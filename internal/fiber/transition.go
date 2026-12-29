@@ -6,9 +6,10 @@ import (
 	"sync"
 )
 
-// Transition is work that gives way to anything urgent. It has a lane of its own in every root that it updates, which
-// is not rendered while the function that started it or one of its actions still runs. So all of it shows at once. Only
-// the roots that are made in the meantime are no part of it.
+// Transition coordinates a batch of non-urgent updates across roots. It claims
+// a dedicated transition lane in each updated root and holds those lanes until
+// the transition callback and all actions launched via [Go] finish, so all
+// updates commit together. Roots created inside the transition do not join it.
 type Transition struct {
 	mu      sync.Mutex
 	running int
@@ -21,7 +22,7 @@ type claim struct {
 	lane lanes
 }
 
-// lane returns the lane that t has in r.
+// lane returns t's held lane in r, claiming one on first use.
 func (t *Transition) lane(r *Root) lanes {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -41,7 +42,7 @@ func (t *Transition) hold() {
 	t.mu.Unlock()
 }
 
-// release undoes a hold. The last one lets t be rendered.
+// release decrements t's active count and releases all claimed root lanes when it reaches zero.
 func (t *Transition) release() {
 	t.mu.Lock()
 	t.running--
@@ -57,8 +58,8 @@ func (t *Transition) release() {
 	}
 }
 
-// joinTransition returns the transition that s is in, or a new one, with a hold on it. It is for something in r, or in
-// no root in particular if that is nil.
+// joinTransition returns s's active transition for r (or a new Transition if
+// none applies) with an incremented hold count.
 func (s *scope) joinTransition(r *Root) *Transition {
 	t := s.transitionOf(r)
 	if t == nil {
@@ -68,9 +69,10 @@ func (s *scope) joinTransition(r *Root) *Transition {
 	return t
 }
 
-// StartTransition runs update as a transition, or as part of the one that this goroutine is in. The component owner is
-// told of errors in actions that update starts with [Go], and pending counts the transition for as long as it goes on.
-// Both may be nil.
+// StartTransition runs update in a new transition or joins the current
+// goroutine's active transition. Errors from actions launched via [Go] are
+// routed to owner, and pending tracks whether the transition is still active.
+// Both owner and pending may be nil.
 func StartTransition(owner *Fiber, pending *Queue, update func()) {
 	outer := currentScope()
 	var root *Root
@@ -87,7 +89,7 @@ func StartTransition(owner *Fiber, pending *Queue, update func()) {
 	update()
 }
 
-// AddTransitionType adds name to the types of the transition that this goroutine is in, if any.
+// AddTransitionType attaches name to the current goroutine's active transition, if any.
 func AddTransitionType(name string) {
 	s := currentScope().deciding()
 	if s == nil || s.kind != scopeTransition {
@@ -101,8 +103,8 @@ func AddTransitionType(name string) {
 	}
 }
 
-// Go runs action on a goroutine of its own, as part of the transition that this goroutine is in. That lasts until
-// action has returned. Without one it starts a transition for it.
+// Go runs action in a new goroutine within the current transition, holding the
+// transition open until action returns. If no transition is active, Go starts one.
 func Go(action func(ctx context.Context) error) {
 	s := currentScope()
 	in := s.deciding()
@@ -123,14 +125,14 @@ func Go(action func(ctx context.Context) error) {
 	}()
 }
 
-// act runs one action of t on this goroutine.
+// act runs action inside t's transition scope and captures any returned error or panic.
 func (t *Transition) act(actor *Fiber, action func() error) *failure {
 	s := scope{kind: scopeTransition, transition: t, actor: actor}
 	defer s.push().pop()
 	return attempt(action)
 }
 
-// context returns the context of actions, which ends with r. A nil root has one that does not end.
+// context returns r's lifecycle context for actions, or context.Background() if r is nil.
 func (r *Root) context() context.Context {
 	if r == nil {
 		return context.Background()

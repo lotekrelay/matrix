@@ -12,26 +12,25 @@ import (
 )
 
 const (
-	// kittyChunk is how many bytes go into one command, which are 4096 as base64, the most that is allowed.
+	// kittyChunk is the raw payload size per Kitty graphics command (4096 bytes base64-encoded, the protocol maximum).
 	kittyChunk = 4096 / 4 * 3
-	// keepZlib is the largest compressed image whose buffer to keep for the next one.
+	// keepZlib is the maximum compressed buffer capacity retained in zlibPool.
 	keepZlib = 2 << 20
 )
 
 const stringEnd = "\x1b\\"
 
-// KittyPlacement is where and how an image of the Kitty graphics protocol shows. Its top left corner is where the
-// cursor is, which does not move.
+// KittyPlacement describes how to display an uploaded Kitty graphics image at
+// the current cursor position without moving the cursor.
 type KittyPlacement struct {
-	Image  uint32          // ID of the image.
-	ID     uint32          // ID of the placement among those of the image. One with the same ID is replaced.
-	Cols   int             // Width in cells, or 0 for that of the image.
-	Rows   int             // Height in cells, or 0 for that of the image.
-	Source image.Rectangle // Part to show, in pixels from its top left corner. Empty for all of it.
-	Z      int32           // Order among images. Below 0 it is behind text, below -1<<30 behind backgrounds as well.
+	Image  uint32          // Uploaded image ID.
+	ID     uint32          // Placement ID scoped to Image; reusing an ID replaces the existing placement.
+	Cols   int             // Display width in cells, or 0 to use the image's natural width.
+	Rows   int             // Display height in cells, or 0 to use the image's natural height.
+	Source image.Rectangle // Source crop rectangle in pixels; empty displays the full image.
+	Z      int32           // Z-index; negative values draw behind text, values below -1<<30 behind cell backgrounds.
 }
 
-// zlibEncoder is a writer and what it writes to.
 type zlibEncoder struct {
 	buf bytes.Buffer
 	w   *zlib.Writer
@@ -43,7 +42,7 @@ var zlibPool = sync.Pool{New: func() any {
 	return enc
 }}
 
-// compress returns data compressed, or false if that does not make it smaller.
+// compress zlib-compresses data, reporting whether the compressed output is smaller than data.
 func (e *zlibEncoder) compress(data []byte) ([]byte, bool) {
 	e.buf.Reset()
 	e.w.Reset(&e.buf)
@@ -58,8 +57,9 @@ func (e *zlibEncoder) release() {
 	}
 }
 
-// AppendKittyImage appends the commands that give the terminal fb under an ID, which must not be 0, without showing it.
-// It replaces an image with the same ID. The terminal replies only if it fails.
+// AppendKittyImage appends Kitty graphics commands to transmit fb under id
+// (which must be non-zero) without displaying it. Any existing image with the
+// same ID is replaced. The terminal replies only on error.
 func AppendKittyImage(dst []byte, fb *graphics.Framebuffer, id uint32) []byte {
 	if id == 0 || !valid(fb) {
 		return dst
@@ -102,7 +102,8 @@ func AppendKittyImage(dst []byte, fb *graphics.Framebuffer, id uint32) []byte {
 	}
 }
 
-// AppendKittyPlacement appends the command that shows an image the terminal has. The terminal replies only if it fails.
+// AppendKittyPlacement appends a Kitty graphics command to display a
+// previously transmitted image. The terminal replies only on error.
 func AppendKittyPlacement(dst []byte, p KittyPlacement) []byte {
 	if p.Image == 0 {
 		return dst
@@ -130,7 +131,8 @@ func AppendKittyPlacement(dst []byte, p KittyPlacement) []byte {
 	return append(dst, ",C=1,q=1"+stringEnd...)
 }
 
-// AppendKittyDelete appends the command that has the terminal forget an image, along with all of its placements.
+// AppendKittyDelete appends a Kitty graphics command to delete the image with
+// the given ID and all of its placements.
 func AppendKittyDelete(dst []byte, id uint32) []byte {
 	if id == 0 {
 		return dst
@@ -140,8 +142,8 @@ func AppendKittyDelete(dst []byte, id uint32) []byte {
 	return append(dst, ",q=2"+stringEnd...)
 }
 
-// AppendKittyDeletePlacement appends the command that takes one placement of an image off the screen. The terminal
-// keeps the image.
+// AppendKittyDeletePlacement appends a Kitty graphics command to remove one
+// placement of an image without deleting the image data.
 func AppendKittyDeletePlacement(dst []byte, id, placement uint32) []byte {
 	if id == 0 || placement == 0 {
 		return dst
@@ -152,14 +154,15 @@ func AppendKittyDeletePlacement(dst []byte, id, placement uint32) []byte {
 	return append(dst, ",q=2"+stringEnd...)
 }
 
-// AppendKittyDeleteAll appends the command that takes all images off the screen, also those of other programs. The
-// terminal forgets the ones that show nowhere else.
+// AppendKittyDeleteAll appends a Kitty graphics command to remove all visible
+// placements on screen, including those from other programs, and free any
+// unreferenced image data.
 func AppendKittyDeleteAll(dst []byte) []byte {
 	return append(dst, "\x1b_Ga=d,d=A,q=2"+stringEnd...)
 }
 
-// AppendKittyQuery appends the command that asks whether the terminal knows the protocol. One that does replies with
-// id, and stores nothing.
+// AppendKittyQuery appends a Kitty graphics capability query with the given
+// image ID. Supporting terminals reply with id without storing any image data.
 func AppendKittyQuery(dst []byte, id uint32) []byte {
 	dst = append(dst, "\x1b_Ga=q,t=d,f=24,s=1,v=1"...)
 	dst = appendKey(dst, 'i', int64(id))

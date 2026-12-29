@@ -14,50 +14,50 @@ import (
 )
 
 const (
-	// historyKept is how many toasts are remembered if nothing is said about it.
+	// historyKept is the default maximum number of retired toasts kept in history.
 	historyKept = 50
 
-	// maxTimed is how many toasts that go by themselves are on the screen at once. Nothing else limits them while their
-	// time stands still.
+	// maxTimed caps concurrent auto-dismissing toasts to bound memory while timers are paused.
 	maxTimed = 100
 )
 
-// Toaster is the toasts of a component.ToastProvider, and what is behind a component.ToastHandle. All methods can be
-// called from any goroutine, and on a nil Toaster, which has no toasts.
+// Toaster manages toast state for a component.ToastProvider and backs
+// component.ToastHandle. Its methods are safe for concurrent use and are
+// no-ops on a nil receiver.
 type Toaster struct {
 	toasts *state.Store[*toasts]
 	clock  app.Clock
 	limits atomic.Pointer[limits]
-	last   atomic.Uint64 // Number of the last push.
+	last   atomic.Uint64 // Monotonic push sequence counter.
 }
 
-// limits is what the props of the provider say.
+// limits holds provider-configured toast defaults.
 type limits struct {
-	duration time.Duration // Time to show toasts for that have none.
-	history  int           // How many to keep once they are off the screen.
+	duration time.Duration // Default display duration when Toast.Duration is zero.
+	history  int           // Maximum retired entries to keep in history.
 }
 
-// toasts is all toasts at one time. It never changes: an update puts another one in its place.
+// toasts is an immutable snapshot of all active and historical toasts.
 type toasts struct {
-	entries []entry // From the one that was pushed first to the last one.
-	open    bool    // The list of all is open,
-	at      string  // for the toast with this ID, if there is one.
-	pointed bool    // The mouse is on the toasts.
+	entries []entry // Ordered oldest to newest by push time.
+	open    bool    // Whether the notification center is open.
+	at      string  // Target toast ID to focus when opening the center.
+	pointed bool    // Whether the pointer is hovering over the toast stack.
 	watch   stopwatch
 }
 
-// entry is a toast on the screen or in the history.
+// entry represents an active or retired toast in the store.
 type entry struct {
 	Toast
-	key     string        // Stays the same for as long as the entry is there.
-	push    uint64        // Number of the last push.
-	expires time.Duration // When it goes, on the stopwatch.
-	stays   bool          // It does not go by itself.
+	key     string        // Stable element key for the entry's lifetime.
+	push    uint64        // Sequence number of the latest push.
+	expires time.Duration // Expiration time on the toast stopwatch.
+	stays   bool          // Persistent toast (negative duration); does not auto-dismiss.
 }
 
-// stopwatch measures the time that the toasts have been on view. It stands still while someone reads them.
+// stopwatch tracks cumulative unpaused toast display time.
 type stopwatch struct {
-	ran   time.Duration // What it read at the time since.
+	ran   time.Duration // Elapsed duration accumulated before since.
 	since time.Time
 	held  bool
 }
@@ -76,7 +76,7 @@ func newToaster(clock app.Clock, l limits) *Toaster {
 	return t
 }
 
-// update has change work on a copy of the toasts, which takes their place if it returns true.
+// update runs change on a shallow copy of the snapshot and commits it if change returns true.
 func (t *Toaster) update(change func(s *toasts) bool) {
 	if t == nil {
 		return
@@ -95,10 +95,12 @@ func (t *Toaster) update(change func(s *toasts) bool) {
 	})
 }
 
-// Push is component.ToastHandle.Push.
+// Push implements component.ToastHandle.Push.
 //
-// A toast with the ID of another one takes its place, whether that is still on the screen or not. One without an
-// ID that says the same as one on the screen counts as that. The Count starts over where a toast says something else.
+// A toast with an existing ID replaces that entry whether active or retired. A
+// toast without an ID deduplicates against an active actionless toast with the
+// same content, incrementing Count; changing content on a matching ID resets
+// Count to 1.
 func (t *Toaster) Push(toast Toast) (id string) {
 	if t == nil {
 		return ""
@@ -149,8 +151,8 @@ func (t *Toaster) Push(toast Toast) (id string) {
 	return id
 }
 
-// retire takes the toasts that gone picks off the screen, and reports whether there are any. Of those that are off the
-// screen it keeps the newest, as many as limit says.
+// retire marks active entries matching gone as inactive, trims retired history
+// to the newest limit entries, and reports whether s changed.
 func (s *toasts) retire(limit int, gone func(e *entry) bool) (changed bool) {
 	extra := -max(limit, 0)
 	for i := range s.entries {
@@ -179,14 +181,14 @@ func (t *Toaster) retire(gone func(e *entry) bool) {
 	t.update(func(s *toasts) bool { return s.retire(t.limits.Load().history, gone) })
 }
 
-// Dismiss is component.ToastHandle.Dismiss.
+// Dismiss implements component.ToastHandle.Dismiss.
 func (t *Toaster) Dismiss(id string) { t.retire(func(e *entry) bool { return e.ID == id }) }
 
-// Clear is component.ToastHandle.Clear.
+// Clear implements component.ToastHandle.Clear.
 func (t *Toaster) Clear() { t.retire(func(*entry) bool { return true }) }
 
-// expire takes the toasts off the screen whose time is up. That is at least at the given time of the stopwatch, since a
-// timer may be a little early.
+// expire retires auto-dismissing toasts whose deadline has passed. It advances
+// the check time to at least at in case the scheduled timer fires slightly early.
 func (t *Toaster) expire(at time.Duration) {
 	t.update(func(s *toasts) bool {
 		now := max(at, s.watch.read(t.clock.Now()))
@@ -197,7 +199,7 @@ func (t *Toaster) expire(at time.Duration) {
 	})
 }
 
-// drop forgets the toasts that match says.
+// drop removes entries matching match from both active toasts and history.
 func (t *Toaster) drop(match func(e entry) bool) {
 	t.update(func(s *toasts) bool {
 		before := len(s.entries)
@@ -206,10 +208,10 @@ func (t *Toaster) drop(match func(e entry) bool) {
 	})
 }
 
-// ClearHistory is component.ToastHandle.ClearHistory.
+// ClearHistory implements component.ToastHandle.ClearHistory.
 func (t *Toaster) ClearHistory() { t.drop(func(e entry) bool { return !e.Active }) }
 
-// point tells whether the mouse is on the toasts.
+// point updates whether the pointer is hovering over the toast stack.
 func (t *Toaster) point(on bool) {
 	t.update(func(s *toasts) bool {
 		changed := s.pointed != on
@@ -218,8 +220,8 @@ func (t *Toaster) point(on bool) {
 	})
 }
 
-// show opens the list of all toasts at the one with an ID, which may be empty, or closes it. With that, all count as
-// read.
+// show opens or closes the notification center, optionally targeting toast id,
+// and marks all entries as read when opening.
 func (t *Toaster) show(open bool, id string) {
 	t.update(func(s *toasts) bool {
 		if s.open == open {
@@ -233,7 +235,8 @@ func (t *Toaster) show(open bool, id string) {
 	})
 }
 
-// next returns when the next toast goes by itself, on the stopwatch, and whether there is any.
+// next returns the earliest stopwatch expiration deadline among active
+// auto-dismissing toasts.
 func (s *toasts) next() (at time.Duration, ok bool) {
 	for i := range s.entries {
 		if e := &s.entries[i]; e.Active && !e.stays && (!ok || e.expires < at) {
@@ -243,7 +246,8 @@ func (s *toasts) next() (at time.Duration, ok bool) {
 	return at, ok
 }
 
-// selected returns what pick makes of the toasts of t, or the zero value if t is nil.
+// selected derives a reactive value from t's toast store, returning the zero
+// value of R when t is nil.
 func selected[R any](t *Toaster, pick func(s *toasts) R) state.Usable[R] {
 	if t == nil {
 		return usable.Func(func(*fiber.Render) (none R) { return none })
@@ -251,7 +255,8 @@ func selected[R any](t *Toaster, pick func(s *toasts) R) state.Usable[R] {
 	return state.Select(t.toasts, pick)
 }
 
-// HistoryAs returns the source for component.ToastHandle.History, whose type S is component.Toast.
+// HistoryAs returns the reactive toast history (newest first) backing
+// component.ToastHandle.History, with S representing component.Toast.
 func HistoryAs[S ToastShape[I], I ~string](t *Toaster) state.Usable[[]S] {
 	return selected(t, func(s *toasts) []S {
 		all := make([]S, 0, len(s.entries))
@@ -262,7 +267,7 @@ func HistoryAs[S ToastShape[I], I ~string](t *Toaster) state.Usable[[]S] {
 	})
 }
 
-// Center is component.ToastHandle.Center.
+// Center implements component.ToastHandle.Center.
 func (t *Toaster) Center() state.Usable[state.Binding[bool]] {
 	open := selected(t, func(s *toasts) bool { return s.open })
 	return usable.Func(func(r *fiber.Render) state.Binding[bool] {

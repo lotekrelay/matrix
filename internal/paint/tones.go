@@ -6,28 +6,30 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// tones turns the colors of styles into those of cells. A color is ready if it does not depend on the scheme and takes
-// no math to draw: it is none, sRGB, of the palette, or the terminal's own. Only an sRGB one lets anything through.
+// tones resolves style colors into scheme-independent cell colors and caches
+// flattening and alpha-blending results. A resolved color is [style.NoColor],
+// sRGB, ANSI palette, or [style.DefaultColor]; only sRGB colors carry alpha.
 type tones struct {
-	fg, bg style.Color // What the terminal's own colors count as where they are mixed with others.
+	fg, bg style.Color // Assumed RGB values for terminal default colors during alpha blending.
 
 	flat [256]struct{ from, to style.Color }
 	laid [256]struct{ over, under, result style.Color }
 }
 
-// slot returns where a value is remembered.
+// slot hashes v to a 256-entry direct-mapped cache index.
 func slot(v uint64) uint8 {
 	const spread = 0x9E3779B97F4A7C15
 	return uint8(v * spread >> 56)
 }
 
-// opacity returns the alpha of c from 0 to 255.
+// opacity returns c's alpha channel in [0, 255].
 func opacity(c style.Color) uint8 { return pack.Opacity(uint64(c)) }
 
-// isOpaque reports whether c is a color that hides what is behind it.
+// isOpaque reports whether c is set and has full opacity.
 func isOpaque(c style.Color) bool { return c != style.NoColor && opacity(c) == 255 }
 
-// ready returns c as it is in a scheme. The terminal's own color counts as own if it lets something through.
+// ready resolves c for the dark or light scheme, substituting own when a
+// translucent [style.DefaultColor] needs an RGB value for blending.
 func (t *tones) ready(c style.Color, dark bool, own style.Color) style.Color {
 	c = style.Color(pack.ForScheme(uint64(c), dark))
 	alpha := opacity(c)
@@ -53,11 +55,12 @@ func (t *tones) ready(c style.Color, dark bool, own style.Color) style.Color {
 	return memo.to
 }
 
-// ink returns a color of characters, and ground one of what is behind them, as they are in a scheme.
+// ink and ground resolve foreground and background colors for the active scheme.
 func (t *tones) ink(c style.Color, dark bool) style.Color    { return t.ready(c, dark, t.fg) }
 func (t *tones) ground(c style.Color, dark bool) style.Color { return t.ready(c, dark, t.bg) }
 
-// over returns the ready color c laid over another one. If the latter is the terminal's own, it counts as own.
+// over alpha-composites resolved color c over under, using own when under is
+// [style.NoColor] or [style.DefaultColor].
 func (t *tones) over(c, under, own style.Color) style.Color {
 	switch {
 	case c == style.NoColor:
@@ -77,7 +80,7 @@ func (t *tones) over(c, under, own style.Color) style.Color {
 	return memo.result
 }
 
-// faded returns c with a share of its alpha.
+// faded scales c's opacity by share.
 func faded(c style.Color, share float64) style.Color {
 	if c == style.NoColor || share >= 1 {
 		return c
@@ -85,7 +88,7 @@ func faded(c style.Color, share float64) style.Color {
 	return c.Alpha(float64(opacity(c)) / 255 * share)
 }
 
-// inCell returns an opaque color as a cell has it, in which the terminal's own is none.
+// inCell normalizes an opaque color for cell storage, mapping [style.DefaultColor] to [style.NoColor].
 func inCell(c style.Color) style.Color {
 	if c == style.DefaultColor {
 		return style.NoColor

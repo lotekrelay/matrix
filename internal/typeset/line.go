@@ -13,31 +13,33 @@ import (
 
 const ellipsis = "…"
 
-// Line is one line of a text. It can be kept and shown on its own, since all that it needs of its paragraph comes along.
+// Line represents a single laid-out line of text. Each Line retains the
+// paragraph context needed to render and query it independently.
 type Line struct {
-	Start int  // First byte of the text that it shows.
-	End   int  // Byte after the last.
-	Rest  int  // Byte after the text that its ellipsis stands for, and End if it has none.
-	Width int  // Cells that it takes up.
-	First bool // It is the first line of its paragraph. The others follow a break that wrapping made.
-	Cut   bool // It ends in an ellipsis.
-	RTL   bool // Its paragraph runs right to left.
+	Start int  // Starting byte offset in the source text.
+	End   int  // Exclusive ending byte offset of displayed text.
+	Rest  int  // Exclusive ending byte offset including text replaced by ellipsis (equals End if uncut).
+	Width int  // Display width in terminal cells.
+	First bool // True for the first line of a paragraph; false for wrapped continuations.
+	Cut   bool // True if the line was truncated and ends with an ellipsis.
+	RTL   bool // True if the line's paragraph has right-to-left base direction.
 
 	src    *source
-	span   int // The span that it starts in,
-	spanAt int // and where that one starts.
-	col    int // The column of its paragraph that it starts in, if there are tabs in that.
+	span   int // Index of the span containing Start.
+	spanAt int // Starting byte offset of src.spans[span].
+	col    int // Starting column within the paragraph (used for tab expansion).
 	bidi   bool
 }
 
-// source is what the lines of a text have in common.
+// source holds shared paragraph state referenced by wrapped [Line] values.
 type source struct {
 	spans  []text.Span
-	levels []uint8 // The embedding level of each byte up to the last bidirectional paragraph.
+	levels []uint8 // Bidi embedding level per byte up to the last bidirectional paragraph.
 	tab    int
 }
 
-// level resolves the direction of the paragraph that l is at, and returns its base level.
+// level resolves the direction of the current paragraph in l, populates
+// s.levels if bidirectional reordering is needed, and returns the base level.
 func (s *source) level(l *layout, dir style.TextDirection) uint8 {
 	l.bidi = dir == style.DirRTL
 	for p := l.start; p.at < l.end && !l.bidi; p = p.forward(l.spans, p.spanAt+len(l.spans[p.span].Text)) {
@@ -59,13 +61,15 @@ func (s *source) level(l *layout, dir style.TextDirection) uint8 {
 	return base
 }
 
-// cut returns the part of s, which starts at offset at, from one offset to another.
+// cut returns the substring of s (whose first byte is at global offset at)
+// overlapping the byte range [from, to).
 func cut(s string, at, from, to int) string {
 	return s[max(from-at, 0):min(to-at, len(s))]
 }
 
-// Ellipsize cuts the line to at most width cells, the last of which is an ellipsis, even if it would fit without one.
-// It does nothing to a line that already ends in one and fits.
+// Ellipsize shortens l to at most width cells with a trailing ellipsis, even if
+// the text would otherwise fit. It is a no-op if l already ends with an
+// ellipsis and fits within width.
 func (l *Line) Ellipsize(width int) {
 	if l.Cut && l.Width <= width {
 		return
@@ -81,15 +85,16 @@ func (l *Line) Ellipsize(width int) {
 	l.Cut, l.End, l.Width = true, end, min(taken+1, max(width, 0))
 }
 
-// Truncate is [Line.Ellipsize] for a line that is wider than width, and leaves any other as it is.
+// Truncate calls [Line.Ellipsize] if l is wider than width, and does nothing otherwise.
 func (l *Line) Truncate(width int) {
 	if l.Width > width {
 		l.Ellipsize(width)
 	}
 }
 
-// Indent returns the free cells before the line inside a box of the given width. The start and the end of a line that
-// runs right to left are on the other side. Whatever is not [style.Center] or [style.End] is the start.
+// Indent returns the leading cell offset for l inside a container of the given
+// width. Start and end edges swap for right-to-left lines; any alignment other
+// than [style.Center] or [style.End] is treated as start.
 func (l *Line) Indent(width int, align style.Align) int {
 	free := max(0, width-l.Width)
 	switch {
@@ -101,8 +106,9 @@ func (l *Line) Indent(width int, align style.Align) int {
 	return 0
 }
 
-// Spans returns the text of the line as it is written, with spaces for tabs and with its ellipsis. The result can be a
-// part of the spans that the text was made from, so it must not be changed.
+// Spans returns the line's text in logical order with tabs expanded to spaces
+// and any ellipsis appended. The returned slice may alias the input spans and
+// must not be modified.
 func (l *Line) Spans() []text.Span {
 	spans := l.src.spans
 	last, at, tabs := l.span, l.spanAt, false
@@ -137,8 +143,8 @@ func (l *Line) Spans() []text.Span {
 	return out
 }
 
-// Visual returns the line as it is shown from left to right: [Line.Spans] in the order that bidirectional text has on
-// the screen.
+// Visual returns the line's spans in left-to-right visual display order,
+// applying bidirectional reordering, mirroring, and ellipsis placement.
 func (l *Line) Visual() []text.Span {
 	if !l.bidi {
 		return l.Spans()
@@ -188,7 +194,8 @@ func (l *Line) Visual() []text.Span {
 	return out
 }
 
-// markInk returns the ink of the ellipsis, which is that of the text before it.
+// markInk returns the [style.Ink] for the trailing ellipsis, taken from the
+// span immediately preceding the cut point.
 func (l *Line) markInk() style.Ink {
 	spans := l.src.spans
 	if len(spans) == 0 {
@@ -198,7 +205,7 @@ func (l *Line) markInk() style.Ink {
 	return spans[min(p.span, len(spans)-1)].Ink
 }
 
-// order returns the clusters of the line in the order that they are shown in, by their index.
+// order returns visual-order indices into clusters for bidirectional rendering.
 func (l *Line) order(clusters []cluster) []int {
 	base := uni.LevelLTR
 	if l.RTL {
@@ -210,16 +217,17 @@ func (l *Line) order(clusters []cluster) []int {
 	})
 }
 
-// Cluster is a grapheme cluster of a line and the cells that show it.
+// Cluster describes a single grapheme cluster on a [Line] and its visual column position.
 type Cluster struct {
-	Start int    // First byte of it in the text.
-	End   int    // Byte after the last.
-	Text  string // The cluster as it is written. A tab is a tab.
-	Col   int    // First of its cells, from the left end of the line.
-	Width int    // How many cells it takes up, which can be none.
+	Start int    // Starting byte offset in the source text.
+	End   int    // Exclusive ending byte offset in the source text.
+	Text  string // Original cluster text (tabs remain "\t").
+	Col   int    // Starting cell column from the left edge of the line.
+	Width int    // Cell width of the cluster (may be 0).
 }
 
-// Clusters yields what the line shows in the order that it is written in, without the ellipsis.
+// Clusters yields the line's grapheme clusters in logical order, excluding any
+// trailing ellipsis.
 func (l *Line) Clusters() iter.Seq[Cluster] {
 	return func(yield func(Cluster) bool) {
 		if !l.bidi {
@@ -250,10 +258,11 @@ func (l *Line) Clusters() iter.Seq[Cluster] {
 	}
 }
 
-// Column returns the cells that show the cluster at offset, from the left end of the line; add [Line.Indent] for those
-// of the box. An offset that has no cells of its own gets the place where it would be, and a width of 0: the start of
-// the line for one before it, and the end for one after it, which are on the right and on the left if the line runs
-// right to left. An offset in what was cut off is at the ellipsis.
+// Column returns the visual starting column and cell width of the cluster at
+// byte offset, relative to the left edge of the line (add [Line.Indent] for
+// container coordinates). Offsets before the line map to the logical start edge
+// with width 0; offsets at or past End map to the ellipsis if cut, or to the
+// logical end edge with width 0. Start and end edges swap on RTL lines.
 func (l *Line) Column(offset int) (col, width int) {
 	switch {
 	case offset < l.Start:
@@ -271,7 +280,7 @@ func (l *Line) Column(offset int) (col, width int) {
 	return l.edge(!l.RTL), 0
 }
 
-// edge returns the column of the right or the left end of the line.
+// edge returns the column at the right edge (if right is true) or left edge of l.
 func (l *Line) edge(right bool) int {
 	return btoi(right) * l.Width
 }
@@ -283,8 +292,9 @@ func btoi(b bool) int {
 	return 0
 }
 
-// Offset returns the offset of the cluster that column col shows, from the left end of the line. Beside the line it is
-// the start or the end of it, whichever is on that side, and on the ellipsis the end.
+// Offset returns the starting byte offset of the cluster displayed at visual
+// column col relative to the left edge of the line. Columns outside the line
+// clamp to the Start or End on that side, and columns on the ellipsis return End.
 func (l *Line) Offset(col int) int {
 	switch {
 	case col < 0 && !l.RTL, col >= l.Width && l.RTL:
@@ -300,7 +310,7 @@ func (l *Line) Offset(col int) int {
 	return l.End
 }
 
-// cluster is a [Cluster] before it is known where it shows.
+// cluster is an unpositioned grapheme cluster before visual column assignment.
 type cluster struct {
 	at    int
 	text  string
@@ -312,7 +322,8 @@ func (l *Line) clusters() iter.Seq[cluster] {
 	return clusters(l.src.spans, place{l.Start, l.span, l.spanAt}, l.End, l.src.tab, l.col)
 }
 
-// clusters yields the clusters of spans from start, in column col of its paragraph, up to the offset end.
+// clusters yields grapheme clusters in spans from start up to byte offset end,
+// tracking paragraph column col for tab stops.
 func clusters(spans []text.Span, start place, end, tab, col int) iter.Seq[cluster] {
 	return func(yield func(cluster) bool) {
 		for p := start; p.at < end; {
@@ -336,7 +347,8 @@ func clusters(spans []text.Span, start place, end, tab, col int) iter.Seq[cluste
 	}
 }
 
-// expandTabs returns s, which begins in column col, with spaces for tabs, and the column that it ends in.
+// expandTabs replaces tabs in s (starting at column col) with spaces up to
+// multiples of tab, returning the expanded string and ending column.
 func expandTabs(s string, col, tab int) (string, int) {
 	if strings.IndexByte(s, '\t') < 0 {
 		return s, col + uni.Width(s)

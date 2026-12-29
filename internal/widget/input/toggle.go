@@ -10,26 +10,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ToggleProps are the props of a component.Checkbox, a component.Switch and a component.Toggle.
+// ToggleProps holds the props for component.Checkbox, component.Switch, and
+// component.Toggle.
 type ToggleProps struct {
 	widget.Field[bool]
 	Icon widget.Icon
 }
 
-// Checkbox is component.Checkbox.
+// Checkbox renders a component.Checkbox.
 func Checkbox(p ToggleProps) *element.Element {
 	return widget.Render("Checkbox", p.Key, renderCheckbox, p)
 }
 
-// Switch is component.Switch.
+// Switch renders a component.Switch.
 func Switch(p ToggleProps) *element.Element { return widget.Render("Switch", p.Key, renderSwitch, p) }
 
-// Toggle is component.Toggle.
+// Toggle renders a component.Toggle.
 func Toggle(p ToggleProps) *element.Element { return widget.Render("Toggle", p.Key, renderToggle, p) }
 
 func isOff(on bool) bool { return !on }
 
-// useToggle returns the control of p, which a click turns on and off, with its states.
+// useToggle wires boolean toggle state, click flipping, and repeat-key suppression.
 func useToggle(c *state.Ctx, p *ToggleProps) widget.Control[bool] {
 	k := widget.UseField(c, p.Field, isOff)
 	k.State |= style.Selected.If(k.Value.Get())
@@ -39,13 +40,13 @@ func useToggle(c *state.Ctx, p *ToggleProps) widget.Control[bool] {
 	k.OnClick = widget.Then(k.OnClick, func(*event.MouseEvent) { k.Value.Update(func(on bool) bool { return !on }) })
 	k.Keys(func(ev *event.KeyEvent) {
 		if ev.Repeat && (ev.Key == event.KeySpace || ev.Key == event.KeyEnter) {
-			widget.Take(ev) // A key that is held down turns it over once.
+			widget.Take(ev) // Ignore key repeat so holding Space or Enter toggles only once.
 		}
 	})
 	return k
 }
 
-// useKeyed reports whether the control has the focus from the keyboard, for what shows that inside of it.
+// useKeyed reports whether k currently has keyboard focus ([style.FocusVisible]).
 func useKeyed(c *state.Ctx, k *widget.Control[bool]) bool {
 	host := state.UseRef[*element.Host](c, nil)
 	k.Ref = state.JoinRefs[*element.Host](k.Ref, host)
@@ -85,11 +86,9 @@ func renderToggle(c *state.Ctx, p ToggleProps) element.Node {
 	return k.FrameBare(widget.Button(widget.ButtonProps{Props: k.Props, Icon: p.Icon}))
 }
 
-// beside returns a control that is a small box with content, and its label beside it. If it is not boxed, it is a track
-// with a knob in place of the box.
-//
-// If the control is keyed, its box takes the accent: the focus is on the box, as on a page, and the label stays as it
-// is.
+// beside renders a checkbox (boxed == true) or switch (boxed == false)
+// indicator next to its optional icon, label, and required marker. Keyboard
+// focus highlights the indicator rather than the label.
 func beside(
 	k *widget.Control[bool], p *ToggleProps, keyed bool, tag, role string, boxed bool, content string,
 ) *element.Element {
@@ -126,7 +125,7 @@ func beside(
 	return k.FrameBare(widget.Host(tag, props, indicator, icon, label, must))
 }
 
-// writtenBox returns the box of a checkbox in Text Mode, see [widget.CheckBox].
+// writtenBox renders a Text Mode checkbox indicator via [widget.CheckBox].
 func writtenBox(k *widget.Control[bool], p *ToggleProps, keyed bool) *element.Element {
 	sign := widget.SignOff
 	switch {
@@ -138,13 +137,13 @@ func writtenBox(k *widget.Control[bool], p *ToggleProps, keyed bool) *element.El
 	return widget.CheckBox(k.Theme, p.Tone, sign, k.State&style.Invalid|style.FocusVisible.If(keyed))
 }
 
-// writtenTrack returns a switch in Text Mode, see [widget.SwitchTrack].
+// writtenTrack renders a Text Mode switch track via [widget.SwitchTrack].
 func writtenTrack(k *widget.Control[bool], p *ToggleProps, keyed bool) *element.Element {
 	return widget.SwitchTrack(k.Theme, p.Tone, k.State|style.FocusVisible.If(keyed))
 }
 
-// drawnBox returns the box of a control in Pixel Mode. It is filled if the value is on, or part of what it stands for
-// is.
+// drawnBox renders a Pixel Mode indicator box, filled with the accent tone when
+// selected or mixed.
 func drawnBox(k *widget.Control[bool], p *ToggleProps, keyed bool, content string) *element.Element {
 	box := style.Surface{Material: style.Tint, Tone: style.Neutral, Elevation: -1}
 	ink := style.Ink{}

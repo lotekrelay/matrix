@@ -12,23 +12,23 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Lines is how a component that shows text line by line annotates the lines.
+// Lines configures per-line annotations for line-oriented text components.
 type Lines struct {
-	LineNumbers bool                                        // Shows line numbers, from 1.
-	Gutter      func(line int) element.Node                 // Draws what stands before a line, by its index.
-	Highlights  func(line int, content string) []text.Range // Returns the parts of a line to highlight.
+	LineNumbers bool                                        // Displays 1-based line numbers.
+	Gutter      func(line int) element.Node                 // Renders custom content before each 0-based line.
+	Highlights  func(line int, content string) []text.Range // Returns ranges to highlight within a line.
 }
 
-// CodeBlockProps are the props of a [CodeBlock].
+// CodeBlockProps configures a [CodeBlock].
 type CodeBlockProps struct {
 	Props
 	Lines
-	Code     string       // The code.
-	Language string       // Name of its language, or of a file in it.
-	Header   element.Node // Shown above the code; nil names the language.
+	Code     string       // Source code to display.
+	Language string       // Language name or filename used for syntax highlighting.
+	Header   element.Node // Optional header above the code; nil displays the language name.
 }
 
-// CodeBlock shows code with syntax highlighting. Lines that do not fit are cut off unless its TextWrap wraps them.
+// CodeBlock renders syntax-highlighted source code. Long lines are clipped unless TextWrap enables wrapping.
 func CodeBlock(props CodeBlockProps) *element.Element {
 	return content.CodeBlock(content.CodeBlockProps{
 		Props: widget.Props(props.Props), Lines: widget.Lines(props.Lines), Code: props.Code, Language: props.Language,
@@ -36,19 +36,19 @@ func CodeBlock(props CodeBlockProps) *element.Element {
 	})
 }
 
-// MarkdownProps are the props of a [Markdown].
+// MarkdownProps configures a [Markdown] view.
 type MarkdownProps struct {
 	Props
-	Content     string                                                     // The document, in CommonMark or GitHub Flavored Markdown.
-	BaseURL     string                                                     // URL that relative links and images start from.
-	Streaming   bool                                                       // Content is still being written, so what is unfinished at its end is shown as it is going to be.
-	LineNumbers bool                                                       // Shows line numbers in code blocks.
-	WrapCode    bool                                                       // Wraps long lines in code blocks.
-	OnLinkClick func(url string)                                           // Called on a click on a link, in place of opening it.
-	LoadImage   func(ctx context.Context, src string) (image.Image, error) // Loads an image; nil shows its description instead.
+	Content     string                                                     // CommonMark or GitHub Flavored Markdown source.
+	BaseURL     string                                                     // Base URL used to resolve relative links and images.
+	Streaming   bool                                                       // Optimizes rendering for incremental content by handling incomplete trailing syntax.
+	LineNumbers bool                                                       // Displays line numbers in fenced code blocks.
+	WrapCode    bool                                                       // Wraps long lines inside code blocks.
+	OnLinkClick func(url string)                                           // Overrides default link-opening behavior when a link is clicked.
+	LoadImage   func(ctx context.Context, src string) (image.Image, error) // Loads image URLs; nil displays the image alt text instead.
 }
 
-// Markdown shows a formatted document.
+// Markdown renders a formatted Markdown document.
 func Markdown(props MarkdownProps) *element.Element {
 	return content.Markdown(content.MarkdownProps{
 		Props: widget.Props(props.Props), Content: props.Content, BaseURL: props.BaseURL, Streaming: props.Streaming,
@@ -57,22 +57,22 @@ func Markdown(props MarkdownProps) *element.Element {
 	})
 }
 
-// DiffViewProps are the props of a [DiffView].
+// DiffViewProps configures a [DiffView].
 type DiffViewProps struct {
 	Props
-	Patch         string // The changes as a unified diff. It goes before Old and New.
-	Old           string // Text before the changes.
-	New           string // Text after the changes.
-	FileName      string // Name of the file, for the heading and the syntax highlighting.
-	Split         bool   // Shows the old text beside the new, not above it, where there is room.
-	SplitMinWidth int    // Fewest columns that Split needs.
-	WordDiff      bool   // Highlights what differs within a line.
-	Collapsible   bool   // Lets the user hide single changes.
-	ContextLines  int    // Unchanged lines to show around a change of Old to New.
-	NoGutter      bool   // Leaves out the line numbers.
+	Patch         string // Unified diff to display; takes precedence over Old and New.
+	Old           string // Original text when Patch is empty.
+	New           string // Modified text when Patch is empty.
+	FileName      string // File name used for the header and syntax highlighting.
+	Split         bool   // Displays old and new text side by side when width permits.
+	SplitMinWidth int    // Minimum column width required for side-by-side Split mode.
+	WordDiff      bool   // Highlights intra-line changes.
+	Collapsible   bool   // Allows collapsing individual diff hunks.
+	ContextLines  int    // Number of unchanged context lines shown around changes between Old and New.
+	NoGutter      bool   // Hides line numbers.
 }
 
-// DiffView shows the changes from one text to another.
+// DiffView renders differences between two texts or a unified diff patch.
 func DiffView(props DiffViewProps) *element.Element {
 	return content.DiffView(content.DiffViewProps{
 		Props: widget.Props(props.Props), Patch: props.Patch, Old: props.Old, New: props.New, FileName: props.FileName,
@@ -81,23 +81,23 @@ func DiffView(props DiffViewProps) *element.Element {
 	})
 }
 
-// LineRange is the lines of a text from Start up to End, counted from 0.
+// LineRange represents a half-open 0-based range of lines [Start, End).
 type LineRange struct {
-	Start int // First line.
-	End   int // Line after the last.
+	Start int // Inclusive start line index.
+	End   int // Exclusive end line index.
 }
 
-// StreamProps are the props of a [Stream].
+// StreamProps configures a [Stream].
 type StreamProps struct {
 	Props
 	Lines
-	Content  []string              // The lines. Add to the end and drop from the front to keep what is known of the others.
-	ANSI     bool                  // Reads colors and links from the escape sequences in the lines.
-	Search   Filter                // Search field for the lines. It moves from match to match and hides none.
-	Selected state.Prop[LineRange] // Lines that are selected. The key y copies them.
+	Content  []string              // Log lines; append to the end and trim from the front to preserve cached line state.
+	ANSI     bool                  // Parses ANSI escape sequences for colors and hyperlinks.
+	Search   Filter                // Search bar that jumps between matches without filtering out non-matching lines.
+	Selected state.Prop[LineRange] // Selected line range; pressing y copies the selected lines.
 }
 
-// Stream shows a log. It stays at the end while lines are added, unless the user has scrolled up.
+// Stream renders a scrollable log view that follows newly appended lines until the user scrolls up.
 func Stream(props StreamProps) *element.Element {
 	return content.Stream(content.StreamProps[LineRange]{
 		Props: widget.Props(props.Props), Lines: widget.Lines(props.Lines), Content: props.Content, ANSI: props.ANSI,
@@ -105,30 +105,30 @@ func Stream(props StreamProps) *element.Element {
 	})
 }
 
-// SelectableProps are the props of a [Selectable].
+// SelectableProps configures a [Selectable] container.
 type SelectableProps struct {
 	Props
-	CopyOnRelease bool              // Copies the selection when the mouse button is released.
-	OnSelect      func(text string) // Called when the selection has changed.
+	CopyOnRelease bool              // Copies selected text automatically when the mouse button is released.
+	OnSelect      func(text string) // Called whenever the selected text changes.
 }
 
-// Selectable lets the user select text in children with the mouse, and with the keys if it is Focusable. OnCopy can
-// change what is copied.
+// Selectable enables mouse text selection across children, and keyboard selection when Focusable is true. Use OnCopy
+// to customize the copied text.
 func Selectable(props SelectableProps, children ...element.Node) *element.Element {
 	return content.Selectable(content.SelectableProps{
 		Props: widget.Props(props.Props), CopyOnRelease: props.CopyOnRelease, OnSelect: props.OnSelect,
 	}, children...)
 }
 
-// InspectorProps are the props of an [Inspector].
+// InspectorProps configures an [Inspector].
 type InspectorProps struct {
 	Props
-	Value    any // The value to show.
-	MaxDepth int // Most levels to go into it.
-	MaxItems int // Most values to show.
+	Value    any // Go value to inspect.
+	MaxDepth int // Maximum nesting depth to traverse.
+	MaxItems int // Maximum number of items to display.
 }
 
-// Inspector shows any Go value as a [Tree] of its parts.
+// Inspector displays any Go value as an expandable [Tree] of its fields and elements.
 func Inspector(props InspectorProps) *element.Element {
 	return list.Inspector(list.InspectorProps{
 		Props: widget.Props(props.Props), Value: props.Value, MaxDepth: props.MaxDepth, MaxItems: props.MaxItems,

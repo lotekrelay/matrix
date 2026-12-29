@@ -19,7 +19,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// MarkdownProps are the props of a component.Markdown.
+// MarkdownProps configures a [Markdown] view.
 type MarkdownProps struct {
 	widget.Props
 	Content     string
@@ -31,26 +31,26 @@ type MarkdownProps struct {
 	LoadImage   func(ctx context.Context, src string) (image.Image, error)
 }
 
-// Markdown is component.Markdown.
+// Markdown renders parsed Markdown content with support for streaming updates, links, and images.
 func Markdown(p MarkdownProps) *element.Element {
 	return widget.Render("Markdown", p.Key, renderMarkdown, p).Memo()
 }
 
-// page is what all blocks of a document are drawn with. As long as it is the same, a block that has not changed does
-// not render again.
+// page holds shared rendering settings for all blocks in a [Markdown] document.
+// Passing a memoized pointer lets unchanged blocks skip re-rendering.
 type page struct {
 	th      *style.Theme
-	band    style.Color // Behind the headings of a table.
+	band    style.Color // background color for table headers and inline code
 	base    string
 	numbers bool
 	wraps   bool
-	loads   bool   // There is a function to load images with.
-	image   string // What an image is called.
+	loads   bool   // true when a LoadImage callback is provided
+	image   string // localized label for image placeholders
 	calls   *calls
 }
 
-// calls are the functions of the user as of the last render. They are likely to be others each time, which makes no
-// difference to what shows.
+// calls holds the latest user callbacks behind a stable pointer so changing closures
+// do not invalidate memoized blocks.
 type calls struct {
 	open func(url string)
 	load func(ctx context.Context, src string) (image.Image, error)
@@ -74,7 +74,7 @@ func renderMarkdown(c *state.Ctx, p MarkdownProps) element.Node {
 		case inside:
 			root.Do(func() { showHeading(handle.NodeOf(host.Current), name) })
 		default:
-			_ = program.Open(url) // There is nobody to tell that the user has no program for it.
+			_ = program.Open(url) // Best-effort open; no error channel is exposed to the caller.
 		}
 	}}
 	shared := state.UseMemo(c, func() *calls { return &latest }, state.OnMount)
@@ -96,17 +96,17 @@ func renderMarkdown(c *state.Ctx, p MarkdownProps) element.Node {
 	return widget.Host("Markdown", props, g.blocks(doc.Blocks, nest{})...)
 }
 
-// block is the props of a block. Its pointer tells whether it has changed.
+// block holds memoized props for one Markdown block; pointer equality on *markdown.Block detects changes.
 type block struct {
 	*markdown.Block
 	page *page
 	nest nest
 }
 
-// nest is how deep a block is.
+// nest tracks list and blockquote nesting depths.
 type nest struct{ lists, quotes int }
 
-// blocks returns the elements of blocks, which render again only if they are others.
+// blocks wraps each Markdown block in a memoized element.
 func (g *page) blocks(blocks []*markdown.Block, in nest) []element.Node {
 	nodes := make([]element.Node, len(blocks))
 	for i, b := range blocks {
@@ -146,11 +146,11 @@ func renderBlock(_ *state.Ctx, b block) element.Node {
 	return g.text(b.Text, style.Style{})
 }
 
-// headingTag is the name of a heading on the screen, for links to find it by.
+// headingTag is the DOM tag used by fragment links to locate headings.
 const headingTag = "Heading"
 
-// heading returns a heading. Its weight is what sets it apart, as text has no sizes here: the highest level has a line
-// below it, and the lowest ones are of less weight than the text.
+// heading renders a heading block. Because terminal text has a fixed size, levels are
+// differentiated by color weight and a bottom rule on H1.
 func (b *block) heading() element.Node {
 	th := b.page.th
 	ink := style.Ink{Attrs: style.Bold, FG: th.FGHighlight}
@@ -168,7 +168,7 @@ func (b *block) heading() element.Node {
 		b.page.text(b.Text, style.Style{Ink: ink}))
 }
 
-// showHeading scrolls to the heading in n that a link leads to by its name, as GitHub makes one of the text.
+// showHeading scrolls to the heading inside n matching GitHub-style fragment slug name.
 func showHeading(n *dom.Node, name string) {
 	if decoded, err := url.PathUnescape(name); err == nil {
 		name = decoded
@@ -210,16 +210,15 @@ func slugOf(heading string) string {
 	}, strings.TrimSpace(heading))
 }
 
-// bullets are the marks of lists inside of each other.
+// bullets defines unordered list markers by nesting depth.
 var bullets = [...]string{"•", "◦", "▪"}
 
-// item is the props of an item of a list.
 type item struct {
 	*markdown.Block
 	page *page
 	nest nest
 	mark string
-	gap  int // Rows between the blocks in it.
+	gap  int // vertical gap between child blocks
 }
 
 func (b *block) list() element.Node {
@@ -257,17 +256,17 @@ func renderItem(_ *state.Ctx, i item) element.Node {
 		}}, i.page.blocks(i.Children, i.nest)...))
 }
 
-// leastColumn is how narrow a column of a table can get where there is little room.
+// leastColumn is the minimum width in cells a table column shrinks to under tight space.
 const leastColumn = 3
 
-// table returns a table that is as wide as its text needs, or as the room that there is. If there is too little, the
-// widest columns give it up first.
+// table renders a Markdown table sized to its content, shrinking the widest columns first
+// when available width is constrained.
 func (b *block) table() element.Node {
 	th := b.page.th
 	columns := len(b.Header)
 	grid := style.Style{
 		Display: style.DisplayGrid, AlignSelf: style.Start, MaxWidth: style.Full, FlexShrink: style.Off,
-		Overflow: style.OverflowHidden, // There is no frame: the band of the headings shows where the table is.
+		Overflow: style.OverflowHidden, // borderless layout; header band defines the table edges
 	}
 	cells := make([]element.Node, 0, columns*(len(b.Rows)+1))
 	widest, least := make([]int, columns), make([]int, columns)
@@ -290,7 +289,7 @@ func (b *block) table() element.Node {
 	for i, contents := range b.Rows {
 		var st style.Style
 		if i%2 == 1 {
-			st.BG = b.page.band.Alpha(0.5) // Where text wraps this tells the rows apart.
+			st.BG = b.page.band.Alpha(0.5) // zebra striping distinguishes wrapped rows
 		}
 		row(strconv.Itoa(i)+".", contents, st)
 	}
@@ -301,7 +300,7 @@ func (b *block) table() element.Node {
 		room += least[i]
 	}
 	grid.GridTemplateColumns = broken
-	grid.When = style.When{style.MinWidth(room): {GridTemplateColumns: whole}} // No word has to be broken there.
+	grid.When = style.When{style.MinWidth(room): {GridTemplateColumns: whole}} // keep words intact when room suffices
 	return widget.Host("Table", widget.Props{Role: "table", Style: grid}, cells...)
 }
 
@@ -309,7 +308,6 @@ var alignments = [...]style.Align{
 	markdown.AlignLeft: style.Start, markdown.AlignCenter: style.Center, markdown.AlignRight: style.End,
 }
 
-// cell is the props of a cell of a table.
 type cell struct {
 	content markdown.Content
 	page    *page

@@ -8,7 +8,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Weights of the lines that box drawing characters are made of.
+// Stroke weights for Unicode box-drawing arms.
 const (
 	noLine = iota
 	lightLine
@@ -16,11 +16,11 @@ const (
 	doubleLine
 )
 
-// firstLine is the first box drawing character.
+// firstLine is the start of the Unicode Box Drawing block (U+2500).
 const firstLine = '─'
 
-// lineArms are the box drawing characters from U+2500 on: for each, the weights of the lines that run from the middle
-// of the cell up, to the right, down and to the left, four bits each. Those without any are arcs and diagonals.
+// lineArms encodes arm weights for U+2500..U+257F as four 4-bit nibbles
+// (up, right, down, left from high to low). Zero entries are arcs or diagonals.
 var lineArms = [128]uint16{
 	0x0101, 0x0202, 0x1010, 0x2020, 0x0101, 0x0202, 0x1010, 0x2020, // ─━│┃┄┅┆┇
 	0x0101, 0x0202, 0x1010, 0x2020, 0x0110, 0x0210, 0x0120, 0x0220, // ┈┉┊┋┌┍┎┏
@@ -40,7 +40,7 @@ var lineArms = [128]uint16{
 	0x0002, 0x2000, 0x0200, 0x0020, 0x0201, 0x1020, 0x0102, 0x2010, // ╸╹╺╻╼╽╾╿
 }
 
-// lineDashes returns how many dashes the line of a box drawing character is broken into, or 0 for a solid one.
+// lineDashes returns the dash count for dashed box-drawing runes, or 0 for solid lines.
 func lineDashes(r rune) int {
 	switch {
 	case r >= '┄' && r <= '┇':
@@ -53,8 +53,8 @@ func lineDashes(r rune) int {
 	return 0
 }
 
-// drawLines draws the box drawing character r into cell. Its lines meet the edges of the cell at the same pixels as
-// those of its neighbors.
+// drawLines draws the box-drawing rune r into cell, aligning strokes to cell
+// edges so neighboring box-drawing cells connect cleanly.
 func (p *painter) drawLines(cell image.Rectangle, r rune, c style.Color) {
 	arms := lineArms[r-firstLine]
 	switch dashes := lineDashes(r); {
@@ -69,11 +69,11 @@ func (p *painter) drawLines(cell image.Rectangle, r rune, c style.Color) {
 	}
 }
 
-// span is the pixels from one to before the other on an axis of a cell.
+// span is a half-open pixel interval [from, to) along one cell axis.
 type span struct{ from, to int }
 
-// strokes returns the first and the last stroke of a line of the given weight, in the middle of an axis that is size
-// pixels long. They are the same one unless the line is double.
+// strokes returns the centered first and last stroke spans for weight across a
+// cell dimension of size pixels. Both spans are equal except for doubleLine.
 func (p *painter) strokes(weight, size int) (first, last span) {
 	switch weight {
 	case doubleLine:
@@ -89,7 +89,7 @@ func (p *painter) strokes(weight, size int) (first, last span) {
 	return first, first
 }
 
-// drawArms draws lines from the middle of cell to its edges.
+// drawArms renders the up, right, down, and left arms encoded in arms.
 func (p *painter) drawArms(cell image.Rectangle, arms uint16, c style.Color) {
 	up, right, down, left := int(arms>>12), int(arms>>8&15), int(arms>>4&15), int(arms&15)
 	w, h := cell.Dx(), cell.Dy()
@@ -109,16 +109,17 @@ func (p *painter) drawArms(cell image.Rectangle, arms uint16, c style.Color) {
 	upright(up, down, false)
 }
 
-// eachStroke calls draw with the strokes of an arm: where each is along the arm, and across it. The arm goes forward to
-// the end of its axis, or back to the start. before and after are the weights of the arms that branch off to either
-// side, and opposite is that of the one that goes the other way.
+// eachStroke invokes draw with the longitudinal and transverse spans for one
+// arm of weight. When forward is true the arm extends to length; otherwise it
+// extends to 0. before and after are the perpendicular arm weights on each
+// side, and opposite is the opposing arm weight.
 func (p *painter) eachStroke(weight, opposite, before, after, breadth, length int, forward bool,
 	draw func(along, thick span)) {
 	if weight == noLine {
 		return
 	}
-	// near is the edge of a branch that the arm meets first, coming in from the outside, and far is the edge that it
-	// has to reach to go all the way around the corner.
+	// near is the outer edge of a perpendicular branch first met coming from the
+	// cell border; far is its opposite edge needed to close an outer corner.
 	near := func(branch int) int {
 		first, last := p.strokes(branch, length)
 		if forward {
@@ -143,7 +144,7 @@ func (p *painter) eachStroke(weight, opposite, before, after, breadth, length in
 
 	first, last := p.strokes(weight, breadth)
 	if weight == doubleLine {
-		// Each stroke turns into the branch on its side, or goes around the one on the other.
+		// Each parallel stroke joins the branch on its own side or wraps around the branch on the opposite side.
 		inner := func(side, other int) int {
 			switch {
 			case side != noLine:
@@ -172,7 +173,7 @@ func (p *painter) eachStroke(weight, opposite, before, after, breadth, length in
 	stroke(first, inner)
 }
 
-// drawDashes draws a line through all of cell that is broken into dashes.
+// drawDashes draws a horizontal or vertical box-drawing line split into dashes.
 func (p *painter) drawDashes(cell image.Rectangle, arms uint16, dashes int, c style.Color) {
 	upright := arms>>12 != noLine
 	weight, length, breadth := int(arms&15), cell.Dx(), cell.Dy()
@@ -192,7 +193,7 @@ func (p *painter) drawDashes(cell image.Rectangle, arms uint16, dashes int, c st
 	}
 }
 
-// drawArc draws a round corner.
+// drawArc draws a rounded box-drawing corner (╭, ╮, ╯, or ╰).
 func (p *painter) drawArc(cell image.Rectangle, r rune, c style.Color) {
 	toLeft, toTop := r == '╮' || r == '╯', r == '╯' || r == '╰'
 	across, _ := p.strokes(lightLine, cell.Dx())
@@ -201,7 +202,7 @@ func (p *painter) drawArc(cell image.Rectangle, r rune, c style.Color) {
 	cx, cy := float64(cell.Min.X+across.from)+half, float64(cell.Min.Y+down.from)+half
 	radius := float64(min(cell.Dx(), cell.Dy())) / 2
 	p.shape(cell, c, func(x, y float64) float64 {
-		// Turned so that the lines go to the right and down.
+		// Mirror coordinates so the canonical arc opens right and down.
 		if x -= cx; toLeft {
 			x = -x
 		}
@@ -218,8 +219,8 @@ func (p *painter) drawArc(cell image.Rectangle, r rune, c style.Color) {
 	})
 }
 
-// drawDiagonals draws the lines from corner to corner of r. They start and end outside of the cell, so that they are as
-// wide in its corners as elsewhere.
+// drawDiagonals draws box-drawing diagonals (╱, ╲, ╳), extending endpoints
+// beyond the clipped cell so strokes keep full width at the corners.
 func (p *painter) drawDiagonals(cell image.Rectangle, r rune, c style.Color) {
 	inside := p.fb.SubImage(cell).(*image.NRGBA)
 	x0, y0 := float64(cell.Min.X), float64(cell.Min.Y)

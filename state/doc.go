@@ -1,31 +1,30 @@
-// Package state is the reactive core: what a component remembers, what it reads, and what it sets off.
+// Package state provides reactive hooks, bindings, references, async resources, and transitions for Matrix components.
 //
-// Three ideas carry the rest, and every other package uses them in place of types of its own:
+// Three core abstractions cover reactive data flow across Matrix:
 //
-//   - A [Usable] is anything a component can read. A context, a store, a resource, the size of the terminal: [Use]
-//     reads them all, and renders the component again when they change.
-//   - A [Binding] is anything it can read and change. A stateful prop takes one, or a [Default] for the component to
-//     start from, which is all there is to controlled and uncontrolled components: one [Prop] instead of a value, a
-//     default and a callback.
-//   - A [Ref] is anything that wants hold of what is mounted.
+//   - [Usable] represents a readable reactive source (such as a [Context], [Store], [Resource], or terminal viewport).
+//     [Use] reads any Usable and schedules a re-render when its value changes.
+//   - [Binding] pairs a value with a mutator. Stateful component props accept a [Prop], which is either a controlled
+//     [Binding] or an uncontrolled [Default] initial value, replacing separate value, default, and callback fields.
+//   - [Ref] attaches to a mounted element or imperative handle.
 //
-// Hooks have the names and the rules that they have in React: call them at the top level of a component, in the same
-// order every time. [Use] alone may be called in conditions and loops. Setters, dispatchers, bindings and stores are
-// safe to use from any goroutine, and setters and dispatchers are the same from one render to the next.
+// Hooks follow React's rules: call them only at the top level of a component, in the same order on every render.
+// [Use] is not a hook and may be called conditionally or inside loops. State setters, dispatchers, bindings, and
+// stores are safe to call from any goroutine. Setters and dispatchers preserve function identity across renders.
 //
-// Where the Go way differs from React's:
+// Mapping from React APIs to Matrix:
 //
 //	useState(() => init())       UseStateFunc
-//	setState(prev => next)       UseReducer, or Update on what UseBinding returns
+//	setState(prev => next)       UseReducer, or Binding.Update from UseBinding
 //	useContext, use              Use
-//	useSyncExternalStore         Use, with a source made by External
+//	useSyncExternalStore         Use with External
 //	useEffect(f)                 UseEffect(c, f, OnCommit)
 //	useEffect(f, [])             UseEffect(c, f, OnMount)
 //	useEffect(f, [a, b])         UseEffect(c, f, On(a, b))
 //	startTransition(async f)     start.Go(f)
-//	throw, in an Action          return the error
+//	throw in an Action           return the error
 //	<form action={dispatch}>     Action: dispatch.Run
-//	cache, cacheSignal           Cache, and the context that its loader gets
+//	cache, cacheSignal           Cache and its loader's context.Context
 //
-// The package imports nothing else of Matrix.
+// Package state does not import any other public Matrix packages.
 package state

@@ -1,28 +1,36 @@
-// Package session is the terminal as a device: what it can do, the modes a program has it in, what the program sets
-// about its window, the queries it answers, its input, and lending it to other programs. What is drawn on it, and what
-// events mean, is up to the caller.
+// Package session manages a terminal as a device: capability detection and
+// probing, terminal modes, window properties, terminal queries, input reading,
+// and lending the terminal to child processes. Rendering and event
+// interpretation belong to the caller.
 //
-// A [Session] is one program on one terminal. The terminal is anything with the methods of [Terminal], and does by
-// itself what it has further methods for: hold its modes, know its capabilities, give up its input, or keep a
-// clipboard. For one that has none of them the session does all of it with escape sequences. [TTY] is the terminal of
-// the operating system, or a pair of streams such as those of an SSH session.
+// A [Session] manages one program on one [Terminal]. If the underlying terminal
+// implements optional interfaces for capability negotiation, mode management,
+// input release, or clipboard access, the session delegates to them; otherwise
+// it handles those features using escape sequences. [TTY] wraps an OS terminal
+// or a pair of streams such as an SSH session.
 //
-// The order of calls is [New], [Session.Start], [Session.Probe], and [Session.Close] at the end. In between, frames go
-// out with [Session.WriteFrame], and what the terminal sends comes in through the function given to Start.
+// Callers use a session in order: [New], [Session.Start], [Session.Probe], and
+// [Session.Close]. While running, frames are written with [Session.WriteFrame]
+// and terminal input arrives through the callback passed to [Session.Start].
 //
 // # Public types
 //
-// The public package app declares capabilities, modes and the like, and calls this package, which therefore cannot
-// import it. The types here are laid out in the same way. Functions such as [CapsOf] and [ModesAs] convert, for types
-// with a shape that the compiler checks where they are called.
+// Package app defines the public capability, mode, and status types and depends
+// on this package, so session cannot import app. This package mirrors those
+// struct layouts and provides generic converters such as [CapsOf] and [ModesAs]
+// constrained by structural type shapes checked at compile time.
 //
 // # Goroutines
 //
-// All methods of a Session can be called by any goroutine, but those that take a function to call do so before they
-// return. The function given to Start runs on a goroutine of its own, which must not call Release, Restore, Exec,
-// Suspend, SuspendAsked or Close, nor anything that waits for an answer: it is the one that receives it.
+// All [Session] methods are safe for concurrent use. Callbacks passed to
+// methods run synchronously before those methods return. The deliver callback
+// passed to [Session.Start] runs on a dedicated goroutine and must not call
+// [Session.Release], [Session.Restore], [Session.Exec], [Session.Suspend],
+// [Session.SuspendAsked], [Session.Close], or any method that waits for a
+// terminal query response, because that goroutine dispatches incoming replies.
 //
-// Everything that writes waits for a frame that is being written. A terminal can stop reading for as long as it wants,
-// as with Ctrl+S, so that is without a limit while the program runs. Once it is about to end, by [Session.Quit] or the
-// end of the input, nothing waits for longer than a moment.
+// Outgoing writes serialize behind any in-flight frame write. While the session
+// is running, writes wait indefinitely because a terminal may pause reading
+// (for example, via Ctrl+S). Once [Session.Quit] is called or input ends,
+// subsequent writes and teardown operations are bounded by short timeouts.
 package session

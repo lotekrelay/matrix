@@ -7,28 +7,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// tooltipDelay is how long the mouse has to rest on something, or how long it has to have the focus, for its tooltip to
-// show.
+// tooltipDelay is the hover or focus dwell time before a tooltip becomes visible.
 const tooltipDelay = 250 * time.Millisecond
 
-// Tooltip is a hint to show beside a node.
+// Tooltip describes the active tooltip to render beside a node.
 type Tooltip struct {
-	Node   *dom.Node  // What it is about.
-	Text   string     // What it says.
-	Key    string     // The key that does what the node does, or none.
-	Anchor style.Rect // The part of the node that shows, to put it beside.
+	Node   *dom.Node
+	Text   string
+	Key    string     // Optional shortcut label for the node's action.
+	Anchor style.Rect // Visible bounds of Node to anchor the tooltip against.
 }
 
-// tooltip decides which one is to show.
+// tooltip tracks hover/focus tooltip eligibility and the dwell timer.
 type tooltip struct {
-	hover, focus         *dom.Node // The nodes with a tooltip that the mouse is on and that has the focus.
-	hushHover, hushFocus bool      // The user has gone on to do something, so they are not wanted.
+	hover, focus         *dom.Node // Hovered and focused tooltip candidate nodes.
+	hushHover, hushFocus bool      // Suppresses hover or focus tooltip after user input until target changes.
 
-	Tooltip           // The one that shows or that is waited for. Without a Node there is none.
-	shown   bool      // It shows.
-	since   time.Time // When the wait for it began.
-	moved   time.Time // When the mouse last moved.
-	stop    func()    // Stops the timer.
+	Tooltip // Active or pending tooltip; Node is nil when inactive.
+	shown   bool
+	since   time.Time // When the dwell timer started for the current candidate.
+	moved   time.Time // Timestamp of the last mouse move.
+	stop    func()    // Cancels the dwell timer.
 }
 
 func (t *tooltip) stopTimer() {
@@ -38,7 +37,7 @@ func (t *tooltip) stopTimer() {
 	}
 }
 
-// Tooltip returns the hint to show, and whether there is one.
+// Tooltip returns the currently visible tooltip and true, or the zero value and false if none is shown.
 func (d *Dispatcher) Tooltip() (Tooltip, bool) {
 	if !d.tooltip.shown {
 		return Tooltip{}, false
@@ -46,13 +45,13 @@ func (d *Dispatcher) Tooltip() (Tooltip, bool) {
 	return d.tooltip.Tooltip, true
 }
 
-// hushTooltip takes the tooltip away until the mouse or the focus is somewhere else.
+// hushTooltip hides any active tooltip and suppresses hover/focus tooltips until the target changes.
 func (d *Dispatcher) hushTooltip() {
 	d.tooltip.hushHover, d.tooltip.hushFocus = true, true
 	d.settleTooltip()
 }
 
-// settleTooltip finds out which tooltip is wanted now.
+// settleTooltip updates the active or pending tooltip candidate from current hover and focus state.
 func (d *Dispatcher) settleTooltip() {
 	t := &d.tooltip
 	over := d.innermost()
@@ -101,7 +100,8 @@ func (d *Dispatcher) awaitTooltip(wait time.Duration) {
 	d.tooltip.stop = d.root.After(nil, wait, d.showTooltip)
 }
 
-// showTooltip shows the tooltip if the mouse has rested for long enough, and otherwise waits for the rest of the time.
+// showTooltip reveals the pending tooltip once tooltipDelay has elapsed since
+// the pointer settled, rescheduling otherwise.
 func (d *Dispatcher) showTooltip() {
 	t := &d.tooltip
 	t.stop = nil

@@ -14,10 +14,10 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// helpKey is the key that expands a help bar.
+// helpKey toggles the expanded help view.
 const helpKey = "?"
 
-// HelpBarProps are the props of a component.HelpBar.
+// HelpBarProps holds the props for component.HelpBar.
 type HelpBarProps struct {
 	widget.Props
 	Commands   []widget.Command
@@ -26,7 +26,7 @@ type HelpBarProps struct {
 	Expanded   state.Prop[bool]
 }
 
-// HelpBar is component.HelpBar.
+// HelpBar renders a component.HelpBar.
 func HelpBar(p HelpBarProps) *element.Element {
 	return widget.Render("HelpBar", p.Key, renderHelpBar, p)
 }
@@ -46,7 +46,7 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 			return
 		}
 		if slices.ContainsFunc(commands, func(k widget.Command) bool { return k.Runs() && k.Matches(ev) }) {
-			return // Someone else has a use for the key.
+			return // Yield to an active command bound to the same key.
 		}
 		widget.Take(ev)
 		if !ev.Repeat {
@@ -56,7 +56,7 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 
 	props := p.Props
 	props.Ref = state.JoinRefs[*element.Host](p.Ref, ref)
-	// A click on a command leaves the focus where it is, as that may be what the command is about.
+	// Preserve current focus on click so commands operate on the focused target.
 	props.OnMouseDown = widget.Then(p.OnMouseDown, func(ev *event.MouseEvent) { ev.PreventDefault() })
 	var chip element.Node
 	if p.Expandable {
@@ -108,8 +108,9 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 	}).As("toolbar"), row...)
 }
 
-// fitting returns how many of hints fit into room cells, with gap cells between them, and what to say about the rest.
-// The first one shows in any case, even if there is no room for all of it.
+// fitting calculates how many hints fit within room cells separated by gap
+// cells, returning the visible count and an overflow indicator (such as "+3").
+// At least one hint is always shown when hints is non-empty.
 func fitting(hints []widget.Command, room, gap int) (n int, rest string) {
 	if len(hints) == 0 {
 		return 0, ""
@@ -120,13 +121,13 @@ func fitting(hints []widget.Command, room, gap int) (n int, rest string) {
 		if i > 0 {
 			width += gap
 		}
-		// What is left out takes some room as well, unless this is the last one.
+		// Reserve space for the overflow count unless this is the final hint.
 		more := 0
 		if left := len(hints) - i - 1; left > 0 {
 			more = 2 + text.Width(restOf(left))
 		}
 		if used+width+more > room {
-			// The last ones may fit without it.
+			// Check whether the remaining hints fit without needing an overflow badge.
 			for j := i; j < len(hints); j++ {
 				if used += hintWidth(&hints[j]); j > 0 {
 					used += gap
@@ -156,11 +157,11 @@ func hintWidth(k *widget.Command) int {
 	return n
 }
 
-// capSpace is the cells that the cap of a key has around what is written on it.
+// capSpace is the horizontal padding (left plus right) around a keycap label.
 const capSpace = 2
 
-// keyCap returns a key as the cap that it has on a keyboard: what is written on it, on a patch that stands out from
-// what the bar is on. It is at least cells wide before its space, and without a patch if it is off.
+// keyCap renders a keyboard key badge padded to at least cells width.
+// When off is true, the background highlight is omitted.
 func keyCap(c *state.Ctx, th *style.Theme, key string, cells int, off bool) *element.Element {
 	look := style.Style{
 		Ink: style.Ink{FG: th.FG, BG: widget.Band(c, th)}, Padding: style.XY(capSpace/2, 0),
@@ -179,7 +180,8 @@ func hintStyle(c *state.Ctx, th *style.Theme) style.Style {
 	}
 }
 
-// hint returns a command with its key, which has at least the given number of cells. A click runs the command.
+// hint renders a command's keycap and label, padding the keycap to at least
+// cells width. Clicking an enabled hint invokes k.Run.
 func (p *HelpBarProps) hint(c *state.Ctx, th *style.Theme, k *widget.Command, cells int) *element.Element {
 	props := widget.Props{Label: k.Label, Tooltip: k.Description, Style: hintStyle(c, th), Disabled: k.Disabled}
 	switch {
@@ -205,7 +207,7 @@ func (p *HelpBarProps) hint(c *state.Ctx, th *style.Theme, k *widget.Command, ce
 	return widget.Host("Hint", props, key, label)
 }
 
-// sections returns all commands by group, in as many columns as there is room for.
+// sections lays out all commands by group in a responsive multi-column grid.
 func (p *HelpBarProps) sections(c *state.Ctx, th *style.Theme, commands []widget.Command) []element.Node {
 	var titles []string
 	groups := make(map[string][]*widget.Command)

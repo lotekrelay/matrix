@@ -1,11 +1,12 @@
-// Package dispatch is what happens between an event and the program: it takes events through the tree, does what Matrix
-// does with them after the handlers, and keeps the focus.
+// Package dispatch routes input events through a DOM tree, runs default
+// behaviors after handlers return, and manages focus, hover, drag, and tooltip state.
 //
-// A [Dispatcher] belongs to one root. The runtime hands it the input, tells it when the tree has changed, and hears by
-// way of the [Config] what else is to be done. The states of nodes that only the runtime knows, from style.Hovered to
-// style.Dragged, are its to set.
+// Each [Dispatcher] owns one [fiber.Root]. The runtime feeds input events into it,
+// calls [Dispatcher.Committed] after commits and layouts, and receives callbacks
+// through [Config]. Dispatcher maintains runtime-driven node states such as
+// [style.Hovered] and [style.Dragged].
 //
-// All of it runs on the goroutine that has the tree.
+// All methods must be called on the goroutine that owns the tree.
 package dispatch
 
 import (
@@ -18,36 +19,37 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Config configures a [Dispatcher]. Tree and Root are required, and any of the functions may be nil. They are called in
-// the middle of things, so they should only take note.
+// Config configures a [Dispatcher]. Tree and Root are required; all callback
+// fields are optional. Callbacks run synchronously during dispatch and should
+// avoid re-entering the dispatcher.
 type Config struct {
-	Tree *dom.Tree   // The nodes on the screen.
-	Root *fiber.Root // Runs the handlers, and has the clock.
+	Tree *dom.Tree
+	Root *fiber.Root
 
-	// Fiber returns the element that has put n in the tree, for handlers to be run as its.
+	// Fiber returns the fiber that created n so event handlers execute under its ownership.
 	Fiber func(n *dom.Node) *fiber.Fiber
 
-	SpatialNavigation bool // Lets Alt and an arrow key move the focus in that direction.
+	SpatialNavigation bool // Enable Alt+Arrow directional focus movement.
 
-	Invalidate     func()                       // Something has changed that needs a frame.
-	FocusChanged   func()                       // Dispatcher.Active returns another node.
-	PointerChanged func(shape style.MouseShape) // The mouse pointer is to have another shape.
-	TooltipChanged func()                       // Dispatcher.Tooltip returns something else.
+	Invalidate     func()                       // Called when visual state changes and a new frame is needed.
+	FocusChanged   func()                       // Called when [Dispatcher.Active] changes.
+	PointerChanged func(shape style.MouseShape) // Called when the active mouse cursor shape changes.
+	TooltipChanged func()                       // Called when [Dispatcher.Tooltip] changes.
 }
 
-// Dispatcher takes events to the handlers of one root.
+// Dispatcher routes input events and manages interaction state for a single [fiber.Root].
 type Dispatcher struct {
 	config Config
 	tree   *dom.Tree
 	root   *fiber.Root
 
 	lastInput time.Time
-	path      []*dom.Node // Ways of the events that are being sent, one after the other.
+	path      []*dom.Node // Scratch stack of propagation paths for nested event dispatches.
 
-	roots  []*listener // Listeners at the root, those added last first.
-	late   []*listener // Listeners added to nodes, in the order in which they were.
+	roots  []*listener // Root-level listeners in reverse registration order (LIFO).
+	late   []*listener // Dynamic node listeners in registration order.
 	lateOn map[*dom.Node][]*listener
-	stale  bool // What is in lateOn may be on other nodes now.
+	stale  bool // True when lateOn needs rebuilding after tree or listener changes.
 
 	focus
 	mouse
@@ -56,22 +58,23 @@ type Dispatcher struct {
 	tooltip tooltip
 }
 
-// New returns a dispatcher for a tree in which nothing has happened yet.
+// New creates a [Dispatcher] initialized from config.
 func New(config Config) *Dispatcher {
 	d := &Dispatcher{config: config, tree: config.Tree, root: config.Root, lastInput: config.Root.Now()}
 	d.focus.init()
 	return d
 }
 
-// Close stops all timers. After that there must be no more input.
+// Close cancels all active timers. No further input may be dispatched after Close returns.
 func (d *Dispatcher) Close() {
 	d.endKey()
 	d.tooltip.stopTimer()
 }
 
-// Committed brings everything up to date with the tree. It is to be called after every commit and every layout, when
-// both are done, before the frame is drawn. It can send events, scroll, and put nodes into states, so that there may be
-// more to render and to lay out, which is to be followed by another call.
+// Committed synchronizes dispatch state with the committed, laid-out tree.
+// Call Committed after commit and layout finish, before painting the frame.
+// Because it may emit events, scroll nodes, or update node states, callers
+// should re-render and call Committed again if additional work is scheduled.
 func (d *Dispatcher) Committed() {
 	d.stale = true
 	d.repairFocus()
@@ -80,12 +83,14 @@ func (d *Dispatcher) Committed() {
 	d.revealFocus()
 }
 
-// LastInput returns when the user has last touched the keyboard or the mouse, or when d was made.
+// LastInput returns the timestamp of the most recent user input event,
+// or the time d was created if no input has occurred.
 func (d *Dispatcher) LastInput() time.Time { return d.lastInput }
 
-// WindowFocus tells whether the window of the terminal has the focus. While it does not, keys and buttons are let go of
-// without the terminal telling, so losing it ends all that is held, and cancels a drag. The same goes for lending the
-// terminal to another program.
+// WindowFocus notifies d whether the terminal window has OS focus.
+// Losing focus (or suspending to a child process) releases all held keys and
+// mouse buttons, cancels any active drag, and hides tooltips because the
+// terminal will not report release events while unfocused.
 func (d *Dispatcher) WindowFocus(focused bool) {
 	if focused {
 		return
@@ -95,7 +100,6 @@ func (d *Dispatcher) WindowFocus(focused bool) {
 	d.hushTooltip()
 }
 
-// noteInput notes that the user has done something.
 func (d *Dispatcher) noteInput() {
 	if now := d.root.Now(); now.After(d.lastInput) {
 		d.lastInput = now
@@ -109,7 +113,6 @@ func (d *Dispatcher) invalidate() {
 	}
 }
 
-// setState puts n into states or takes it out of them.
 func (d *Dispatcher) setState(n *dom.Node, states style.State, on bool) {
 	if n.SetState(states, on) {
 		d.invalidate()
@@ -123,12 +126,11 @@ func (d *Dispatcher) fiberOf(n *dom.Node) *fiber.Fiber {
 	return d.config.Fiber(n)
 }
 
-// isElement reports whether n stands for an element, as opposed to the root and the containers of portals.
+// isElement reports whether n is a user element rather than the tree root or a portal container.
 func (d *Dispatcher) isElement(n *dom.Node) bool {
 	return n != nil && n.Portal() == nil && n != d.tree.Root()
 }
 
-// hostOf returns the public form of n, which is nil for nil.
 func hostOf(n *dom.Node) *element.Host {
 	if n == nil {
 		return nil
@@ -137,7 +139,7 @@ func hostOf(n *dom.Node) *element.Host {
 	return h
 }
 
-// ancestry returns n and the nodes around it, as events go.
+// ancestry returns n followed by its logical ancestors up to the root.
 func ancestry(n *dom.Node) (nodes []*dom.Node) {
 	for ; n != nil; n = n.LogicalParent() {
 		nodes = append(nodes, n)
@@ -145,7 +147,7 @@ func ancestry(n *dom.Node) (nodes []*dom.Node) {
 	return nodes
 }
 
-// within reports whether n is around or inside of it in the tree of elements.
+// within reports whether n is equal to or a logical descendant of around.
 func within(around, n *dom.Node) bool {
 	for ; n != nil; n = n.LogicalParent() {
 		if n == around {
@@ -155,7 +157,7 @@ func within(around, n *dom.Node) bool {
 	return false
 }
 
-// surviving returns the first of path, which leads outward, that is still in the tree.
+// surviving returns the first node in an inner-to-outer path that has not been released.
 func surviving(path []*dom.Node) *dom.Node {
 	for _, n := range path {
 		if !n.Released() {
@@ -167,7 +169,7 @@ func surviving(path []*dom.Node) *dom.Node {
 
 func isDisabled(n *dom.Node) bool { return n.State().Has(style.Disabled) }
 
-// middle returns the cell in the middle of what can be seen of n, or else of all of it.
+// middle returns the center cell of n's visible rect, falling back to its full bounds.
 func middle(n *dom.Node) style.Point {
 	r := n.Visible()
 	if r.Empty() {
@@ -176,7 +178,7 @@ func middle(n *dom.Node) style.Point {
 	return style.Point{X: r.X + max(0, r.W-1)/2, Y: r.Y + max(0, r.H-1)/2}
 }
 
-// caretOf returns the cell of the screen with the text caret of n, if it has one that is not scrolled away.
+// caretOf returns the screen coordinates of n's text caret if set and within n's content area.
 func caretOf(n *dom.Node) (cell style.Point, ok bool) {
 	at := n.Attrs().CaretAt
 	if at == nil {
@@ -187,7 +189,6 @@ func caretOf(n *dom.Node) (cell style.Point, ok bool) {
 	return cell, n.Content().Contains(cell)
 }
 
-// pointerAt returns what a mouse event is about that no mouse has caused.
 func pointerAt(cell style.Point, button event.MouseButton) event.Pointer {
 	return event.Pointer{Point: cell, Button: button}
 }

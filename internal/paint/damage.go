@@ -6,23 +6,23 @@ import (
 )
 
 const (
-	maxDamage   = 24 // Rectangles that are collected before they become one.
-	maxRegions  = 12 // Regions that are painted one by one.
-	maxAttempts = 8  // Times that a region is painted once more in a larger size.
+	maxDamage   = 24 // Max damage rects collected before collapsing to their bounding union.
+	maxRegions  = 12 // Max independent regions painted per frame.
+	maxAttempts = 8  // Max retries when expanding a region for clipped wide graphemes or images.
 
-	// regionCost is how many more cells to paint are worth one region less.
+	// regionCost is the maximum extra cell area tolerated when merging two regions into one.
 	regionCost = 48
 )
 
-// damage is the parts of the screen that have to be painted again.
+// damage tracks screen rectangles that need repainting.
 type damage struct {
 	rects []style.Rect
-	moved bool // It comes from more than drawings, so text may have moved.
+	moved bool // True when non-drawing content changed, indicating text may have shifted.
 }
 
 func area(r style.Rect) int { return r.W * r.H }
 
-// add adds r, and reports whether there is anything to it.
+// add records r in the damage list and reports whether r is non-empty.
 func (d *damage) add(r style.Rect) bool {
 	if r.Empty() {
 		return false
@@ -45,18 +45,18 @@ func (d *damage) add(r style.Rect) bool {
 	return true
 }
 
-// addText is add for what is not a drawing.
+// addText records r and marks text as potentially moved.
 func (d *damage) addText(r style.Rect) {
 	if d.add(r) {
 		d.moved = true
 	}
 }
 
-// addTree adds what has changed in n since it was painted, and takes note of how it is going to be painted now.
+// addTree collects dirty regions from n and its descendants and updates their cached paint bounds.
 func (p *Painter) addTree(n *dom.Node) {
 	note := &n.Paint
 	if !note.Pending || !n.Shown() {
-		return // What is shown again later has not been painted then.
+		return // Keep pending state intact so hidden nodes repaint if shown later.
 	}
 	state := note.State
 	note.State, note.Pending = dom.PaintClean, false
@@ -96,7 +96,7 @@ func (p *Painter) addTree(n *dom.Node) {
 	}
 }
 
-// addOverflow adds what n and the nodes in it draw outside of covered.
+// addOverflow marks damage for n and descendants that paint outside covered.
 func (p *Painter) addOverflow(n *dom.Node, covered style.Rect) {
 	if !n.Shown() {
 		return
@@ -112,7 +112,7 @@ func (p *Painter) addOverflow(n *dom.Node, covered style.Rect) {
 	}
 }
 
-// markStale notes that what n keeps as a layer is out of date, until the frame has been painted.
+// markStale flags n's cached layer as out of date for the current frame.
 func (p *Painter) markStale(n *dom.Node) {
 	data, ok := n.Paint.Data.(*nodeData)
 	if ok && data.layer != nil && !data.layer.stale {
@@ -121,8 +121,8 @@ func (p *Painter) markStale(n *dom.Node) {
 	}
 }
 
-// settleStale ends what markStale has begun. A layer has been painted wherever it has changed, unless nothing of it
-// shows, in which case it has missed the change.
+// settleStale clears stale flags after painting. Invisible layers are invalidated
+// because their off-screen changes were not painted.
 func (p *Painter) settleStale() {
 	for _, n := range p.stale {
 		if data, ok := n.Paint.Data.(*nodeData); ok && data.layer != nil {
@@ -134,7 +134,7 @@ func (p *Painter) settleStale() {
 	p.stale = p.stale[:0]
 }
 
-// addPlace adds all that n, which has not moved, was painted on, for a reason that the tree does not know of.
+// addPlace damages n's painted extent and invalidates ancestor layers for external visual changes.
 func (p *Painter) addPlace(n *dom.Node) {
 	own := n.Paint.Own
 	p.damage.addText(own)
@@ -148,14 +148,13 @@ func (p *Painter) addPlace(n *dom.Node) {
 	}
 }
 
-// pulses reports whether n is a placeholder or has a ripple, and moves.
+// pulses reports whether n has an active animated skeleton pulse or ripple.
 func pulses(n *dom.Node) bool {
 	st := n.Style()
 	return (st.Material == style.Skeleton || isRippling(st.Pixel.Ripple)) && !isStill(n.Theme())
 }
 
-// addPulses adds the placeholders and the ripples that have been painted, if they look different than they did with the
-// given pulse and phase.
+// addPulses damages animated skeleton and ripple nodes whose visual step changed since pulse and phase.
 func (p *Painter) addPulses(pulse, phase float64) {
 	kept := p.pulses[:0]
 	for _, n := range p.pulses {
@@ -178,8 +177,7 @@ func (p *Painter) addPulses(pulse, phase float64) {
 	p.pulses = kept
 }
 
-// addOverlays adds the overlays that have changed since the last frame, and remembers what they are now. Those that are
-// placeholders change if pulsed is true.
+// addOverlays damages changed or animated overlays and updates the stored overlay snapshot.
 func (p *Painter) addOverlays(next []Overlay, pulsed bool) {
 	for i := range max(len(p.overlays), len(next)) {
 		was, is := i < len(p.overlays), i < len(next)
@@ -197,7 +195,7 @@ func (p *Painter) addOverlays(next []Overlay, pulsed bool) {
 	p.overlays = append(p.overlays[:0], next...)
 }
 
-// merge puts together what is cheaper to paint at once, and returns the regions that are left inside of screen.
+// merge clips damage rectangles to screen and coalesces nearby regions to reduce repaint passes.
 func (d *damage) merge(screen style.Rect) []style.Rect {
 	out := d.rects[:0]
 	for _, r := range d.rects {

@@ -1,4 +1,4 @@
-// Package pty opens pseudo-terminals of the operating system.
+// Package pty opens OS pseudo-terminals for tests.
 package pty
 
 import (
@@ -13,33 +13,34 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// PTY is a pseudo-terminal of the operating system.
+// PTY wraps an OS pseudo-terminal for testing terminal programs.
 type PTY struct {
-	Slave *os.File // The end that a program runs on; nil where it is not a file.
+	Slave *os.File // Slave end for the program under test, or nil when the OS does not expose a file (Windows).
 
 	tb       sim.TB
 	device   device
-	recorded chan struct{} // Is closed once nothing more is read from the device.
+	recorded chan struct{} // Closed when the background reader goroutine exits.
 
-	mu     sync.Mutex // Also keeps the device open while it is asked something.
+	mu     sync.Mutex // Guards output, closed, and keeps device open during queries.
 	output strings.Builder
 	closed bool
 }
 
-// device is the end of a pseudo-terminal that a terminal emulator has. Reading from it returns what the program has
-// written, and writing to it is input.
+// device is the terminal-emulator side of an OS pseudo-terminal.
+// Reads return program output and writes deliver program input.
 type device interface {
 	io.ReadWriter
 	setSize(size style.Size, cell image.Point) error
 	raw() (bool, error)
-	hangUp()      // Ends a Read that waits, and all that follow.
-	close() error // Is called after the last Read.
+	hangUp()      // Unblocks any pending and future Read calls.
+	close() error // Releases resources after the reader goroutine stops.
 }
 
-// waitTimeout is how long [PTY.WaitOutput] waits.
+// waitTimeout is the maximum duration [PTY.WaitOutput] waits for expected output.
 const waitTimeout = 5 * time.Second
 
-// Open opens a PTY until the end of the test. It returns false where the system has none.
+// Open creates a PTY closed automatically when tb ends.
+// It returns false if opening a PTY is unavailable or fails.
 func Open(tb sim.TB) (*PTY, bool) {
 	tb.Helper()
 	size := style.Size{W: 80, H: 24}
@@ -54,7 +55,7 @@ func Open(tb sim.TB) (*PTY, bool) {
 	return p, true
 }
 
-// Close closes p before the test is over.
+// Close shuts down p and releases its OS resources. Calling Close more than once is a no-op.
 func (p *PTY) Close() error {
 	p.mu.Lock()
 	closed := p.closed
@@ -68,7 +69,7 @@ func (p *PTY) Close() error {
 	return p.device.close()
 }
 
-// SetSize gives p another size, with cells of the given size in pixels.
+// SetSize updates p's terminal dimensions in cells and pixel cell size.
 func (p *PTY) SetSize(size style.Size, cell image.Point) {
 	p.tb.Helper()
 	if err := p.whileOpen(func() error { return p.device.setSize(size, cell) }); err != nil {
@@ -76,24 +77,24 @@ func (p *PTY) SetSize(size style.Size, cell image.Point) {
 	}
 }
 
-// Type sends input to the program.
+// Type writes input to the program attached to p.
 func (p *PTY) Type(input string) {
 	p.tb.Helper()
-	// This can wait for the program to read, so it does not hold the lock.
+	// Avoid holding p.mu because writing can block until the program reads.
 	_, err := io.WriteString(p.device, input)
 	if err = p.whileOpen(func() error { return err }); err != nil {
 		p.tb.Fatalf("utility: typing into the pseudo-terminal: %v", err)
 	}
 }
 
-// Output returns everything the program has written.
+// Output returns all output written by the program so far.
 func (p *PTY) Output() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.output.String()
 }
 
-// WaitOutput waits until the program has written want.
+// WaitOutput blocks until [PTY.Output] contains want, failing tb on timeout.
 func (p *PTY) WaitOutput(want string) {
 	p.tb.Helper()
 	for deadline := time.Now().Add(waitTimeout); !strings.Contains(p.Output(), want); time.Sleep(time.Millisecond) {
@@ -118,7 +119,7 @@ func (p *PTY) Raw() bool {
 	return raw
 }
 
-// whileOpen calls fn, or does nothing if p is closed.
+// whileOpen runs fn while holding p.mu if p is still open.
 func (p *PTY) whileOpen(fn func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -128,7 +129,7 @@ func (p *PTY) whileOpen(fn func() error) error {
 	return fn()
 }
 
-// record collects what the program writes.
+// record reads output from p.device into p.output until Read fails.
 func (p *PTY) record() {
 	defer close(p.recorded)
 	buf := make([]byte, 4096)

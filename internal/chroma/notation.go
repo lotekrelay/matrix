@@ -9,14 +9,15 @@ import (
 	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// Steps that a packed color divides the range of its values into, which is how exactly its notation has to give them.
+// Quantization steps for packed OKLCH channels and 8-bit alpha, used to pick
+// the shortest round-tripping decimal notation.
 const (
 	channelSteps = 1<<16 - 1
 	alphaSteps   = 255
 )
 
-// String returns c in the notation it was made in, as Parse reads it. An alpha other than 1 follows a slash, as in CSS,
-// except in hex.
+// String formats c in the color notation accepted by [Parse]. Non-opaque alpha
+// values follow a slash as in CSS, except in hex notation (#rrggbbaa).
 func String(c uint64) string {
 	alpha := ""
 	if a := pack.Opacity(c); a != 255 {
@@ -25,7 +26,7 @@ func String(c uint64) string {
 	switch pack.KindOf(c) {
 	case pack.ColorDefault:
 		if alpha != "" {
-			// In parentheses, so that inside a light-dark() it is not taken for the alpha of the whole.
+			// Wrap in parentheses so a trailing alpha inside light-dark() is not parsed as the outer alpha.
 			return "default(" + alpha[1:] + ")"
 		}
 		return "default"
@@ -56,7 +57,7 @@ func Hex(c uint64) string {
 	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B)
 }
 
-// Parse reads a color in the notation of String, or as #rgb, #rgba, #rrggbb or #rrggbbaa.
+// Parse decodes a color formatted by [String] or a #rgb, #rgba, #rrggbb, or #rrggbbaa hex string.
 func Parse(s string) (uint64, error) {
 	c, ok := readColor(s)
 	if !ok {
@@ -65,7 +66,8 @@ func Parse(s string) (uint64, error) {
 	return c, nil
 }
 
-// shortest returns v with as few decimals as it takes to be the same step on the way to whole again.
+// shortest formats v with the fewest decimal digits that quantize to the same
+// bucket in [0, whole] divided into steps.
 func shortest(v, whole, steps float64) string {
 	step := func(v float64) float64 { return math.Floor(v/whole*steps + 0.5) }
 	for scale := 1.0; ; scale *= 10 {
@@ -75,7 +77,6 @@ func shortest(v, whole, steps float64) string {
 	}
 }
 
-// readColor reads s in the notation of a color.
 func readColor(s string) (c uint64, ok bool) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	switch s {
@@ -109,7 +110,7 @@ func readColor(s string) (c uint64, ok bool) {
 	return withOpacity(c, alpha), ok
 }
 
-// readHex reads the digits of a color, one or two to a channel.
+// readHex parses 3-, 4-, 6-, or 8-digit hex color strings (without a leading '#').
 func readHex(digits string) (c uint64, ok bool) {
 	v, err := strconv.ParseUint(digits, 16, 32)
 	if err != nil {
@@ -157,7 +158,7 @@ func readLightDark(args string) (c uint64, ok bool) {
 	return pack.LightDark(light, dark), lightOK && darkOK
 }
 
-// cutAlpha takes the alpha after a slash off s, which is opaque without one.
+// cutAlpha splits an optional top-level "/ alpha" suffix from s, defaulting to 255.
 func cutAlpha(s string) (rest string, alpha uint8, ok bool) {
 	slash := outside(s, '/')
 	if slash < 0 {
@@ -167,7 +168,7 @@ func cutAlpha(s string) (rest string, alpha uint8, ok bool) {
 	return s[:slash], toByte(a), ok
 }
 
-// outside returns the index of the first sep in s that is not inside of parentheses, or -1.
+// outside returns the index of the first sep in s outside parentheses, or -1.
 func outside(s string, sep byte) int {
 	depth := 0
 	for i := range len(s) {

@@ -1,17 +1,16 @@
 package style
 
-// Ink is how characters are printed. It is all the style that a run of text or a single cell has room for, and every
-// [Style] includes it.
+// Ink holds text styling attributes for a run of characters or a single cell. Every [Style] embeds Ink.
 type Ink struct {
-	FG             Color     // Color of the characters.
-	BG             Color     // Color behind them.
-	Attrs          Attr      // Bold, italic and the like, combined with |.
-	Underline      Underline // Line below them.
-	UnderlineColor Color     // Color of that line; not set, it is FG.
-	Link           string    // URL they open.
+	FG             Color     // Foreground color.
+	BG             Color     // Background color.
+	Attrs          Attr      // Bitmask of text attributes (such as Bold | Italic).
+	Underline      Underline // Underline style.
+	UnderlineColor Color     // Underline color; defaults to FG when unset.
+	Link           string    // Hyperlink URL.
 }
 
-// Attr is a set of character attributes. Laid over each other, they add up.
+// Attr is a bitmask of character styling attributes. Layered attributes accumulate unless cleared with [Regular].
 type Attr uint8
 
 // Character attributes.
@@ -22,20 +21,20 @@ const (
 	Blink
 	Reverse
 	Strikethrough
-	Regular // Takes away the attributes below, so Regular|Dim is dim and nothing else.
+	Regular // Clears inherited attributes before applying other flags (e.g., Regular|Dim sets only Dim).
 )
 
-// Has reports whether a includes every attribute in o.
+// Has reports whether a contains all attributes in o.
 func (a Attr) Has(o Attr) bool {
 	return a&o == o
 }
 
-// Underline is the kind of line below characters.
+// Underline specifies the underline style for text.
 type Underline uint8
 
-// Kinds of underline.
+// Underline styles.
 const (
-	UnderlineAuto Underline = iota // Not set.
+	UnderlineAuto Underline = iota // Unset.
 	UnderlineNone
 	UnderlineSingle
 	UnderlineDouble
@@ -44,20 +43,20 @@ const (
 	UnderlineDashed
 )
 
-// Caret is the look of the text caret inside an element that is being edited.
+// Caret configures the text cursor appearance inside an editable element.
 type Caret struct {
-	Shape CaretShape // Shape of the caret.
-	Blink Switch     // Whether it blinks.
-	Color Color      // Color of the caret; not set, it is the terminal's own.
+	Shape CaretShape // Cursor shape.
+	Blink Switch     // Whether the cursor blinks.
+	Color Color      // Cursor color; defaults to the terminal cursor color when unset.
 }
 
-// CaretShape is the shape of the text caret.
+// CaretShape specifies the visual shape of a text cursor.
 type CaretShape uint8
 
 // Caret shapes.
 const (
-	CaretAuto      CaretShape = iota // The component's own.
-	CaretBlock                       // The whole cell.
-	CaretBar                         // A line before the cell.
-	CaretUnderline                   // A line below the cell.
+	CaretAuto      CaretShape = iota // Component default.
+	CaretBlock                       // Full-cell block.
+	CaretBar                         // Vertical bar before the cell.
+	CaretUnderline                   // Horizontal line below the cell.
 )

@@ -8,7 +8,7 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// UseEvents listens at the root while the component is mounted.
+// UseEvents attaches root-level event listeners while the component is mounted.
 func UseEvents(c *state.Ctx, listeners event.Listeners) {
 	r, owner := Of(c), usable.Render(c).Fiber()
 	latest := state.UseMemo(c, func() *event.Listeners { return new(event.Listeners) }, state.OnMount)
@@ -19,7 +19,8 @@ func UseEvents(c *state.Ctx, listeners event.Listeners) {
 	state.UseLayoutEffect(c, func() state.Cleanup { return r.events.AddRoot(owner, latest) }, state.OnMount)
 }
 
-// UseBeforeQuit calls allow before the program quits. If it returns false, the program goes on.
+// UseBeforeQuit registers allow to run before the program exits. Returning
+// false cancels the quit.
 func UseBeforeQuit(c *state.Ctx, allow func() bool) {
 	r, owner := Of(c), usable.Render(c).Fiber()
 	latest := state.UseEffectEvent(c, func() bool { return allow == nil || allow() })
@@ -31,7 +32,8 @@ func UseBeforeQuit(c *state.Ctx, allow func() bool) {
 	}, state.OnMount)
 }
 
-// UseResume calls fn when the program gets the terminal back.
+// UseResume registers fn to run when the program regains control of the
+// terminal after a suspend, exec, or release.
 func UseResume(c *state.Ctx, fn func()) {
 	r, owner := Of(c), usable.Render(c).Fiber()
 	latest := state.UseEffectEvent(c, func() {
@@ -44,7 +46,8 @@ func UseResume(c *state.Ctx, fn func()) {
 	}, state.OnMount)
 }
 
-// UseFrame calls fn before every frame as long as active is true, with the time since the last one.
+// UseFrame calls fn before each frame with the elapsed time since the previous
+// frame while active is true.
 func UseFrame(c *state.Ctx, active bool, fn func(dt time.Duration)) {
 	r, owner := Of(c), usable.Render(c).Fiber()
 	latest := state.UseEffectEvent(c, func(dt time.Duration) {

@@ -10,53 +10,52 @@ import (
 )
 
 const (
-	// multiClickTime is the longest time between two presses of a double click.
+	// multiClickTime is the maximum interval between consecutive presses in a multi-click sequence.
 	multiClickTime = 500 * time.Millisecond
 
-	// maxFlips is how often the hover may go back and forth by itself. Something that moves away when it is hovered
-	// would otherwise come and go forever.
+	// maxFlips limits autonomous hover oscillation when layout changes move a hovered node away from the pointer.
 	maxFlips = 3
 )
 
-// mouse is where the mouse is, and what is held down on it.
+// mouse tracks pointer position, hover ancestry, active button presses, multi-click state, and cursor shape.
 type mouse struct {
-	pointer event.Pointer // The place and the modifiers of the last event, if there was one.
+	pointer event.Pointer // Position and modifiers from the latest pointer event.
 	known   bool
 
-	hover    []hovered // The node under the mouse and those around it, which are in style.Hovered.
-	hovering bool      // Handlers are being told about that,
-	next     *dom.Node // and this is the node to go on to,
-	again    bool      // if this is true.
-	prior    *dom.Node // The node that was hovered before the tree last moved something else under the mouse.
-	flips    int       // How often that has gone back and forth since the user has done something.
+	hover    []hovered // Hovered node and its logical ancestors holding style.Hovered.
+	hovering bool      // Guards against re-entrant hoverOver calls.
+	next     *dom.Node // Queued target from a re-entrant hoverOver call.
+	again    bool      // True when next is pending.
+	prior    *dom.Node // Previously hovered node before a layout-driven hover change.
+	flips    int       // Consecutive hover oscillations since the last user input.
 
-	presses []*press // The buttons that are down, the one that was pressed first ahead of the others.
+	presses []*press // Currently held buttons in press order (oldest first).
 	clicks  clicks
-	shape   style.MouseShape // Shape of the mouse pointer.
+	shape   style.MouseShape
 }
 
-// hovered is a node that the mouse is over.
+// hovered records a node in the current hover chain.
 type hovered struct {
 	node    *dom.Node
-	entered bool // It was told so, and is to be told when that ends.
+	entered bool // True if OnMouseEnter fired and OnMouseLeave must follow.
 }
 
-// press is a button that is down.
+// press tracks a held mouse button from press until release.
 type press struct {
 	button event.MouseButton
-	cell   style.Point // Where it was pressed,
+	cell   style.Point // Cell where the button was pressed.
 	mod    event.ModMask
 	clicks int
-	path   []*dom.Node // on what, and what is around that.
-	held   []*dom.Node // Those of them that are in style.Pressed.
-	source []*dom.Node // What a move starts to drag, and what is around that, or nil.
-	drags  bool        // It has started a drag, so it does not end in a click.
+	path   []*dom.Node // Pressed node followed by its logical ancestors.
+	held   []*dom.Node // Subset of path currently holding style.Pressed.
+	source []*dom.Node // Draggable ancestor chain if a move can start a drag, or nil.
+	drags  bool        // True once this press starts a drag, suppressing click synthesis on release.
 }
 
-// target returns the node that the press belongs to: the one that it was on, or what is left around that.
+// target returns the innermost surviving node from the press path.
 func (p *press) target() *dom.Node { return surviving(p.path) }
 
-// clicks is the last press of a button, to count those in a row.
+// clicks tracks consecutive presses at the same cell to compute multi-click counts.
 type clicks struct {
 	button event.MouseButton
 	cell   style.Point
@@ -64,7 +63,7 @@ type clicks struct {
 	count  int
 }
 
-// press counts a press, and returns its Clicks.
+// press records a button press and returns the updated multi-click count.
 func (c *clicks) press(button event.MouseButton, cell style.Point, now time.Time) int {
 	count := 1
 	if c.count > 0 && button == c.button && cell == c.cell && now.Sub(c.at) <= multiClickTime {
@@ -74,14 +73,14 @@ func (c *clicks) press(button event.MouseButton, cell style.Point, now time.Time
 	return count
 }
 
-// elsewhere ends the row if the mouse has left the cell with the button held.
+// elsewhere resets the multi-click sequence if the pointer leaves the press cell.
 func (c *clicks) elsewhere(cell style.Point) {
 	if cell != c.cell {
 		c.count = 0
 	}
 }
 
-// hit returns the element at a cell, or nil if there is none, or if a layer that traps the focus is in front of it.
+// hit returns the topmost element at cell, or nil if none is hit or a focus-trapping layer blocks it.
 func (d *Dispatcher) hit(cell style.Point) *dom.Node {
 	if n := d.tree.HitTest(cell); d.isElement(n) {
 		return n
@@ -89,10 +88,10 @@ func (d *Dispatcher) hit(cell style.Point) *dom.Node {
 	return nil
 }
 
-// Mouse deals with a button going down or up, or with the mouse moving. It sets Clicks.
+// Mouse dispatches a mouse press, release, or move event and populates ev.Clicks.
 //
-// After the handlers, a press gives the focus to the innermost thing around that can have it. If there is none the
-// focus stays where it is.
+// After OnMouseDown handlers run, an unprevented press moves focus to the
+// innermost reachable focusable ancestor, leaving focus unchanged if none exists.
 func (d *Dispatcher) Mouse(ev *event.MouseEvent) {
 	if ev.Button > event.MouseButton5 {
 		return
@@ -115,7 +114,7 @@ func (d *Dispatcher) pressMouse(ev *event.MouseEvent) {
 	if ev.Button == event.MouseNone {
 		return
 	}
-	// What was pressed with the same button is no longer, although the terminal has not said so.
+	// Release any stale press for the same button whose release event was missed.
 	if i := d.pressOf(ev.Button); i >= 0 {
 		d.losePress(d.presses[i])
 	}
@@ -156,8 +155,7 @@ func (d *Dispatcher) pressMouse(ev *event.MouseEvent) {
 	}
 }
 
-// pressable returns the part of path that a press holds down: the element under the mouse, and what is around it up to
-// the innermost one that has an answer to a press.
+// pressable returns the prefix of path that receives style.Pressed, stopping at the innermost interactive element.
 func (d *Dispatcher) pressable(path []*dom.Node) []*dom.Node {
 	if len(path) == 0 || isDisabled(path[0]) {
 		return nil
@@ -171,7 +169,7 @@ func (d *Dispatcher) pressable(path []*dom.Node) []*dom.Node {
 	return path[:1:1]
 }
 
-// focusUnder gives the focus to the first of path that can have it.
+// focusUnder moves focus to the first reachable node in path.
 func (d *Dispatcher) focusUnder(path []*dom.Node) {
 	if !d.look() {
 		return
@@ -185,7 +183,7 @@ func (d *Dispatcher) focusUnder(path []*dom.Node) {
 	}
 }
 
-// draggable returns the part of path from the first node on that can be dragged.
+// draggable returns the tail of path starting at the innermost enabled draggable node, or nil.
 func draggable(path []*dom.Node) []*dom.Node {
 	for i, n := range path {
 		if n.Attrs().Drag != nil && !isDisabled(n) {
@@ -203,7 +201,7 @@ func (d *Dispatcher) releaseMouse(ev *event.MouseEvent) {
 	hit := d.hit(ev.Point)
 	i := d.pressOf(ev.Button)
 	if ev.Button == event.MouseNone && len(d.presses) > 0 {
-		// Some terminals do not tell which button it was.
+		// Some terminals omit the button on release; match the oldest active press.
 		i, ev.Button = 0, d.presses[0].button
 	}
 	if i >= 0 {
@@ -229,7 +227,7 @@ func (d *Dispatcher) releaseMouse(ev *event.MouseEvent) {
 	}
 }
 
-// common returns the innermost element around both a and b, or nil.
+// common returns the innermost element that is a logical ancestor of both a and b, or nil.
 func (d *Dispatcher) common(a, b *dom.Node) *dom.Node {
 	for ; a != nil; a = a.LogicalParent() {
 		if d.isElement(a) && within(a, b) {
@@ -239,7 +237,7 @@ func (d *Dispatcher) common(a, b *dom.Node) *dom.Node {
 	return nil
 }
 
-// clickOn sends the click that ends with the release ev.
+// clickOn dispatches OnClick and, on even multi-click counts, OnDoubleClick.
 func (d *Dispatcher) clickOn(n *dom.Node, ev *event.MouseEvent) {
 	if n == nil {
 		return
@@ -253,7 +251,7 @@ func (d *Dispatcher) clickOn(n *dom.Node, ev *event.MouseEvent) {
 	}
 }
 
-// click sends a click to n and what is around it. One on something disabled is for nobody.
+// click dispatches OnClick to n unless n is disabled.
 func (d *Dispatcher) click(n *dom.Node, at event.Pointer, count int) {
 	if isDisabled(n) {
 		return
@@ -261,7 +259,7 @@ func (d *Dispatcher) click(n *dom.Node, at event.Pointer, count int) {
 	d.sendMouse(n, &event.MouseEvent{Pointer: at, Action: event.MouseRelease, Clicks: count}, onClick, urgent)
 }
 
-// Click does what a click on n does, without a mouse.
+// Click dispatches a synthetic left-button OnClick event at the center of n.
 func (d *Dispatcher) Click(n *dom.Node) {
 	if n != nil && !n.Released() {
 		d.click(n, pointerAt(middle(n), event.MouseLeft), 1)
@@ -293,13 +291,12 @@ func (d *Dispatcher) moveMouse(ev *event.MouseEvent) {
 	}
 }
 
-// endPress takes p, which has ended, off the buttons that are down.
 func (d *Dispatcher) endPress(p *press) {
 	d.presses = slices.DeleteFunc(d.presses, func(o *press) bool { return o == p })
 	d.letGo(p)
 }
 
-// letGo has p not hold down anything any longer.
+// letGo clears style.Pressed from all nodes held by p.
 func (d *Dispatcher) letGo(p *press) {
 	for _, n := range p.held {
 		d.setState(n, style.Pressed, false)
@@ -307,8 +304,8 @@ func (d *Dispatcher) letGo(p *press) {
 	p.held = nil
 }
 
-// losePress ends a press whose release has gone elsewhere. It is not a click, but whoever got OnMouseDown waits for the
-// OnMouseUp.
+// losePress aborts a press whose release was missed, canceling any drag and
+// firing OnMouseUp without synthesizing a click.
 func (d *Dispatcher) losePress(p *press) {
 	d.endPress(p)
 	if p.button == event.MouseLeft {
@@ -330,7 +327,7 @@ func (d *Dispatcher) isHovered(n *dom.Node) bool {
 	return slices.ContainsFunc(d.hover, func(h hovered) bool { return h.node == n })
 }
 
-// hoverOver makes n, which may be nil, the node under the mouse.
+// hoverOver updates the hover chain to n (which may be nil), serializing re-entrant updates.
 func (d *Dispatcher) hoverOver(n *dom.Node) {
 	if d.hovering {
 		d.next, d.again = n, true
@@ -353,7 +350,7 @@ func (d *Dispatcher) changeHover(n *dom.Node) {
 	for up := n; up != nil; up = up.LogicalParent() {
 		now = append(now, hovered{node: up})
 	}
-	// Both end with the nodes around that have not changed.
+	// Skip the shared ancestor suffix that stayed hovered.
 	common := 0
 	for common < min(len(was), len(now)) && was[len(was)-1-common].node == now[len(now)-1-common].node {
 		common++
@@ -382,7 +379,7 @@ func (d *Dispatcher) changeHover(n *dom.Node) {
 	}
 }
 
-// sendHover tells n alone that the mouse has come or gone, from or to the node related.
+// sendHover dispatches a non-bubbling OnMouseEnter or OnMouseLeave event to n.
 func (d *Dispatcher) sendHover(n, related *dom.Node, pick func(*event.Handlers) func(*event.MouseEvent)) {
 	if !hears(d, n, pick) {
 		return
@@ -392,8 +389,7 @@ func (d *Dispatcher) sendHover(n, related *dom.Node, pick func(*event.Handlers) 
 	sendOnly(d, n, ev, &ev.Propagation, &ev.Pointer, pick, 0)
 }
 
-// settleMouse brings what the mouse is over and holds down up to date with the tree. What has come under it by
-// scrolling, or because something else has gone, is hovered without a move.
+// settleMouse reconciles pressed, drag, hover, and cursor state with the current tree after commit or layout.
 func (d *Dispatcher) settleMouse() {
 	for _, p := range d.presses {
 		if slices.ContainsFunc(p.held, func(n *dom.Node) bool { return n.Released() || isDisabled(n) }) {
@@ -411,7 +407,8 @@ func (d *Dispatcher) settleMouse() {
 	d.syncShape()
 }
 
-// settleHover hovers what is under the mouse now. If gone is true, what was there cannot be hovered any longer.
+// settleHover re-evaluates the hovered node at the last pointer position,
+// capping layout-induced oscillation unless gone is true.
 func (d *Dispatcher) settleHover(gone bool) {
 	was, now := d.innermost(), d.hit(d.pointer.Point)
 	if was == now {
@@ -427,7 +424,7 @@ func (d *Dispatcher) settleHover(gone bool) {
 	d.hoverOver(now)
 }
 
-// innermost returns the node under the mouse, as far as that is known, or nil.
+// innermost returns the deepest currently hovered node, or nil.
 func (d *Dispatcher) innermost() *dom.Node {
 	if len(d.hover) == 0 {
 		return nil
@@ -435,7 +432,7 @@ func (d *Dispatcher) innermost() *dom.Node {
 	return d.hover[0].node
 }
 
-// syncShape gives the mouse pointer the shape that what it is over, or what is held, wants it to have.
+// syncShape updates the active mouse cursor shape from the pressed or hovered node's ancestor chain.
 func (d *Dispatcher) syncShape() {
 	n := d.innermost()
 	if len(d.presses) > 0 {
@@ -453,8 +450,9 @@ func (d *Dispatcher) syncShape() {
 	}
 }
 
-// Wheel deals with the wheel turning. The Delta of ev is in cells; [Notches] turns that of a terminal into them. After
-// the handlers, the innermost thing around the mouse that can go that way scrolls.
+// Wheel dispatches a mouse wheel event with ev.Delta in cells (convert terminal
+// notches with [Notches]). Unless a handler prevents default, the innermost
+// scrollable ancestor under the pointer scrolls by ev.Delta.
 func (d *Dispatcher) Wheel(ev *event.WheelEvent) {
 	d.noteInput()
 	d.pointer = event.Pointer{Point: ev.Point, Mod: ev.Mod}

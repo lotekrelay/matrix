@@ -2,35 +2,36 @@ package dom
 
 import "github.com/lotekrelay/matrix/style"
 
-// PaintState is what has to be painted of a node.
+// PaintState describes whether a [Node] needs to be repainted.
 type PaintState uint8
 
-// Paint states.
+// PaintState values.
 const (
-	PaintClean   PaintState = iota // Nothing, unless its place has changed.
-	PaintChanged                   // It looks different, so all that it covers is to be painted.
-	PaintFresh                     // It has not been painted yet.
+	PaintClean   PaintState = iota // Node appearance is unchanged unless moved.
+	PaintChanged                   // Node appearance changed and its area must be repainted.
+	PaintFresh                     // Node has not been painted yet.
 )
 
-// Paint is what there is to know about a node for painting only what has changed. The tree sets the first four fields
-// when something changes, and the painter resets them when it has dealt with that. The others belong to the painter.
+// Paint tracks per-node dirty state and cached paint geometry for incremental rendering.
+// The tree updates the first four fields on mutation and the painter clears them after
+// painting. The remaining fields are owned by the painter.
 type Paint struct {
-	State   PaintState // What has changed about the node itself.
-	Pending bool       // It, its place, or something inside of it has changed. If not, there is nothing to do in it.
-	Stale   bool       // A picture of it and of what is in it is out of date. Its place does not matter to that.
-	Redraw  bool       // A [Drawing] has to be drawn again, since its revision, its size or its theme has changed.
+	State   PaintState // Dirty state of this node's own rendering.
+	Pending bool       // True if this node, its position, or a descendant changed.
+	Stale   bool       // True if a cached rendering of this subtree is out of date.
+	Redraw  bool       // True if a [Drawing] node must re-render due to a revision, size, or theme change.
 
-	Bounds style.Rect // The bounds that it was painted at.
-	Own    style.Rect // The part of the screen that its own drawing then covered, which is empty if it draws nothing.
-	Data   any        // Whatever the painter keeps about it. [Tree.TakeReleased] returns nodes that go with it.
+	Bounds style.Rect // Bounds at which the node was last painted.
+	Own    style.Rect // Screen region last covered by this node's own drawing, or empty.
+	Data   any        // Opaque painter state; freed nodes are returned by [Tree.TakeReleased].
 }
 
-// fresh returns p for a node that is not on the screen any longer.
+// fresh resets p to unpainted state while preserving Redraw and painter Data.
 func (p *Paint) fresh() {
 	*p = Paint{State: PaintFresh, Pending: true, Stale: true, Redraw: p.Redraw, Data: p.Data}
 }
 
-// markPaint notes that n looks different.
+// markPaint marks n for repaint and propagates Pending and Stale up to the root.
 func (n *Node) markPaint() {
 	if n.Paint.State == PaintClean {
 		n.Paint.State = PaintChanged
@@ -40,8 +41,7 @@ func (n *Node) markPaint() {
 	}
 }
 
-// markStale notes that n may be in another place inside of its parent, or that what is in it has scrolled. Nothing else
-// is to be laid out again for that.
+// markStale marks n and its ancestors for repositioning or scroll updates without invalidating sizes.
 func (n *Node) markStale() {
 	n.stale, n.Paint.Pending = true, true
 	for up := n.parent; up != nil; up = up.parent {
@@ -50,7 +50,7 @@ func (n *Node) markStale() {
 	n.tree.dirty = true
 }
 
-// markPlace notes that the parent of n has to place it anew, at the size that it has.
+// markPlace marks n's parent dirty so n is repositioned without recomputing sizes.
 func (n *Node) markPlace() {
 	if n.parent != nil {
 		n.parent.dirty = true
@@ -58,12 +58,12 @@ func (n *Node) markPlace() {
 	n.markStale()
 }
 
-// isApart reports whether the size of n is of no concern to its parent. Of a node that is absolute only in some of the
-// space that it can be offered, it is.
+// isApart reports whether n's size cannot affect its parent's layout.
+// Nodes that are only conditionally absolute (roomy) still affect their parent.
 func (n *Node) isApart() bool { return n.shown.box.absolute && !n.roomy }
 
-// markSize notes that n may take up another size, and so may all that is around it. If n is apart, that ends at its
-// parent.
+// markSize invalidates measurements and layout for n and its ancestors.
+// If apart is true, invalidation stops at n's parent.
 func (n *Node) markSize(apart bool) {
 	n.dirty, n.measured = true, false
 	if apart {
@@ -82,7 +82,7 @@ func (n *Node) markSize(apart bool) {
 	}
 }
 
-// mark notes what the content of n changes.
+// mark applies paint and size invalidations from c to n.
 func (n *Node) mark(c change) {
 	if c&changesPaint != 0 {
 		n.markPaint()
@@ -92,15 +92,15 @@ func (n *Node) mark(c change) {
 	}
 }
 
-// DrawsItself reports whether anything of n itself can be seen, apart from what is in it. A node that has just lost its
-// fill can still be seen while that fades out.
+// DrawsItself reports whether n renders visible output itself, excluding children.
+// It remains true while a removed background fill is still fading out.
 func (n *Node) DrawsItself() bool {
 	s := n.shown.style
 	return n.isFading() || n.attrs.Kind != Box || hasMaterial(s) || s.BG != 0 || hasFrame(&s.Border) ||
 		s.Shadow == style.On || s.Layer == style.On || n.attrs.CaretAt != nil
 }
 
-// drawsState reports whether the state of n shows in how it is drawn, even if no style depends on it.
+// drawsState reports whether n's rendering can depend on its state even without conditional style rules.
 func (n *Node) drawsState() bool {
 	s := n.shown.style
 	return n.attrs.Kind != Box || hasMaterial(s) || hasFrame(&s.Border) || n.attrs.CaretAt != nil
@@ -112,23 +112,23 @@ func hasMaterial(s *style.Style) bool {
 
 func hasFrame(b *style.Border) bool { return b.Frame != "" && b.Frame != style.FrameNone }
 
-// drawsOutside reports whether n has a shadow, or anything else that [Node.Extent] adds to its bounds.
+// drawsOutside reports whether n paints outside its bounds (for example, a shadow or outward ripple).
 func (n *Node) drawsOutside() bool {
 	s := n.shown.style
 	return s.Shadow == style.On || s.Pixel.Ripple == style.RippleOut
 }
 
-// sameReach reports whether shadows fall on the same cells under a and b, either of which can be nil.
+// sameReach reports whether themes a and b produce the same shadow extent; either may be nil.
 func sameReach(a, b *style.Theme) bool {
 	return a == b || a != nil && b != nil && a.Light == b.Light && a.Render == b.Render
 }
 
-// Extent returns the bounds of n together with the cells around them that its shadow falls on. In Text Mode that is one
-// more cell on the sides away from the light, and in Pixel Mode one on every side. The lines of a text that
-// [Node.Overflows] are in it as well.
+// Extent returns n's bounds expanded to include its shadow and any overflowing text lines
+// (see [Node.Overflows]). Shadows extend by one cell away from the light in Text Mode and
+// by one cell on all sides in Pixel Mode.
 func (n *Node) Extent() style.Rect { return n.shadowed().Union(n.running()) }
 
-// shadowed returns the bounds of n with the cells that its shadow falls on.
+// shadowed returns n's bounds expanded to cover its shadow or outward ripple.
 func (n *Node) shadowed() style.Rect {
 	s, r := n.shown.style, n.bounds
 	if r.Empty() {
@@ -166,8 +166,7 @@ func (n *Node) shadowed() style.Rect {
 	return r
 }
 
-// forget returns out with the places of the screen that n and what is in it were painted at, and has them painted anew
-// when they are back.
+// forget appends n's last painted region to out and resets n.Paint so it repaints if shown again.
 func (n *Node) forget(out []style.Rect) []style.Rect {
 	if !n.Paint.Own.Empty() {
 		out = append(out, n.Paint.Own)

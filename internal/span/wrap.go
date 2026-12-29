@@ -8,7 +8,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Width returns the number of cells that s takes up. Escape sequences in it take up none.
+// Width returns the terminal cell width of s, ignoring ANSI escape sequences.
 func Width(s string) int {
 	if w, ok := uni.NarrowWidth(s); ok {
 		return w
@@ -16,7 +16,7 @@ func Width(s string) int {
 	return uni.Width(ansi.Strip(s))
 }
 
-// ExpandTabs returns s with each tab replaced by spaces up to the next multiple of width cells.
+// ExpandTabs replaces each tab in s with spaces up to the next multiple of width cells.
 func ExpandTabs(s string, width int) string {
 	if strings.IndexByte(s, '\t') < 0 {
 		return s
@@ -43,7 +43,7 @@ func ExpandTabs(s string, width int) string {
 	}
 }
 
-// Parse returns the text of s in the ink that its escape sequences ask for, including links.
+// Parse decodes ANSI escape sequences and OSC 8 hyperlinks in s into styled spans.
 func Parse[S Of](s string) []S {
 	var out joiner[S]
 	for run, ink := range ansi.Runs(s, style.Ink{}) {
@@ -52,7 +52,8 @@ func Parse[S Of](s string) []S {
 	return out.end()
 }
 
-// Wrap returns s in lines of at most width cells, each with the escape sequences for its inks.
+// Wrap breaks s into lines of at most width cells, preserving ANSI styling and
+// links across line breaks.
 func Wrap(s string, width int, mode style.TextWrap) []string {
 	if width <= 0 {
 		return nil
@@ -110,10 +111,11 @@ func join[S Of](spans []S) string {
 	return sb.String()
 }
 
-// cutter returns a function that cuts parts out of the text of spans, by its bytes, with the escape sequences for their
-// inks. Every part has to begin after the one before it.
+// cutter returns a stateful slicer that extracts byte ranges [from, to) from
+// spans and wraps each slice in its ANSI escape sequences. Calls must pass
+// non-decreasing from offsets.
 func cutter(spans []span) func(from, to int) string {
-	at := 0 // Where the first of the spans begins.
+	at := 0 // Starting byte offset of spans[0].
 	return func(from, to int) string {
 		for len(spans) > 0 && at+len(spans[0].Text) <= from {
 			at += len(spans[0].Text)
@@ -137,7 +139,8 @@ func cutter(spans []span) func(from, to int) string {
 	}
 }
 
-// Truncate returns s cut to at most width cells, ending in ellipsis if anything is missing.
+// Truncate shortens s to at most width cells, appending ellipsis when text is
+// removed.
 func Truncate(s string, width int, ellipsis string) string {
 	if width <= 0 {
 		return ""
@@ -163,7 +166,7 @@ func Truncate(s string, width int, ellipsis string) string {
 			ink, room = next, room-taken
 		}
 		if len(head) < len(run) {
-			// The ellipsis stands for text on both sides of the cut, so it has the ink that they have in common.
+			// Style the ellipsis with the attributes shared across the cut boundary.
 			buf, ink = appendEllipsis(buf, ellipsis, ink, common(ink, next))
 			break
 		}
@@ -179,7 +182,8 @@ func appendEllipsis(buf []byte, ellipsis string, from, ink style.Ink) ([]byte, s
 	return buf, from
 }
 
-// common returns ink without what other has nothing of.
+// common returns ink with fields cleared where other leaves them unset (or has
+// a different Link), and with Attrs intersected with other.Attrs.
 func common(ink, other style.Ink) style.Ink {
 	if other.FG == style.NoColor {
 		ink.FG = style.NoColor

@@ -18,9 +18,9 @@ const (
 	outputPath = "/dev/tty"
 )
 
-// system is what a terminal needs on Unix.
+// system holds Unix-specific terminal state.
 type system struct {
-	cooked []unix.Termios // The modes of terminals from before they were raw for the first time.
+	cooked []unix.Termios // Saved termios settings from before the first EnterRaw call.
 
 	signalMu sync.Mutex
 	notified bool
@@ -41,12 +41,11 @@ func applyTermios(f *os.File, modes *unix.Termios) error {
 	return unix.IoctlSetTermios(int(f.Fd()), setTermios, modes)
 }
 
-// open has nothing to add to the files.
 func (t *Terminal) open() (source, error) {
 	return nil, nil
 }
 
-// terminals returns the terminals that modes apply to. It can be one terminal twice.
+// terminals returns the attached TTY files for termios operations (may list the same TTY twice).
 func (t *Terminal) terminals() []*os.File {
 	files := make([]*os.File, 0, 2)
 	for _, f := range [...]*os.File{t.ttyIn, t.ttyOut} {
@@ -123,7 +122,7 @@ func (t *Terminal) size() (Size, error) {
 	return Size{}, err
 }
 
-// StartSignals has [Terminal.Signals] report signals from now on, in place of what the system does with them.
+// StartSignals registers OS signal handlers to deliver terminal signals on [Terminal.Signals].
 func (t *Terminal) StartSignals() {
 	t.sys.signalMu.Lock()
 	defer t.sys.signalMu.Unlock()
@@ -135,14 +134,14 @@ func (t *Terminal) StartSignals() {
 	signal.Notify(t.signals.Suspend, unix.SIGTSTP)
 	signal.Notify(t.signals.Resume, unix.SIGCONT)
 	for _, sig := range [...]os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT} {
-		// One that is ignored, as under nohup, is to stay so.
+		// Leave ignored signals (such as SIGHUP under nohup) ignored.
 		if !signal.Ignored(sig) {
 			signal.Notify(t.signals.End, sig)
 		}
 	}
 }
 
-// StopSignals undoes [Terminal.StartSignals].
+// StopSignals unregisters the signal handlers installed by [Terminal.StartSignals].
 func (t *Terminal) StopSignals() {
 	t.sys.signalMu.Lock()
 	defer t.sys.signalMu.Unlock()
@@ -155,8 +154,8 @@ func (t *Terminal) StopSignals() {
 	}
 }
 
-// CanSuspend reports whether [Terminal.Suspend] works. It does not where no shell could continue the process, because
-// the terminal was opened for this program alone.
+// CanSuspend reports whether [Terminal.Suspend] is supported.
+// It returns false for session leaders (where no parent shell can resume the process).
 func (t *Terminal) CanSuspend() bool {
 	session, err := unix.Getsid(0)
 	if err != nil {
@@ -166,8 +165,9 @@ func (t *Terminal) CanSuspend() bool {
 	return err == nil && session != group
 }
 
-// Suspend stops the process until the shell continues it, which Signals.Resume tells. The caller has restored the
-// terminal. If it cannot be continued, or signals are not started, Suspend returns [ErrUnsupported].
+// Suspend sends SIGSTOP to the process until the parent shell resumes it (delivering a signal on [Signals.Resume]).
+// Callers should restore terminal modes before calling Suspend.
+// It returns [ErrUnsupported] if signals are not started or [Terminal.CanSuspend] is false.
 func (t *Terminal) Suspend() error {
 	t.sys.signalMu.Lock()
 	defer t.sys.signalMu.Unlock()
@@ -177,8 +177,8 @@ func (t *Terminal) Suspend() error {
 	return unix.Kill(os.Getpid(), unix.SIGSTOP)
 }
 
-// Raise sends sig to the process itself. After [Terminal.StopSignals] that ends it in the way that whoever has sent the
-// signal expects. It returns [ErrUnsupported] if the system has no such thing, and the caller has to exit.
+// Raise re-sends sig to the current process so default signal handling runs after [Terminal.StopSignals].
+// It returns [ErrUnsupported] if sig is not a Unix signal.
 func Raise(sig os.Signal) error {
 	s, ok := sig.(unix.Signal)
 	if !ok {

@@ -1,8 +1,9 @@
-// Package sim is behind package utility: the clock, the terminals and the golden files that programs are tested with.
-// Each has a package below this one, and here is what they share, such as how output is taken apart.
+// Package sim provides shared test-simulation primitives backing package utility,
+// including terminal output tokenization and the minimal test interface used by
+// its subpackages (clock, golden, harness, term, and vt).
 package sim
 
-// TB is what the simulators need of a test. It is utility.TB.
+// TB is the subset of [testing.TB] required by simulation helpers, matching utility.TB.
 type TB interface {
 	Helper()
 	Fatalf(format string, args ...any)

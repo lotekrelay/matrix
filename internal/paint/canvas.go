@@ -6,19 +6,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// canvas is a grid of cells to paint on. As in package cells, a blank and the second cell of a wide grapheme have
-// neither text nor width. Colors that are painted have to be ready, see [tones], and those in the cells are opaque.
+// canvas is a cell grid paired with color resolution and image layers.
+// Empty cells and the trailing cell of a wide grapheme have empty text and zero width.
+// Incoming colors must be resolved via [tones]; stored cell colors are opaque.
 type canvas struct {
 	graphics.Buffer
 	tones
 	sheet
 
-	region style.Rect // The part that is being painted. No wide grapheme reaches across its sides.
-	clip   style.Rect // The part of region that can be painted on right now.
-	cut    style.Side // Sides of region that a wide grapheme was to be painted across.
+	region style.Rect // Active repaint bounds; wide graphemes never straddle its left or right edges.
+	clip   style.Rect // Active clip rectangle within region.
+	cut    style.Side // Edges of region crossed by a clipped wide grapheme.
 }
 
-// resize makes b as large as size, with nothing certain in its cells.
+// resize sets b to size, reusing its backing slice without clearing cell contents.
 func resize(b *graphics.Buffer, size style.Size) {
 	size.W, size.H = max(size.W, 0), max(size.H, 0)
 	n := size.W * size.H
@@ -28,23 +29,21 @@ func resize(b *graphics.Buffer, size style.Size) {
 	b.Size, b.Cells = size, b.Cells[:n]
 }
 
-// whole returns the box of all cells.
 func (c *canvas) whole() style.Rect { return style.Rect{Size: c.Size} }
 
-// clipTo limits what is painted from now on to r.
+// clipTo restricts drawing to the intersection of r and the active region.
 func (c *canvas) clipTo(r style.Rect) { c.clip = r.Intersect(c.region) }
 
 func (c *canvas) row(y int) []graphics.Cell { return c.Cells[y*c.W : (y+1)*c.W] }
 
-// isWide reports whether the cell after cell belongs to its grapheme.
 func isWide(cell *graphics.Cell) bool { return cell.Width == 2 }
 
-// reachesAcross reports whether a grapheme reaches across the left side of column x.
+// reachesAcross reports whether a wide grapheme starts at column x-1 and extends into column x.
 func reachesAcross(row []graphics.Cell, x int) bool {
 	return x > 0 && x < len(row) && isWide(&row[x-1])
 }
 
-// split blanks both halves of a grapheme that reaches across the left side of column x.
+// split clears both cells of a wide grapheme straddling the boundary before column x, preserving their backgrounds.
 func split(row []graphics.Cell, x int) {
 	if reachesAcross(row, x) {
 		row[x-1] = graphics.Cell{Ink: style.Ink{BG: row[x-1].BG}}
@@ -52,8 +51,9 @@ func split(row []graphics.Cell, x int) {
 	}
 }
 
-// open begins to paint a part of the canvas, on a page. The part grows so that it cuts no wide grapheme and no image,
-// and the images in it go. It returns what it has become.
+// open prepares r for repainting over page. It expands r until no wide grapheme
+// or image straddles its boundary, removes intersecting images, fills r with page,
+// and returns the expanded region.
 func (c *canvas) open(r style.Rect, page style.Color) style.Rect {
 	r = r.Intersect(c.whole())
 	for grown := true; grown; {
@@ -76,10 +76,10 @@ func (c *canvas) open(r style.Rect, page style.Color) style.Rect {
 	return r
 }
 
-// isShort reports whether the region is too small for something that was to be painted in it.
+// isShort reports whether drawing overflowed the active region due to a clipped wide grapheme or image.
 func (c *canvas) isShort() bool { return c.cut != 0 || !c.short.Empty() }
 
-// grow returns the region with what it was too small for.
+// grow returns the active region expanded to cover any clipped wide graphemes and images.
 func (c *canvas) grow() style.Rect {
 	r := c.region
 	if c.cut.Has(style.Left) {
@@ -91,7 +91,7 @@ func (c *canvas) grow() style.Rect {
 	return r.Union(c.short)
 }
 
-// fill blanks r and gives it an opaque background, or none.
+// fill clears cells in r and sets their background to bg (opaque or [style.NoColor]).
 func (c *canvas) fill(r style.Rect, bg style.Color) {
 	r = r.Intersect(c.clip)
 	if r.Empty() {
@@ -116,7 +116,7 @@ func (c *canvas) fill(r style.Rect, bg style.Color) {
 	}
 }
 
-// cover blanks r and lays bg over its backgrounds.
+// cover clears text in r and composites bg over existing cell backgrounds.
 func (c *canvas) cover(r style.Rect, bg style.Color) {
 	switch {
 	case bg == style.NoColor || opacity(bg) == 0:
@@ -127,7 +127,7 @@ func (c *canvas) cover(r style.Rect, bg style.Color) {
 	}
 	r = r.Intersect(c.clip)
 	if c.kind == ImagesOver {
-		c.cutImages(r) // They would hide what is going to be on it.
+		c.cutImages(r) // Images above cells would obscure the new fill.
 	} else {
 		c.tintImages(r, bg)
 	}
@@ -142,7 +142,7 @@ func (c *canvas) cover(r style.Rect, bg style.Color) {
 	}
 }
 
-// wipe blanks r but keeps its backgrounds.
+// wipe clears text and attributes in r while preserving cell backgrounds.
 func (c *canvas) wipe(r style.Rect) {
 	r = r.Intersect(c.clip)
 	for y := r.Y; y < r.Bottom(); y++ {
@@ -156,7 +156,7 @@ func (c *canvas) wipe(r style.Rect) {
 	}
 }
 
-// veil lays tint over everything in r, characters included.
+// veil blends tint over backgrounds, foregrounds, underlines, and images in r.
 func (c *canvas) veil(r style.Rect, tint style.Color) {
 	switch {
 	case tint == style.NoColor || opacity(tint) == 0:
@@ -183,8 +183,9 @@ func (c *canvas) veil(r style.Rect, tint style.Color) {
 	}
 }
 
-// put writes a grapheme of width cells at column x of row y. Where only a part of it can be painted, that part is
-// blank. Without a BG in ink, that of the cell stays. Text in a color that nothing can be seen of leaves blanks.
+// put writes a grapheme of width cells at (x, y). If clipped to fewer than width
+// columns or given a fully transparent foreground, it writes blank cells instead.
+// When ink.BG is [style.NoColor], the existing cell background is preserved.
 func (c *canvas) put(x, y int, grapheme string, width int, ink *style.Ink) {
 	clip := &c.clip
 	if y < clip.Y || y >= clip.Bottom() {
@@ -239,7 +240,7 @@ func (c *canvas) put(x, y int, grapheme string, width int, ink *style.Ink) {
 	row[from] = cell
 }
 
-// write writes s from column x of row y on and returns the column after it. It stops at the right side of the clip.
+// write draws s starting at (x, y) up to the right clip edge and returns the next column.
 func (c *canvas) write(x, y int, s string, ink *style.Ink) int {
 	end := c.clip.Right()
 	for state := -1; s != "" && x < end; {
@@ -264,14 +265,15 @@ func (c *canvas) write(x, y int, s string, ink *style.Ink) int {
 	return x
 }
 
-// stamp copies the cells of b to the canvas, with its corner at p, in colors that are made ready for a scheme. What has
-// no FG gets fg, and what has no BG keeps the one that is there.
+// stamp copies cells from b onto c at origin p, resolving colors for the active
+// scheme. Cells without a foreground inherit fg; cells without a background keep
+// the existing canvas background.
 func (c *canvas) stamp(b *graphics.Buffer, p style.Point, fg style.Color, dark bool) {
 	r := style.Rect{Point: p, Size: b.Size}.Intersect(c.clip)
 	for y := r.Y; y < r.Bottom(); y++ {
 		at := style.Point{X: r.X - p.X, Y: y - p.Y}
 		if before := b.At(style.Point{X: at.X - 1, Y: at.Y}); before.Width == 2 && before.Text != "" {
-			at.X-- // Its second half is the first cell that shows.
+			at.X-- // Include the leading cell of a wide grapheme whose trailing half enters the clip.
 		}
 		for at.X < r.Right()-p.X {
 			cell := b.At(at)

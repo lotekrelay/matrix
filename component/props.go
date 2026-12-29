@@ -7,51 +7,52 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Props is what every component takes. All other props embed it, so its fields are theirs:
+// Props holds the common attributes accepted by every component. Component-specific prop structs embed Props so its
+// fields can be written directly in struct literals:
 //
 //	component.Button(component.ButtonProps{ID: "save", Label: "Save", Width: 12, Tone: style.Primary, OnClick: save})
 //
-// A whole set of props, or a whole style, is passed as the part that it is: ButtonProps{Props: props} and
-// Props{Style: base}. A literal cannot set single fields of the same part next to it. Set them first, as in
-// props.Label = "Save", or use [style.Merge].
+// Pass a prebuilt Props or [style.Style] via its embedded field name (for example, ButtonProps{Props: props} or
+// Props{Style: base}). Because Go prohibits mixing an embedded struct field with its promoted fields in the same
+// literal, mutate individual fields beforehand (props.Label = "Save") or combine styles with [style.Merge].
 type Props struct {
-	Key string                   // Identity among its siblings, so that its state stays with it when they are reordered.
-	ID  string                   // Name to find it by, with [app.App.Find].
-	Ref state.Ref[*element.Host] // Gets hold of the element while it is mounted.
+	Key string                   // Reconciliation key among siblings, preserving state across reorders.
+	ID  string                   // Identifier used to look up the element via [app.App.Find].
+	Ref state.Ref[*element.Host] // Receives the underlying *[element.Host] while mounted.
 
-	Label   string // What it is called. A component that shows a label shows this one.
-	Role    string // What it is, as an ARIA role such as "button". The components of this package set it by themselves.
-	Tooltip string // Hint to show beside it while the mouse rests on it or it has the focus.
+	Label   string // Accessible name and visible label for components that display one.
+	Role    string // ARIA role (for example, "button"); built-in components set this automatically.
+	Tooltip string // Tooltip text displayed while hovered or focused.
 
-	// Shortcut is the key that does what a press on it does, such as "ctrl+k". The hint shows it. It does not make the
-	// key work: a [Command] with [UseCommands] does.
+	// Shortcut is a display-only key hint (for example, "ctrl+k") shown in the tooltip. To bind an actual shortcut,
+	// register a [Command] with [UseCommands].
 	Shortcut string
 
-	State    style.State // States to add, such as [style.Busy]. Those that only the runtime knows, such as Hovered, are ignored.
-	Disabled bool        // Adds [style.Disabled]: it takes no input, and neither does anything inside it.
+	State    style.State // Additional visual states (for example, [style.Busy]); runtime-managed states like Hovered are ignored.
+	Disabled bool        // Applies [style.Disabled], blocking input to this element and its descendants.
 
-	Focusable bool // Can have the focus. Controls can in any case.
-	AutoFocus bool // Takes the focus when it mounts.
-	TabIndex  int  // Place in the order of the Tab key. A negative one leaves it out.
-	FocusTrap bool // Keeps the focus inside.
+	Focusable bool // Allows the element to receive keyboard focus; interactive controls are focusable by default.
+	AutoFocus bool // Moves keyboard focus to this element when it mounts.
+	TabIndex  int  // Position in Tab traversal order; negative values exclude the element from Tab navigation.
+	FocusTrap bool // Constrains Tab focus traversal within this element's subtree.
 
-	Scroll   state.Prop[style.Point] // How far it is scrolled, if its Overflow is [style.OverflowScroll].
-	CaretAt  *style.Point            // Cell of its content with the text caret, which shows while it has the focus. Nil has none.
-	Drag     any                     // Lets it be dragged. This is the Data of the [event.DragEvent]; nil does not.
-	OnLayout func(element.Layout)    // Called when its place or size has changed.
+	Scroll   state.Prop[style.Point] // Scroll offset when Overflow is [style.OverflowScroll].
+	CaretAt  *style.Point            // Content-relative cell for the text caret shown while focused; nil hides the caret.
+	Drag     any                     // Non-nil enables dragging and supplies the Data field of [event.DragEvent].
+	OnLayout func(element.Layout)    // Called when the element's position or size changes.
 
 	style.Style
 	event.Listeners
 }
 
-// Field is a form control: [Props] with a value of type T. All controls of this package are one. One of your own embeds
-// it, and passes Value to [state.UseBinding].
+// Field extends [Props] with common form-control attributes for a value of type T. Custom controls can embed Field and
+// pass Value to [state.UseBinding].
 type Field[T any] struct {
 	Props
-	Value    state.Prop[T]       // Value to edit.
-	Validate func(value T) error // Returns what is wrong with a value. It shows once the user has left the control.
-	Err      error               // Something else that is wrong, such as what a server has said. It shows at once.
-	Hint     string              // Help to show while nothing is wrong.
-	Required bool                // Needs an answer: some text, an option, or to be on.
-	ReadOnly bool                // Adds [style.ReadOnly]: the value can be read and copied, but not changed.
+	Value    state.Prop[T]       // Bound field value.
+	Validate func(value T) error // Validates value; returned errors display after the control loses focus.
+	Err      error               // External error (for example, from a server response); displays immediately.
+	Hint     string              // Helper text displayed when no error is active.
+	Required bool                // Marks the field as requiring a non-empty, selected, or true value.
+	ReadOnly bool                // Applies [style.ReadOnly], allowing the value to be read and copied but not edited.
 }

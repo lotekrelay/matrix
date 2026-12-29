@@ -5,11 +5,11 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// Locale is the [Words] that components write by themselves. Provide it with those of another language. A field at its
-// zero value stays English.
+// Locale provides the [Words] used for built-in component strings. Provide a custom [Words] value to localize UI text;
+// any zero-valued field defaults to English.
 var Locale *state.Context[Words] = widget.Locale(English(), func(w Words) widget.Words { return widget.Words(w) })
 
-// Words is all that components write by themselves.
+// Words holds the default UI strings and formatters rendered by built-in components.
 type Words struct {
 	Filter          string
 	FilterHint      string
@@ -57,7 +57,7 @@ type Words struct {
 	FileSize          func(bytes int64) string
 }
 
-// English returns the words in English.
+// English returns the default English [Words].
 func English() Words {
 	return Words(widget.English())
 }

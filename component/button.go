@@ -6,18 +6,18 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// ButtonProps are the props of a [Button].
+// ButtonProps configures a [Button].
 type ButtonProps struct {
 	Props
-	Icon    Icon         // Icon before the label.
-	Command *Command     // Command to run. The button has its label, its icon and its Disabled unless it sets its own. For its keys to work there is [UseCommands].
-	Action  state.Action // Runs when the button is pressed. Until it has ended the button is busy, and cannot be pressed again.
-	Submit  bool         // Submits the [Form] around it, with the Action in place of that of the form if there is one.
+	Icon    Icon         // Icon displayed before the label.
+	Command *Command     // Command invoked on press; supplies default Label, Icon, and Disabled values. Register shortcuts separately with [UseCommands].
+	Action  state.Action // Action run on press; marks the button busy and ignores further presses until it completes.
+	Submit  bool         // Submits the enclosing [Form], using Action in place of the form's own action if set.
 }
 
-// Button is something to press. OnClick is called for Enter and Space as well. Its Material sets how much it stands out:
-// [style.Solid] for the main action, [style.Tint] for others, and [style.Plain] for one that looks like text. A Height
-// of 1 makes it a single row.
+// Button renders an interactive button that invokes OnClick on click, Enter, or Space. Material controls its visual
+// emphasis: [style.Solid] for primary actions, [style.Tint] for secondary actions, and [style.Plain] for text-style
+// buttons. Set Height to 1 for a single-row button.
 func Button(props ButtonProps, children ...element.Node) *element.Element {
 	return widget.Button(widget.ButtonProps{
 		Props: widget.Props(props.Props), Icon: widget.Icon(props.Icon), Action: props.Action, Submit: props.Submit,
@@ -27,7 +27,7 @@ func Button(props ButtonProps, children ...element.Node) *element.Element {
 	}, children...)
 }
 
-// ButtonGroup joins buttons into a bar along its FlexDirection.
+// ButtonGroup joins child buttons into a contiguous bar along FlexDirection.
 func ButtonGroup(props Props, children ...element.Node) *element.Element {
 	return widget.ButtonGroup(widget.Props(props), children...)
 }

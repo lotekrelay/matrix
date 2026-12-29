@@ -1,5 +1,7 @@
-// Package harness runs programs in tests: step by step in a [Harness], on goroutines of their own in a [Live], and
-// against a terminal emulator in a [Stage]. It is behind the types of the same names in package utility.
+// Package harness provides test drivers for Matrix applications: synchronous
+// step-by-step execution ([Harness]), concurrent terminal I/O ([Live]), and
+// terminal-emulator verification ([Stage]). It backs the corresponding types in
+// package utility.
 package harness
 
 import (
@@ -17,15 +19,15 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Options is how a program is run. It has the parts of utility.Options.
+// Options configures a test driver, mirroring utility.Options.
 type Options struct {
-	App      app.Options    // Options of the root. Its Terminal is not used.
-	Terminal *term.Terminal // Terminal to run on; nil is a new one of the size in App.
-	Clock    *clock.Clock   // Clock to run on. Only a [Live] can do without.
-	Probe    bool           // Has the program ask the terminal what it can do.
+	App      app.Options    // root options; App.Terminal is ignored
+	Terminal *term.Terminal // target terminal; nil allocates a new terminal using App.Size
+	Clock    *clock.Clock   // fake clock; optional only for [Live]
+	Probe    bool           // probe terminal capabilities instead of copying them directly
 }
 
-// terminal returns the terminal to run on.
+// terminal returns o.Terminal, or a new terminal sized from o.App.Size (default 80x24).
 func (o *Options) terminal() *term.Terminal {
 	if o.Terminal != nil {
 		return o.Terminal
@@ -40,33 +42,33 @@ func (o *Options) terminal() *term.Terminal {
 	return term.New(size)
 }
 
-// know gives the root what t can do, so that it has no need to find out. What the options say about that comes first.
+// know populates o.App.Capabilities from t unless the caller supplied capabilities or env.
 func (o *Options) know(t *term.Terminal) {
 	if o.App.Capabilities == nil && o.App.Env == nil {
 		caps := t.Capabilities()
 		o.App.Capabilities = &caps
-		o.App.Env = []string{} // The environment of the test says nothing about this terminal.
+		o.App.Env = []string{} // isolate simulated terminal from host test environment
 	}
 }
 
-// Harness is a program that does what it is told, and nothing in between. It is for the goroutine of the test.
+// Harness drives a Matrix application synchronously from the test goroutine.
 type Harness struct {
 	sim.TB
 	root     *app.Root
 	rt       *runtime.Root
 	terminal *term.Terminal
 	clock    *clock.Clock
-	frame    time.Duration // Time from one frame to the next.
+	frame    time.Duration // target frame interval
 
-	filter  func(event.Event) event.Event // The filter in the options, or nil.
-	resizes atomic.Int64                  // How many new sizes have come from the terminal.
+	filter  func(event.Event) event.Event // user-supplied event filter, or nil
+	resizes atomic.Int64                  // count of resize events delivered by the terminal
 
-	info     element.ErrorInfo // Where the error comes from that has ended the program.
-	expected bool              // The test takes care of such errors itself.
-	told     bool              // The test has failed because of it.
+	info     element.ErrorInfo // stack info for the fatal uncaught error
+	expected bool              // true when the test supplies OnUncaughtError
+	told     bool              // true once the fatal error has been reported to sim.TB
 }
 
-// Render mounts node until the end of the test.
+// Render mounts node in a [Harness] and registers cleanup to unmount it when tb ends.
 func Render(tb sim.TB, node element.Node, opts Options) *Harness {
 	tb.Helper()
 	h := &Harness{
@@ -103,7 +105,7 @@ func Render(tb sim.TB, node element.Node, opts Options) *Harness {
 	return h
 }
 
-// frameTime returns the time from one frame to the next at a rate that is 0 for the default one.
+// frameTime returns the interval between frames for fps, defaulting to 60 FPS and capping at 1000 FPS.
 func frameTime(fps int) time.Duration {
 	if fps <= 0 {
 		fps = 60
@@ -111,27 +113,27 @@ func frameTime(fps int) time.Duration {
 	return time.Second / time.Duration(min(fps, 1000))
 }
 
-// Root returns the root that the tree is mounted in.
+// Root returns the mounted [app.Root].
 func (h *Harness) Root() *app.Root { return h.root }
 
-// Clock returns the clock that the tree runs on.
+// Clock returns the simulated clock driving h.
 func (h *Harness) Clock() *clock.Clock { return h.clock }
 
-// Terminal returns the terminal that the tree is drawn to.
+// Terminal returns the in-memory terminal backing h.
 func (h *Harness) Terminal() *term.Terminal { return h.terminal }
 
-// Screen returns what is on the screen.
+// Screen returns the current rendered screen buffer.
 func (h *Harness) Screen() *graphics.Buffer { return h.rt.Screen() }
 
-// Render shows node in place of what was mounted.
+// Render replaces the mounted root element with node and renders it.
 func (h *Harness) Render(node element.Node) {
 	h.Helper()
 	h.rt.Render(node)
 	h.check()
 }
 
-// Act runs fn and draws what comes of it. The tree is not locked meanwhile, so that fn may wait for a goroutine that
-// needs it.
+// Act invokes fn and flushes any resulting updates.
+// The tree lock is not held during fn, so fn may synchronize with background goroutines that access the tree.
 func (h *Harness) Act(fn func()) {
 	h.Helper()
 	fn()
@@ -139,11 +141,12 @@ func (h *Harness) Act(fn func()) {
 	h.check()
 }
 
-// maxTimers is how many timers can come due one after the other before the next frame.
+// maxTimers caps chained timer firings within a single frame interval.
 const maxTimers = 1000
 
-// Advance moves the clock on by d, frame by frame. What a timer changes is rendered at the time that it is due, so that
-// one that is set in answer to another one starts from there. Everything that moves does so once a frame.
+// Advance steps the clock forward by d in frame-sized increments.
+// Timers due within a frame flush at their exact deadlines so chained timers start from the right timestamp;
+// frame-driven animations step once per frame.
 func (h *Harness) Advance(d time.Duration) {
 	h.Helper()
 	h.rt.Flush()
@@ -165,8 +168,7 @@ func (h *Harness) Advance(d time.Duration) {
 	h.check()
 }
 
-// WaitFor waits for work on other goroutines until ok returns true, and draws what comes of it meanwhile. It fails the
-// test if that takes longer than timeout.
+// WaitFor polls ok while flushing tree updates until ok returns true, or fails the test after timeout.
 func (h *Harness) WaitFor(ok func() bool, timeout time.Duration) {
 	h.Helper()
 	done := wait(timeout, func() bool {
@@ -178,7 +180,7 @@ func (h *Harness) WaitFor(ok func() bool, timeout time.Duration) {
 	}
 }
 
-// wait calls ok until it returns true, and reports whether it has done so within the time timeout.
+// wait polls ok every millisecond until it returns true or timeout elapses.
 func wait(timeout time.Duration, ok func() bool) bool {
 	for start := time.Now(); !ok(); time.Sleep(time.Millisecond) {
 		if time.Since(start) >= timeout {
@@ -188,12 +190,12 @@ func wait(timeout time.Duration, ok func() bool) bool {
 	return true
 }
 
-// Resize gives the terminal another size.
+// Resize changes the terminal dimensions and waits for the resize event to be processed.
 func (h *Harness) Resize(size style.Size) {
 	h.Helper()
 	before := h.resizes.Load()
 	h.terminal.SetSize(size)
-	// The news comes by way of the goroutine that reads from the terminal. There is none if the program has ended.
+	// Resize events arrive asynchronously from the terminal reader goroutine, which stops once the app exits.
 	arrived := wait(patience, func() bool {
 		h.rt.Flush()
 		return h.resizes.Load() > before || !h.terminal.Raw()
@@ -203,7 +205,7 @@ func (h *Harness) Resize(size style.Size) {
 	}
 }
 
-// receive gets every event before the tree does.
+// receive intercepts dispatched events to track resizes before forwarding to h.filter.
 func (h *Harness) receive(ev event.Event) event.Event {
 	if _, ok := ev.(*event.ResizeEvent); ok {
 		h.resizes.Add(1)
@@ -214,17 +216,17 @@ func (h *Harness) receive(ev event.Event) event.Event {
 	return h.filter(ev)
 }
 
-// Unmount unmounts the tree before the test is over.
+// Unmount tears down the mounted tree.
 func (h *Harness) Unmount() {
 	h.Helper()
 	h.rt.Unmount()
 	h.check()
 }
 
-// failed reports whether an error has ended the program that the test does not expect.
+// failed reports whether the application terminated with an unexpected error.
 func (h *Harness) failed() bool { return !h.expected && h.rt.Err() != nil }
 
-// check fails the test if [Harness.failed], but only once. It reports whether all is well.
+// check reports any unexpected application error to sim.TB at most once and returns true if no failure occurred.
 func (h *Harness) check() bool {
 	h.Helper()
 	if !h.failed() {
@@ -237,7 +239,7 @@ func (h *Harness) check() bool {
 	return false
 }
 
-// gone returns a remark for a failure if the program has ended, which may be the reason for it.
+// gone returns a failure-message suffix noting that the application has already exited, or "" if still running.
 func (h *Harness) gone() string {
 	if h.terminal.Raw() {
 		return ""

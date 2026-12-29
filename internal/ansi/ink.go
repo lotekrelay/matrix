@@ -9,13 +9,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Runs yields the text of s without escape sequences and control characters other than line breaks and tabs, in runs of
-// one ink. The first one has the given ink, unless s sets another before it. Two runs in a row can have the same ink if
-// something was taken out between them.
+// Runs yields runs of text from s paired with their active [style.Ink],
+// stripping escape sequences and control characters other than '\n' and '\t'.
+// Initial styling starts from ink. Consecutive runs may share the same ink if
+// stripped sequences appeared between them.
 func Runs(s string, ink style.Ink) iter.Seq2[string, style.Ink] {
 	return func(yield func(string, style.Ink) bool) {
-		start, end := 0, 0 // The open run,
-		open := ink        // and its ink.
+		start, end := 0, 0
+		open := ink
 		for at := 0; at < len(s); {
 			tok, _ := Next(s[at:])
 			from := at
@@ -41,8 +42,9 @@ func Runs(s string, ink style.Ink) iter.Seq2[string, style.Ink] {
 	}
 }
 
-// ApplySGR changes ink as an SGR sequence with the given parameters does. What the sequence turns off is not set
-// afterwards.
+// ApplySGR updates ink by applying SGR parameters from params.
+// Attributes and colors turned off by the sequence are cleared to their zero
+// values; SGR 0 resets all fields except ink.Link.
 func ApplySGR(ink *style.Ink, params string) {
 	for more := true; more; {
 		var param string
@@ -105,7 +107,7 @@ func ApplySGR(ink *style.Ink, params string) {
 	}
 }
 
-// applyColonSGR applies a parameter that has its own parameters after colons.
+// applyColonSGR applies a single SGR parameter with colon-separated subparameters.
 func applyColonSGR(ink *style.Ink, param string) {
 	var few [8]string
 	args := few[:0]
@@ -130,7 +132,7 @@ func applyColonSGR(ink *style.Ink, param string) {
 	}
 }
 
-// underlines has the underlines by the number that SGR 4 gives them after a colon.
+// underlines maps SGR 4:<n> subparameter indices to underline styles.
 var underlines = [...]style.Underline{
 	style.UnderlineAuto,
 	style.UnderlineSingle,
@@ -140,7 +142,7 @@ var underlines = [...]style.Underline{
 	style.UnderlineDashed,
 }
 
-// colorOf returns the color of ink that the SGR parameter code sets.
+// colorOf returns a pointer to the ink color field targeted by SGR code (38, 48, or 58).
 func colorOf(ink *style.Ink, code int) *style.Color {
 	switch code {
 	case 38:
@@ -153,7 +155,7 @@ func colorOf(ink *style.Ink, code int) *style.Color {
 
 func palette(index int) style.Color { return style.Color(pack.ANSI(uint8(index))) }
 
-// parseNumber reads a parameter, which is 0 if it is left out.
+// parseNumber parses a non-negative decimal SGR parameter, returning 0 for an empty string.
 func parseNumber(s string) (n int, ok bool) {
 	for i := range len(s) {
 		c := s[i]
@@ -184,7 +186,8 @@ func parseRGB(red, green, blue string) (style.Color, bool) {
 	return style.Color(pack.RGB(r, g, b)), okR && okG && okB
 }
 
-// parseColonColor reads 5:index, 2:r:g:b, or 2:space:r:g:b, which can have more after it.
+// parseColonColor parses colon-separated color subparameters: 5:index, 2:r:g:b,
+// or 2:colorspace:r:g:b (ignoring any trailing subparameters).
 func parseColonColor(args []string) (style.Color, bool) {
 	mode, ok := parseNumber(args[0])
 	switch {
@@ -199,8 +202,8 @@ func parseColonColor(args []string) (style.Color, bool) {
 	return style.NoColor, false
 }
 
-// parseColor reads 5;index or 2;r;g;b from the start of params, and returns what follows, and whether that has any
-// parameters.
+// parseColor parses a semicolon-separated 5;index or 2;r;g;b color from params,
+// returning the remaining string and whether more parameters follow.
 func parseColor(params string, more bool) (c style.Color, rest string, left, ok bool) {
 	next := func() (param string) {
 		if ok = ok && more; ok {
@@ -226,8 +229,9 @@ func parseColor(params string, more bool) (c style.Color, rest string, left, ok 
 	return c, params, more, ok
 }
 
-// AppendInk appends to buf what turns the ink from into the ink to, its colors in full. To end a text, turn its last
-// ink into a zero one.
+// AppendInk appends the OSC 8 and SGR escape sequences needed to transition
+// terminal state from from to to. Pass a zero [style.Ink] for to to reset
+// styling and close any open hyperlink.
 func AppendInk(buf []byte, from, to style.Ink) []byte {
 	if from.Link != to.Link {
 		buf = AppendLink(buf, "", to.Link)
@@ -235,8 +239,9 @@ func AppendInk(buf []byte, from, to style.Ink) []byte {
 	return appendSGR(buf, plain(from), plain(to))
 }
 
-// AppendLink appends to buf what starts a hyperlink to url, or what ends one if url is empty. What a URL cannot have in
-// it is percent-encoded. The params are the key=value parameters of the link, which have to be plain text.
+// AppendLink appends an OSC 8 hyperlink sequence for url to buf, or closes the
+// active hyperlink when url is empty. Bytes outside printable ASCII (0x21-0x7E)
+// in url are percent-encoded. Callers must pass plain-text key=value pairs in params.
 func AppendLink(buf []byte, params, url string) []byte {
 	const hex = "0123456789ABCDEF"
 	buf = append(buf, "\x1b]8;"...)
@@ -252,7 +257,8 @@ func AppendLink(buf []byte, params, url string) []byte {
 	return append(buf, "\x1b\\"...)
 }
 
-// plain returns ink without its link, and with one value for everything that looks the same on its own.
+// plain normalizes ink for SGR diffing by clearing Link and collapsing
+// visually equivalent unset/default values to their zero values.
 func plain(ink style.Ink) style.Ink {
 	ink.Link = ""
 	ink.Attrs &^= style.Regular
@@ -267,7 +273,8 @@ func plain(ink style.Ink) style.Ink {
 	return ink
 }
 
-// attrParams has the parameters that turn an attribute on and off. Bold and dim share the latter.
+// attrParams maps style attributes to their SGR enable/disable codes.
+// SGR 22 clears both Bold and Dim.
 var attrParams = [...]struct {
 	attr    style.Attr
 	on, off int64
@@ -328,7 +335,7 @@ func appendSGR(buf []byte, from, to style.Ink) []byte {
 	if from.UnderlineColor != to.UnderlineColor {
 		buf = appendColor(buf, 58, to.UnderlineColor)
 	}
-	buf[len(buf)-1] = 'm' // In place of the last semicolon.
+	buf[len(buf)-1] = 'm' // Replace the trailing semicolon.
 	return buf
 }
 
@@ -336,8 +343,10 @@ func appendParam(buf []byte, n int64) []byte {
 	return append(strconv.AppendInt(buf, n, 10), ';')
 }
 
-// appendColor appends the parameters for color c in the role that code sets. The color of an underline has colons in
-// it, since a terminal that does not know it would take what follows a semicolon for something else.
+// appendColor appends SGR parameters for color c using base code 38 (FG),
+// 48 (BG), or 58 (underline). Underline colors use colon subparameters so
+// terminals that do not support SGR 58 ignore the whole sequence instead of
+// misinterpreting trailing numbers as separate SGR codes.
 func appendColor(buf []byte, code int64, c style.Color) []byte {
 	if c == style.NoColor {
 		return appendParam(buf, code+1)

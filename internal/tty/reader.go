@@ -10,39 +10,39 @@ import (
 	"github.com/lotekrelay/matrix/event"
 )
 
-// source is where the bytes of a terminal come from.
+// source is a cancelable input byte source for a reader.
 type source interface {
-	// read is called by one goroutine at a time. If wake stops it, or was called since the last read, it returns
-	// errWoken and has taken no input.
+	// read blocks for input; it is called by at most one goroutine at a time.
+	// If interrupted by wake (or if wake was called since the previous read), it returns errWoken without consuming input.
 	read(p []byte) (int, error)
-	// wake stops the running read. On some systems it misses one that is just starting.
+	// wake interrupts an in-flight read. On some platforms a wake can race with a read that is just starting.
 	wake()
-	// close frees what the source needs beside the input itself. No read is running, and none follows.
+	// close releases auxiliary resources (such as wake handles). Called only after all reads have stopped.
 	close()
 }
 
-// eventSource is a source with input that is not bytes.
+// eventSource is a source that also produces structured non-byte events.
 type eventSource interface {
 	source
 	events() []event.Event
 }
 
 const (
-	pauseGrace   = 50 * time.Millisecond // How long to wait for a read that does not stop.
-	wakeInterval = 10 * time.Millisecond // How often to wake a read that may have missed it.
+	pauseGrace   = 50 * time.Millisecond // Maximum wait for an in-flight read to pause.
+	wakeInterval = 10 * time.Millisecond // Retry interval when waking a read that may have raced with wake.
 )
 
-// reader reads from a source, with pauses and an end that others decide on.
+// reader wraps a source with support for external pausing and shutdown.
 type reader struct {
 	src    source
-	readMu sync.Mutex // Held by read.
+	readMu sync.Mutex // Serializes calls to read.
 
 	mu      sync.Mutex
-	paused  chan struct{} // Closed when the pause is over, nil if there is none.
-	idle    chan struct{} // Closed once the paused read takes no more input, nil after that.
-	err     error         // What the input has ended with.
+	paused  chan struct{} // Non-nil while paused; closed on resume.
+	idle    chan struct{} // Closed when the paused read loop reaches await; nil once signaled.
+	err     error         // Terminal error set by end.
 	ended   chan struct{} // Closed when err is set.
-	stopped chan struct{} // Closed once no read is running after the end.
+	stopped chan struct{} // Closed after end once no read is in flight.
 	closed  bool
 }
 
@@ -63,7 +63,7 @@ func (r *reader) read(p []byte) (int, error) {
 	}
 }
 
-// await waits while the input is paused. It returns the error that the input has ended with, if it has.
+// await blocks while paused and returns the shutdown error if end was called.
 func (r *reader) await() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -80,7 +80,7 @@ func (r *reader) await() error {
 	return r.err
 }
 
-// markIdle tells pause that the read has stopped. The caller holds mu.
+// markIdle notifies pause that the read loop is idle. Caller must hold r.mu.
 func (r *reader) markIdle() {
 	if r.idle != nil {
 		close(r.idle)
@@ -98,7 +98,7 @@ func (r *reader) pause() {
 	r.idle, r.paused = idle, make(chan struct{})
 	r.mu.Unlock()
 	if r.readMu.TryLock() {
-		// No read is running, and one that starts finds the input paused.
+		// No read is in flight; any subsequent read will block in await.
 		r.readMu.Unlock()
 		return
 	}
@@ -115,7 +115,7 @@ func (r *reader) resume() {
 	}
 }
 
-// end ends the input with err, unless it has ended already. The channel it returns is closed once no read is running.
+// end permanently stops reads with err and returns a channel closed once no read is in flight.
 func (r *reader) end(err error) <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -134,7 +134,7 @@ func (r *reader) end(err error) <-chan struct{} {
 	return r.stopped
 }
 
-// wakeUntil stops the running read, for which it waits until done is closed or grace has passed.
+// wakeUntil repeatedly wakes the source until done closes or grace elapses.
 func (r *reader) wakeUntil(done <-chan struct{}, grace time.Duration) {
 	timeout := time.NewTimer(grace)
 	defer timeout.Stop()
@@ -167,13 +167,13 @@ func (r *reader) close() {
 	r.src.close()
 }
 
-// stream is a source for any [io.Reader]. It reads on a goroutine of its own, so that waiting for it can always be
-// stopped. The read itself is stopped too if the reader has a SetReadDeadline that works. If not, what it returns is
-// for the next call of read.
+// stream adapts an arbitrary [io.Reader] to source by running reads in a background goroutine.
+// If the underlying reader supports SetReadDeadline, interrupt cancels the in-flight read;
+// otherwise its result is buffered for the next read call.
 type stream struct {
-	in      io.Reader // Nil if there is no input.
+	in      io.Reader // Nil when no input stream is configured.
 	woken   chan struct{}
-	running chan struct{} // Closed when the running read has set data and err, nil if there is none.
+	running chan struct{} // Closed when the background read writes data and err; nil when idle.
 	data    []byte
 	err     error
 }
@@ -205,7 +205,6 @@ func (s *stream) read(p []byte) (int, error) {
 	return n, err
 }
 
-// start reads up to size bytes in the background.
 func (s *stream) start(size int) {
 	done, buf := make(chan struct{}), make([]byte, size)
 	s.running = done
@@ -216,7 +215,7 @@ func (s *stream) start(size int) {
 	}()
 }
 
-// interrupt stops the running read, if the reader can do that.
+// interrupt cancels the background read via SetReadDeadline if the underlying reader supports it.
 func (s *stream) interrupt() {
 	in, ok := s.in.(interface{ SetReadDeadline(time.Time) error })
 	if !ok || s.running == nil || in.SetReadDeadline(time.Now()) != nil {

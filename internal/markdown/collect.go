@@ -5,10 +5,10 @@ import (
 	"strings"
 )
 
-// collector joins pieces of the same style into runs.
+// collector merges adjacent inline pieces with identical styling into single runs.
 type collector struct {
 	content Content
-	run     Inline // The run that is being joined. Its text is in the builder.
+	run     Inline // Current run being accumulated; its text is buffered in text.
 	text    strings.Builder
 }
 
@@ -41,7 +41,7 @@ func (c *collector) flush() {
 	c.content = append(c.content, run)
 }
 
-// splitMail makes links of the mail addresses in run and returns what follows the last one.
+// splitMail turns bare email addresses in run into mailto links and returns the trailing text run.
 func (c *collector) splitMail(run Inline) Inline {
 	for {
 		start, end := scanMail(run.Text)
@@ -59,7 +59,7 @@ func (c *collector) splitMail(run Inline) Inline {
 	}
 }
 
-// collect returns the pieces as runs.
+// collect converts parsed pieces into merged inline runs.
 func (p *inlineParser) collect() Content {
 	var c collector
 	var styles [styleCount]int32
@@ -100,7 +100,7 @@ func (p *inlineParser) collect() Content {
 	return content
 }
 
-// description returns the plain text of the pieces from start to end, on one line.
+// description concatenates the plain text of pieces[start:end] into a single line for an image alt description.
 func (p *inlineParser) description(start, end int) string {
 	var sb strings.Builder
 	for _, part := range p.pieces[start:end] {
@@ -113,13 +113,13 @@ func (p *inlineParser) description(start, end int) string {
 	return sb.String()
 }
 
-// tickIndex finds the runs of backticks in a text by their length.
+// tickIndex indexes backtick runs in text by length for fast closing-delimiter lookup.
 type tickIndex struct {
 	text string
-	runs map[int][]int // Offsets by length. It is nil until it is needed.
+	runs map[int][]int // Sorted start offsets keyed by run length; lazily populated.
 }
 
-// find returns the offset of the first run of exactly length backticks from from on, or -1.
+// find returns the offset of the first run of exactly length backticks at or after from, or -1.
 func (t *tickIndex) find(from, length int) int {
 	if t.runs == nil {
 		t.runs = make(map[int][]int)

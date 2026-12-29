@@ -2,17 +2,17 @@ package style
 
 import "github.com/lotekrelay/matrix/internal/names"
 
-// Switch turns something on or off. Its zero value is not set, which leaves it to the component.
+// Switch is a tri-state boolean whose zero value means unset (defer to component defaults).
 type Switch uint8
 
-// Switch positions.
+// Switch values.
 const (
-	SwitchAuto Switch = iota // Not set.
+	SwitchAuto Switch = iota // Unset.
 	On
 	Off
 )
 
-// OnOff returns [On] if on is true, and [Off] otherwise.
+// OnOff returns [On] when on is true and [Off] otherwise.
 func OnOff(on bool) Switch {
 	if on {
 		return On
@@ -20,77 +20,77 @@ func OnOff(on bool) Switch {
 	return Off
 }
 
-// Display selects how an element lays out its children.
+// Display selects an element's child layout algorithm.
 type Display uint8
 
 // Layout algorithms.
 const (
-	DisplayAuto Display = iota // The component's own.
-	DisplayFlex                // In one row or column that flexes.
-	DisplayGrid                // In rows and columns at once.
-	DisplayNone                // Not at all: the element keeps its state, but takes no space and no input.
+	DisplayAuto Display = iota // Component default.
+	DisplayFlex                // Single-axis flexbox layout.
+	DisplayGrid                // Two-dimensional CSS grid layout.
+	DisplayNone                // Hidden from layout and input while preserving component state.
 )
 
-// Direction is the main axis of a container and the order of its children along it.
+// Direction sets a container's main axis and child order.
 type Direction uint8
 
-// Directions. Components with an orientation, such as a slider or a divider, follow them as well.
+// Layout directions. Oriented components such as sliders and dividers also use these values.
 const (
-	DirectionAuto Direction = iota // The component's own. A plain box stacks its children.
+	DirectionAuto Direction = iota // Component default; plain boxes stack children vertically.
 	Row
 	Column
 	RowReverse
 	ColumnReverse
 )
 
-// Align places things along an axis. As in CSS box alignment, one vocabulary serves every property.
+// Align controls box alignment along an axis, following CSS box alignment semantics.
 type Align uint8
 
-// Alignments.
+// Alignment options.
 const (
-	AlignAuto    Align = iota // The component's own.
-	Start                     // Against the start of the axis.
-	Center                    // In the middle.
-	End                       // Against the end of the axis.
-	Stretch                   // As long as the axis.
-	SpaceBetween              // Apart, with the outer ones against the ends.
-	SpaceAround               // Apart, with half a space at the ends.
-	SpaceEvenly               // Apart, with a whole space at the ends.
+	AlignAuto    Align = iota // Component default.
+	Start                     // Pack toward the start of the axis.
+	Center                    // Center along the axis.
+	End                       // Pack toward the end of the axis.
+	Stretch                   // Stretch to fill the axis.
+	SpaceBetween              // Distribute evenly with outer items flush against the edges.
+	SpaceAround               // Distribute evenly with half-size spacing at the edges.
+	SpaceEvenly               // Distribute evenly with equal spacing between items and edges.
 )
 
-// Position selects what the offsets of an element are measured from.
+// Position selects how an element's positional offsets are calculated.
 type Position uint8
 
 // Positioning schemes.
 const (
-	PositionAuto     Position = iota // The component's own.
-	PositionRelative                 // In the flow.
-	PositionAbsolute                 // Out of the flow, against the sides of the parent.
-	PositionSticky                   // In the flow until it would scroll away, then held at a side: the top, unless another has an offset.
+	PositionAuto     Position = iota // Component default.
+	PositionRelative                 // Positioned within normal layout flow.
+	PositionAbsolute                 // Removed from flow and offset relative to the parent's edges.
+	PositionSticky                   // Scrolls in flow, then pins to an edge (top by default, or whichever edge has an offset).
 )
 
-// Overflow selects what becomes of content that does not fit.
+// Overflow controls how content extending beyond an element's bounds is handled.
 type Overflow uint8
 
-// Overflow behaviors.
+// Overflow modes.
 const (
-	OverflowUnset   Overflow = iota // The component's own. It is not the "auto" of CSS, which is OverflowScroll.
-	OverflowVisible                 // It shows outside of the box.
-	OverflowHidden                  // It is cut off.
-	OverflowScroll                  // It is cut off, and scrolls into view.
+	OverflowUnset   Overflow = iota // Component default (unlike CSS "auto", which corresponds to OverflowScroll).
+	OverflowVisible                 // Render overflowing content outside the box.
+	OverflowHidden                  // Clip overflowing content.
+	OverflowScroll                  // Clip overflowing content and enable scrolling.
 )
 
-// PointerEvents selects whether the mouse can hit an element.
+// PointerEvents controls whether an element participates in mouse hit testing.
 type PointerEvents uint8
 
-// Hit-test behaviors.
+// Hit-testing modes.
 const (
-	PointerAuto PointerEvents = iota // The component's own.
-	PointerHit                       // It can.
-	PointerNone                      // It reaches what is behind the element.
+	PointerAuto PointerEvents = iota // Component default.
+	PointerHit                       // Element receives pointer events.
+	PointerNone                      // Pointer events pass through to underlying elements.
 )
 
-// MouseShape is the shape of the mouse pointer over an element, by its CSS cursor keyword.
+// MouseShape specifies the mouse cursor shape over an element, matching CSS cursor keywords.
 type MouseShape uint8
 
 // Mouse pointer shapes.
@@ -111,30 +111,30 @@ const (
 	MouseShapeHelp
 )
 
-// String returns the CSS cursor keyword of m.
+// String returns the CSS cursor keyword for m.
 func (m MouseShape) String() string {
 	return names.MouseShape(uint8(m))
 }
 
-// TextWrap selects what becomes of a line of text that does not fit.
+// TextWrap controls how overflowing lines of text wrap or truncate.
 type TextWrap uint8
 
-// Wrapping modes.
+// Text wrapping modes.
 const (
-	WrapAuto     TextWrap = iota // The component's own: prose wraps at words, and code does not wrap.
-	WrapWord                     // It breaks between words.
-	WrapChar                     // It breaks between characters.
-	WrapNone                     // It runs on.
-	WrapTruncate                 // It ends in an ellipsis.
+	WrapAuto     TextWrap = iota // Component default: prose wraps at word boundaries and code does not wrap.
+	WrapWord                     // Wrap at word boundaries.
+	WrapChar                     // Wrap between characters.
+	WrapNone                     // Do not wrap.
+	WrapTruncate                 // Truncate overflowing text with an ellipsis.
 )
 
-// TextDirection is the base direction of a paragraph of bidirectional text.
+// TextDirection sets the base direction of a bidirectional text paragraph.
 type TextDirection uint8
 
-// Paragraph directions.
+// Paragraph text directions.
 const (
-	DirInherit TextDirection = iota // That of what is around it, and left to right at the top.
-	DirLTR                          // Left to right.
-	DirRTL                          // Right to left.
-	DirAuto                         // That of the first character that has one.
+	DirInherit TextDirection = iota // Inherit from parent, defaulting to left-to-right at the root.
+	DirLTR                          // Left-to-right.
+	DirRTL                          // Right-to-left.
+	DirAuto                         // Infer from the first strongly directional character.
 )

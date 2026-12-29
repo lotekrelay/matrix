@@ -10,20 +10,22 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// A terminal with KeyedGlyphs draws a cell that it has drawn before for nothing, and rasterizes every other one:
-// xterm.js spends tens of microseconds on each glyph in a pair of colors that it has not met, and keeps the result in a
-// texture that it has to rebuild once it is full. Text settles on a few pairs. A moving picture drawn with characters
-// does not, and one frame of it can have hundreds of new ones, enough to keep the terminal busy for longer than the
-// frame lasts.
+// glyphBudget rate-limits new glyph+color pairs for terminals with KeyedGlyphs
+// (such as xterm.js). Those terminals cache rasterized glyphs keyed by (glyph, FG, BG)
+// in a texture atlas; unseen combinations cost tens of microseconds to rasterize and
+// trigger atlas rebuilds when full. Normal text reuses a small set of color pairs,
+// whereas animated block and sextant graphics can introduce hundreds of new pairs
+// per frame and stall rendering.
 //
-// glyphBudget rations them. A glyph in a pair that has been sent is always sent. One in a new pair is sent while the
-// budget lasts. After that another cell stands in for it that costs the terminal nothing, and it is sent as painted in
-// a later frame. The other cell is the same glyph with its colors rounded, a pair that many cells share and that so has
-// often been sent already, or else a blank in the mean of the two colors. A picture that stands still settles within a
-// few frames, and a moving one trades exact colors at its edges for its frame rate.
+// Cached (glyph, FG, BG) pairs are always emitted immediately. Unseen pairs spend
+// from a token bucket. Once the budget is exhausted, glyphBudget substitutes a cheaper
+// cell—either the same glyph with quantized colors (shared across many cells) or a
+// blank cell filled with the coverage-weighted mean color—and defers the exact cell
+// to a later frame. Static images converge within a few frames; animations trade
+// edge color precision for frame rate.
 type glyphBudget struct {
-	// seen has the keys of the cells that have been sent, in sets of seenWays. A full set drops one for the next, so
-	// that old pairs are forgotten a few at a time, much as the terminal forgets them.
+	// seen is a set-associative cache (seenWays per set) of recently emitted glyph keys.
+	// Full sets evict entries round-robin to mirror gradual eviction in the terminal's atlas.
 	seen    []uint64
 	evicted uint32
 	tokens  float64
@@ -31,9 +33,9 @@ type glyphBudget struct {
 	started bool
 	frame   uint32
 
-	// waiting counts the cells of this frame that had not been sent as painted, by the contrast between their colors.
-	// The part of them that this frame may send, out of shareAll, is in share. The other two are the same for cells
-	// whose rounded pair had not been sent either.
+	// waiting counts unseen exact cells requested in the previous frame, bucketed by FG/BG contrast;
+	// share holds the admission probability (out of shareAll) for each bucket in the current frame.
+	// waitingRound and shareRound track the same for unseen quantized-color substitute pairs.
 	waiting      [contrastLevels]int
 	share        [contrastLevels]uint32
 	waitingRound int
@@ -41,20 +43,20 @@ type glyphBudget struct {
 }
 
 const (
-	glyphRate  = 4000 // New cells to send per second.
-	glyphBurst = 8000 // New cells to send at once after a pause, such as for a picture that is shown once.
+	glyphRate  = 4000 // Sustained new glyph pairs per second.
+	glyphBurst = 8000 // Token bucket capacity for bursts after idle periods.
 
-	// colorSteps is how many values of a channel rounding leaves. It moves a channel by 8 at the most, which is hard to
-	// see at an edge that is there for a moment.
+	// colorSteps is the number of quantization levels per RGB channel (max error <= 8).
 	colorSteps = 16
 
 	seenBits       = 16
 	seenWays       = 4
 	shareAll       = 1 << 16
-	contrastLevels = 19 // One more than the bits of the largest distance.
+	contrastLevels = 19 // bits.Len(max squared RGB distance) + 1.
 )
 
-// begin opens a frame at now.
+// begin refills tokens for time now and computes per-bucket admission shares from
+// the previous frame's demand.
 func (g *glyphBudget) begin(now time.Time) {
 	if !g.started {
 		g.started, g.tokens = true, glyphBurst
@@ -64,7 +66,6 @@ func (g *glyphBudget) begin(now time.Time) {
 	g.last = now
 	g.frame++
 
-	// What the frame can afford is judged by what the last one had.
 	total := 0
 	for _, n := range g.waiting {
 		total += n
@@ -80,12 +81,12 @@ func (g *glyphBudget) begin(now time.Time) {
 		return share
 	}
 	if float64(total) <= left {
-		g.waitingRound = 0 // Every cell can be sent as painted.
+		g.waitingRound = 0 // Budget covers all exact cells.
 	}
-	// Otherwise rounded pairs come first, as many cells share one, and as they keep cells from turning into blanks. The
-	// rest goes to the cells themselves, from the highest contrast down, where the other cell is the furthest off. Where
-	// it runs short it goes to an even sample, not to those that come first, or the top of a picture would be sharper
-	// than the rest.
+	// Allocate tokens to shared quantized pairs first so cells avoid degrading to flat
+	// blanks, then allocate the remainder to exact cells from highest to lowest contrast
+	// (where approximations are most visible). Partial buckets use spatial sampling so
+	// sharpness spreads evenly rather than favoring top rows.
 	g.shareRound = portion(g.waitingRound)
 	g.waitingRound = 0
 	for level := contrastLevels - 1; level >= 0; level-- {
@@ -94,7 +95,8 @@ func (g *glyphBudget) begin(now time.Time) {
 	}
 }
 
-// sampled reports whether the cell at p is in the given share of all cells. Samples with another salt are independent.
+// sampled deterministically admits p with probability share/shareAll for the current frame.
+// Distinct salt values produce independent spatial samples.
 func (g *glyphBudget) sampled(share uint32, p style.Point, salt uint32) bool {
 	if share >= shareAll {
 		return true
@@ -114,7 +116,7 @@ func (g *glyphBudget) set(key uint64) []uint64 {
 	return g.seen[i : i+seenWays]
 }
 
-// known reports whether the cell with this key has been sent.
+// known reports whether key is present in the seen cache.
 func (g *glyphBudget) known(key uint64) bool {
 	for _, k := range g.set(key) {
 		if k == key {
@@ -124,7 +126,7 @@ func (g *glyphBudget) known(key uint64) bool {
 	return false
 }
 
-// spend takes a new cell out of the budget, if there is any left.
+// spend consumes one token and records key in the seen cache, returning false if no tokens remain.
 func (g *glyphBudget) spend(key uint64) bool {
 	if g.tokens < 1 {
 		return false
@@ -142,8 +144,8 @@ func (g *glyphBudget) spend(key uint64) bool {
 	return true
 }
 
-// place decides how to draw c at p, which has not been sent before. It returns c itself and true, or the cell that
-// stands in for it.
+// place chooses how to render an unseen cell c at p. It returns either c and true,
+// or a cheaper substitute cell (quantized colors or blended blank) and false.
 func (g *glyphBudget) place(c *graphics.Cell, key uint64, p style.Point) (graphics.Cell, bool) {
 	fg, bg := c.FG.NRGBA(), c.BG.NRGBA()
 	contrast := bits.Len(uint(distance(fg, bg)))
@@ -172,7 +174,7 @@ func (g *glyphBudget) place(c *graphics.Cell, key uint64, p style.Point) (graphi
 	return graphics.Cell{Ink: style.Ink{BG: blend}}, false
 }
 
-// rounded returns c with each channel at the closest of colorSteps values.
+// rounded quantizes each RGB channel of c to the nearest of colorSteps uniform levels.
 func rounded(c style.Color) style.Color {
 	const top = colorSteps - 1
 	round := func(v uint8) uint8 { return uint8((int(v)*top + 127) / 255 * 255 / top) }
@@ -180,8 +182,8 @@ func rounded(c style.Color) style.Color {
 	return style.RGB(round(r), round(g), round(b))
 }
 
-// pictureKey returns what the terminal knows c by. It is false unless c is one of the glyphs that pictures are drawn
-// with, in two colors and nothing else.
+// pictureKey hashes a two-color block or sextant graphics cell with RGB colors and
+// no extra attributes or links. It returns ok == false for all other cells.
 func pictureKey(c *graphics.Cell) (key uint64, ok bool) {
 	r, size := utf8.DecodeRuneInString(c.Text)
 	if _, _, ok := coverage(r); !ok || size < len(c.Text) || c.Attrs != 0 || c.Underline != 0 ||
@@ -191,18 +193,18 @@ func pictureKey(c *graphics.Cell) (key uint64, ok bool) {
 	key = uint64(uint16(r))<<48 | uint64(c.FG)&0xFFFFFF<<24 | uint64(c.BG)&0xFFFFFF
 	key *= 0x9E3779B97F4A7C15
 	key ^= key >> 32
-	return key | 1, true // Not 0, which is an empty slot.
+	return key | 1, true // Reserve 0 for empty cache slots.
 }
 
 func isRGB(c style.Color) bool {
 	return c != style.NoColor && pack.KindOf(uint64(c)) <= pack.ColorRGB
 }
 
-// quarters is how many quarters of their cell the block elements from U+2596 on fill.
+// quarters maps U+2596..U+259F quadrant block elements to their filled-quadrant count.
 var quarters = [...]uint8{1, 1, 1, 3, 2, 3, 3, 1, 2, 3}
 
-// coverage returns the part of its cell, as n out of so many, that a glyph fills which pictures are drawn with. It is
-// false for every other one, and for those of a single color.
+// coverage returns the foreground area fraction n/of for two-color half-block,
+// quadrant, and sextant glyphs. It returns ok == false for all other runes.
 func coverage(r rune) (n, of int, ok bool) {
 	switch {
 	case r == '▀' || r == '▄' || r == '▌' || r == '▐':
@@ -210,7 +212,8 @@ func coverage(r rune) (n, of int, ok bool) {
 	case r >= 0x2596 && r <= 0x259F:
 		return int(quarters[r-0x2596]), 4, true
 	case r >= 0x1FB00 && r <= 0x1FB3B:
-		// Sextants are in the order of the bits of what they fill, without the left and the right half.
+		// Unicode sextant code points follow a 6-bit cell bitmask, skipping the all-empty (0),
+		// left-half (0x15), right-half (0x2A), and all-full (0x3F) patterns.
 		mask := uint(r-0x1FB00) + 1
 		if mask >= 0x15 {
 			mask++

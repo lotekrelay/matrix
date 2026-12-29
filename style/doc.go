@@ -1,7 +1,7 @@
-// Package style says how things look: geometry, color, layout, materials, motion and themes.
+// Package style defines visual styling primitives for Matrix: geometry, color, layout, materials, motion, and themes.
 //
-// A [Style] is React's style object, typed. Its fields have their CSS names, lengths are plain numbers of cells, and
-// what depends on a state or on the space there is belongs to the style, not to code around it:
+// [Style] provides a typed style specification with CSS-aligned field names, cell-based lengths, and built-in state
+// and responsive rules:
 //
 //	style.Style{
 //		Width:      style.Full - 4,
@@ -14,11 +14,11 @@
 //		},
 //	}
 //
-// The zero value of a field always means that it is not set, which leaves it to the component. So styles can be laid
-// over each other with [Merge], as object spread does it in JSX. A value that takes something away therefore has a name
-// of its own: [Zero] for no cells, [Off] for a switch, [Plain] for no material, [Flat] for no elevation.
+// Every field's zero value means unset, leaving the default to the component so styles can be layered with [Merge].
+// Explicit clearing values therefore have dedicated constants: [Zero] for zero cells, [Off] for boolean switches,
+// [Plain] for no material, and [Flat] for no elevation.
 //
-// Style describes Text Mode. What only Pixel Mode can draw is set apart in [Pixel].
+// [Style] describes Text Mode rendering; Pixel Mode extensions live in [Pixel].
 //
-// The package imports nothing else of Matrix.
+// Package style does not import any other public Matrix packages.
 package style

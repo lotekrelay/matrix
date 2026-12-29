@@ -14,13 +14,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// LineRange is component.LineRange, which converts to it.
+// LineRange is a half-open range [Start, End) of line indices in a [Stream].
 type LineRange struct {
 	Start int
 	End   int
 }
 
-// RangeShape is what component.LineRange looks like.
+// RangeShape constrains types structurally convertible to [LineRange].
 type RangeShape interface {
 	~struct {
 		Start int
@@ -28,7 +28,7 @@ type RangeShape interface {
 	}
 }
 
-// StreamProps are the props of a component.Stream, with component.LineRange as R.
+// StreamProps configures a [Stream], parameterized by the caller's [RangeShape] type.
 type StreamProps[R RangeShape] struct {
 	widget.Props
 	widget.Lines
@@ -38,19 +38,19 @@ type StreamProps[R RangeShape] struct {
 	Selected state.Prop[R]
 }
 
-// Stream is component.Stream.
+// Stream renders a virtualized, searchable line stream with line selection and follow-tail scrolling.
 func Stream[R RangeShape](p StreamProps[R]) *element.Element {
 	return widget.Render("Stream", p.Key, renderStream[R], p)
 }
 
-// view is what of a log shows.
+// view tracks the visible viewport position of a [Stream].
 type view struct {
-	follows bool   // The end, wherever that is.
-	top     anchor // The row at the top, if not.
-	left    int    // How far it is scrolled sideways.
+	follows bool   // pin viewport to the bottom as lines arrive
+	top     anchor // anchored top row when follows is false
+	left    int    // horizontal scroll offset in columns
 }
 
-// endless is the rows of a view that has room for any log.
+// endless is a synthetic viewport height used in static print mode to render all lines.
 const endless = 1 << 24
 
 func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
@@ -67,7 +67,7 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 	query := state.UseBinding(c, p.Search.Query)
 	gutter, widen := state.UseReducer(c, func(prev, width int) int { return max(prev, width) }, 1)
 
-	// How much room there is. What is only printed takes all that it needs.
+	// Resolve viewport size; static renders expand to fit unless an explicit height is set.
 	screen := state.Use(c, app.Viewport)
 	room := state.Use(c, state.Select(element.WatchLayout(host), func(l element.Layout) style.Size {
 		return l.Content.Size
@@ -100,13 +100,13 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 		how.gutter, how.widen = gutter, widen
 	}
 	unthemed := how
-	unthemed.widen = nil // It is the same all the time.
+	unthemed.widen = nil // Exclude stable function pointer from memo comparison.
 	look := state.UseMemo(c, func() *logLook {
 		how.th = th
 		return &how
 	}, state.On(unthemed, *th))
 
-	// Where the view is, by what the rows are now.
+	// Recompute wrapped row positions and determine the visible line range.
 	w := s.wraps.follow(log, changed, layout{p.ANSI, look.wrap, max(room.W-look.margin(), 1)})
 	at := shown
 	if to := offset.Get(); p.Scroll != nil && to != s.scroll {
@@ -152,7 +152,7 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 	pull := usePull(c, s.node, func(at style.Point) { s.press(at, true) })
 	props.OnMouseDown = widget.Then(p.OnMouseDown, func(ev *event.MouseEvent) {
 		if ev.Button == event.MouseLeft {
-			ev.StopPropagation() // Something around it that selects text cannot know of the lines that do not show.
+			ev.StopPropagation() // Prevent an enclosing Selectable from handling clicks on virtualized lines.
 			s.held = s.press(ev.Point, ev.Mod.Has(event.ModShift))
 		}
 	})
@@ -236,7 +236,7 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 	hint := cmp.Or(p.Search.Placeholder, words.Search)
 	bar := []element.Node{input.Search(search, query, hint)}
 	bar = append(bar, s.count(c, &p.Search, found, searching && sought != "", picked.to-log.first)...)
-	// The field is above the log, and comes after it in the order of the Tab key: the log is what this is about.
+	// Render the search bar visually above the log via ColumnReverse while keeping the log first in Tab order.
 	outer.FlexDirection = style.ColumnReverse
 	return widget.Host("Stream", widget.Props{Style: outer},
 		scrolled, nothing(&p.Search, found, searching || sought == ""),

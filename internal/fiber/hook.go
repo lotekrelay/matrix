@@ -6,30 +6,31 @@ import (
 	"sync"
 )
 
-// Render is one render of one component, or a way to read what a component could read. In a render it has the hooks.
+// Render holds the context for a single component render, or a read-only peek
+// into values a component can read. Hook methods are only valid during a render.
 type Render struct {
 	root  *Root
 	fiber *Fiber
 	mode  renderMode
-	ctx   any    // The *state.Ctx around it.
-	pass  uint64 // For modeCheck: the render in which the question comes up, if any.
+	ctx   any    // Cached *state.Ctx wrapper.
+	pass  uint64 // Active render pass during modeCheck, or 0.
 
 	work      *work
-	previous  []Hook // Hooks of the last time, unless mounting.
-	index     int    // Number of hooks that were called, unless mounting.
+	previous  []Hook // Committed hooks from the prior render (nil when mounting).
+	index     int    // Next hook index to read from previous.
 	mounting  bool
-	changed   bool // Some state is another than the last time.
-	again     bool // The component has set its own state while rendering.
-	selecting int  // Number of selectors that it is reading for.
+	changed   bool // True if any hook value changed in this render.
+	again     bool // True if the component updated its own state during render.
+	selecting int  // Nesting depth of active selector evaluations.
 }
 
 type renderMode uint8
 
 const (
-	modeOver   renderMode = iota // The component has returned.
-	modeRender                   // A component is rendering.
-	modePeek                     // An event handler reads something.
-	modeCheck                    // The root finds out whether something that was read has changed.
+	modeOver   renderMode = iota // Render finished; hook calls are invalid.
+	modeRender                   // Component render is in progress.
+	modePeek                     // Read-only lookup from an event handler or external caller.
+	modeCheck                    // Re-evaluating a source to check whether its value changed.
 )
 
 var (
@@ -41,31 +42,32 @@ var (
 	errCascade    = errors.New("state: layout effects keep setting state, each time after another render")
 )
 
-// maxRepeats is how often a component may set its own state while rendering, and how many renders in a row layout
-// effects may ask for.
+// Loop guards limiting consecutive self-updates during render (maxRepeats) and
+// cascading synchronous updates triggered by layout effects (maxNested).
 const (
 	maxRepeats = 25
 	maxNested  = 50
 )
 
-// Root returns the root that the component is in.
+// Root returns the [Root] owning this render.
 func (r *Render) Root() *Root { return r.root }
 
-// Fiber returns the component, or for a peek the fiber that it was made for, which may be nil.
+// Fiber returns the rendering component's [Fiber], or the target fiber of a peek (which may be nil).
 func (r *Render) Fiber() *Fiber { return r.fiber }
 
-// Peek reports whether this is not a render but a look from an event handler. Whatever is read then gives the latest
-// value that there is.
+// Peek reports whether r is a read-only peek rather than an active render.
+// Reads through a peek return the latest value without subscribing or suspending.
 func (r *Render) Peek() bool { return r.mode == modePeek }
 
-// Peek returns a Render to read what a component at f could, or at the top of the tree if f is nil. It subscribes to
-// nothing and does not suspend. For a nil f any goroutine may call it.
+// Peek returns a read-only [Render] for reading values visible at fiber f (or
+// at the root if f is nil) without subscribing or suspending. Calling Peek with
+// a nil fiber is safe from any goroutine.
 func (r *Root) Peek(f *Fiber) *Render { return &Render{root: r, fiber: f, mode: modePeek} }
 
-// NewCtx returns a new *state.Ctx around r. Package state sets it, as nothing else can make one.
+// NewCtx wraps r in a *state.Ctx. Package state initializes this hook at startup.
 var NewCtx func(r *Render) any
 
-// Ctx returns the *state.Ctx around r.
+// Ctx returns the *state.Ctx wrapping r, creating it on first call.
 func (r *Render) Ctx() any {
 	if r.ctx == nil {
 		r.ctx = NewCtx(r)
@@ -79,35 +81,38 @@ func (r *Render) mustRender() {
 	}
 }
 
-// AddDebugValue labels the component for [Fiber.DebugValues].
+// AddDebugValue appends a debug label visible through [Fiber.DebugValues].
 func (r *Render) AddDebugValue(value any) {
 	r.mustRender()
 	r.work.debug = append(r.work.debug, value)
 }
 
-// HookKind is what a [Hook] is for. A component must use the same kinds in the same order every time.
+// HookKind identifies the type of a [Hook]. Components must invoke hooks of the
+// same kinds in the same order on every render.
 type HookKind uint8
 
-// Kinds of hooks.
+// Supported [HookKind] values.
 const (
-	HookState      HookKind = iota // State behind a [Queue].
-	HookOptimistic                 // Changes laid over a value, behind a [Queue].
-	HookMemo                       // A value that is kept.
-	HookEffect                     // An effect.
-	HookEvent                      // An effect event.
-	HookDeferred                   // A deferred value.
+	HookState      HookKind = iota // Queue-backed component state.
+	HookOptimistic                 // Optimistic overlay state backed by a [Queue].
+	HookMemo                       // Memoized value.
+	HookEffect                     // Lifecycle effect.
+	HookEvent                      // Stable effect event callback.
+	HookDeferred                   // Low-priority deferred value.
 )
 
-// Hook is what a component remembers from one call of a hook function to the same one in the next render.
+// Hook stores per-call state persisted across renders of a component.
 type Hook struct {
-	State any // The current value, for the function that owns the hook.
+	State any // Current hook value managed by the hook implementation.
 
 	kind  HookKind
-	base  any    // For state: the value before the first update that was left out. For an event: the new function.
-	queue *Queue // For state.
+	base  any    // Base state before the first skipped update (HookState), or pending callback (HookEvent).
+	queue *Queue // Update queue for HookState and HookOptimistic.
 }
 
-// Hook returns the next hook of the component and whether it is new. The pointer is valid until the next hook.
+// Hook advances to and returns the next [Hook] of the given kind, reporting
+// whether the component is mounting. The returned pointer is valid until the
+// next Hook call.
 func (r *Render) Hook(kind HookKind) (h *Hook, mount bool) {
 	r.mustRender()
 	hooks := &r.work.hooks
@@ -125,50 +130,52 @@ func (r *Render) Hook(kind HookKind) (h *Hook, mount bool) {
 	return hooks.add(*previous), false
 }
 
-// Reducer makes the next state out of the one before and an action. A named function type can implement it, so that it
-// needs no closure.
+// Reducer computes the next state from prev and an action. Named function types
+// can implement Reducer directly to avoid closure allocations.
 type Reducer interface {
 	Reduce(prev, action any) any
 }
 
-// count is a [Reducer] that adds up ints.
+// count is a commutative integer-summing [Reducer] used for pending-run counters.
 type count struct{}
 
 func (count) Reduce(prev, action any) any { return prev.(int) + action.(int) }
 
-// Queue has the updates of one state until they are in the tree. Any goroutine may use it.
+// Queue buffers pending state updates for a single hook until committed.
+// Queue methods are safe to call from any goroutine.
 type Queue struct {
-	dispatcher any // What the hook function returns to set the state.
+	dispatcher any // Cached setter/dispatch function returned by the hook.
 
 	root    *Root
 	fiber   *Fiber
-	replace bool // An action is the next state itself.
-	sums    bool // The order of updates does not matter, so transitions with one do not depend on each other.
+	replace bool // True when dispatched actions directly replace the state (no reducer).
+	sums    bool // True for commutative count reducers whose transitions need not entangle.
 
-	// Guarded by the root.
+	// Guarded by root.mu.
 
 	pending  []update
-	rendered any    // The state in the tree.
-	version  uint64 // Goes up with every change of the two above.
+	rendered any    // Last committed state value.
+	version  uint64 // Incremented on every change to pending or rendered.
 	dead     bool
 
-	// Of the render that is going on.
+	// Active render-pass state (driving goroutine only).
 
 	inPass    bool
-	processed int // Number of updates that the render has seen.
+	processed int // Number of pending updates observed by the current render pass.
 	catchUp   bool
 	next      any
 }
 
 type update struct {
 	action any
-	lane   lanes  // Lane to render it in, or none if that has been done.
-	revert lanes  // For an optimistic update: lane that takes it back.
-	seq    uint64 // Number among all updates of the root.
-	pass   uint64 // For an update that a component made of itself while rendering: the render that it belongs to.
+	lane   lanes  // Target render lane, or noLanes once already applied after a skipped update.
+	revert lanes  // Lane on which an optimistic update expires.
+	seq    uint64 // Root-wide monotonic sequence number.
+	pass   uint64 // Render pass for render-phase self-updates, or 0.
 }
 
-// MountState makes h a state that starts at initial. A nil reducer has each action replace the state.
+// MountState initializes h as a state hook starting at initial and returns its [Queue].
+// When reducer is nil, dispatched actions directly replace the state.
 func (r *Render) MountState(h *Hook, initial any, reducer Reducer) *Queue {
 	_, sums := reducer.(count)
 	h.queue = &Queue{root: r.root, fiber: r.fiber, replace: reducer == nil, sums: sums, rendered: initial}
@@ -176,17 +183,19 @@ func (r *Render) MountState(h *Hook, initial any, reducer Reducer) *Queue {
 	return h.queue
 }
 
-// State brings h up to date with the updates that belong into this render.
+// State applies pending queue updates eligible for the current render pass to h.
 func (r *Render) State(h *Hook, reducer Reducer) { r.root.process(&r.changed, r.work, h, reducer) }
 
-// applies reports whether a render of l includes what was updated in lane as number seq. In what was hidden, that is
-// the case as well if the rest of the tree has it already.
+// applies reports whether an update in lane with sequence seq belongs in the
+// current render pass. During a catch-up pass, updates already committed
+// elsewhere in the tree also apply.
 func (r *Root) applies(lane lanes, seq uint64, catchUp bool) bool {
 	return lane&^r.wipLanes == noLanes || catchUp && seq <= r.committedSeq[lane.index()]
 }
 
-// see returns a copy of the updates in q that this render may see, and adds the lanes of the others to w. The copy is
-// only valid until the next call.
+// see copies the updates in q visible to the current render pass into a reused
+// scratch slice and records lanes of newer updates on w. The returned slice is
+// valid until the next call to see.
 func (r *Root) see(q *Queue, w *work) []update {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -195,7 +204,7 @@ func (r *Root) see(q *Queue, w *work) []update {
 	}
 	q.pending = slices.DeleteFunc(q.pending, func(u update) bool { return u.pass != 0 && u.pass != r.pass })
 	n := len(q.pending)
-	// Updates that came in after the render had begun wait for the next one, so that all of the tree shows the same.
+	// Defer updates enqueued after this pass started so the whole tree renders a consistent snapshot.
 	for ; n > 0 && q.pending[n-1].seq > r.passSeqStart; n-- {
 		w.lanes |= q.pending[n-1].lane | q.pending[n-1].revert
 	}
@@ -203,7 +212,7 @@ func (r *Root) see(q *Queue, w *work) []update {
 	return r.updates
 }
 
-// saw notes that the render has seen n updates of q and come to state.
+// saw records that the current pass processed n updates from q and produced state.
 func (r *Root) saw(q *Queue, n int, state any) {
 	q.processed, q.next, q.catchUp = n, state, len(r.laneStack) > 0
 	if !q.inPass {
@@ -247,7 +256,7 @@ func (r *Root) process(changed *bool, w *work, h *Hook, reducer Reducer) {
 	clear(updates)
 }
 
-// optimistic returns value with the updates in the queue of the next hook laid over it, and that queue.
+// optimistic applies active optimistic overlays onto value and returns the result and its [Queue].
 func (r *Render) optimistic(value any, reducer Reducer) (any, *Queue) {
 	h, mount := r.Hook(HookOptimistic)
 	if mount {
@@ -277,8 +286,9 @@ func (r *Render) optimistic(value any, reducer Reducer) (any, *Queue) {
 	return value, q
 }
 
-// deferred returns value, or the one before if this render is urgent. That is then followed by another render, which
-// gives way to anything else. With start, the first value is initial.
+// deferred returns value, or keeps the previous value during blocking renders
+// and schedules a low-priority deferred render to catch up. When start is true,
+// the initial mount uses initial before deferring to value.
 func (r *Render) deferred(value, initial any, start bool) any {
 	h, mount := r.Hook(HookDeferred)
 	lanes := r.root.wipLanes
@@ -303,7 +313,7 @@ func (r *Render) deferred(value, initial any, start bool) any {
 	return value
 }
 
-// commitQueue drops the updates of q that are in the tree now. The caller must hold r.mu.
+// commitQueue removes committed updates from q and updates its committed state. The caller must hold r.mu.
 func (r *Root) commitQueue(q *Queue) {
 	kept := q.pending[:0]
 	skipped := false
@@ -319,7 +329,7 @@ func (r *Root) commitQueue(q *Queue) {
 		case !skipped:
 			continue
 		default:
-			// It has to be applied again, after the one that was left out.
+			// Retain to rebase on top of the earlier skipped update.
 			u.lane, u.pass = noLanes, 0
 		}
 		kept = append(kept, u)
@@ -331,7 +341,7 @@ func (r *Root) commitQueue(q *Queue) {
 	q.inPass, q.next = false, nil
 }
 
-// dropQueues forgets that the render has processed queues, but for the first n of them.
+// dropQueues clears in-pass state for queues registered after index n.
 func (r *Root) dropQueues(n int) {
 	for _, q := range r.passQueues[n:] {
 		q.inPass, q.next = false, nil
@@ -340,8 +350,8 @@ func (r *Root) dropQueues(n int) {
 	r.passQueues = r.passQueues[:n]
 }
 
-// Dispatch updates the state by action, in the lane that this goroutine is in. If the component has gone, it does
-// nothing.
+// Dispatch enqueues action in the calling goroutine's current lane.
+// It is a no-op if the owning component has unmounted.
 func (q *Queue) Dispatch(action any) {
 	r, s := q.root, currentScope()
 	if s != nil && s.root == r && s.owner == q.fiber && s.kind == scopeRender && r.render.mode == modeRender {
@@ -354,8 +364,8 @@ func (q *Queue) Dispatch(action any) {
 	r.enqueue(q, s, update{action: action, lane: s.lane(r)})
 }
 
-// overlay lays action over the value of an optimistic state, until the transition that this goroutine is in shows. If
-// it is in none, that is a moment.
+// overlay schedules an optimistic action that reverts once the current
+// goroutine's transition commits (or on a fresh transition lane if none is active).
 func (q *Queue) overlay(action any) {
 	r, s := q.root, currentScope()
 	var revert lanes
@@ -369,13 +379,13 @@ func (q *Queue) overlay(action any) {
 	r.enqueue(q, s, update{action: action, lane: syncLane, revert: revert})
 }
 
-// count adds one to q, which has [count] as its reducer, until t shows.
+// count increments a [count]-backed queue immediately and schedules a matching decrement when transition t commits.
 func (q *Queue) count(s *scope, t *Transition) {
 	q.root.enqueue(q, s, update{action: 1, lane: s.urgentLane()})
 	q.root.enqueue(q, s, update{action: -1, lane: t.lane(q.root)})
 }
 
-// isState reports whether q has nothing else to do than to stay at state.
+// isState reports whether q has no pending updates and its committed value already equals state.
 func (r *Root) isState(q *Queue, state any) bool {
 	r.mu.Lock()
 	idle, rendered, version := len(q.pending) == 0 && !q.dead, q.rendered, q.version
@@ -421,7 +431,7 @@ func (r *Root) enqueue(q *Queue, s *scope, u update) {
 	}
 }
 
-// updateRendering updates the state of the component that is rendering, which then renders again before anything else.
+// updateRendering inserts a render-phase state update for the active component and requests an immediate re-render.
 func (r *Root) updateRendering(q *Queue, action any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -434,7 +444,7 @@ func (r *Root) updateRendering(q *Queue, action any) {
 	r.render.again = true
 }
 
-// kill has q ignore everything from now on. The caller must hold r.mu.
+// kill marks q dead and drops all pending updates. The caller must hold r.mu.
 func (q *Queue) kill() {
 	q.dead = true
 	clear(q.pending)
@@ -442,15 +452,15 @@ func (q *Queue) kill() {
 	q.version++
 }
 
-// Event is the function behind an effect event, which is the one of the last render that is in the tree.
+// Event holds the latest callback for an effect event hook, updated on commit.
 type Event struct {
-	stable any // What the hook function returns.
+	stable any // Cached stable wrapper function returned by the hook.
 
 	mu     sync.Mutex
 	latest any
 }
 
-// Latest returns the function to call.
+// Latest returns the most recently committed callback function.
 func (e *Event) Latest() any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -463,7 +473,8 @@ func (e *Event) set(fn any) {
 	e.mu.Unlock()
 }
 
-// Event returns the effect event of the next hook, which is fn once this render is in the tree, and whether it is new.
+// Event advances to the next effect event hook, stages fn to become active on
+// commit, and reports whether the component is mounting.
 func (r *Render) Event(fn any) (e *Event, mount bool) {
 	h, mount := r.Hook(HookEvent)
 	if mount {

@@ -15,7 +15,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// BadgeProps are the props of a component.Badge.
+// BadgeProps holds the props for component.Badge.
 type BadgeProps struct {
 	Props
 	Icon  Icon
@@ -23,7 +23,7 @@ type BadgeProps struct {
 	Max   int
 }
 
-// Badge is component.Badge.
+// Badge implements component.Badge.
 func Badge(p BadgeProps) *element.Element {
 	label := p.Label
 	if label == "" && (p.Icon == "" || p.Count != 0) {
@@ -43,19 +43,19 @@ func Badge(p BadgeProps) *element.Element {
 	return RichText(props, text.Span{Text: label})
 }
 
-// SpinnerFrames is component.SpinnerFrames, which converts to it.
+// SpinnerFrames mirrors component.SpinnerFrames and is directly convertible to it.
 type SpinnerFrames struct {
 	Glyphs []string
 	Every  time.Duration
 }
 
-// spinnerDot is component.SpinnerDot.
+// spinnerDot is the default spinner frame sequence, matching component.SpinnerDot.
 var spinnerDot = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// spinnerTime is how long a frame shows if nothing else is said.
+// spinnerTime is the default duration of each spinner frame.
 const spinnerTime = 80 * time.Millisecond
 
-// renderGlyphs shows the frames one after the other. They have the color of what is around them.
+// renderGlyphs cycles through p.Glyphs, inheriting the surrounding foreground color.
 func renderGlyphs(c *state.Ctx, p SpinnerFrames) element.Node {
 	if len(p.Glyphs) == 0 {
 		p.Glyphs = spinnerDot
@@ -70,13 +70,13 @@ func renderGlyphs(c *state.Ctx, p SpinnerFrames) element.Node {
 	})
 }
 
-// SpinnerProps are the props of a component.Spinner.
+// SpinnerProps holds the props for component.Spinner.
 type SpinnerProps struct {
 	Props
 	Frames SpinnerFrames
 }
 
-// Spinner is component.Spinner.
+// Spinner implements component.Spinner.
 func Spinner(p SpinnerProps) *element.Element { return Render("Spinner", p.Key, renderSpinner, p) }
 
 func renderSpinner(c *state.Ctx, p SpinnerProps) element.Node {
@@ -91,7 +91,7 @@ func renderSpinner(c *state.Ctx, p SpinnerProps) element.Node {
 	return Host("Spinner", props, Render("Frames", "", renderGlyphs, p.Frames), label)
 }
 
-// ProgressProps are the props of a component.Progress.
+// ProgressProps holds the props for component.Progress.
 type ProgressProps struct {
 	Props
 	Value         float64
@@ -102,12 +102,12 @@ type ProgressProps struct {
 	SyncWindow    bool
 }
 
-// Progress is component.Progress.
+// Progress implements component.Progress.
 func Progress(p ProgressProps) *element.Element { return Render("Progress", p.Key, renderProgress, p) }
 
 const (
-	slideSteps = 60                    // Steps that the bars of an indeterminate progress take from side to side.
-	slideTime  = 50 * time.Millisecond // Time for each.
+	slideSteps = 60                    // Total steps per cycle for an indeterminate progress bar.
+	slideTime  = 50 * time.Millisecond // Duration of each animation step.
 )
 
 func renderProgress(c *state.Ctx, p ProgressProps) element.Node {
@@ -119,7 +119,7 @@ func renderProgress(c *state.Ctx, p ProgressProps) element.Node {
 	done, loaded := share(p.Value/most), share(p.Buffer/most)
 	phase := usePhase(c, p.Indeterminate, slideTime, slideSteps)
 	if p.Indeterminate && phase == 0 {
-		phase = slideSteps / 4 // Something is to show where nothing moves.
+		phase = slideSteps / 4 // Show a visible bar when motion is reduced or static.
 	}
 	revision := UseRevision(c, state.On(done, loaded, p.Indeterminate, phase, p.Tone))
 
@@ -148,12 +148,12 @@ func renderProgress(c *state.Ctx, p ProgressProps) element.Node {
 	}
 	look := style.Style{FlexDirection: style.Row, AlignItems: style.Center, Gap: 1}
 	if Fills(&p.Style) {
-		look.MinWidth = 12 // In a row it would have no width of its own.
+		look.MinWidth = 12 // Prevent collapsing to zero width inside horizontal layouts.
 	}
 	return Host("Progress", p.Dress(look).As("progressbar"), window, label, track, percent)
 }
 
-// share returns v within 0 and 1.
+// share clamps v to [0, 1], mapping NaN to 0.
 func share(v float64) float64 {
 	if !(v > 0) {
 		return 0
@@ -161,13 +161,13 @@ func share(v float64) float64 {
 	return min(v, 1)
 }
 
-// bar is a part of a track, from one share of its length to another.
+// bar represents a colored segment along a progress track in normalized [0, 1] coordinates.
 type bar struct {
 	from, to float64
 	color    style.Color
 }
 
-// slidingBars returns the two bars that chase each other along a track, at the share t of their way.
+// slidingBars returns the two chasing segments of an indeterminate progress bar at normalized phase t.
 func slidingBars(t float64, color style.Color) []bar {
 	var long, short bar
 	switch {
@@ -188,8 +188,8 @@ func slidingBars(t float64, color style.Color) []bar {
 	return []bar{long, short}
 }
 
-// drawTrack draws bars over a thin line in the middle row of b. They are heavier than that, so that they stand out
-// without colors as well.
+// drawTrack draws bars using heavy box-drawing lines over a thin baseline in the
+// middle row of b so progress remains legible without color.
 func drawTrack(b *graphics.Buffer, bars []bar) {
 	y := (b.H - 1) / 2
 	for x := range b.W {
@@ -198,10 +198,10 @@ func drawTrack(b *graphics.Buffer, bars []bar) {
 	for _, o := range bars {
 		from, to := int(math.Round(share(o.from)*float64(b.W))), int(math.Round(share(o.to)*float64(b.W)))
 		if to == from && o.to > o.from && o.from < 1 {
-			to++ // A little is not nothing,
+			to++ // Show at least one cell for non-zero progress.
 		}
 		if o.from == 0 && o.to < 1 && to == b.W {
-			to-- // and nearly all is not all.
+			to-- // Leave the last cell unfilled until progress reaches 100%.
 		}
 		for x := from; x < to; x++ {
 			b.Set(style.Point{X: x, Y: y}, graphics.Cell{Text: "━", Width: 1, Ink: style.Ink{FG: o.color}})
@@ -223,11 +223,11 @@ func statusOf(p *ProgressProps, done float64) app.Status {
 }
 
 func renderStatus(c *state.Ctx, s app.Status) element.Node {
-	// The window takes the same address for the same status.
+	// Memoize the pointer so identical status values do not trigger window updates.
 	return app.Window(app.WindowProps{Status: state.UseMemo(c, func() *app.Status { return &s }, state.On(s))})
 }
 
-// LoadingMatrixProps are the props of a component.LoadingMatrix.
+// LoadingMatrixProps holds the props for component.LoadingMatrix.
 type LoadingMatrixProps struct {
 	Props
 	Size  int
@@ -235,11 +235,11 @@ type LoadingMatrixProps struct {
 }
 
 const (
-	waveSteps = 24                    // Steps of the wave of a [LoadingMatrix] until it starts again.
-	waveTime  = 50 * time.Millisecond // Time for each.
+	waveSteps = 24                    // Steps per wave cycle in [LoadingMatrix].
+	waveTime  = 50 * time.Millisecond // Duration of each wave step.
 )
 
-// LoadingMatrix is component.LoadingMatrix.
+// LoadingMatrix implements component.LoadingMatrix.
 func LoadingMatrix(p LoadingMatrixProps) *element.Element {
 	return Render("LoadingMatrix", p.Key, renderLoadingMatrix, p)
 }
@@ -271,15 +271,15 @@ func renderLoadingMatrix(c *state.Ctx, p LoadingMatrixProps) element.Node {
 	return Host("LoadingMatrix", p.Dress(look).As("status"), tiles, label)
 }
 
-// waveAt returns how bright a tile is as the wave goes from the top left to the bottom right.
+// waveAt returns the alpha factor for tile (x, y) as the pulse wave sweeps diagonally from top-left to bottom-right.
 func waveAt(phase, x, y, size int) float64 {
 	const (
-		length = 12   // Steps that the wave takes over a tile.
-		least  = 0.18 // What is left of a tile in the middle of it.
+		length = 12   // Steps for the pulse wave to cross a single tile.
+		least  = 0.18 // Minimum alpha at the trough of the wave.
 	)
 	way := 2 * (x + y)
 	if size > 3 {
-		way = 8 * (x + y) / (2 * (size - 1)) // It takes as long for more tiles.
+		way = 8 * (x + y) / (2 * (size - 1)) // Scale diagonal phase delay to keep total sweep duration constant.
 	}
 	t := float64(phase - way)
 	if t < 0 || t >= length {

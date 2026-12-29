@@ -1,7 +1,7 @@
 package chroma
 
-// systemColors are the 16 colors of a terminal's own as xterm has them. Most terminals let the user change them, so
-// they are only what color math goes by.
+// systemColors holds the default xterm RGB values for the 16 ANSI system colors.
+// Terminals may override these, so they are used only as estimates for color math.
 var systemColors = [16][3]uint8{
 	{0, 0, 0}, {205, 0, 0}, {0, 205, 0}, {205, 205, 0},
 	{0, 0, 238}, {205, 0, 205}, {0, 205, 205}, {229, 229, 229},
@@ -9,16 +9,16 @@ var systemColors = [16][3]uint8{
 	{92, 92, 255}, {255, 0, 255}, {0, 255, 255}, {255, 255, 255},
 }
 
-// cubeSteps are the levels of a channel in the color cube of the palette.
+// cubeSteps holds the six sRGB channel levels of the 6x6x6 xterm color cube.
 var cubeSteps = [6]uint8{0, 95, 135, 175, 215, 255}
 
-// Where the parts of the palette begin after the system colors.
+// Starting indices of the 6x6x6 color cube and 24-step grayscale ramp in the 256-color palette.
 const (
 	paletteCube = 16
 	paletteGrey = 232
 )
 
-// paletteRGB returns the sRGB channels of the palette entry at index.
+// paletteRGB returns the sRGB channels for an xterm 256-color palette index.
 func paletteRGB(index uint8) (r, g, b uint8) {
 	switch {
 	case index < paletteCube:

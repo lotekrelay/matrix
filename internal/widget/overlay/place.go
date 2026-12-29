@@ -2,21 +2,24 @@ package overlay
 
 import "github.com/lotekrelay/matrix/style"
 
-// leastRoom is how many cells there have to be beside an anchor for a panel to go there. It takes a frame and a line.
+// leastRoom is the minimum cells required beside an anchor to place a panel
+// there (a border frame plus one content line).
 const leastRoom = 3
 
-// spot is where a panel goes.
+// spot describes a placed panel's origin and maximum available bounds.
 type spot struct {
 	at   style.Point
-	most style.Size // Room that it can take up.
+	most style.Size
 }
 
-// span is the anchor or the screen in one direction.
+// span represents a 1D interval [from, to) along an axis.
 type span struct{ from, to int }
 
-// beside returns where a panel of the given size goes on a screen of the size area, next to anchor. It is on the given
-// side if it has room there, or if there is even less on the other one. A corner is the side above or below, flush with
-// the other end of the anchor. While the size is not known yet it can be zero.
+// beside computes placement for a panel of the given size within area adjacent
+// to anchor on side, flipping to the opposite side if the preferred side lacks
+// room and the opposite side has more. Corner sides place above or below anchor,
+// aligned to its matching horizontal edge. size may be zero before initial
+// measurement.
 func beside(anchor style.Rect, area, size style.Size, side style.Side) (s spot) {
 	x, y := span{anchor.X, anchor.Right()}, span{anchor.Y, anchor.Bottom()}
 	if side&(style.Top|style.Bottom) == 0 && side&(style.Left|style.Right) != 0 {
@@ -29,12 +32,14 @@ func beside(anchor style.Rect, area, size style.Size, side style.Side) (s spot) 
 	return s
 }
 
-// next returns where size cells go before or after a, and how many there can be. That is the room on the side that has
-// more of it: what does not fit on the side it is meant for has to be able to outgrow that, or it could not be told.
+// next places a span of length size before or after a within [0, length),
+// returning the origin and the maximum available extent. It returns the larger
+// side's space as most so a panel can measure past the preferred side's limit
+// and trigger flipping to the roomier side.
 func next(a span, length, size int, before bool) (at, most int) {
 	ahead, behind := a.from, length-a.to
 	if most = max(ahead, behind); most < leastRoom {
-		return min(max(a.to, 0), max(length-size, 0)), length // It has to cover the anchor.
+		return min(max(a.to, 0), max(length-size, 0)), length // Neither side has enough room; overlap the anchor.
 	}
 	if before && ahead < size && behind > ahead {
 		before = false
@@ -47,7 +52,8 @@ func next(a span, length, size int, before bool) (at, most int) {
 	return max(a.to, 0), most
 }
 
-// along returns where size cells go that begin where a does, or end where it does, as far as the screen lets them.
+// along aligns a span of length size to the start (or end, when end is true) of
+// a, clamped to [0, length-size].
 func along(a span, length, size int, end bool) int {
 	at := a.from
 	if end {

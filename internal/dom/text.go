@@ -9,38 +9,38 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// textState is what is known about the text of a node.
+// textState caches text measurements and wrapped lines for a text node.
 type textState struct {
-	read       bool // The next two are known.
-	widest     int  // Cells of the longest paragraph.
+	read       bool // widest and paragraphs are populated.
+	widest     int  // Width in cells of the longest unwrapped paragraph.
 	paragraphs int
 
-	least      int // Cells of the widest part that wrapping keeps whole, for leastWrap.
+	least      int // Minimum unbreakable width in cells for leastWrap.
 	leastWrap  style.TextWrap
 	leastKnown bool
 
-	wrapped [2]wrapping // The last results of wrapping.
+	wrapped [2]wrapping // Two-slot cache of wrapped measurements.
 
 	lines   []typeset.Line
 	lineKey lineKey
-	hasLine bool // The lines are those of lineKey.
+	hasLine bool // lines matches lineKey.
 }
 
-// wrapping is what wrapping the text at a width comes to.
+// wrapping caches the measured width and line count for one wrap mode and width.
 type wrapping struct {
 	wrap          style.TextWrap
 	width         int
 	widest, lines int
 }
 
-// lineKey is what the lines of a text depend on beside the text.
+// lineKey identifies the layout inputs for cached wrapped lines.
 type lineKey struct {
 	width, rows int
 	wrap        style.TextWrap
 	direction   style.TextDirection
 }
 
-// readText measures the text without any wrapping.
+// readText populates n's unwrapped width and paragraph count if not cached.
 func (n *Node) readText() *textState {
 	t := &n.text
 	if !t.read {
@@ -50,12 +50,12 @@ func (n *Node) readText() *textState {
 	return t
 }
 
-// wrapsText reports whether lines in the mode wrap break rather than being cut off.
+// wrapsText reports whether wrap breaks lines across multiple rows instead of clipping or overflowing.
 func wrapsText(wrap style.TextWrap) bool {
 	return wrap != style.WrapNone && wrap != style.WrapTruncate
 }
 
-// textSize returns the cells that the text of n takes up if it has width columns.
+// textSize returns the width in cells and line count of n's text within width columns.
 func (n *Node) textSize(width int, wrap style.TextWrap) (widest, lines int) {
 	t := n.readText()
 	switch {
@@ -75,7 +75,7 @@ func (n *Node) textSize(width int, wrap style.TextWrap) (widest, lines int) {
 	return widest, lines
 }
 
-// leastTextWidth returns the fewest columns that the text of n can have without breaking what wrapping keeps whole.
+// leastTextWidth returns the minimum columns needed for n's text without breaking unbreakable units under wrap.
 func (n *Node) leastTextWidth(wrap style.TextWrap) int {
 	t := &n.text
 	if !t.leastKnown || t.leastWrap != wrap {
@@ -84,7 +84,7 @@ func (n *Node) leastTextWidth(wrap style.TextWrap) int {
 	return t.least
 }
 
-// updateText takes in the text of a later render and returns what it changes.
+// updateText compares n's new text spans against prev, updates caches, and returns the required invalidation flags.
 func (n *Node) updateText(prev []text.Span) change {
 	next := n.attrs.Text
 	if slices.Equal(prev, next) {
@@ -107,13 +107,13 @@ func (n *Node) updateText(prev []text.Span) change {
 	return changesSize | changesPaint
 }
 
-// sameLetters reports whether a and b differ at most in their ink.
+// sameLetters reports whether a and b have identical text strings, ignoring span styling.
 func sameLetters(a, b []text.Span) bool {
 	return slices.EqualFunc(a, b, func(a, b text.Span) bool { return a.Text == b.Text })
 }
 
-// isSolid reports whether spans are a single word of narrow characters. Two of the same width take up the same space
-// however they are wrapped.
+// isSolid reports whether spans form a single unbroken word of single-cell
+// characters, whose wrapped dimensions depend only on total width.
 func isSolid(spans []text.Span) bool {
 	for i := range spans {
 		s := spans[i].Text
@@ -125,15 +125,17 @@ func isSolid(spans []text.Span) bool {
 	return least > 0 && least == typeset.MaxWidth(spans)
 }
 
-// TextAlign returns where the lines of text in n are: [style.Start], [style.Center] or [style.End].
+// TextAlign returns the inherited text alignment for n ([style.Start], [style.Center], or [style.End]).
 func (n *Node) TextAlign() style.Align { return n.inherits.align }
 
-// TextDirection returns the base direction of the text in n.
+// TextDirection returns the inherited base text direction for n.
 func (n *Node) TextDirection() style.TextDirection { return n.inherits.direction }
 
-// Lines returns the lines of a text as they are laid out in the content box, one for each row from the top on, less the
-// rows that it is scrolled by. If it scrolls or overflows they are all there is, and otherwise those that fit. They are
-// kept until the text or the box changes. What is outside of the box is cut off, unless the text [Node.Overflows].
+// Lines returns the laid-out lines of a text node starting from the top of the
+// content box (offset by scroll when painted). Scrollable and overflowing nodes
+// return all lines; other nodes truncate to the content box height. Results are
+// cached until the text or layout parameters change, and lines outside the box
+// are clipped unless [Node.Overflows] is true.
 func (n *Node) Lines() []typeset.Line {
 	t := &n.text
 	if n.attrs.Kind != Text || !n.laid || n.content.Empty() {
@@ -145,7 +147,7 @@ func (n *Node) Lines() []typeset.Line {
 		key.rows = 0
 	}
 	if t.hasLine {
-		// More or fewer rows make no difference to a text that has room in either.
+		// Reuse cached lines when a row-limit change still fits the full text.
 		if t.lineKey == key {
 			return t.lines
 		}
@@ -163,13 +165,13 @@ func (n *Node) Lines() []typeset.Line {
 	return t.lines
 }
 
-// lineCount returns how many lines the text has at the width of the content box.
+// lineCount returns the number of lines at the content box width.
 func (n *Node) lineCount() int {
 	_, lines := n.textSize(n.content.W, n.shown.style.TextWrap)
 	return lines
 }
 
-// placeText settles what is known about the text in the content box: how far it goes, and whether it is cut short.
+// placeText updates n's scrollable flow size, overflowing text run, and truncation flag.
 func (n *Node) placeText() {
 	width, lines := n.textSize(n.content.W, n.shown.style.TextWrap)
 	widest := n.text.widest
@@ -189,12 +191,14 @@ func (n *Node) placeText() {
 	n.truncated = widest > 0 && (cutAcross || cutDown || n.content.Empty())
 }
 
-// running returns the box around the lines of a text that goes on outside of its content box, and otherwise an empty
-// one. Lines that do not fit begin at the left side, so it is only to the right and below that they go on.
+// running returns the bounding rect of overflowing text, or an empty rect if
+// text does not overflow. Overflowing lines start at the left edge of content,
+// so they extend only right and down.
 func (n *Node) running() style.Rect { return style.Rect{Point: n.content.Point, Size: n.run} }
 
-// TextOffset returns the offset in the text, by its bytes, of what the cell p of the screen shows. Beside the lines it
-// is that of the closest one, at the start or the end of it. It is 0 for a node that shows no text.
+// TextOffset returns the byte offset in n's text corresponding to screen cell p,
+// clamping out-of-bounds points to the start or end of the nearest line.
+// It returns 0 if n displays no text.
 func (n *Node) TextOffset(p style.Point) int {
 	lines := n.Lines()
 	if len(lines) == 0 {
@@ -204,8 +208,9 @@ func (n *Node) TextOffset(p style.Point) int {
 	return l.Offset(p.X - n.content.X + n.scroll.X - l.Indent(n.content.W, n.inherits.align))
 }
 
-// TextCell returns the cell of the screen that shows what is at offset in the text, and how many cells wide it is. That
-// may be outside of the content box. It is false for a node that shows no text.
+// TextCell returns the screen cell and cell width for the glyph at byte offset
+// in n's text, which may fall outside the content box. It returns ok=false if n
+// displays no text.
 func (n *Node) TextCell(offset int) (p style.Point, width int, ok bool) {
 	lines := n.Lines()
 	if len(lines) == 0 {

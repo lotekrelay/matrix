@@ -5,34 +5,35 @@ import (
 	"github.com/lotekrelay/matrix/internal/pack"
 )
 
-// Alpha of the lines around things, which are drawn in the color of the text.
+// Border opacity levels applied to foreground or tone colors.
 const (
-	lineAlpha         = 0.14 // Of a line on the page: between two regions, around a card, below a heading.
-	edgeAlpha         = 0.20 // Of the edge of something with a tone.
+	lineAlpha         = 0.14 // Dividers, card outlines, and section rules.
+	edgeAlpha         = 0.20 // Resting border on toned surfaces.
 	edgeAlphaDisabled = 0.10
-	edgeAlphaDark     = 0.30 // Under the mouse, in a dark theme.
-	edgeAlphaLight    = 0.40 // Under the mouse, in a light theme.
+	edgeAlphaDark     = 0.30 // Hovered or selected border in dark mode.
+	edgeAlphaLight    = 0.40 // Hovered or selected border in light mode.
 )
 
-// Shares of a color that a surface takes on.
+// Blend weights used to wash accent or foreground colors into surface fills.
 const (
 	tintWash         = 0.12
 	invalidWash      = 0.18
-	activeWash       = 0.13 // Held down, or with the focus.
-	hoverWash        = 0.08 // Under the mouse, with a tone.
-	hoverWashNeutral = 0.09 // Under the mouse, without one, of the color of the text.
+	activeWash       = 0.13 // Pressed, dragged, or focused state.
+	hoverWash        = 0.08 // Hovered state on toned surfaces.
+	hoverWashNeutral = 0.09 // Hovered state on neutral surfaces (mixed toward FG).
 	maxWash          = 0.45
-	lightWash        = 1.6  // How much more of each a panel takes that is lighter than a light page.
-	idleWash         = 0.06 // On the page, of the color of the text, for a full tone that takes no input.
+	lightWash        = 1.6  // Multiplier on panels lighter than a light-mode page.
+	idleWash         = 0.06 // Disabled solid fill mixed from page toward FG.
 )
 
-// Surface is what an element is made of, in the numbers of package style.
+// Surface identifies an element's material, tone, and elevation using the
+// numeric enum values defined in package style.
 type Surface struct {
 	Material, Tone uint8
 	Elevation      int8
 }
 
-// Materials of a surface, numbered as in package style.
+// Surface materials matching the numeric values of style.Material.
 const (
 	materialPanel uint8 = iota + 2
 	materialTint
@@ -41,14 +42,14 @@ const (
 	materialSkeleton
 )
 
-// Elevations of a surface, as in package style.
+// Surface elevation bounds matching package style.
 const (
 	flat         = -128
 	minElevation = -5
 	maxElevation = 5
 )
 
-// States of a surface that show in its colors, numbered as in package style.
+// Interactive state bitflags matching style.State.
 const (
 	selected uint16 = 1 << iota
 	mixed
@@ -67,14 +68,14 @@ const (
 	disabled
 )
 
-// Groups of states that look the same.
+// Composite state masks that share visual treatment.
 const (
 	held   = pressed | dragged
 	ringed = focusVisible | editing | dropTarget
 )
 
-// Paint returns the colors that s has in a style.State under the theme with the colors in refs: what it is filled with,
-// the text on it, and its edge.
+// Paint computes the fill, text (ink), and border (edge) colors for surface s
+// in the given style.State bitmask under the theme palette in refs.
 func Paint[C ~uint64](refs Refs[C], light bool, s Surface, state uint16) (fill, ink, edge C) {
 	colors := refs.load()
 	f, i, e := colors.paint(light, s, state)
@@ -86,7 +87,7 @@ func (c *Colors) paint(light bool, s Surface, state uint16) (fill, ink, edge uin
 	fill = p.fill()
 	ink = p.ink(fill)
 	edge = p.edge(fill)
-	// What the theme leaves to the terminal stays that way where the surface takes it as it is.
+	// Preserve terminal-default or transparent theme tokens when the surface did not modify them.
 	if fill == p.bg {
 		fill = p.color(BG)
 	}
@@ -96,16 +97,16 @@ func (c *Colors) paint(light bool, s Surface, state uint16) (fill, ink, edge uin
 	return fill, ink, edge
 }
 
-// painter is what the colors of a surface are computed from. Its colors are opaque, and those that the theme leaves to
-// the terminal have their built-in values.
+// painter resolves surface colors using concrete opaque RGB colors, substituting
+// built-in defaults where the theme defers to the terminal.
 type painter struct {
 	colors  *Colors
 	light   bool
 	surface Surface
 	state   uint16
-	toned   bool   // Whether the tone has a color of its own.
-	bg, fg  uint64 // Page and text.
-	accent  uint64 // uint64 of the tone, or the main accent if none is set.
+	toned   bool   // True when surface.Tone specifies a non-neutral accent tone.
+	bg, fg  uint64 // Resolved page and text colors.
+	accent  uint64 // Resolved tone color, defaulting to Primary when Tone is Auto.
 }
 
 func newPainter(c *Colors, light bool, s Surface, state uint16) painter {
@@ -118,7 +119,7 @@ func newPainter(c *Colors, light bool, s Surface, state uint16) painter {
 		p.accent = p.tone(tonePrimary)
 	}
 
-	// What takes no input does not react to it, and what is busy does not for now.
+	// Disabled surfaces ignore all other states; busy surfaces ignore pointer interaction.
 	switch {
 	case p.any(disabled):
 		p.state = disabled
@@ -128,22 +129,19 @@ func newPainter(c *Colors, light bool, s Surface, state uint16) painter {
 	return p
 }
 
-// color returns the color of the theme at i.
 func (p *painter) color(i int) uint64 {
 	return p.colors.at(i, p.light)
 }
 
-// tone returns the color of a tone to compute with.
 func (p *painter) tone(tone uint8) uint64 {
 	return drawnAs(p.colors.tone(p.light, tone), p.fg)
 }
 
-// any reports whether the surface is in one of the given states.
 func (p *painter) any(states uint16) bool {
 	return p.state&states != 0
 }
 
-// fill returns what the surface is filled with, or 0 if it has no fill.
+// fill computes the surface background color, or 0 for unfilled materials.
 func (p *painter) fill() uint64 {
 	switch p.surface.Material {
 	case materialPanel:
@@ -160,16 +158,16 @@ func (p *painter) fill() uint64 {
 	return 0
 }
 
-// Shares of the depth of the theme that lie between two levels of a surface.
+// Fractions of theme depth applied per elevation step.
 const (
-	upStep   = 0.35 // Above the page, toward the light. A level has to show by its fill alone.
-	pastStep = 0.15 // The same on a page that is too light for that, where they get darker.
-	downStep = 0.25 // Below the page.
+	upStep   = 0.35 // Raised levels lightening above the page.
+	pastStep = 0.15 // Raised levels darkening on near-white pages.
+	downStep = 0.25 // Recessed levels below the page.
 )
 
-// panel returns the neutral color of a surface at its level above the page. The lowest is that of any panel on the
-// page, which one without a level has as well, and the others go on from there, away from the page. The highest well is
-// that of a text field, and the others are darker.
+// panel returns the neutral fill color for p.surface's elevation. Level 0 and 1
+// start at BGSecondary and step outward; negative levels start at BGInset and
+// darken further.
 func (p *painter) panel() uint64 {
 	level := int(p.level())
 	if p.surface.Elevation == flat {
@@ -181,7 +179,7 @@ func (p *painter) panel() uint64 {
 	if lightness(lowest) < page {
 		climb = fall * pastStep
 		if below := moved(lowest, maxElevation*climb); lightness(below) < lightness(well) {
-			well = below // What is sunk stays darker than all that is raised.
+			well = below // Keep recessed wells darker than the highest raised panel.
 		}
 	}
 	if level < 0 {
@@ -195,7 +193,7 @@ func lightness(c uint64) float64 {
 	return l
 }
 
-// moved returns c with its lightness moved by dl, and c itself if that is nothing.
+// moved shifts c's lightness by dl and flattens it to sRGB, or returns c if dl is 0.
 func moved(c uint64, dl float64) uint64 {
 	if dl == 0 {
 		return c
@@ -203,7 +201,7 @@ func moved(c uint64, dl float64) uint64 {
 	return chroma.Flat(chroma.DeltaL(c, dl))
 }
 
-// level returns the elevation of the surface as it is drawn.
+// level returns p.surface.Elevation clamped to [minElevation, maxElevation], mapping flat to 0.
 func (p *painter) level() int8 {
 	if p.surface.Elevation == flat {
 		return 0
@@ -211,14 +209,13 @@ func (p *painter) level() int8 {
 	return min(max(p.surface.Elevation, minElevation), maxElevation)
 }
 
-// washed returns ground with a share of the accent, and more of it for the states that show in a neutral surface. It
-// keeps the alpha of ground.
+// washed blends accent and state washes into ground while preserving ground's alpha.
 func (p *painter) washed(ground uint64, share float64) uint64 {
 	alpha := float64(pack.Opacity(ground)) / 255
 	ground = chroma.Opaque(ground)
 	more := 1.0
 	if p.light && p.surface.Material != materialGlass && lightness(ground) > lightness(p.bg) {
-		more = lightWash // It sets off from the other side of the page, which it has to get away from all the same.
+		more = lightWash // Stronger wash needed to stay distinct on panels lighter than a light page.
 	}
 	if p.any(hovered) && !p.any(held|ringed) {
 		if p.toned {
@@ -240,8 +237,7 @@ func (p *painter) washed(ground uint64, share float64) uint64 {
 	}
 	switch {
 	case p.any(ringed) && p.surface.Tone == toneNeutral && !p.any(invalid):
-		// What has no tone shows the focus in the main accent all the same, as a field does: that is what the focus
-		// looks like, whatever has it.
+		// Focused neutral surfaces always use the primary accent for consistent focus indication.
 		ground = chroma.Mix(ground, accent, min(share*more, maxWash))
 		accent, share = p.tone(tonePrimary), activeWash
 	case p.any(held | ringed):
@@ -250,7 +246,7 @@ func (p *painter) washed(ground uint64, share float64) uint64 {
 	return chroma.Alpha(chroma.Mix(ground, accent, min(share*more, maxWash)), alpha)
 }
 
-// selectedWash returns the share of the main accent that Theme.Selection has.
+// selectedWash returns the accent blend weight used for selected fills.
 func selectedWash(light bool) float64 {
 	if light {
 		return 0.115
@@ -258,7 +254,7 @@ func selectedWash(light bool) float64 {
 	return 0.13
 }
 
-// solid returns the tone at full strength. Without a tone it is that of the text.
+// solid returns the full-strength tone fill, defaulting to p.fg when neutral.
 func (p *painter) solid() uint64 {
 	if p.any(disabled) {
 		return chroma.Mix(p.bg, p.fg, idleWash)
@@ -274,12 +270,12 @@ func (p *painter) solid() uint64 {
 	case !p.any(hovered | ringed):
 		return full
 	case full == p.fg:
-		return chroma.Mix(full, p.bg, 0.08) // It has no more of the color of the text to take on.
+		return chroma.Mix(full, p.bg, 0.08) // Mixing p.fg toward p.fg is a no-op, so shift toward p.bg instead.
 	}
 	return chroma.Mix(full, p.fg, 0.16)
 }
 
-// glass returns a color that what is behind it shows through.
+// glass returns a translucent fill for glass surfaces.
 func (p *painter) glass() uint64 {
 	alpha := 0.78
 	if p.any(hovered) {
@@ -301,7 +297,7 @@ func (p *painter) glass() uint64 {
 	return p.washed(chroma.Alpha(ground, alpha), share)
 }
 
-// skeleton returns the color of a placeholder at the height of its pulse.
+// skeleton returns the peak pulse fill color for a skeleton placeholder.
 func (p *painter) skeleton() uint64 {
 	if p.light {
 		return chroma.Mix(p.bg, p.fg, 0.60)
@@ -309,10 +305,10 @@ func (p *painter) skeleton() uint64 {
 	return chroma.Mix(p.bg, p.fg, 0.30)
 }
 
-// ink returns the color of text on fill.
+// ink returns the foreground text color over fill.
 func (p *painter) ink(fill uint64) uint64 {
 	if p.surface.Material == materialSkeleton {
-		return fill // Text in a placeholder only gives it its size.
+		return fill // Hide placeholder text; it exists only to establish layout size.
 	}
 	ground := chroma.BlendOver(fill, p.bg)
 	if p.any(disabled) {
@@ -324,7 +320,7 @@ func (p *painter) ink(fill uint64) uint64 {
 	return chroma.Legible(p.restingInk(), ground, textContrast)
 }
 
-// restingInk returns the color of text before it is made to read on the fill.
+// restingInk returns the base text color before contrast adjustment against fill.
 func (p *painter) restingInk() uint64 {
 	switch {
 	case p.toned && p.surface.Material != materialSolid:
@@ -344,7 +340,7 @@ func (p *painter) restingInk() uint64 {
 	return p.fg
 }
 
-// edge returns the color of a line around the surface, which may let what is behind it through.
+// edge returns the border color for the surface, which may be translucent.
 func (p *painter) edge(fill uint64) uint64 {
 	material := p.surface.Material
 	switch {
@@ -376,7 +372,8 @@ func (p *painter) edge(fill uint64) uint64 {
 	return p.color(Border)
 }
 
-// glassEdge returns the glint around glass, which is fainter where it is raised and has a shadow to stand out by.
+// glassEdge returns the rim highlight for glass surfaces, softened when raised
+// because outer shadows already define the boundary.
 func (p *painter) glassEdge() uint64 {
 	lit := p.color(ShadowLight)
 	if p.level() > 0 {
@@ -392,7 +389,7 @@ func (p *painter) glassEdge() uint64 {
 	return chroma.Mix(chroma.Alpha(lit, 0.60), p.fg, share)
 }
 
-// focusEdge returns the edge that border turns into with the focus.
+// focusEdge blends accent into border for focused outlines.
 func focusEdge(border, accent uint64, light bool) uint64 {
 	if light {
 		return chroma.Mix(border, accent, 0.50)
@@ -407,7 +404,7 @@ func hoverEdgeAlpha(light bool) float64 {
 	return edgeAlphaDark
 }
 
-// disabledShare returns how much of itself the text of what takes no input keeps.
+// disabledShare returns the blend factor keeping disabled text muted against its background.
 func disabledShare(light bool) float64 {
 	if light {
 		return 0.60

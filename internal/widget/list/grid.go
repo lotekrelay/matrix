@@ -8,20 +8,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// leastColumn is how many cells of content a column keeps where there is too little room for all.
+// leastColumn is the minimum content width in cells reserved for each column.
 const leastColumn = 4
 
-// noMark is the cell before a column that has nothing in it.
+// noMark reserves a 1-cell left gutter with no visible border.
 var noMark = style.Border{Frame: style.FrameHidden, Sides: style.Left}
 
-// lines is what the lines between the cells of a table are drawn with, and where they meet each other and the frame.
+// lines holds box-drawing glyphs for table separators and frame junctions.
 type lines struct {
 	across, down             string
 	cross                    string
-	top, bottom, left, right string // Empty where the frame is of another kind.
+	top, bottom, left, right string // Junction glyphs for the outer frame; empty when incompatible.
 }
 
-// linesOf returns the lines that go with a frame. They are none if there is no frame.
+// linesOf returns the separator glyphs matching frame, or the zero value for frameless styles.
 func linesOf(frame style.Frame) lines {
 	single := lines{"─", "│", "┼", "┬", "┴", "├", "┤"}
 	switch frame {
@@ -45,17 +45,18 @@ func linesOf(frame style.Frame) lines {
 	return single
 }
 
-// frame returns the frame that has these lines at its sides.
+// frame builds a [style.Frame] using l's horizontal and vertical line glyphs.
 func (l *lines) frame() style.Frame {
 	return style.Frame(l.across + l.across + l.across + l.down + l.down + l.across + l.across + l.across)
 }
 
-// grid is the columns of a table. Every row is a grid of its own, and all have the same tracks, which do not depend on
-// what is in the cells. In front of every column there is a cell for a line, or for the mark of the selection.
+// grid defines the shared column tracks and border chrome for a table. Each row
+// renders as its own grid with identical tracks; every column reserves a 1-cell
+// left gutter for a vertical rule or selection marker.
 type grid struct {
 	lines
-	color  style.Color // Color of the lines.
-	space  int         // Cells after each column.
+	color  style.Color // Separator line color.
+	space  int         // Trailing padding cells per column.
 	tracks []style.Dimension
 }
 
@@ -65,12 +66,12 @@ func gridOf(th *style.Theme, border *style.Border) *grid {
 		g.color = border.Color
 	}
 	if g.lines != (lines{}) {
-		g.space = 1 // At any density, or what is in a cell would be up against its lines.
+		g.space = 1 // Keep 1 cell of padding around borders regardless of density.
 	}
 	return g
 }
 
-// before returns the cells between the line in front of a column and what is in it.
+// before returns the leading padding cells between a column's left rule and its content.
 func (g *grid) before(column int) int {
 	if column > 0 && g.lines != (lines{}) {
 		return g.space
@@ -78,7 +79,7 @@ func (g *grid) before(column int) int {
 	return 0
 }
 
-// add adds a column, whose width is that of its content.
+// add appends a column track sized for content width plus gutter and padding.
 func (g *grid) add(width style.Dimension, last bool) {
 	extra := 1 + g.before(len(g.tracks)) + g.space
 	if width == style.Auto {
@@ -93,12 +94,12 @@ func (g *grid) add(width style.Dimension, last bool) {
 	g.tracks = append(g.tracks, width)
 }
 
-// style returns the style of a row.
+// style returns the grid layout style shared by table rows and headers.
 func (g *grid) style() style.Style {
 	return style.Style{Display: style.DisplayGrid, GridTemplateColumns: g.tracks}
 }
 
-// cell returns the style of a cell in a column, with mark in front of it.
+// cell returns the style for a cell in column with mark as its left border.
 func (g *grid) cell(column int, align style.Align, mark style.Border) style.Style {
 	look := style.Style{
 		Border:   mark,
@@ -111,8 +112,8 @@ func (g *grid) cell(column int, align style.Align, mark style.Border) style.Styl
 	return look
 }
 
-// over returns a row at a place over the table, with a line in front of each column but the first, or with glyph there
-// if it is not empty. The mouse goes through it.
+// over renders a pointer-transparent overlay aligned to column boundaries,
+// drawing vertical rules (or glyph when non-empty) before every column after the first.
 func (g *grid) over(at style.Style, glyph string, color style.Color) element.Node {
 	marks := make([]element.Node, len(g.tracks))
 	for i := range marks {
@@ -129,12 +130,12 @@ func (g *grid) over(at style.Style, glyph string, color style.Color) element.Nod
 	return widget.Host("Lines", widget.Props{Style: style.Merge(g.style(), overlay, at)}, marks...)
 }
 
-// overlay is the style of what is laid over a table.
+// overlay positions table chrome above cells without intercepting pointer events.
 var overlay = style.Style{
 	Position: style.PositionAbsolute, PointerEvents: style.PointerNone, Ornament: style.On, ZIndex: 1,
 }
 
-// rule returns the line between the headings and the rows.
+// rule renders the horizontal divider separating the header from body rows.
 func (g *grid) rule() element.Node {
 	return widget.Host("Rule", widget.Props{Style: style.Style{
 		Height: 1, FlexShrink: style.Off, Ornament: style.On,
@@ -142,25 +143,25 @@ func (g *grid) rule() element.Node {
 	}})
 }
 
-// around returns the table v with the lines between its columns. They are laid over it, as they go on in its frame, and
-// down to its end where the rows do not.
+// around wraps v with column rule overlays and frame junction glyphs so vertical
+// lines extend through the outer border and across empty space below the rows.
 func (g *grid) around(c *state.Ctx, v *pane) element.Node {
 	outer, inner := widget.SplitOuter(v.Style)
 	inner.FlexGrow = 1
 	small, ok := inner.Height.Resolve(0)
 	if large, _ := inner.Height.Resolve(1000); ok && small != large {
-		outer.Height, inner.Height = inner.Height, style.Auto // It is a share of what is around.
+		outer.Height, inner.Height = inner.Height, style.Auto // Move percentage heights to the outer wrapper.
 	}
 	v.Style = inner
 
 	border, pad := v.Border, v.Padding
-	edge := func(side style.Side) int { // Cells of the frame at a side.
+	edge := func(side style.Side) int { // Border thickness (0 or 1) on side.
 		if border.Sides == 0 || border.Sides.Has(side) {
 			return 1
 		}
 		return 0
 	}
-	open := func(side style.Side, pad style.Dimension) bool { // The lines reach the frame at a side.
+	open := func(side style.Side, pad style.Dimension) bool { // True when inner lines flush-meet the outer border.
 		return edge(side) > 0 && (pad == style.Auto || pad == style.Zero)
 	}
 	head := edge(style.Top)
@@ -169,7 +170,7 @@ func (g *grid) around(c *state.Ctx, v *pane) element.Node {
 	}
 	columns := style.Style{
 		Left:  style.Cells(edge(style.Left)) + pad.Left,
-		Right: style.Cells(edge(style.Right)+1) + pad.Right, // The scrollbar has a cell as well.
+		Right: style.Cells(edge(style.Right)+1) + pad.Right, // Reserve 1 cell for the scrollbar.
 	}
 	at := func(top, bottom style.Dimension) style.Style {
 		place := columns
@@ -207,7 +208,7 @@ func (g *grid) around(c *state.Ctx, v *pane) element.Node {
 		}
 		return all
 	}
-	// The rule goes on where the scrollbar is.
+	// Extend the header divider across the scrollbar gutter.
 	gutter := widget.Host("Line", widget.Props{Style: style.Merge(overlay, style.Style{
 		Top: ruleTop, Right: style.Cells(edge(style.Right)) + pad.Right,
 	})}, widget.Fixed(g.across, style.Ink{FG: g.color}))
@@ -215,10 +216,10 @@ func (g *grid) around(c *state.Ctx, v *pane) element.Node {
 		widget.Render("Edges", "", renderEdges, edges{host: v.mem.host, color: border.Color, at: ends}))...)
 }
 
-// edges is where the lines of a table meet its frame. They have the color of that, which is another one with the focus.
+// edges renders frame junction glyphs, updating their color when the table focus state changes.
 type edges struct {
 	host  *state.RefObject[*element.Host]
-	color style.Color // Of the frame, if it has one of its own.
+	color style.Color // Explicit border color override, or style.NoColor to follow theme focus state.
 	at    func(color style.Color) []element.Node
 }
 

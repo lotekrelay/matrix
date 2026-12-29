@@ -17,11 +17,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Verify library tests before release
+      - name: Verify tests and build before release
         run: |
           go vet ./...
           go test -race -count=1 ./...
-          (cd examples && go vet ./... && go build ./...)
+          go build ./...
 
       - name: Publish GitHub release
         env:

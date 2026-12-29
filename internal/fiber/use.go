@@ -6,20 +6,22 @@ import (
 	"time"
 )
 
-// The hooks of package state, which has their documentation. A component calls them with its Render.
+// Hook implementations backing package state. Components invoke these through their *Render.
 
-// as returns v as a T, which it is unless T is an interface and v is nil.
+// as type-asserts v to T, returning the zero T when v is nil.
 func as[T any](v any) T {
 	t, _ := v.(T)
 	return t
 }
 
-// UseState is state.UseState.
+// UseState allocates component state initialized to initial and returns its
+// value and setter. Backs state.UseState.
 func UseState[T any](r *Render, initial T) (value T, set func(next T)) {
 	return UseStateFunc(r, func() T { return initial })
 }
 
-// UseStateFunc is state.UseStateFunc.
+// UseStateFunc allocates component state lazily initialized by initial on mount.
+// Backs state.UseStateFunc.
 func UseStateFunc[T any](r *Render, initial func() T) (value T, set func(next T)) {
 	h, mount := r.Hook(HookState)
 	if mount {
@@ -36,7 +38,8 @@ type reducerFunc[S, A any] func(prev S, action A) S
 // Reduce implements [Reducer].
 func (f reducerFunc[S, A]) Reduce(prev, action any) any { return f(as[S](prev), as[A](action)) }
 
-// UseReducer is state.UseReducer.
+// UseReducer allocates component state updated through reduce and returns its
+// value and dispatch function. Backs state.UseReducer.
 func UseReducer[S, A any](r *Render, reduce func(prev S, action A) S, initial S) (value S, dispatch func(action A)) {
 	h, mount := r.Hook(HookState)
 	if mount {
@@ -53,7 +56,8 @@ type memo[T any] struct {
 	deps  Deps
 }
 
-// UseMemo is state.UseMemo.
+// UseMemo caches the result of compute across renders while deps are unchanged.
+// Backs state.UseMemo.
 func UseMemo[T any](r *Render, compute func() T, deps Deps) T {
 	h, mount := r.Hook(HookMemo)
 	if !mount {
@@ -67,7 +71,7 @@ func UseMemo[T any](r *Render, compute func() T, deps Deps) T {
 	return m.value
 }
 
-// UseOnce returns what create has returned when the component mounted.
+// UseOnce calls create once on mount and returns the stored value on subsequent renders.
 func UseOnce[T any](r *Render, create func() T) T {
 	h, mount := r.Hook(HookMemo)
 	if mount {
@@ -78,7 +82,8 @@ func UseOnce[T any](r *Render, create func() T) T {
 	return h.State.(*memo[T]).value
 }
 
-// UseEffectEvent is state.UseEffectEvent.
+// UseEffectEvent returns a stable function wrapper that always invokes the
+// latest fn. Backs state.UseEffectEvent.
 func UseEffectEvent[F any](r *Render, fn F) F {
 	e, mount := r.Event(fn)
 	if mount {
@@ -87,7 +92,7 @@ func UseEffectEvent[F any](r *Render, fn F) F {
 	return e.stable.(F)
 }
 
-// stableFunc returns a function that calls the latest one of e.
+// stableFunc constructs a stable wrapper function delegating to e.Latest().
 func stableFunc[F any](e *Event) any {
 	t := reflect.TypeFor[F]()
 	switch t {
@@ -123,10 +128,12 @@ func stableFunc[F any](e *Event) any {
 	}).Interface()
 }
 
-// UseID is state.UseID.
+// UseID returns a unique ID string stable for the component's mounted lifetime.
+// Backs state.UseID.
 func UseID(r *Render) string { return UseOnce(r, r.root.NewID) }
 
-// UseHandle is state.UseImperativeHandle.
+// UseHandle attaches the handle returned by create to ref during layout when
+// deps change. Backs state.UseImperativeHandle.
 func UseHandle[T any](r *Render, ref Ref[T], create func() T, deps Deps) {
 	if deps.Kept {
 		deps.Values = append(deps.Values[:len(deps.Values):len(deps.Values)], ref)
@@ -139,7 +146,8 @@ func UseHandle[T any](r *Render, ref Ref[T], create func() T, deps Deps) {
 	}, deps)
 }
 
-// UseTransition is state.UseTransition.
+// UseTransition returns whether any transition started by start is pending and
+// a stable starter bound to the component. Backs state.UseTransition.
 func UseTransition(r *Render) (pending bool, start func(update func())) {
 	count, queue := usePending(r)
 	owner := r.fiber
@@ -148,7 +156,8 @@ func UseTransition(r *Render) (pending bool, start func(update func())) {
 	})
 }
 
-// usePending returns whether transitions go on that are counted in queue.
+// usePending tracks the count of active transitions in a state queue and
+// reports whether any are pending.
 func usePending(r *Render) (pending bool, queue *Queue) {
 	h, mount := r.Hook(HookState)
 	if mount {
@@ -159,12 +168,15 @@ func usePending(r *Render) (pending bool, queue *Queue) {
 	return h.State.(int) > 0, h.queue
 }
 
-// UseDeferredValue is state.UseDeferredValue, or with start it is state.UseDeferredValueFrom.
+// UseDeferredValue defers updates to value at background priority, starting
+// from initial on mount when start is true. Backs state.UseDeferredValue and
+// state.UseDeferredValueFrom.
 func UseDeferredValue[T any](r *Render, value, initial T, start bool) T {
 	return as[T](r.deferred(value, initial, start))
 }
 
-// UseActionState is state.UseActionState.
+// UseActionState manages state updated by an asynchronous action, returning the
+// current value, dispatch function, and pending flag. Backs state.UseActionState.
 func UseActionState[S, P any](
 	r *Render, action func(ctx context.Context, prev S, payload P) (S, error), initial S,
 ) (value S, dispatch func(payload P), pending bool) {
@@ -187,7 +199,8 @@ func UseActionState[S, P any](
 	return value, dispatch, pending
 }
 
-// UseOptimistic is state.UseOptimistic.
+// UseOptimistic overlays temporary optimistic changes onto value while a
+// transition is in flight. Backs state.UseOptimistic.
 func UseOptimistic[T, A any](
 	r *Render, value T, reduce func(current T, change A) T,
 ) (optimistic T, apply func(change A)) {

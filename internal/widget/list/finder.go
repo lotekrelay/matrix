@@ -9,14 +9,15 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// order is which items are in the rows. It never changes once it is made, so that it can be told from another one by
-// its address. A nil one has all items as they are.
+// order maps row indices to item indices and optional group metadata.
+// Values are immutable after construction so pointer equality checks cache hits.
+// A nil order represents all items in their original slice order.
 type order struct {
-	items  []int // The item in each row. Nil has all of them as they are.
+	items  []int // Item index for each row; nil means identity mapping.
 	groups []group
 }
 
-// rows returns how many rows there are for a number of items.
+// rows returns the row count for a backing slice of length items.
 func (o *order) rows(items int) int {
 	if o == nil || o.items == nil {
 		return items
@@ -24,7 +25,7 @@ func (o *order) rows(items int) int {
 	return len(o.items)
 }
 
-// item returns the index of the item in a row.
+// item returns the backing slice index for row.
 func (o *order) item(row int) int {
 	if o == nil || o.items == nil {
 		return row
@@ -32,7 +33,7 @@ func (o *order) item(row int) int {
 	return o.items[row]
 }
 
-// each returns the items of all rows, in memory of its own.
+// each returns a newly allocated slice of item indices for all rows.
 func (o *order) each(items int) []int {
 	all := make([]int, o.rows(items))
 	for row := range all {
@@ -41,7 +42,8 @@ func (o *order) each(items int) []int {
 	return all
 }
 
-// identity tells a slice from others. Items that are changed in place are the same slice.
+// identity identifies a slice by its first element pointer and length.
+// In-place mutations keep the same identity.
 type identity[T any] struct {
 	first *T
 	count int
@@ -54,35 +56,36 @@ func identityOf[T any](items []T) identity[T] {
 	return identity[T]{&items[0], len(items)}
 }
 
-// finder remembers what has been found out about the items of a collection by looking at all of them. Every step is a
-// function of what it is given, so it does not matter for which render it was done.
+// finder caches full-slice computations (filtering, sorting, grouping, and key
+// lookup) for a collection. Each stage is a pure function of its inputs and
+// resets when the backing items slice changes.
 type finder[T any] struct {
 	of    identity[T]
 	items []T
 
-	texts []string // Text of each item, once there was a query.
+	texts []string // Cached plain text per item, populated on first query.
 	query string
-	found *order // The items that query matches.
+	found *order // Cached filter result for query.
 
 	sorted struct {
 		from   *order
 		column string
-		up     *order // From the lowest to the highest.
-		down   *order // The other way around, once that was asked for.
+		up     *order // Ascending order.
+		down   *order // Descending order, computed lazily from up.
 	}
 	grouped struct {
 		from   *order
 		gap    int
 		result *order
 	}
-	last struct { // The row that was asked for last.
+	last struct { // Single-entry cache for the most recent key lookup.
 		in  *order
 		key string
 		row int
 	}
 }
 
-// take has the finder deal with items from now on.
+// take updates the backing slice and clears cached results if its identity changed.
 func (f *finder[T]) take(items []T) {
 	if of := identityOf(items); of != f.of {
 		*f = finder[T]{of: of, items: items, last: f.last}
@@ -90,7 +93,7 @@ func (f *finder[T]) take(items []T) {
 	}
 }
 
-// filter returns the items that query matches, in their order.
+// filter returns an order containing items matching query, preserving their relative order.
 func (f *finder[T]) filter(query string, textOf func(item T) string) *order {
 	if query == "" {
 		return nil
@@ -104,7 +107,7 @@ func (f *finder[T]) filter(query string, textOf func(item T) string) *order {
 			f.texts[i] = textIn(textOf, item)
 		}
 	}
-	// What did not match the start of a query does not match the rest of it either.
+	// Narrow within the previous match set when the new query refines the old one.
 	var among *order
 	if f.found != nil && uni.NewQuery(f.query).Matches(query) {
 		among = f.found
@@ -119,8 +122,8 @@ func (f *finder[T]) filter(query string, textOf func(item T) string) *order {
 	return f.found
 }
 
-// sort returns the rows of from in the order of compare, which belongs to the column of a name. Items that are equal
-// stay in their order either way.
+// sort returns the rows of from ordered by compare for column. Equal items
+// preserve their relative input order in both ascending and descending modes.
 func (f *finder[T]) sort(from *order, column string, down bool, compare func(a, b T) int) *order {
 	s := &f.sorted
 	if s.up == nil || s.from != from || s.column != column {
@@ -147,8 +150,8 @@ func (f *finder[T]) sort(from *order, column string, down bool, compare func(a, 
 	return s.down
 }
 
-// group returns the rows of from with those of a group next to each other, in the order in which the groups first
-// appear. There are gap lines between two of them.
+// group clusters rows by groupOf in order of first appearance, with gap lines
+// separating adjacent groups.
 func (f *finder[T]) group(from *order, gap int, groupOf func(item T) string) *order {
 	g := &f.grouped
 	if g.result != nil && g.from == from && g.gap == gap {
@@ -159,7 +162,7 @@ func (f *finder[T]) group(from *order, gap int, groupOf func(item T) string) *or
 	var sizes []int
 	known := make(map[string]int)
 	in := make([]int32, rows)
-	apart := false // The items of a group are not next to each other.
+	apart := false // True if any group's items are non-contiguous and require reordering.
 	at := -1
 	for row := range rows {
 		title := groupOf(f.items[from.item(row)])
@@ -207,8 +210,8 @@ func (f *finder[T]) group(from *order, gap int, groupOf func(item T) string) *or
 	return result
 }
 
-// row returns the row of o that has the item with a key, or -1. Mostly that is known: it is the row of the last time,
-// or the one that the user has gone to, which is near.
+// row returns the row index in o whose item matches key, or -1 if absent.
+// It checks the last lookup cache and the hint index near before scanning.
 func (f *finder[T]) row(o *order, key string, keyOf func(item T) string, near int) int {
 	if key == "" {
 		return -1
@@ -233,7 +236,7 @@ func (f *finder[T]) row(o *order, key string, keyOf func(item T) string, near in
 	return near
 }
 
-// keyIn returns the key of the item at index i.
+// keyIn returns the key for item, defaulting to the decimal index i when keyOf is nil.
 func keyIn[T any](keyOf func(item T) string, item T, i int) string {
 	if keyOf != nil {
 		return keyOf(item)
@@ -241,7 +244,7 @@ func keyIn[T any](keyOf func(item T) string, item T, i int) string {
 	return strconv.Itoa(i)
 }
 
-// textIn returns the text of an item, as it is on the screen.
+// textIn returns the plain, stripped display text for item.
 func textIn[T any](textOf func(item T) string, item T) string {
 	if textOf != nil {
 		return text.Strip(textOf(item))

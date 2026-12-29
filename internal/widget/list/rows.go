@@ -12,19 +12,19 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// printedRows is how many rows are printed at the most of a pane without a height, where nothing scrolls.
+// printedRows caps the number of rows rendered in static mode when height is auto.
 const printedRows = 4096
 
-// window is a range of rows: those from start up to end.
+// window is a half-open range of row indices [start, end).
 type window struct{ start, end int }
 
-// view is the rows that are drawn. Until the pane has been laid out that is a guess.
+// view holds the rendered row window and whether it came from real layout bounds.
 type view struct {
 	window
 	laid bool
 }
 
-// renderRows returns the rows of p that show, in a box as high as all of them.
+// renderRows renders the visible row window of p padded to the full scrollable height.
 func renderRows(c *state.Ctx, p *pane) element.Node {
 	m := p.mem
 	version, settle := state.UseReducer(c, func(n, by int) int { return n + by }, 0)
@@ -54,7 +54,7 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 			if l.Bounds.Empty() {
 				return view{window: p.guess(&at, screen)}
 			}
-			// Only what nothing around the pane cuts off is in view.
+			// Intersect with the pane's unclipped visible rect below the sticky header.
 			start := l.Content.Y + m.stuck.Current.Layout().Bounds.H
 			top, bottom := max(l.Visible.Y-start, 0), min(l.Visible.Bottom(), l.Content.Bottom())-start
 			return view{at.window(l.Scroll.Y+top, bottom-top, p.overscan), true}
@@ -104,7 +104,7 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 	}
 	defer func() { p.made = made }()
 
-	// The half line that ends the last row is one more than the rows count for.
+	// Add p.pad for the trailing half-line below the final row.
 	if len(at.groups) == 0 {
 		return widget.Host("Rows", widget.Props{Style: style.Style{FlexShrink: style.Off, Padding: style.Edges{
 			Top: style.Cells(at.line(shown.start)), Bottom: style.Cells(at.total() - at.start(shown.end) + p.pad),
@@ -132,8 +132,8 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 	}}}, sections...)
 }
 
-// section returns a group with some of its rows, and with the space of the others before and after them. Its heading
-// stays in view for as long as any of it does, below the head lines that stay at the top of the pane.
+// section renders group g with its visible rows and padding for its off-screen
+// rows. Its sticky heading pins directly below the head lines of pane chrome.
 func (p *pane) section(g, head int, space style.Edges, rows []element.Node) element.Node {
 	title := p.groups[g].title
 	var heading element.Node
@@ -152,8 +152,8 @@ func (p *pane) section(g, head int, space style.Edges, rows []element.Node) elem
 		widget.Host("Rows", widget.Props{Style: style.Style{FlexShrink: style.Off, Padding: space}}, rows...))
 }
 
-// guess returns the rows to draw while nobody knows how high the pane is: as many as it can have at the most, from
-// where it starts.
+// guess estimates the initial visible row window before the pane's layout bounds
+// are known, bounded by screen height and any explicit height constraints.
 func (p *pane) guess(at *places, screen style.Size) window {
 	height := screen.H
 	for _, d := range [...]style.Dimension{p.Height, p.MaxHeight} {
@@ -168,7 +168,7 @@ func (p *pane) guess(at *places, screen style.Size) window {
 	return at.window(top, height, p.overscan)
 }
 
-// window returns the rows in the given lines, and overscan more on both sides.
+// window returns the row range intersecting [top, top+height) expanded by overscan on each side.
 func (p *places) window(top, height, overscan int) window {
 	if p.count == 0 || height <= 0 {
 		return window{}
@@ -179,7 +179,7 @@ func (p *places) window(top, height, overscan int) window {
 	}
 }
 
-// measure returns the heights of the rows of p in the given width, as far as they are known.
+// measure builds a [heights] table for p at width from estimates and previously measured heights.
 func (m *memory) measure(p *pane, width int) *heights {
 	unit := 1 + p.pad
 	if !p.custom {
@@ -189,7 +189,7 @@ func (m *memory) measure(p *pane, width int) *heights {
 	known := was != nil && m.width == width && was.unit == unit
 	if known && p.plain && m.plain && was.count > 0 && was.count <= p.rows &&
 		p.key(0) == m.first && p.key(was.count-1) == m.last {
-		h, from = was.grow(p.rows), was.count // Rows were added at the end, if any.
+		h, from = was.grow(p.rows), was.count // Reuse prior heights when rows were only appended.
 	}
 	if p.estimate != nil {
 		for i := from; i < p.rows; i++ {
@@ -208,7 +208,7 @@ func (m *memory) measure(p *pane, width int) *heights {
 	return h
 }
 
-// measured takes note that a row has turned out to have the given number of lines.
+// measured records a row's actual rendered height and schedules a layout pass if it changed.
 func (m *memory) measured(p *pane, row, lines int) {
 	if m.pane != p || row >= m.places.count || lines == m.places.of(row) {
 		return
@@ -216,7 +216,7 @@ func (m *memory) measured(p *pane, row, lines int) {
 	more := lines - m.places.of(row)
 	above := row < m.top
 	if m.top < m.shown.start || m.top >= m.shown.end {
-		// The view has moved elsewhere. What counts is what is above it now.
+		// After scrolling away from m.top, compare against the current scroll offset instead.
 		above = m.places.line(row)-m.shift < m.host.Current.Layout().Scroll.Y
 	}
 	if above {
@@ -227,7 +227,7 @@ func (m *memory) measured(p *pane, row, lines int) {
 	p.settle(1)
 }
 
-// keepPlace has the view stay on what it shows, after rows have turned out to be higher or lower than expected.
+// keepPlace adjusts scroll position after row heights change so visible content does not jump.
 func (m *memory) keepPlace(p *pane) {
 	shift := m.shift
 	m.shift = 0
@@ -246,14 +246,14 @@ func (m *memory) keepPlace(p *pane) {
 	}
 }
 
-// looks is how the rows of a pane look. The row that is selected is filled with the color of a selection, as on a
-// page: there is no mark beside it. With space around the rows, what fills one begins and ends half a line from its
-// text.
+// looks caches computed row styles for a [pane]. Selected rows use a full
+// selection background fill rather than a side marker; when row padding is
+// enabled, the fill extends half a line above and below the text.
 type looks struct {
 	rest style.Style
-	edge style.Border // Around a row: the cell before it, which keeps its text off the edge, and its half lines.
-	none style.Border // The cell before what is drawn in a row that has such cells itself, as a table has.
-	hint style.Style  // Over rest, for the row that the keys begin on while nothing is selected.
+	edge style.Border // Row border providing the leading gutter and half-line padding frame.
+	none style.Border // Hidden 1-cell left border passed to widgets that draw per-cell gutters (such as [Table]).
+	hint style.Style  // Focus-visible highlight applied to row 0 when nothing is selected.
 }
 
 func newLooks(p *pane) looks {
@@ -265,16 +265,16 @@ func newLooks(p *pane) looks {
 	if !p.custom {
 		look.Height = look.MinHeight
 	}
-	look.Margin.Bottom = style.Cells(-p.pad) // The line that ends it is the one that the next row begins in.
+	look.Margin.Bottom = style.Cells(-p.pad) // Overlap adjacent rows on their shared half-line boundary.
 	look.Padding = style.Edges{}
 	right := barCells
 	if !p.marks {
 		right += widget.Spaced(th, 1, 1, 2)
-		look.Padding.Left = style.Cells(p.pad) // After the cell that the row keeps before its text.
+		look.Padding.Left = style.Cells(p.pad) // Extra left inset beyond the 1-cell leading gutter.
 	}
 	if p.pad > 0 {
-		// The half lines of a row are characters, which the scrollbar that is drawn over the end of the pane would
-		// take away. So the row ends before it.
+		// Half-line padding uses border glyphs that the overlaid scrollbar would
+		// overwrite, so stop padded rows before the scrollbar column.
 		look.Margin.Right, right = barCells, right-barCells
 	}
 	look.Padding.Right = style.Cells(right)
@@ -294,7 +294,7 @@ type rowProps struct {
 	pane     *pane
 	row      int
 	selected bool
-	hint     bool // Nothing is selected, and this is where the keys begin.
+	hint     bool // True on row 0 when nothing is selected to show where keyboard navigation starts.
 }
 
 func renderRow(c *state.Ctx, r rowProps) element.Node {

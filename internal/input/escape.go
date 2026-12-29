@@ -9,13 +9,14 @@ import (
 
 const esc = 0x1b
 
-// maxSS3Digits is how many digits of a modifier an SS3 sequence can have.
+// maxSS3Digits is the maximum number of modifier digits allowed in an SS3 sequence.
 const maxSS3Digits = 3
 
-// The parse functions take input that starts with what they are for. They return what it means, nil for nothing, and
-// how many bytes that is, 0 if there have to be more. With flush there are no more, and what could be a key is one.
+// Each parse function expects b to begin with the sequence prefix it handles.
+// It returns the decoded message (or nil to ignore) and the number of bytes consumed (0 if more bytes are needed).
+// When flush is true, no more bytes will follow, so ambiguous prefixes are resolved as key events.
 
-// startsReply reports whether b is an escape prefix that is a key by itself and also starts replies.
+// startsReply reports whether b is an ambiguous escape prefix that can also start a terminal reply.
 func startsReply(b []byte) bool {
 	switch len(b) {
 	case 1:
@@ -26,7 +27,7 @@ func startsReply(b []byte) bool {
 	return false
 }
 
-// ambiguous reports whether b is a key by itself and also the start of a sequence.
+// ambiguous reports whether b is valid as a standalone key event and also as the prefix of a longer sequence.
 func ambiguous(b []byte) bool {
 	if len(b) == 0 || b[0] != esc {
 		return false
@@ -57,13 +58,13 @@ func allDigits(b []byte) bool {
 	return true
 }
 
-// altKey is the key for a character with Alt, whose escape byte and character begin what turned out to be no sequence.
+// altKey returns an Alt-modified key event for a 2-byte ESC+char pair that did not form an escape sequence.
 func altKey(c byte) (any, int) {
 	return char(rune(c), event.ModAlt), 2
 }
 
-// parseEscape parses what begins with an escape byte. A reply from the top row is a cursor position only with
-// wantCursor.
+// parseEscape parses an escape-prefixed sequence.
+// A top-row CSI R reply is interpreted as a cursor position only when wantCursor is true.
 func parseEscape(b []byte, flush, wantCursor bool) (any, int) {
 	if len(b) == 1 {
 		if flush {
@@ -98,7 +99,7 @@ func parseEscape(b []byte, flush, wantCursor bool) (any, int) {
 	return msg, 1 + n
 }
 
-// parseTwoEscapes parses Escape ahead of something else, or a sequence that has Alt as another escape byte.
+// parseTwoEscapes parses a double-ESC prefix as either an Alt-modified escape sequence or a literal Escape key.
 func parseTwoEscapes(b []byte, flush bool) (any, int) {
 	if len(b) == 2 && !flush {
 		return nil, 0
@@ -119,7 +120,7 @@ func parseTwoEscapes(b []byte, flush bool) (any, int) {
 func parseCSI(b []byte, flush, wantCursor bool) (any, int) {
 	switch b[2] {
 	case '[':
-		// The Linux console sends F1 to F5 like this.
+		// Linux console sends F1-F5 as CSI [ A through CSI [ E.
 		if len(b) == 3 {
 			if flush {
 				return altKey('[')
@@ -151,7 +152,7 @@ func parseCSI(b []byte, flush, wantCursor bool) (any, int) {
 			}
 			return nil, i
 		case c == '$' && i > 2 && allDigits(b[2:i]):
-			// rxvt ends keys with Shift like this, although it is no final byte.
+			// rxvt terminates shifted keys with '$', which is outside the standard CSI final-byte range.
 			return parseCSIKey(string(b[2:i]), '$'), i + 1
 		case i > maxCSI:
 			return overflow{skipCSI}, i
@@ -160,7 +161,7 @@ func parseCSI(b []byte, flush, wantCursor bool) (any, int) {
 	return nil, 0
 }
 
-// parseControl returns what a control sequence with these parameters and this final byte means.
+// parseControl decodes a CSI sequence from its parameter string and final byte.
 func parseControl(params string, final byte, wantCursor bool) any {
 	private, body := byte(0), params
 	if params != "" && strings.IndexByte("<=>?", params[0]) >= 0 {
@@ -176,7 +177,7 @@ func parseControl(params string, final byte, wantCursor bool) any {
 		return parsePrivateReply(body, final)
 	case 0:
 	default:
-		// A reply to a query that nobody here has sent, such as a late one for the program before.
+		// Ignore private-prefix replies to queries this parser did not issue.
 		return nil
 	}
 	switch final {
@@ -195,7 +196,7 @@ func parseControl(params string, final byte, wantCursor bool) any {
 	case 'u':
 		return parseKittyKey(params)
 	case 'R':
-		// F3 has at most 16 combinations of modifiers, which look like columns 2 to 16 of the top row.
+		// Modified F3 uses modifier values 2-16, which collide with CSI 1;<col>R cursor reports on the top row.
 		if pos, ok := parseCursor(params); ok && (pos.Y > 0 || pos.X == 0 || pos.X >= 16 || wantCursor) {
 			return pos
 		}
@@ -221,7 +222,7 @@ func parseSS3(b []byte, flush bool) (any, int) {
 	return nil, i + 1
 }
 
-// number reads a parameter, which is 0 if it is left out.
+// number parses a decimal CSI parameter, defaulting an empty string to 0.
 func number(s string) (int, bool) {
 	if s == "" {
 		return 0, true
@@ -230,7 +231,7 @@ func number(s string) (int, bool) {
 	return v, err == nil
 }
 
-// numbers reads the n parameters in s, all of which have to be there.
+// numbers parses exactly n semicolon-separated decimal parameters from s.
 func numbers(s string, n int) ([]int, bool) {
 	parts := strings.Split(s, ";")
 	if len(parts) != n {

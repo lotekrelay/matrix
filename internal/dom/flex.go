@@ -7,19 +7,19 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// flow is a flex container with the space it has along and across its main axis.
+// flow holds flex container parameters oriented along the main and cross axes.
 type flow struct {
 	node        *Node
 	row, wrap   bool
-	main, cross int // Cells of the content box.
+	main, cross int // Content box size in cells.
 
-	// What the items can have if they are measured by their content. It is more than the content box if that is as
-	// large as the content, for them to be measured now as they were when that was found out.
+	// Available space for content-sized items. Exceeds the content box when the container
+	// shrinks to fit content, keeping item sizing consistent with the measurement pass.
 	mainRoom, crossRoom int
 
 	mainGap, crossGap int
-	mode              measureMode // How the content is measured: as usual, or for the least height.
-	dependsH          bool        // The size of an item depends on the height that there is.
+	mode              measureMode // Measurement flags (normal or minimum height).
+	dependsH          bool        // True if any item's measurement depends on available height.
 }
 
 func newFlow(n *Node, w, h int, room style.Size, mode measureMode) flow {
@@ -35,12 +35,12 @@ func newFlow(n *Node, w, h int, room style.Size, mode measureMode) flow {
 	return f
 }
 
-// flexItem is a child in a flow. Its lengths along the main axis are not rounded, since those of a line are rounded
-// together, so that percentages which add up to the whole line fill it.
+// flexItem tracks one in-flow child during flex layout. Main-axis sizes stay unrounded
+// until line resolution so fractional percentages sum accurately across the line.
 type flexItem struct {
 	node      *Node
-	base      float64 // Length before it grows or shrinks.
-	hyp       float64 // The base within its bounds.
+	base      float64 // Unclamped flex base size.
+	hyp       float64 // Hypothetical main size (base clamped to [minMain, maxMain]).
 	target    float64
 	violation float64
 	minMain   float64
@@ -48,26 +48,25 @@ type flexItem struct {
 	main      int
 	cross     int
 	frozen    bool
-	settled   bool // The cross length is its own or that of the container, not that of the content.
-	byContent bool // The main length is that of the content.
+	settled   bool // Cross size comes from explicit style or container stretch, not content.
+	byContent bool // Main size came from content measurement.
 	grow      float64
 	shrink    float64
-	before    int // Margins along the main axis,
+	before    int // Leading and trailing main-axis margins.
 	after     int
-	above     int // and across it.
+	above     int // Leading and trailing cross-axis margins.
 	below     int
 }
 
 func (it *flexItem) margins() int      { return it.before + it.after }
 func (it *flexItem) crossMargins() int { return it.above + it.below }
 
-// alignOf returns where a child goes across the main axis of its parent, or in the row of a grid.
+// alignOf resolves ch's cross-axis (flex) or block-axis (grid) alignment within parent.
 func alignOf(parent, ch *Node) style.Align {
 	return resolveAlign(ch.look.style.AlignSelf, parent.look.style.AlignItems)
 }
 
-// resolveAlign returns own, or the one of the container if it is not set. Not set there either, it is
-// [style.Stretch].
+// resolveAlign returns own if set, otherwise container, defaulting to [style.Stretch].
 func resolveAlign(own, container style.Align) style.Align {
 	switch {
 	case own != style.AlignAuto:
@@ -80,8 +79,7 @@ func resolveAlign(own, container style.Align) style.Align {
 
 func isStretched(parent, ch *Node) bool { return alignOf(parent, ch) == style.Stretch }
 
-// itemMode returns how to measure ch as a part of the container. Items of a column that do not shrink are never less
-// than their usual size.
+// itemMode returns the measurement mode for ch. Non-shrinking column items always use mode 0.
 func (f *flow) itemMode(ch *Node) measureMode {
 	if !f.row && !ch.look.box.shrinks {
 		return 0
@@ -114,8 +112,8 @@ func (f *flow) item(ch *Node) flexItem {
 			it.base = float64(m.h)
 		}
 	}
-	// An item of a column that has no basis is as high as its automatic minimum already. That counts only once the item
-	// shrinks.
+	// A column item without an explicit flex basis already uses its content height; compute
+	// its automatic minimum only if it shrinks.
 	if f.row || hasBasis {
 		it.minMain = f.itemMin(ch)
 	}
@@ -123,9 +121,9 @@ func (f *flow) item(ch *Node) flexItem {
 	return it
 }
 
-// itemMin returns the least space that an item takes along the main axis: its minimum if it has one, even [style.Zero],
-// and otherwise an automatic one, with which shrinking neither breaks a word in two nor cuts off lines. Items that clip
-// their content have no automatic minimum.
+// itemMin returns ch's minimum main-axis size: its explicit min bound if set (including
+// [style.Zero]), or its automatic content minimum so shrinking does not break words or clip
+// lines. Clipping containers have no automatic minimum.
 func (f *flow) itemMin(ch *Node) float64 {
 	main := ch.axis(f.row, f.itemMode(ch))
 	lo, hi := main.bounds(f.main)
@@ -145,7 +143,7 @@ func (f *flow) itemMin(ch *Node) float64 {
 	return within(float64(m.h), lo, hi)
 }
 
-// columnItemSize returns the width of an item of a column, and the measurement of its content at that width.
+// columnItemSize returns ch's resolved width in a column flex container and its content measurement at that width.
 func (f *flow) columnItemSize(ch *Node, mode measureMode) (w int, m measurement) {
 	b := &ch.look.box
 	fill := !f.wrap && isStretched(f.node, ch)
@@ -155,8 +153,9 @@ func (f *flow) columnItemSize(ch *Node, mode measureMode) (w int, m measurement)
 	return w, m
 }
 
-// fitWidth returns the width of n in a box that is parentW wide, with avail of it for n, and the measurement of its
-// content at that width. Without a width of its own n takes that of its content in room, or fills avail.
+// fitWidth resolves n's width within a container of parentW cells (avail after margins)
+// and returns its content measurement at that width. If n has no explicit width, it fills
+// avail when fill is true or measures its content within room.
 func (n *Node) fitWidth(parentW, avail, room, availH int, fill bool, mode measureMode) (w int, m measurement) {
 	x := &n.look.box.x
 	w, ok := whole(x.size, parentW)
@@ -173,7 +172,7 @@ func (n *Node) fitWidth(parentW, avail, room, availH int, fill bool, mode measur
 	return w, m
 }
 
-// resolveLengths sizes the items of a line of avail cells, which they share with the gaps between them.
+// resolveLengths distributes avail cells (minus gaps and margins) among items on one flex line.
 func (f *flow) resolveLengths(items []flexItem, avail int) {
 	outer := (len(items) - 1) * f.mainGap
 	sum := 0.0
@@ -217,8 +216,8 @@ func (f *flow) resolveLengths(items []flexItem, avail int) {
 	}
 }
 
-// distribute hands out the space that the items leave of avail to those that are not frozen yet, and freezes those that
-// have gone out of their bounds. It reports whether there may be more to do.
+// distribute runs one iteration of CSS flex space distribution across unfrozen items,
+// freezing items that hit min/max bounds. It returns false when all items are frozen.
 func distribute(items []flexItem, avail, initial float64, growing bool) (more bool) {
 	const eps = 1e-9
 	remaining, factors, scaled := avail, 0.0, 0.0
@@ -270,7 +269,7 @@ func distribute(items []flexItem, avail, initial float64, growing bool) (more bo
 	return true
 }
 
-// alignOffset returns the cells before an item in a container, both with their length across the main axis.
+// alignOffset returns the leading offset in cells for an item aligned within container.
 func alignOffset(align style.Align, container, item, before, after int) int {
 	switch align {
 	case style.Center:
@@ -281,7 +280,7 @@ func alignOffset(align style.Align, container, item, before, after int) int {
 	return before
 }
 
-// justifyOffset returns the part of free cells that goes before item k of count.
+// justifyOffset returns the cumulative free space placed before item k of count.
 func justifyOffset(justify style.Align, free, k, count int) int {
 	switch justify {
 	case style.Center:
@@ -300,12 +299,13 @@ func justifyOffset(justify style.Align, free, k, count int) int {
 	return 0
 }
 
-// exceeds reports whether length is more than avail once it is rounded.
+// exceeds reports whether rounded length exceeds avail.
 func exceeds(length float64, avail int) bool {
 	return math.Round(length+1e-9) > float64(avail)
 }
 
-// nextLine sizes the items that go on the next line of avail cells, and returns them and the others.
+// nextLine packs and resolves flex sizes for the next line fitting in avail cells, returning
+// the line and the remaining items.
 func (f *flow) nextLine(items []flexItem, avail int) (line, rest []flexItem) {
 	end := len(items)
 	if f.wrap && avail > 0 {
@@ -324,7 +324,7 @@ func (f *flow) nextLine(items []flexItem, avail int) (line, rest []flexItem) {
 
 var flexItems = sync.Pool{New: func() any { return new([]flexItem) }}
 
-// items returns the children that take up space, in a slice to give back with putItems.
+// items collects in-flow children into a pooled slice; callers must return it via putItems.
 func (f *flow) items() *[]flexItem {
 	items := flexItems.Get().(*[]flexItem)
 	for _, ch := range f.node.children {
@@ -341,7 +341,7 @@ func putItems(items *[]flexItem) {
 	flexItems.Put(items)
 }
 
-// placeFlex places the children of n in rows or columns, and returns the extent of them all.
+// placeFlex positions n's flex children and returns their total content extent.
 func (p *pass) placeFlex(n *Node, clip style.Rect, room style.Size) (extent style.Size) {
 	f := newFlow(n, n.content.W, n.content.H, room, 0)
 	items := f.items()
@@ -375,8 +375,8 @@ func (p *pass) placeFlex(n *Node, clip style.Rect, room style.Size) (extent styl
 		contentMain = max(contentMain, sum)
 		contentCross = max(contentCross, crossAt+lineCross)
 		if single {
-			// A single line is as high as the container, even if an item is higher, unless it could have been several.
-			// What sticks out still counts for what can be scrolled to.
+			// A single non-wrapping line matches the container's cross size even when an item overflows;
+			// overflowing items still expand contentCross for scrolling.
 			if !f.wrap || lineCross < f.cross {
 				lineCross = f.cross
 			}
@@ -385,8 +385,7 @@ func (p *pass) placeFlex(n *Node, clip style.Rect, room style.Size) (extent styl
 
 		mainAt, free := 0, f.main-sum
 		if free < 0 {
-			// Items go over the end of the line, which is on the left or at the top if it is reversed. If they are to
-			// be scrolled to, they do not, since scrolling starts there.
+			// Reversed lines overflow past the start edge unless scrollable, where scrolling anchors at 0.
 			if b.reverse && !b.scrolls {
 				mainAt = free
 			}
@@ -394,7 +393,7 @@ func (p *pass) placeFlex(n *Node, clip style.Rect, room style.Size) (extent styl
 		}
 		along := justify
 		if b.reverse && justify == style.SpaceBetween && len(line) == 1 {
-			along = style.End // There is nothing to be apart from, so it goes to the start, which is there.
+			along = style.End // A single SpaceBetween item aligns to the main start (the end edge when reversed).
 		}
 		for k := range line {
 			it := &line[k]
@@ -427,8 +426,7 @@ func (p *pass) placeFlex(n *Node, clip style.Rect, room style.Size) (extent styl
 	return style.Size{W: contentCross, H: contentMain}
 }
 
-// sizeAcross sizes an item across the main axis. If fill is true, the line is as high as the container, and so are the
-// items that stretch.
+// sizeAcross computes an item's cross-axis size. When fill is true, stretched items expand to the container cross size.
 func (f *flow) sizeAcross(it *flexItem, fill bool) {
 	cross := it.node.look.box.axis(!f.row)
 	avail := max(0, f.cross-it.crossMargins())
@@ -446,8 +444,7 @@ func (f *flow) sizeAcross(it *flexItem, fill bool) {
 	it.cross = cross.clamp(it.cross, f.cross)
 }
 
-// roomAlong returns the most that an item could have had along the main axis: more than it has if it is as long as its
-// content.
+// roomAlong returns the maximum main-axis space available to an unflexed content-sized item.
 func (f *flow) roomAlong(it *flexItem) int {
 	if f.node.tree.roomy == 0 || !it.byContent || float64(it.main) != it.hyp {
 		return it.main
@@ -455,7 +452,7 @@ func (f *flow) roomAlong(it *flexItem) int {
 	return max(it.main, it.node.look.box.axis(f.row).clamp(max(0, f.mainRoom-it.margins()), f.main))
 }
 
-// itemRoom returns the most that the box of an item could have had.
+// itemRoom returns the maximum offered size for an item's box.
 func (f *flow) itemRoom(it *flexItem) style.Size {
 	main, cross := f.roomAlong(it), it.cross
 	if f.node.tree.roomy > 0 && !it.settled {
@@ -468,7 +465,7 @@ func (f *flow) itemRoom(it *flexItem) style.Size {
 	return style.Size{W: cross, H: main}
 }
 
-// heightWhenFlexed returns the height of an item of a row at the width that it has grown or shrunk to.
+// heightWhenFlexed returns a row item's height at its resolved main width.
 func (it *flexItem) heightWhenFlexed(availW, availH int, mode measureMode) (h int, dependsH bool, widths widthRange) {
 	ch := it.node
 	b := &ch.look.box
@@ -486,8 +483,8 @@ func (it *flexItem) heightWhenFlexed(availW, availH int, mode measureMode) (h in
 	return h, dependsH, widths
 }
 
-// measureFlex measures the children of n in rows or columns inside a content box of maxW by maxH. If definite is true,
-// maxW is the width of that. Border and padding of n take extraW cells of its width.
+// measureFlex measures n's flex children within a content box of maxW by maxH cells.
+// When definite is true, maxW is the exact content width; extraW is n's horizontal border and padding.
 func (n *Node) measureFlex(maxW, maxH, extraW int, definite bool, mode measureMode) measurement {
 	f := newFlow(n, maxW, maxH, style.Size{W: maxW, H: maxH}, mode)
 	m := flexMeasure{flow: &f, maxW: maxW, maxH: maxH, definite: definite, widths: anyWidth}
@@ -508,7 +505,7 @@ func (n *Node) measureFlex(maxW, maxH, extraW int, definite bool, mode measureMo
 	return m.total(extraW)
 }
 
-// flexMeasure adds up the sizes of the items of a flow.
+// flexMeasure accumulates intrinsic size measurements for a flex container.
 type flexMeasure struct {
 	*flow
 	maxW, maxH int
@@ -521,13 +518,13 @@ type flexMeasure struct {
 	sumHyp   float64
 	maxCross int
 	grows    bool
-	hasBasis bool // An item has a basis, or takes up a fraction of a cell, which depends on the others.
+	hasBasis bool // True if any item has an explicit flex basis or fractional hypothetical size.
 
-	line struct { // The line that items are added to, if they wrap.
+	line struct { // Current wrapped line being accumulated.
 		main, cross, count int
 		hyp                float64
 	}
-	widest, stacked int // Of the lines before it: the longest, and the cells across all of them.
+	widest, stacked int // Longest completed line and cumulative cross size of prior lines.
 }
 
 func (m *flexMeasure) add(ch *Node) {
@@ -540,8 +537,7 @@ func (m *flexMeasure) add(ch *Node) {
 		it := f.item(ch)
 		hyp = it.hyp
 		m.hasBasis = m.hasBasis || hyp != math.Trunc(hyp)
-		// The layout never makes an item of a row narrower than its automatic minimum, so it has the height that goes
-		// with that if there is less space.
+		// Row items never shrink below their automatic minimum width, so re-measure height at that width.
 		if least := roundCells(it.minMain); f.row && w < least {
 			var d bool
 			w = least
@@ -578,7 +574,7 @@ func (m *flexMeasure) add(ch *Node) {
 	}
 }
 
-// measureItem returns the size of ch before it grows or shrinks.
+// measureItem returns ch's unflexed width and height.
 func (m *flexMeasure) measureItem(ch *Node, mode measureMode) (w, h int) {
 	f, x := m.flow, &ch.look.box.x
 	mH := x.margins()
@@ -636,7 +632,7 @@ func (m *flexMeasure) addToLine(main, cross int, hyp float64) {
 	m.line.count++
 }
 
-// lineWidth returns the width that the content box has if its content is w cells wide.
+// lineWidth returns the clamped content box width for content of width w.
 func (m *flexMeasure) lineWidth(w, extraW int) int {
 	if m.definite {
 		return m.maxW
@@ -645,7 +641,7 @@ func (m *flexMeasure) lineWidth(w, extraW int) int {
 	return max(0, x.clamp(w+extraW, 0)-extraW)
 }
 
-// total returns the size of all items together.
+// total finalizes the combined measurement of all accumulated flex items.
 func (m *flexMeasure) total(extraW int) measurement {
 	f := m.flow
 	depends := func(d bool) { m.dependsH = m.dependsH || d }
@@ -703,8 +699,7 @@ func (m *flexMeasure) total(extraW int) measurement {
 	return measurement{main, cross, m.dependsH || f.dependsH, m.widths}
 }
 
-// stretchColumn returns the length of a column of sum cells whose items stretch to width, which is what its widest item
-// has made of it.
+// stretchColumn returns the adjusted height of a column after stretching auto-width items to width.
 func (f *flow) stretchColumn(width, sum int) (length int, dependsH bool) {
 	if width > f.cross {
 		return sum, false
@@ -729,16 +724,15 @@ func (f *flow) stretchColumn(width, sum int) (length int, dependsH bool) {
 	return length, dependsH
 }
 
-// basisLength returns the length, without the gaps, of a line of items some of which have a basis. In it each item has
-// space for its content, if it can get there from its basis by growing or shrinking. The container has cross cells
-// across the line.
+// basisLength computes the gap-excluded main length of a line containing flex-basis items
+// so each item can grow or shrink from its basis to fit its content given cross cells across.
 func (f flow) basisLength(cross int) (length int, dependsH bool) {
 	f.cross, f.crossRoom = cross, cross
 	defer func() { dependsH = dependsH || f.dependsH }()
 	pooled := f.items()
 	defer putItems(pooled)
 	items := *pooled
-	// What an item takes of the free space for each unit of its factor.
+	// Largest required free-space delta per unit flex factor.
 	share, grow := math.Inf(-1), 0.0
 	for i := range items {
 		it := &items[i]
@@ -785,7 +779,7 @@ func (f flow) basisLength(cross int) (length int, dependsH bool) {
 		}
 		length += round.take(within(main, it.minMain, it.maxMain)) + it.margins()
 	}
-	// Items whose factors do not add up to 1 do not shrink that far.
+	// When total flex factors are below 1, items may not shrink to the computed length; fall back to hypothetical sizes.
 	f.resolveLengths(items, length+(len(items)-1)*f.mainGap)
 	laid := 0
 	for i := range items {
@@ -801,7 +795,7 @@ func (f flow) basisLength(cross int) (length int, dependsH bool) {
 	return length, dependsH
 }
 
-// flexedHeight returns the height of a row whose lines are width cells long.
+// flexedHeight returns the total height of a row container after flexing its lines to width cells.
 func (f *flow) flexedHeight(width int) (h int, dependsH bool, widths widthRange) {
 	items := f.items()
 	defer putItems(items)

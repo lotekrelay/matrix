@@ -1,4 +1,4 @@
-// Package kitty is the terminal's side of the Kitty graphics protocol.
+// Package kitty simulates the terminal side of the Kitty graphics protocol.
 package kitty
 
 import (
@@ -21,13 +21,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Dialect is a terminal whose reading of the Kitty graphics protocol a [Sim] follows.
+// Dialect selects the terminal behavior that a [Sim] emulates for the Kitty graphics protocol.
 type Dialect uint8
 
 // Kitty graphics dialects.
 const (
-	Kitty   Dialect = iota // Kitty itself.
-	Konsole                // Konsole, which has one store for all screens.
+	Kitty   Dialect = iota // Standard Kitty behavior.
+	Konsole                // Konsole behavior, sharing one image store across screens.
 )
 
 // String returns "kitty" or "konsole".
@@ -38,54 +38,54 @@ func (d Dialect) String() string {
 	return "kitty"
 }
 
-// Settings is where a [Sim] looks up what it acts like, and where it counts. All of it has to be set, and can be read
-// and changed at any time.
+// Settings holds the configuration and statistics pointers shared with a [Sim].
+// All fields must be non-nil; callers may read or update their values between calls.
 type Settings struct {
-	Dialect *Dialect     // Terminal that it acts like.
-	Cell    *image.Point // Size of a cell in pixels.
-	Stats   *Stats       // What it has counted.
+	Dialect *Dialect     // Target terminal dialect.
+	Cell    *image.Point // Cell dimensions in pixels.
+	Stats   *Stats       // Protocol statistics counters.
 }
 
-// Sim is the terminal's side of the Kitty graphics protocol. It finds output that breaks the protocol.
+// Sim simulates the terminal side of the Kitty graphics protocol and records protocol violations.
 type Sim struct {
 	Settings
 
 	cursor    style.Point
-	saved     style.Point // What DECSC has saved.
-	savedMain style.Point // The cursor of the main screen while the alternate one is on.
+	saved     style.Point // Cursor position saved by DECSC.
+	savedMain style.Point // Main screen cursor saved while on the alternate screen.
 	margins   *margins
-	screens   [2]screen // The main and the alternate screen.
+	screens   [2]screen // Index 0 is the main screen; index 1 is the alternate screen.
 	alt       bool
-	shared    map[uint32]*picture // The one store of Konsole.
-	upload    *upload             // The image that is still being sent.
-	partial   string              // Start of an escape sequence that the next Feed goes on with.
+	shared    map[uint32]*picture // Shared image store used by Konsole.
+	upload    *upload             // In-progress multi-chunk image upload.
+	partial   string              // Incomplete escape sequence carried over to the next Feed call.
 	replies   strings.Builder
-	broken    []string // What has broken the protocol.
+	broken    []string // Recorded protocol violations.
 
-	inSync  bool           // Whether a synchronized update is open.
-	synced  bool           // Whether this Feed had any.
-	atStart map[int64]bool // IDs of the placements that were there when the frame began.
-	gapped  map[int64]bool // Those of them that are gone by now.
-	vacated []*placed      // Placements that were there when the frame began and have left their place empty.
+	inSync  bool           // Inside a synchronized update (DEC mode 2026).
+	synced  bool           // Current Feed call saw a DEC mode 2026 toggle.
+	atStart map[int64]bool // Placement IDs present when the current frame started.
+	gapped  map[int64]bool // Placement IDs from atStart deleted during the current frame.
+	vacated []*placed      // Frame-start placements whose rect became unoccupied during the frame.
 }
 
-// Placement is an image where a [Sim] shows it.
+// Placement describes an image currently placed on a [Sim] screen.
 type Placement struct {
-	ImageID     uint32          // ID of the image.
-	PlacementID int64           // ID of the placement, or 0 or -1 if it has none.
-	Rect        style.Rect      // Cells that it covers.
-	ZIndex      int32           // Place in front of or behind text and other images.
-	Source      image.Rectangle // Part of the image that shows, in pixels.
-	ImageSize   image.Point     // Size of the whole image, in pixels.
-	Pix         []byte          // Pixels of the whole image, four bytes to each.
+	ImageID     uint32          // Uploaded image ID.
+	PlacementID int64           // Placement ID, or 0 (Kitty) / -1 (Konsole) when unset.
+	Rect        style.Rect      // Cell rectangle covered by the placement.
+	ZIndex      int32           // Stacking order relative to text and other placements.
+	Source      image.Rectangle // Cropped source region of the image in pixels.
+	ImageSize   image.Point     // Full image dimensions in pixels.
+	Pix         []byte          // Full image pixels in non-premultiplied RGBA order (4 bytes per pixel).
 }
 
-// Pixels returns the part of the image that shows.
+// Pixels returns the cropped pixel region shown by p.
 func (p Placement) Pixels() *graphics.Framebuffer {
 	return Crop(p.Pix, p.ImageSize, p.Source)
 }
 
-// Crop returns the part source of the image with the pixels pix.
+// Crop extracts the source sub-rectangle from an RGBA pixel buffer of the given image size.
 func Crop(pix []byte, size image.Point, source image.Rectangle) *graphics.Framebuffer {
 	out := graphics.NewFramebuffer(source.Dx(), source.Dy())
 	whole := image.NRGBA{Pix: pix, Stride: size.X * 4, Rect: image.Rectangle{Max: size}}
@@ -96,7 +96,7 @@ func Crop(pix []byte, size image.Point, source image.Rectangle) *graphics.Frameb
 	return out
 }
 
-// Stats is what a [Sim] has counted.
+// Stats records protocol operation counts and peak resource usage observed by a [Sim].
 type Stats struct {
 	Uploads           int
 	CompressedUploads int
@@ -116,7 +116,7 @@ type Stats struct {
 	PeakPlacements    int
 }
 
-// New returns a blank simulator with settings, of which it sets the size of a cell.
+// New returns a new [Sim] configured with settings and initializes settings.Cell to 8x16 pixels.
 func New(settings Settings) *Sim {
 	*settings.Cell = image.Pt(8, 16)
 	s := &Sim{
@@ -131,7 +131,7 @@ func New(settings Settings) *Sim {
 	return s
 }
 
-// Feed has s take in raw.
+// Feed parses terminal output raw and updates s.
 func (s *Sim) Feed(raw string) {
 	s.synced = false
 	if !s.inSync {
@@ -174,7 +174,7 @@ func (s *Sim) Feed(raw string) {
 	}
 }
 
-// Err returns everything that has broken the protocol so far, or nil.
+// Err returns all protocol violations recorded so far, or nil if none occurred.
 func (s *Sim) Err() error {
 	if len(s.broken) == 0 {
 		return nil
@@ -182,7 +182,7 @@ func (s *Sim) Err() error {
 	return errors.New(strings.Join(s.broken, "\n"))
 }
 
-// Require fails the test if there is an error, and says in which phase of it.
+// Require fails tb if s has recorded any protocol violations, labeling the failure with phase.
 func (s *Sim) Require(tb sim.TB, phase string) {
 	tb.Helper()
 	if err := s.Err(); err != nil {
@@ -190,19 +190,19 @@ func (s *Sim) Require(tb sim.TB, phase string) {
 	}
 }
 
-// TakeReplies returns what the terminal has answered since the last call.
+// TakeReplies returns and clears all terminal replies generated since the last call.
 func (s *Sim) TakeReplies() string {
 	replies := s.replies.String()
 	s.replies.Reset()
 	return replies
 }
 
-// AltScreen reports whether the alternate screen is on.
+// AltScreen reports whether the alternate screen buffer is active.
 func (s *Sim) AltScreen() bool {
 	return s.alt
 }
 
-// PlacementsAs returns the images on the screen of s, from the back to the front, each as what as makes of it.
+// PlacementsAs returns the active screen's placements from back to front, transformed by as.
 func PlacementsAs[P any](s *Sim, as func(Placement) P) []P {
 	shown := s.screen().placements
 	out := make([]P, len(shown))
@@ -212,7 +212,7 @@ func PlacementsAs[P any](s *Sim, as func(Placement) P) []P {
 	return out
 }
 
-// Shown returns the images on the screen as text that does not depend on the dialect, to compare two simulators by.
+// Shown returns a sorted, dialect-independent summary of the active screen's placements for comparing simulators.
 func (s *Sim) Shown() []string {
 	shown := s.screen().placements
 	out := make([]string, len(shown))
@@ -226,12 +226,12 @@ func (s *Sim) Shown() []string {
 	return out
 }
 
-// StoredImages returns how many images the terminal keeps.
+// StoredImages returns the number of images currently in the active store.
 func (s *Sim) StoredImages() int {
 	return len(s.store())
 }
 
-// StoredBytes returns how many bytes their pixels take up.
+// StoredBytes returns the total RGBA pixel byte size of all images in the active store.
 func (s *Sim) StoredBytes() int {
 	n := 0
 	for _, img := range s.store() {
@@ -240,36 +240,36 @@ func (s *Sim) StoredBytes() int {
 	return n
 }
 
-// maxSide is the most pixels that an image can be wide or high in Kitty.
+// maxSide is the maximum image width or height in pixels allowed by Kitty.
 const maxSide = 10000
 
 type picture struct {
 	size image.Point
-	pix  []byte // Four bytes to a pixel, not premultiplied.
+	pix  []byte // Non-premultiplied RGBA, 4 bytes per pixel.
 }
 
-// upload is an image of which not all chunks have arrived.
+// upload accumulates chunks of an in-progress image transfer.
 type upload struct {
 	keys keySet
 	data []byte
-	wire int // Bytes as they were sent.
+	wire int // Base64 payload bytes received on the wire.
 }
 
 type screen struct {
-	placements []*placed // From the back to the front.
+	placements []*placed // Ordered from back to front by ZIndex.
 	images     map[uint32]*picture
 }
 
 type placed struct {
 	Placement
-	atStart bool // Whether it was there when the frame began.
+	atStart bool // Present when the current frame began.
 }
 
-// margins are the first and the last row that scroll. The simulator does not know how high the screen is, so
-// without margins it does not know when the screen scrolls either.
+// margins defines the inclusive top and bottom rows of the scroll region.
+// Because Sim does not track screen height, implicit scrolling only occurs when margins are set.
 type margins struct{ top, bottom int }
 
-// keySet are the control keys of a graphics command.
+// keySet maps single-byte Kitty graphics control keys to their raw values.
 type keySet map[byte]string
 
 func (s *Sim) screen() *screen {
@@ -290,7 +290,7 @@ func (s *Sim) violate(format string, args ...any) {
 	s.broken = append(s.broken, fmt.Sprintf(format, args...))
 }
 
-// reply answers a command, unless its key q asks for silence.
+// reply appends a Kitty protocol response unless suppressed by the q control key.
 func (s *Sim) reply(keys keySet, id uint32, placement int64, message string) {
 	failed := message != "OK"
 	if keys['q'] == "2" || keys['q'] == "1" && !failed {
@@ -406,7 +406,6 @@ func (s *Sim) csi(params string, final byte) {
 	}
 }
 
-// setMode turns a private mode on or off.
 func (s *Sim) setMode(mode string, on bool) {
 	switch mode {
 	case "2026":
@@ -426,8 +425,8 @@ func (s *Sim) setMode(mode string, on bool) {
 	}
 }
 
-// scroll moves the placements up by n rows, or down if n is negative. With margins these are only the ones between
-// them, of which the part that leaves is cut off.
+// scroll shifts placements up by n rows (or down if n is negative).
+// When scroll margins are active, only placements within the margins move and any clipped portion is cropped.
 func (s *Sim) scroll(n int) {
 	screen := s.screen()
 	screen.placements = slices.DeleteFunc(screen.placements, func(p *placed) bool {
@@ -510,7 +509,6 @@ func (s *Sim) endFrame(count bool) {
 	}
 }
 
-// command carries out a graphics command.
 func (s *Sim) command(cmd string) {
 	header, payload, _ := strings.Cut(cmd, ";")
 	keys := make(keySet)
@@ -553,7 +551,7 @@ func (s *Sim) command(cmd string) {
 	}
 }
 
-// addChunk adds a chunk to the upload, and finishes it unless more follow.
+// addChunk appends a base64 payload chunk to the active upload and finalizes it when more is false.
 func (s *Sim) addChunk(payload string, more bool) {
 	if len(payload) > 4096 {
 		s.violate("base64 chunk of %d bytes exceeds the 4096 byte limit", len(payload))
@@ -574,7 +572,8 @@ func (s *Sim) addChunk(payload string, more bool) {
 	}
 }
 
-// id returns the value of a key that holds an ID, or 0. Konsole reads them as signed numbers.
+// id parses a positive 31-bit integer ID for key, returning 0 if unset or invalid.
+// IDs are limited to 31 bits because Konsole parses them as signed int32.
 func (s *Sim) id(keys keySet, key byte) uint32 {
 	v := keys[key]
 	if v == "" {
@@ -588,7 +587,6 @@ func (s *Sim) id(keys keySet, key byte) uint32 {
 	return uint32(n)
 }
 
-// number returns the value of a key, or 0.
 func (s *Sim) number(keys keySet, key byte) int {
 	v := keys[key]
 	if v == "" {
@@ -602,7 +600,6 @@ func (s *Sim) number(keys keySet, key byte) int {
 	return int(n)
 }
 
-// finish stores an image that has arrived.
 func (s *Sim) finish(upload *upload) {
 	keys := upload.keys
 	id := s.id(keys, 'i')
@@ -644,7 +641,6 @@ func (s *Sim) finish(upload *upload) {
 	s.reply(keys, id, 0, "OK")
 }
 
-// decode returns the image that upload carries, or false if there is something wrong with it.
 func (s *Sim) decode(id uint32, upload *upload) (*picture, bool) {
 	keys, data := upload.keys, upload.data
 	depth := 4
@@ -697,7 +693,6 @@ func inflate(data []byte) ([]byte, error) {
 	return io.ReadAll(r)
 }
 
-// place shows a stored image at the cursor.
 func (s *Sim) place(keys keySet, id uint32) {
 	s.Stats.Puts++
 	placement := int64(0)
@@ -768,7 +763,6 @@ func (s *Sim) place(keys keySet, id uint32) {
 	s.reply(keys, id, placement, "OK")
 }
 
-// placementID returns the value of key p.
 func (s *Sim) placementID(keys keySet) (id int64, ok bool) {
 	n, err := strconv.ParseUint(keys['p'], 10, 31)
 	if err != nil {
@@ -778,7 +772,6 @@ func (s *Sim) placementID(keys keySet) (id int64, ok bool) {
 	return int64(n), true
 }
 
-// crop returns the part of img that keys choose, or false if it is not inside of the image.
 func (s *Sim) crop(keys keySet, id uint32, img *picture) (source image.Rectangle, ok bool) {
 	x, y, w, h := s.number(keys, 'x'), s.number(keys, 'y'), s.number(keys, 'w'), s.number(keys, 'h')
 	if w == 0 {
@@ -795,7 +788,7 @@ func (s *Sim) crop(keys keySet, id uint32, img *picture) (source image.Rectangle
 	return image.Rect(x, y, x+w, y+h), true
 }
 
-// cells returns the cells that an image of the given size in pixels covers.
+// cells computes the cell dimensions for a placement from explicit c/r keys or pixel size.
 func (s *Sim) cells(keys keySet, size image.Point) style.Size {
 	cell := image.Pt(max(s.Cell.X, 1), max(s.Cell.Y, 1))
 	cols, rows := s.number(keys, 'c'), s.number(keys, 'r')
@@ -815,7 +808,7 @@ func divideUp(a, b int) int {
 	return max((a+b-1)/b, 1)
 }
 
-// findGap finds out whether p brings back what this frame has taken away. The terminal may draw in between.
+// findGap checks whether p recreates a placement deleted earlier in the same frame, which can cause visible flicker.
 func (s *Sim) findGap(p *placed) {
 	id := p.PlacementID
 	if id > 0 && s.atStart[id] {
@@ -835,7 +828,7 @@ func (s *Sim) findGap(p *placed) {
 	}
 }
 
-// dropCovered removes the placements without an ID that others without one cover, as Konsole does.
+// dropCovered removes unnumbered placements completely covered by higher unnumbered placements, matching Konsole.
 func (s *Sim) dropCovered() {
 	screen := s.screen()
 	var cover []style.Rect
@@ -853,7 +846,7 @@ func (s *Sim) dropCovered() {
 	}
 }
 
-// isCovered reports whether every cell of r is in one of cover.
+// isCovered reports whether every cell in r falls within at least one rectangle in cover.
 func isCovered(r style.Rect, cover []style.Rect) bool {
 	for y := r.Y; y < r.Bottom(); y++ {
 		for x := r.X; x < r.Right(); x++ {
@@ -866,7 +859,7 @@ func isCovered(r style.Rect, cover []style.Rect) bool {
 	return true
 }
 
-// noteRemoved remembers what a placement that has just been removed leaves behind, for [Sim.findGap].
+// noteRemoved records removed frame-start placements so [Sim.findGap] can detect flicker-prone recreations.
 func (s *Sim) noteRemoved(p *placed) {
 	if !p.atStart {
 		return
@@ -883,7 +876,6 @@ func (s *Sim) noteRemoved(p *placed) {
 
 func anyPlacement(*placed) bool { return true }
 
-// removeWhere removes the placements that match from the screen.
 func (s *Sim) removeWhere(match func(*placed) bool) {
 	screen := s.screen()
 	var removed []*placed
@@ -899,7 +891,7 @@ func (s *Sim) removeWhere(match func(*placed) bool) {
 	}
 }
 
-// delete removes placements. In Kitty, an upper-case selector frees the images that have none left as well.
+// delete removes matching placements. Under Kitty, uppercase selectors also free stored images with no remaining placements.
 func (s *Sim) delete(keys keySet) {
 	s.Stats.Deletes++
 	selector := keys['d']
@@ -940,7 +932,7 @@ func (s *Sim) delete(keys keySet) {
 	}
 }
 
-// isSixel reports whether a DCS sequence is a Sixel image: a q after nothing but numbers.
+// isSixel reports whether a DCS body introduces a Sixel image (optional numeric parameters followed by 'q').
 func isSixel(body string) bool {
 	return strings.HasPrefix(strings.TrimLeft(body, "0123456789;"), "q")
 }

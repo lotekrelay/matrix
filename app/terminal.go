@@ -13,119 +13,130 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Errors of a terminal.
+// Terminal sentinel errors.
 var (
-	ErrNoClipboard   = errors.New("app: terminal has no clipboard access")    // The terminal cannot write to the clipboard.
-	ErrInputSignaled = errors.New("app: input ended by a termination signal") // A signal has ended the input.
+	ErrNoClipboard   = errors.New("app: terminal has no clipboard access")    // Terminal does not support clipboard writes.
+	ErrInputSignaled = errors.New("app: input ended by a termination signal") // Input stream interrupted by a termination signal.
 )
 
-// Terminal is what a [Root] runs on. These methods are enough: the root does everything else with escape sequences. A
-// terminal that has a better way can implement [CapabilityNegotiator], [ModeSetter], [TerminalReleaser], [EventReader]
-// and [ClipboardAccess] as well.
+// Terminal is the underlying I/O device used by a [Root]. By default, the root
+// drives all other terminal features with escape sequences. Implementations may
+// optionally implement [CapabilityNegotiator], [ModeSetter],
+// [TerminalReleaser], [EventReader], or [ClipboardAccess] to override those
+// mechanisms directly.
 type Terminal interface {
 	io.ReadWriteCloser
-	EnterRaw() error                    // Lets input through as it is typed.
-	Restore() error                     // Undoes EnterRaw.
-	Size() (style.Size, error)          // Returns the size in cells.
-	ResizeCh() <-chan event.ResizeEvent // Returns a channel for every new size.
+	EnterRaw() error                    // Switches the terminal into raw input mode.
+	Restore() error                     // Restores the terminal state saved before EnterRaw.
+	Size() (style.Size, error)          // Returns the current terminal dimensions in cells.
+	ResizeCh() <-chan event.ResizeEvent // Returns a channel that emits resize events.
 }
 
-// NewTerminal returns a terminal that reads from in and writes to out. If one of them is an [os.File] of a terminal, it
-// is used in raw mode and for the size. With others, such as those of an SSH session, the size is that in [Options]
-// until a [event.ResizeEvent] is dispatched.
+// NewTerminal wraps in and out as a [Terminal]. If either is a TTY [*os.File],
+// NewTerminal uses it for raw mode and size queries. For non-TTY streams (such
+// as SSH sessions), the size comes from [Options.Size] until an
+// [event.ResizeEvent] is dispatched.
 func NewTerminal(in io.Reader, out io.Writer) (Terminal, error) {
 	return session.NewTTY[Capabilities, Modes](in, out, ErrInputSignaled)
 }
 
-// CapabilityNegotiator is a [Terminal] that knows by itself what it can do.
+// CapabilityNegotiator is an optional interface implemented by a [Terminal]
+// that reports and accepts terminal capabilities directly.
 type CapabilityNegotiator interface {
 	Capabilities() Capabilities
-	ApplyCapabilities(Capabilities) // Is called with what the root has found out.
+	ApplyCapabilities(Capabilities) // Receives the final detected capabilities from the root.
 }
 
-// ModeSetter is a [Terminal] that enters and leaves its modes by itself.
+// ModeSetter is an optional interface implemented by a [Terminal] that manages
+// terminal modes directly instead of via escape sequences.
 type ModeSetter interface {
-	SetModes(Modes) // Is called before EnterRaw and for every change. Everything in Modes is set.
+	SetModes(Modes) // Called before EnterRaw and on every mode change with fully resolved modes.
 }
 
-// TerminalReleaser is a [Terminal] that another program can use in between.
+// TerminalReleaser is an optional interface implemented by a [Terminal] that
+// supports temporarily yielding control to another process (see [App.Exec] and
+// [App.Suspend]).
 type TerminalReleaser interface {
 	PauseInput()
 	ResumeInput()
 	TTYFiles() (in, out *os.File)
 }
 
-// EventReader is a [Terminal] with input that is not bytes.
+// EventReader is an optional interface implemented by a [Terminal] that
+// supplies pre-parsed events instead of raw byte streams.
 type EventReader interface {
 	ReadEvents() []event.Event
 }
 
-// ClipboardAccess is a [Terminal] with a clipboard of its own.
+// ClipboardAccess is an optional interface implemented by a [Terminal] that
+// provides native clipboard access instead of OSC 52.
 type ClipboardAccess interface {
 	ReadClipboard() (string, error)
 	WriteClipboard(text string) error
 }
 
-// ColorProfile is which colors a terminal can show. For any other it shows the nearest one.
+// ColorProfile specifies the color depth supported by a terminal. Unsupported
+// colors are quantized to the nearest representable color.
 type ColorProfile uint8
 
-// Color profiles.
+// Supported terminal color profiles.
 const (
-	ProfileAuto      ColorProfile = iota // Not set: whatever is found out.
-	ProfileTrueColor                     // All colors.
-	ProfileANSI256                       // 256 colors.
-	ProfileANSI16                        // The 16 colors of its palette.
-	ProfileNone                          // No colors, but bold and the like.
-	ProfilePlain                         // Text without any escape sequences.
+	ProfileAuto      ColorProfile = iota // Use the detected terminal color profile.
+	ProfileTrueColor                     // 24-bit RGB color.
+	ProfileANSI256                       // 256-color palette.
+	ProfileANSI16                        // Standard 16-color ANSI palette.
+	ProfileNone                          // No color; text attributes such as bold still apply.
+	ProfilePlain                         // Plain text with no escape sequences.
 )
 
-// Capabilities is what a terminal can do.
+// Capabilities describes the features and environment detected for a terminal.
 type Capabilities struct {
-	ColorProfile      ColorProfile // Colors it can show.
-	SyncOutput        bool         // Synchronized output, DEC mode 2026.
-	UnicodeCore       bool         // Grapheme clustering, DEC mode 2027.
-	KittyKeyboard     bool         // Kitty keyboard protocol.
-	KittyGraphics     bool         // Kitty graphics protocol.
-	ITerm2Graphics    bool         // iTerm2 inline images.
-	Sixel             bool         // Sixel graphics.
-	RoundedCaps       bool         // Glyphs for round ends.
-	MouseSGR          bool         // Mouse coordinates past column 223, SGR 1006.
-	MouseShapes       bool         // Shapes of the mouse pointer, OSC 22.
-	OSC52             bool         // Clipboard, OSC 52.
-	OSC8              bool         // Hyperlinks, OSC 8.
-	ColorSchemeNotify bool         // Reports when it turns dark or light, DEC mode 2031.
-	GraphicsPinned    bool         // The environment decided on the graphics protocol.
-	SyncHold          bool         // Needs synchronized output kept open between frames.
-	ColorKeyedGlyphs  bool         // Draws a glyph anew for every pair of colors.
-	NoInput           bool         // There is no input, so it cannot be asked anything.
+	ColorProfile      ColorProfile // Supported color depth.
+	SyncOutput        bool         // Synchronized output (DEC mode 2026).
+	UnicodeCore       bool         // Grapheme clustering (DEC mode 2027).
+	KittyKeyboard     bool         // Kitty keyboard protocol support.
+	KittyGraphics     bool         // Kitty graphics protocol support.
+	ITerm2Graphics    bool         // iTerm2 inline image protocol support.
+	Sixel             bool         // Sixel graphics support.
+	RoundedCaps       bool         // Supports rounded cap glyphs.
+	MouseSGR          bool         // Extended mouse coordinates past column 223 (SGR 1006).
+	MouseShapes       bool         // Pointer cursor shapes (OSC 22).
+	OSC52             bool         // Clipboard access (OSC 52).
+	OSC8              bool         // Terminal hyperlinks (OSC 8).
+	ColorSchemeNotify bool         // Light/dark color scheme change notifications (DEC mode 2031).
+	GraphicsPinned    bool         // Graphics protocol explicitly selected by the environment.
+	SyncHold          bool         // Requires synchronized output to remain active between frames.
+	ColorKeyedGlyphs  bool         // Renders glyphs separately for each foreground/background color pair.
+	NoInput           bool         // Terminal has no input stream, so capability queries cannot be sent.
 
-	Foreground style.Color  // Its own foreground, if that is known.
-	Background style.Color  // Its own background, if that is known.
-	Scheme     style.Scheme // Whether the background is dark or light, if that is known.
-	Cell       image.Point  // Size of a cell in pixels, if that is known.
+	Foreground style.Color  // Terminal default foreground color, if known.
+	Background style.Color  // Terminal default background color, if known.
+	Scheme     style.Scheme // Terminal light or dark scheme, if known.
+	Cell       image.Point  // Cell dimensions in pixels, if known.
 
-	Name     string // Name that it gives itself.
-	Probed   bool   // It has answered when it was asked what it can do.
-	InVSCode bool   // It is the one in VS Code.
-	InTmux   bool   // The program runs in tmux.
-	InScreen bool   // The program runs in GNU Screen.
-	InSSH    bool   // The program runs in an SSH session.
+	Name     string // Terminal name reported by the terminal.
+	Probed   bool   // True if the terminal responded to capability probes.
+	InVSCode bool   // True when running inside the VS Code integrated terminal.
+	InTmux   bool   // True when running inside tmux.
+	InScreen bool   // True when running inside GNU Screen.
+	InSSH    bool   // True when running inside an SSH session.
 }
 
-// SupportsPixels reports whether the terminal can show images.
+// SupportsPixels reports whether the terminal supports Pixel Mode image
+// protocols.
 func (c Capabilities) SupportsPixels() bool {
 	return session.CapsOf(c).Pixels()
 }
 
-// DetectCapabilities returns what can be told about a terminal from env, or from the environment of the process if env
-// is nil.
+// DetectCapabilities infers terminal capabilities from env, or from the current
+// process environment if env is nil.
 func DetectCapabilities(env []string) Capabilities {
 	return session.CapsAs[Capabilities](session.Detect(env))
 }
 
-// Clock is the time that a [Root] runs on.
+// Clock provides time and scheduling primitives for a [Root].
 type Clock interface {
 	Now() time.Time
-	AfterFunc(d time.Duration, fn func()) state.Cleanup // Calls fn once.
-	Every(d time.Duration, fn func()) state.Cleanup     // Calls fn again and again.
+	AfterFunc(d time.Duration, fn func()) state.Cleanup // Schedules fn once after d.
+	Every(d time.Duration, fn func()) state.Cleanup     // Schedules fn repeatedly every d.
 }

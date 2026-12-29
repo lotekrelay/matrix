@@ -9,8 +9,9 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// An axis takes a row for a label every tickRows rows, up to maxTicks of them. It shows if there are minTickRows rows,
-// and if its labels take up no more than one part in axisShare of the width.
+// Axis layout thresholds: place at most maxTicks labels spaced by tickRows,
+// and show the axis only when the chart is at least minTickRows tall and the
+// axis margin uses at most 1/axisShare of the total width.
 const (
 	tickRows    = 3
 	maxTicks    = 5
@@ -18,24 +19,25 @@ const (
 	axisShare   = 6
 )
 
-// dotRows is how many rows of dots a cell has.
+// dotRows is the number of vertical subpixel dot rows per terminal cell.
 const dotRows = 4
 
-// scale is how a series lies in a number of cells: an axis on the left, if there is room for one, and the line on the
-// right. The values at the ticks are those in the middle of their rows, which is where a label is read.
+// scale describes the cell layout of a chart: an optional left y-axis margin
+// and the remaining plot area on the right. Tick values correspond to the
+// vertical midpoint of their rows.
 type scale struct {
-	size   style.Size // All cells, with the axis.
-	margin int        // Columns of the axis, or 0 without one.
+	size   style.Size // total chart size in cells, including the axis margin
+	margin int        // axis width in columns, or 0 when the axis is hidden
 	ticks  []tick
 }
 
-// tick is a label on an axis.
+// tick is a single y-axis label placed at a cell row.
 type tick struct {
 	row   int
 	label string
 }
 
-// scaleIn returns the scale of s in size cells.
+// scaleIn computes the axis layout and tick labels for s within size cells.
 func (s *series) scaleIn(size style.Size) scale {
 	c := scale{size: size}
 	if size.H < minTickRows || s.lo > s.hi {
@@ -47,7 +49,7 @@ func (s *series) scaleIn(size style.Size) scale {
 	}
 	ticks, widest := make([]tick, count), 0
 	for i := range ticks {
-		row, down := size.H/2, 0.5 // The line through equal values is in this row.
+		row, down := size.H/2, 0.5 // Center the single tick when all values are equal.
 		if count > 1 {
 			row = i * (size.H - 1) / (count - 1)
 			down = float64(row) / float64(size.H-1)
@@ -61,11 +63,12 @@ func (s *series) scaleIn(size style.Size) scale {
 	return c
 }
 
-// chart returns the cells that the line is in, next to the axis.
+// chart returns the plot area dimensions excluding the left axis margin.
 func (c *scale) chart() style.Size { return style.Size{W: c.size.W - c.margin, H: c.size.H} }
 
-// inset returns how many of all rows of dots stay empty above and below the line. With an axis that is half a cell, so
-// that both ends of the range are level with their labels.
+// inset returns the vertical margin reserved above and below the line out of
+// dots total vertical units. When an axis is shown, half a cell is reserved at
+// each end so the series extrema align with the top and bottom tick labels.
 func (c *scale) inset(dots int) int {
 	if c.margin == 0 {
 		return 0
@@ -73,13 +76,15 @@ func (c *scale) inset(dots int) int {
 	return dots / (2 * c.size.H)
 }
 
-// The values beyond which a number is written with an exponent, and the digits it has then.
+// Scientific notation thresholds: values with magnitude >= largeValue or
+// requiring more than maxDigits decimal places switch to %g formatting.
 const (
 	largeValue = 1e7
 	maxDigits  = 6
 )
 
-// decimals returns how many decimals tell the values along the axis apart, or false if that takes an exponent.
+// decimals returns the number of decimal places needed to distinguish axis tick
+// values, or ok=false when scientific notation should be used instead.
 func (s *series) decimals() (n int, ok bool) {
 	most := max(math.Abs(s.lo), math.Abs(s.hi))
 	if most >= largeValue {
@@ -95,7 +100,7 @@ func (s *series) decimals() (n int, ok bool) {
 	return n, n <= maxDigits
 }
 
-// label returns v as the axis has it, with the same decimals as all others.
+// label formats v as an axis tick using consistent precision across all ticks.
 func (s *series) label(v float64) string {
 	n, ok := s.decimals()
 	if !ok {
@@ -104,7 +109,8 @@ func (s *series) label(v float64) string {
 	return unsigned(strconv.FormatFloat(v, 'f', n, 64))
 }
 
-// reading returns v as the cursor has it, with more digits than the axis but none that say nothing.
+// reading formats v for the cursor readout with extra precision and trailing
+// zeros trimmed.
 func (s *series) reading(v float64) string {
 	const more = 2
 	n, ok := s.decimals()
@@ -115,7 +121,7 @@ func (s *series) reading(v float64) string {
 	return unsigned(strings.TrimSuffix(strings.TrimRight(out, "0"), "."))
 }
 
-// unsigned returns number without a minus if it is zero.
+// unsigned strips a leading minus sign from formatted zero values (such as "-0.0").
 func unsigned(number string) string {
 	if strings.Trim(number, "-0.") == "" {
 		return strings.TrimPrefix(number, "-")
@@ -123,17 +129,18 @@ func unsigned(number string) string {
 	return number
 }
 
-// cursor is where the cursor is in the cells of a chart.
+// cursor holds the cell-space placement of a chart cursor and its readout.
 type cursor struct {
 	shown bool
-	x     int         // Column of the guide.
-	y     int         // Row of the point, if there is one.
-	gap   bool        // There is no value here, and so no point.
-	label string      // What to read there, or "" if there is no room for it.
-	at    style.Point // Where the label begins.
+	x     int         // chart-relative column of the vertical guide
+	y     int         // chart-relative row of the data point
+	gap   bool        // true when the selected value is non-finite
+	label string      // formatted readout text, or "" if it does not fit
+	at    style.Point // chart-relative origin of label
 }
 
-// cursorAt returns the cursor on value i, with the word gap in place of a value where there is none.
+// cursorAt computes cursor placement for value index i within c, displaying gap
+// when the value is non-finite.
 func (s *series) cursorAt(i int, c *scale, gap string) cursor {
 	room := c.chart()
 	if i < 0 || i >= len(s.values) || room.Empty() {
@@ -150,7 +157,7 @@ func (s *series) cursorAt(i int, c *scale, gap string) cursor {
 	switch {
 	case width > room.W || room.H == 1 && 2*width > room.W:
 		k.label = ""
-	case room.H == 1: // Next to the point, on the side that has more room.
+	case room.H == 1: // Place the label beside the point on whichever side has more space.
 		if k.at.X = k.x + 1; k.x >= room.W/2 {
 			k.at.X = k.x - width
 		}
@@ -167,7 +174,7 @@ func (s *series) cursorAt(i int, c *scale, gap string) cursor {
 	return k
 }
 
-// indexAt returns the value whose cursor is in column x of a chart that is width cells wide, or the one nearest to it.
+// indexAt returns the value index nearest to chart column x in a plot of width cells.
 func (s *series) indexAt(x, width int) int {
 	last := len(s.values) - 1
 	switch {
@@ -176,6 +183,6 @@ func (s *series) indexAt(x, width int) int {
 	case x >= width-1:
 		return last
 	}
-	// The cursor is in one of the two columns of dots in a cell. This is the middle between them.
+	// Map from the midpoint of cell x's two subpixel dot columns back to a value index.
 	return int(math.Round((float64(x)*2 + 0.5) / float64(width*2-1) * float64(last)))
 }

@@ -6,17 +6,20 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// Node is anything that a component can return or take as a child. A nil Node shows nothing.
+// Node represents any renderable value returned by a component or passed as a
+// child. A nil Node renders nothing.
 type Node interface {
 	node() *fiber.Elem
 }
 
-// Element describes something to show: a component and its props. It never changes once it is made.
+// Element is an immutable description of a component, its props, and its
+// children.
 type Element struct {
 	e fiber.Elem
 }
 
-// Key returns e with an identity among its siblings, so that its state stays with it when they are reordered.
+// Key returns a copy of e tagged with key so reconciliation preserves component
+// state across sibling reorders.
 func (e *Element) Key(key string) *Element {
 	if e == nil {
 		return nil
@@ -27,8 +30,8 @@ func (e *Element) Key(key string) *Element {
 	return k
 }
 
-// Memo returns e such that it renders again only if its props or its children differ from those of the last time, or if
-// something it uses has changed.
+// Memo returns a copy of e that skips re-rendering unless its props, children,
+// or subscribed state sources change.
 func (e *Element) Memo() *Element {
 	if e == nil {
 		return nil
@@ -46,10 +49,12 @@ func (e *Element) node() *fiber.Elem {
 	return &e.e
 }
 
-// New returns an element of the component that render is. Two elements are of the same component if both the function
-// and the type of its props are the same.
+// New constructs an [Element] for the component function render with props and
+// optional children. Two elements share component identity when both render and
+// the concrete type P match.
 //
-// It is for components with type parameters, which cannot be kept in a variable. For all others there is component.New.
+// Use New for generic components whose functions cannot be stored in a package
+// variable. For non-generic components, use component.New.
 //
 //	func Picker[T comparable](props PickerProps[T]) *element.Element {
 //		return element.New(renderPicker[T], props)
@@ -60,33 +65,35 @@ func New[P any](render func(c *state.Ctx, props P) Node, props P, children ...No
 	return e
 }
 
-// Children returns the children that the component was given.
+// Children returns the child nodes passed to the currently rendering component.
 func Children(c *state.Ctx) []Node {
 	return fiber.Children[Node](usable.Render(c))
 }
 
-// Each returns what render makes of each item, with its key as the key.
+// Each maps items through render, keying each resulting element with key(item).
 func Each[T any](items []T, key func(item T) string, render func(i int, item T) Node) *Element {
 	e := new(Element)
 	fiber.MakeEach(&e.e, e, items, key, render, Node.node)
 	return e
 }
 
-// Provide sets the value of context for children.
+// Provide supplies value for context to all descendants in children.
 func Provide[T any](context *state.Context[T], value T, children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{Kind: fiber.KindProvider, Type: context, Props: value}, children, Node.node)
 	return e
 }
 
-// Fragment joins children into one element without a box around them.
+// Fragment groups children into a single [Element] without introducing a
+// container node.
 func Fragment(children ...Node) *Element {
 	e := new(Element)
 	fiber.Make(&e.e, e, fiber.Elem{Kind: fiber.KindFragment}, children, Node.node)
 	return e
 }
 
-// FragmentWithRef is [Fragment] with a handle on the elements that children put on the screen.
+// FragmentWithRef creates a [Fragment] and attaches ref to a [FragmentHandle]
+// covering its mounted host elements.
 func FragmentWithRef(ref state.Ref[FragmentHandle], children ...Node) *Element {
 	attach := fiber.Attacher(ref, func(f *fiber.Fiber) FragmentHandle { return FragmentHandle{f} })
 	e := new(Element)

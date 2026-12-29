@@ -1,23 +1,24 @@
-// Package app runs a tree in a terminal. It is to components what the browser is to React: the window, the document,
-// the clipboard and the console.
+// Package app runs a Matrix component tree in a terminal and exposes the host
+// environment: window configuration, viewport, focus, clipboard, notifications,
+// and console output.
 //
 //	err := app.Run(ctx, counter(), nil)
 //
-// What a component can read about its surroundings is something to [state.Use]:
+// Components read terminal state via [state.Use]:
 //
 //	th := state.Use(c, app.Theme)
 //	wide := state.Use(c, state.Select(app.Viewport, func(s style.Size) bool { return s.W >= 100 }))
 //
-// What it can do to them are the methods of [App], which it gets as state.Use(c, app.Current).
+// Imperative host operations live on [App], retrieved with state.Use(c, app.Current).
 //
-// Where the browser has something, the terminal has it too:
+// Browser API equivalents:
 //
 //	createRoot, root.render             CreateRoot, Root.Render
 //	prerender                           RenderString, Fprint
-//	renderToString                      the same, with a context that has ended
+//	renderToString                      RenderString, Fprint with a canceled context
 //	use(browser())                      state.Use(c, app.Live)
 //	<title>, <meta name="theme-color">  Window
-//	innerWidth, matchMedia              Viewport, and style.When for styles
+//	innerWidth, matchMedia              Viewport, style.When
 //	hasFocus, activeElement             WindowFocused, ActiveElement
 //	getElementById                      App.Find
 //	window.addEventListener             UseEvents

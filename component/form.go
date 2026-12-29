@@ -8,15 +8,15 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// FormProps are the props of a [Form].
+// FormProps configures a [Form].
 type FormProps[T any] struct {
 	Field[T]
-	Ref    state.Ref[FormHandle]                     // Gets hold of the form while it is mounted.
-	Action func(ctx context.Context, value T) error  // Runs as a [state.Action] with the value that is submitted.
-	Render func(value state.Binding[T]) element.Node // Returns the content of the form, with controls for the fields of value.
+	Ref    state.Ref[FormHandle]                     // Receives a [FormHandle] while the form is mounted.
+	Action func(ctx context.Context, value T) error  // Runs as a [state.Action] with the submitted value.
+	Render func(value state.Binding[T]) element.Node // Builds the form body, binding child controls to fields of value.
 }
 
-// Form edits a value of type T, usually a struct, with a control for each of its fields:
+// Form manages editing, validation, and submission for a value of type T (typically a struct):
 //
 //	component.Form(component.FormProps[Login]{
 //		Action: logIn,
@@ -30,12 +30,12 @@ type FormProps[T any] struct {
 //		},
 //	})
 //
-// Enter in a control submits it, and so does a [Button] with Submit. If something is wrong with a value, its control
-// gets the focus instead. While the Action runs it cannot be submitted again.
+// Pressing Enter in a control or clicking a [Button] with Submit set triggers submission. If validation fails, focus
+// moves to the first invalid control. Duplicate submissions are ignored while Action is running.
 //
-// An error of the Action does not go to an ErrorBoundary, which would take away what the user has typed. It shows as
-// the error of the form, and is part of [FormStatus]. Without an error, a form that keeps its own value starts over from
-// its default.
+// Errors returned by Action are surfaced as the form's error and exposed via [FormStatus] rather than propagating to an
+// ErrorBoundary, preserving user input. On a successful submission, a form managing its own value resets to its initial
+// value.
 func Form[T any](props FormProps[T]) *element.Element {
 	return widget.Form(widget.FormProps[T]{
 		Field: widget.Field[T]{
@@ -46,30 +46,31 @@ func Form[T any](props FormProps[T]) *element.Element {
 	})
 }
 
-// FormHandle is a mounted [Form]. The zero handle does nothing.
+// FormHandle provides programmatic control over a mounted [Form]. Its zero value is a no-op.
 type FormHandle struct {
 	*element.Host
 }
 
-// Submit submits the form.
+// Submit triggers validation and submission of the form.
 func (h FormHandle) Submit() {
 	widget.SubmitForm(h.Host)
 }
 
-// Reset has a form that keeps its own value start over from its default. While its Action runs, it does so after that.
+// Reset restores a form managing its own value to its initial value. If Action is currently running, the reset runs
+// once it completes.
 func (h FormHandle) Reset() {
 	widget.ResetForm(h.Host)
 }
 
-// FormState is what a component inside of a [Form] can know about it.
+// FormState reports the current state of an enclosing [Form].
 type FormState struct {
 	FormHandle
-	Pending bool  // The Action is running.
-	Invalid bool  // Something is wrong with a value.
-	Err     error // Error of the last Action.
+	Pending bool  // Action is currently running.
+	Invalid bool  // One or more fields failed validation.
+	Err     error // Error returned by the most recent Action.
 }
 
-// FormStatus is the state of the form around a component: state.Use(c, component.FormStatus).
+// FormStatus yields the [FormState] of the enclosing [Form] via state.Use(c, component.FormStatus).
 var FormStatus state.Usable[FormState] = widget.FormStatus(
 	func(host *element.Host, pending, invalid bool, err error) FormState {
 		return FormState{FormHandle: FormHandle{host}, Pending: pending, Invalid: invalid, Err: err}

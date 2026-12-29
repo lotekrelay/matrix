@@ -13,11 +13,11 @@ import (
 
 const (
 	maxLabelLength = 999
-	maxParens      = 32 // Most parentheses around each other in the address of a link.
+	maxParens      = 32 // Maximum nesting depth of parentheses in a link destination.
 )
 
-// Resolve returns the address that a link or image leads to from the document at base. It is address itself if that is
-// absolute or leads to a place in the document, or if base is empty.
+// Resolve resolves address against the document's base URL.
+// It returns address unchanged if base is empty, address is absolute or a fragment, or either URL fails to parse.
 func Resolve(base, address string) string {
 	if base == "" || address == "" || address[0] == '#' {
 		return address
@@ -33,8 +33,8 @@ func Resolve(base, address string) string {
 	return from.ResolveReference(ref).String()
 }
 
-// newLink returns the link to address, without the address if it has control characters in it, which could end the
-// escape sequence that a terminal reads it from.
+// newLink creates a [Link], clearing address if it contains control characters
+// that could break out of a terminal hyperlink escape sequence.
 func newLink(address, title string) *Link {
 	if !ansi.IsClean(address, "") {
 		address = ""
@@ -42,18 +42,18 @@ func newLink(address, title string) *Link {
 	return &Link{URL: address, Title: title}
 }
 
-// definition gives the link that a label stands for.
+// definition maps a normalized reference label to its [Link].
 type definition struct {
 	label string
 	link  *Link
 }
 
-// parseDefinition returns the link definition that s starts with, and its length with the line break after it. If s is
-// unfinished, so can be the definition, which has no label then if its address is not there yet.
+// parseDefinition parses a link reference definition at the start of s and returns its byte length including the trailing newline.
+// When unfinished is true, a partial definition at the end of s succeeds with an empty label until its destination completes.
 func parseDefinition(s string, unfinished bool) (def definition, size int, ok bool) {
 	length := scanLabel(s)
 	if length == 0 || length >= len(s) || s[length] != ':' || s[1] == '^' {
-		return definition{}, 0, false // A caret makes it a footnote, whose text is to be shown.
+		return definition{}, 0, false // Footnote labels ([^...]) remain visible text.
 	}
 	label := normalizeLabel(s[1 : length-1])
 	if label == "" {
@@ -89,7 +89,7 @@ func parseDefinition(s string, unfinished bool) (def definition, size int, ok bo
 	return definition{label, newLink(address, "")}, size, ok
 }
 
-// scanLabel returns the length of the label in brackets that s starts with, or 0.
+// scanLabel returns the byte length of a bracketed link label at the start of s, or 0.
 func scanLabel(s string) int {
 	if s == "" || s[0] != '[' {
 		return 0
@@ -107,18 +107,18 @@ func scanLabel(s string) int {
 	return 0
 }
 
-// normalizeLabel returns the label in the form that labels are compared in. It is empty if the label is not valid.
+// normalizeLabel collapses whitespace and case-folds s for CommonMark label matching, returning "" if invalid.
 func normalizeLabel(s string) string {
 	if len(s) > maxLabelLength {
 		return ""
 	}
-	// Lower case alone tells some letters apart that upper case does not, and the other way around.
+	// Round-trip through lower/upper/lower to approximate Unicode case folding (plus ß -> ss).
 	s = strings.ToLower(strings.ToUpper(strings.ToLower(strings.Join(strings.Fields(s), " "))))
 	return strings.ReplaceAll(s, "ß", "ss")
 }
 
-// scanAddress returns the address of a link at i, and where it ends. If there is none, end is where that is certain,
-// which is the end of s if more of it could make it one.
+// scanAddress parses a link destination starting at s[i] and returns the unescaped URL and end offset.
+// When ok is false, end is the offset where parsing failed, or len(s) if additional streaming input could complete it.
 func scanAddress(s string, i int) (address string, end int, ok bool) {
 	if i < len(s) && s[i] == '<' {
 		for end = i + 1; end < len(s); end++ {
@@ -158,7 +158,7 @@ scan:
 	return unescape(s[i:end]), end, true
 }
 
-// scanTitle returns the title of a link at i, and where it ends, as [scanAddress] does.
+// scanTitle parses a quoted or parenthesized link title at s[i], using the same end-offset convention as [scanAddress].
 func scanTitle(s string, i int) (title string, end int, ok bool) {
 	if i == len(s) {
 		return "", i, false
@@ -186,7 +186,7 @@ func scanTitle(s string, i int) (title string, end int, ok bool) {
 	return "", len(s), false
 }
 
-// scanTarget returns the address and title in parentheses at i, and where they end, as [scanAddress] does.
+// scanTarget parses a parenthesized inline link target at s[i], using the same end-offset convention as [scanAddress].
 func scanTarget(s string, i int) (link *Link, end int, ok bool) {
 	start := skipSpace(s, i+1)
 	address, end, ok := scanAddress(s, start)
@@ -207,12 +207,12 @@ func scanTarget(s string, i int) (link *Link, end int, ok bool) {
 	return newLink(address, title), next + 1, true
 }
 
-// isPunctuation reports whether b is a character that a backslash can go before.
+// isPunctuation reports whether b is an ASCII punctuation character escapable with a backslash.
 func isPunctuation(b byte) bool {
 	return b > ' ' && b < 0x7f && !isLetter(b) && !isDigit(b)
 }
 
-// unescape returns s with its backslash escapes and character references replaced by what they stand for.
+// unescape decodes backslash punctuation escapes and HTML character references in s.
 func unescape(s string) string {
 	if strings.IndexByte(s, '\\') < 0 && strings.IndexByte(s, '&') < 0 {
 		return s
@@ -238,8 +238,8 @@ func unescape(s string) string {
 	return sb.String()
 }
 
-// parseReference returns the text of the character reference that s starts with, such as &amp; or &#39;, and its
-// length, which is 0 if there is none.
+// parseReference decodes an HTML character reference (such as &amp; or &#39;) at the start of s.
+// It returns the decoded text and bytes consumed, or size 0 if none matches.
 func parseReference(s string) (text string, size int) {
 	const maxNameLength = 32
 	end := strings.IndexByte(s[:min(len(s), maxNameLength+2)], ';')
@@ -253,7 +253,7 @@ func parseReference(s string) (text string, size int) {
 				return "", 0
 			}
 		}
-		// Some names are also read without the semicolon, or as the start of a longer one, which only HTML allows.
+		// Reject legacy HTML entities that html.UnescapeString decodes without consuming the trailing semicolon.
 		text = html.UnescapeString(s[:end+1])
 		if strings.HasSuffix(text, ";") && name != "semi" {
 			return "", 0

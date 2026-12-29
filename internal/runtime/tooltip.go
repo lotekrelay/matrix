@@ -8,26 +8,27 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// tooltipStyle is what a tooltip looks like: a small box above the page, with the room around its text that any box
-// has. Its padding is also the least space between its text and the edge of the screen.
+// tooltipStyle defines the elevated panel appearance for tooltip overlays.
 var tooltipStyle = style.Style{
 	Padding: style.XY(1, 0), Border: style.Border{Frame: style.FramePad},
 	Surface: style.Surface{Material: style.Panel, Elevation: 3, Shadow: style.On},
 }
 
-// Columns and rows that the border and the padding of a tooltip take up.
+// Horizontal and vertical cell counts consumed by tooltip border and padding.
 const (
 	tooltipAcross = 4
 	tooltipDown   = 2
 )
 
-// maxTooltip is how many columns the text of a tooltip can have.
+// maxTooltip is the maximum text width of a tooltip in columns.
 const maxTooltip = 60
 
-// capShare is how much of the color of its text the cap of a key takes on over the tooltip.
+// capShare is the blend factor used to tint shortcut keycaps against the
+// tooltip surface background.
 const capShare = 0.14
 
-// overlays returns what is drawn above the tree.
+// overlays builds any active overlay elements (such as tooltips) to paint above
+// the DOM tree.
 func (r *Root) overlays() []paint.Overlay {
 	tip, shown := r.events.Tooltip()
 	if !shown {
@@ -41,7 +42,7 @@ func (r *Root) overlays() []paint.Overlay {
 	for i, line := range lines {
 		spans, width := []text.Span{{Text: line}}, text.Width(line)
 		if tip.Key != "" && i == len(lines)-1 {
-			// The key that does the same stands after what the tooltip says, on a cap as a key has one.
+			// Append the shortcut key as a styled keycap after the final line.
 			fill, ink, _ := theme.Paint(tooltipStyle.Surface, 0)
 			key := " " + event.KeyName(tip.Key) + " "
 			spans = append(spans, text.Span{Text: "  "},
@@ -59,8 +60,9 @@ func (r *Root) overlays() []paint.Overlay {
 	return []paint.Overlay{o}
 }
 
-// beside returns where a box of the given size fits next to what a tooltip is about: below it, or else above it, to its
-// right or to its left. It is false if there is no room on any side.
+// beside positions a tooltip of the given size adjacent to tip.Anchor within
+// area, trying below, above, right, and left in order. It returns ok=false if
+// the tooltip does not fit on any side.
 func beside(tip dispatch.Tooltip, size, area style.Size) (at style.Point, ok bool) {
 	a := tip.Anchor
 	middle := style.Point{

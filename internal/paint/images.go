@@ -8,32 +8,31 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ImageKind is where a terminal can show images.
+// ImageKind describes how a terminal layers pixel images relative to text cells.
 type ImageKind uint8
 
-// Kinds of images.
+// ImageKind values describing terminal image placement capabilities.
 const (
-	NoImages    ImageKind = iota // Nowhere. Everything is drawn as in Text Mode.
-	ImagesUnder                  // Under the text and over the backgrounds of its cells.
-	ImagesOver                   // Only over the cells, so that they hide text.
+	NoImages    ImageKind = iota // Images unsupported; renders everything in Text Mode.
+	ImagesUnder                  // Images render between cell backgrounds and text glyphs.
+	ImagesOver                   // Images render above cells, obscuring underlying text.
 )
 
-// sheet is the images over or under the cells of a canvas, from the back to the front. All of them are of one kind.
-//
-// Whatever is painted on the cells later goes in front of them. A background hides the images behind it, so they are
-// cut around it. Text does that only with images over the cells.
+// sheet holds the ordered list of terminal images (back to front) on a canvas.
+// Later cell fills cut or tint underlying images; later text cuts images only
+// when kind is [ImagesOver].
 type sheet struct {
 	kind   ImageKind
 	images []screen.Image
-	short  style.Rect // What of the images to place is outside of the region.
+	short  style.Rect // Union of placed images that extended beyond the active region.
 
-	changes int            // Counts up whenever an image comes, goes or changes.
-	spare   []screen.Image // Memory for the next images.
+	changes int            // Monotonic counter incremented on any image mutation.
+	spare   []screen.Image // Reusable scratch buffer for image list updates.
 	tinted  map[tintKey]tintedPixels
-	bytes   int // Of the pixels in tinted.
+	bytes   int // Total pixel bytes cached in tinted.
 }
 
-// place adds an image, as far as it is in clip.
+// place clips img to clip and appends it if it intersects the active region.
 func (c *canvas) place(img screen.Image, clip style.Rect) {
 	img, ok := img.Clip(clip.Intersect(c.whole()))
 	if !ok || img.Rect.Intersect(c.region).Empty() {
@@ -45,14 +44,14 @@ func (c *canvas) place(img screen.Image, clip style.Rect) {
 	c.changes++
 }
 
-// require has the region painted once more if r is not in it as a whole.
+// require records r for region expansion if r is not fully contained in c.region.
 func (c *canvas) require(r style.Rect) {
 	if r.Intersect(c.region) != r {
 		c.short = c.short.Union(r)
 	}
 }
 
-// touchesImage reports whether any image is in r.
+// touchesImage reports whether any active image intersects r.
 func (c *canvas) touchesImage(r style.Rect) bool {
 	for i := range c.images {
 		if !c.images[i].Rect.Intersect(r).Empty() {
@@ -62,7 +61,7 @@ func (c *canvas) touchesImage(r style.Rect) bool {
 	return false
 }
 
-// around returns r together with all images that it touches.
+// around returns the union of r with every image that intersects r.
 func (c *canvas) around(r style.Rect) style.Rect {
 	for i := range c.images {
 		if at := c.images[i].Rect; !at.Intersect(r).Empty() {
@@ -72,7 +71,7 @@ func (c *canvas) around(r style.Rect) style.Rect {
 	return r
 }
 
-// cutImages takes the images out of r.
+// cutImages subtracts r from all intersecting images.
 func (c *canvas) cutImages(r style.Rect) {
 	if len(c.images) == 0 || !c.touchesImage(r) {
 		return
@@ -90,7 +89,7 @@ func (c *canvas) swapImages(next []screen.Image) {
 	c.changes++
 }
 
-// tintImages lays tint, which lets something through, over the images in r.
+// tintImages composites translucent tint over the portions of images inside r.
 func (c *canvas) tintImages(r style.Rect, tint style.Color) {
 	if len(c.images) == 0 || !c.touchesImage(r) {
 		return
@@ -108,7 +107,7 @@ func (c *canvas) tintImages(r style.Rect, tint style.Color) {
 	c.swapImages(next)
 }
 
-// tintKey is the hash of an image, and the color over it.
+// tintKey caches a tinted framebuffer by source image hash and tint color.
 type tintKey struct {
 	hash uint64
 	tint style.Color
@@ -119,10 +118,11 @@ type tintedPixels struct {
 	hash   uint64
 }
 
-// maxTinted is how many bytes of tinted pixels are kept.
+// maxTinted caps the pixel byte size of the tinted image cache.
 const maxTinted = 32 << 20
 
-// tint returns img with tint over it. What was transparent stays that way, since the cells there have the tint as well.
+// tint blends tint over opaque pixels in img, leaving transparent pixels untouched
+// because the underlying cells receive the tint separately.
 func (c *canvas) tint(img screen.Image, tint style.Color) screen.Image {
 	key := tintKey{img.Hash, tint}
 	made, ok := c.tinted[key]

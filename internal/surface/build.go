@@ -9,14 +9,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// key tells the images of surfaces apart.
+// key uniquely identifies a cached surface imageSet.
 type key struct {
 	look   Look
 	opaque bool
-	ground uint64 // Hash of the backgrounds behind them, if they are opaque.
+	ground uint64 // Background hash when opaque is true.
 }
 
-// imageSet is the images of the parts of a surface, in the order of cut.parts.
+// imageSet holds the rendered edge framebuffers in cut.parts order.
 type imageSet [4]drawing
 
 type drawing struct {
@@ -47,8 +47,8 @@ func (s imageSet) bytes() (n int) {
 	return n
 }
 
-// Images of surfaces at rest are likely to be needed again. Those of others have a cache of their own, so that they do
-// not take the place of these.
+// Static surfaces are cached separately from animated or varied-background
+// surfaces so transient frames do not evict steady-state entries.
 var (
 	lasting = cache[key, imageSet]{limit: 64 << 20, size: imageSet.bytes}
 	passing = cache[key, imageSet]{limit: 24 << 20, size: imageSet.bytes}
@@ -56,15 +56,15 @@ var (
 
 var seed = maphash.MakeSeed()
 
-// ground is the cells behind a surface.
+// ground samples the background cells behind an opaque surface's edge images.
 type ground struct {
 	cells *graphics.Buffer
-	at    style.Point // Where the element is in them.
+	at    style.Point // Element origin in cells.
 	page  style.Color
-	even  bool   // Whether all of those behind its images have the same background.
-	hash  uint64 // The same for the same backgrounds.
+	even  bool   // True when all sampled cells share one background color.
+	hash  uint64 // Deterministic hash of the sampled cell backgrounds.
 
-	darkest, brightest [3]float64 // The least and the most of each channel.
+	darkest, brightest [3]float64 // Per-channel min and max across sampled backgrounds.
 }
 
 func newGround(cells *graphics.Buffer, at style.Point, page style.Color, parts []style.Rect) *ground {
@@ -101,12 +101,12 @@ func newGround(cells *graphics.Buffer, at style.Point, page style.Color, parts [
 	return g
 }
 
-// background returns the background of the cell at (x, y) from the corner of the element.
+// background returns the cell background at (x, y) relative to the element's top-left corner.
 func (g *ground) background(x, y int) style.Color {
 	return g.cells.At(g.at.Add(style.Point{X: x, Y: y})).BG
 }
 
-// shown returns the color that a background is seen in.
+// shown resolves bg to an opaque RGB color composited over g.page.
 func (g *ground) shown(bg style.Color) style.Color {
 	if isUnset(bg) {
 		return g.page
@@ -115,7 +115,7 @@ func (g *ground) shown(bg style.Color) style.Color {
 	return style.RGB(n.R, n.G, n.B)
 }
 
-// under returns the color behind an image in the cell at (x, y) from the corner of the element.
+// under returns the normalized RGB background at (x, y) relative to the element's top-left corner.
 func (g *ground) under(x, y int) [3]float64 {
 	if g.even {
 		return rgbOf(g.page)
@@ -123,15 +123,15 @@ func (g *ground) under(x, y int) [3]float64 {
 	return rgbOf(g.shown(g.background(x, y)))
 }
 
-// builder draws the images of a surface.
+// builder renders the edge framebuffers for a single surface.
 type builder struct {
 	look   *Look
 	cut    *cut
-	ground *ground // What is behind them, or nil if they show it through.
+	ground *ground // Sampled background cells for opaque rendering, or nil for transparent output.
 	shader *shader
 }
 
-// preparePart returns the function that draws the part of the surface in a rectangle of cells.
+// preparePart initializes rendering state and returns the per-part draw function.
 func (b *builder) preparePart() func(style.Rect) *graphics.Framebuffer {
 	if b.look.Size.H == 1 {
 		return b.drawEnd
@@ -145,14 +145,14 @@ func (b *builder) preparePart() func(style.Rect) *graphics.Framebuffer {
 	return b.drawEdge
 }
 
-// drawEdge draws a side of a surface of several rows.
+// drawEdge renders one edge strip of a multi-row surface.
 func (b *builder) drawEdge(part style.Rect) *graphics.Framebuffer {
 	s, cell, area := b.shader, b.look.Cell, b.cut.area
 	fb := graphics.NewFramebuffer(part.W*cell.X, part.H*cell.Y)
 	w, h := fb.Rect.Dx(), fb.Rect.Dy()
 	x0, y0 := (part.X-area.X)*cell.X, (part.Y-area.Y)*cell.Y
 
-	// The middle of a long side is the same all along, so one line of pixels does for it: that at from, up to to.
+	// Along a uniform middle span [from, to), render one pixel column or row and duplicate it.
 	fromX, toX, fromY, toY := w, w, h, h
 	if part.W == area.W {
 		fromX, toX = b.even(s.padX+float64(h), cell.X, w, 0, w)
@@ -189,9 +189,10 @@ func (b *builder) drawEdge(part style.Rect) *graphics.Framebuffer {
 	return fb
 }
 
-// even returns the range of pixels in the middle of a side where nothing changes along it, or n for both if there is
-// none. The side is total pixels long, and the image has n of them from start on. inwards is how far it reaches from
-// the edge of the area at most, and cell is the size of a cell along the side.
+// even returns the pixel span [from, to) along an edge strip where output is
+// uniform and can be duplicated, or (n, n) if none exists. The full side is
+// total pixels long, this strip spans n pixels starting at start, inwards is
+// the maximum distance from the area boundary, and cell is the cell size along the side.
 func (b *builder) even(inwards float64, cell, total, start, n int) (from, to int) {
 	s := b.shader
 	margin := int(math.Ceil(inwards + s.radius + s.spread + float64(cell) + 4))
@@ -202,23 +203,23 @@ func (b *builder) even(inwards float64, cell, total, start, n int) (from, to int
 	return from, to
 }
 
-// smallWidth is the most cells of a surface of one row that is a button with nothing but an icon.
+// smallWidth is the maximum cell width for a compact single-row icon button.
 const smallWidth = 3
 
-// drawEnd draws the round end of a surface of one row. It has nothing but the fill in it, so that no line shows between
-// it and the cells next to it.
+// drawEnd renders one rounded end cap of a single-row surface using only the
+// fill color so it blends cleanly into the adjacent text cells.
 func (b *builder) drawEnd(part style.Rect) *graphics.Framebuffer {
 	cell := b.look.Cell
 	fb := graphics.NewFramebuffer(cell.X, cell.Y)
 	w, h := float64(cell.X), float64(cell.Y)
 	right := part.X > 0
-	width := w * 0.90 // How much of the cell the end takes up.
+	width := w * 0.90 // Cap width within the cell.
 	if b.look.Radius == style.RadiusSM && b.look.Size.W <= smallWidth {
-		width = w * 0.55 // That makes a square.
+		width = w * 0.55 // Narrower cap to give compact icon buttons square proportions.
 	}
 	half := h / 2
 	stretch := half / max(1, width)
-	radius := h * 0.26 // Of the corners of RadiusSM, which leave a straight side between them.
+	radius := h * 0.26 // Corner radius for RadiusSM, leaving a flat vertical edge between corners.
 
 	var behind *[3]float64
 	if b.ground != nil {
@@ -228,7 +229,7 @@ func (b *builder) drawEnd(part style.Rect) *graphics.Framebuffer {
 	fill := premultiplied(b.look.Fill)
 	for y := range cell.Y {
 		for x := range cell.X {
-			// From the side where the cells begin.
+			// Measure px outward from the inner edge adjacent to the fill cells.
 			px, py := float64(x)+0.5, float64(y)+0.5-half
 			if !right {
 				px = w - px

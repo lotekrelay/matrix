@@ -10,43 +10,45 @@ import (
 	"github.com/lotekrelay/matrix/internal/tty"
 )
 
-// Message is one of these:
+// Message is a value delivered to the callback passed to [Session.Start].
+// Concrete message types are:
 //
-//   - [*event.KeyEvent], [*event.MouseEvent], [*event.WheelEvent], [*event.ClipboardEvent] for pasted text, and
-//     [input.LineFeed].
-//   - Any other [event.Event] that a terminal has among its ReadEvents.
+//   - [*event.KeyEvent], [*event.MouseEvent], [*event.WheelEvent],
+//     [*event.ClipboardEvent] (pasted text), and [input.LineFeed].
+//   - Any additional [event.Event] returned by a terminal's ReadEvents method.
 //   - [input.WindowFocus].
-//   - [*event.ResizeEvent], with the size that counts. After one that is Resumed, [Session.Resumed] is to be called
-//     and everything to be drawn anew.
-//   - [input.GraphicsReply] about an image other than [ProbeImage].
-//   - [CapsFound], [SuspendAsked], and [InputEnded] as the last one.
+//   - [*event.ResizeEvent] carrying the effective terminal size. When Resumed is
+//     true, the caller must call [Session.Resumed] and repaint from scratch.
+//   - [input.GraphicsReply] for image IDs other than [ProbeImage].
+//   - [CapsFound], [SuspendAsked], and [InputEnded] (always the final message).
 //
-// All other replies are for the session itself.
+// All other terminal protocol replies are consumed internally by the session.
 type Message = any
 
-// CapsFound says that the terminal has told something about itself, which [Session.Adopt] puts into effect.
+// CapsFound signals that new terminal capabilities arrived and can be applied with [Session.Adopt].
 type CapsFound struct{}
 
-// SuspendAsked says that a signal wants the process to stop. The program answers with [Session.SuspendAsked] within a
-// moment, or is stopped without having put its screen in order.
+// SuspendAsked signals a pending suspend request. The caller should invoke
+// [Session.SuspendAsked] promptly, or the session suspends automatically after a
+// short grace period.
 type SuspendAsked struct{}
 
-// InputEnded says that there is no more input. None is sent if the session was closed before.
+// InputEnded signals that terminal input has ended. It is not sent if the session
+// was already closed.
 type InputEnded struct {
-	Err      error // What the terminal's Read has returned.
-	Signaled bool  // It was a signal to end the process.
+	Err      error // Error returned by the terminal's Read.
+	Signaled bool  // True if Err resulted from a termination signal.
 }
 
-// chunk is what one Read has returned.
 type chunk struct {
 	data   []byte
 	at     time.Time
-	events []event.Event // What came after data.
+	events []event.Event // Structured events collected after data.
 	err    error
 }
 
-// read starts the goroutines for input: one that waits in Read, and one that parses and delivers. A program that is
-// slow to take events is so kept from missing the resizes and signals in between, and input is read while it is busy.
+// read starts a reader goroutine and a parser/delivery goroutine so blocking
+// reads stay decoupled from event delivery, resizes, and signals.
 func (s *Session) read(deliver func(Message)) {
 	chunks := make(chan chunk, 32)
 	go s.readChunks(chunks)
@@ -85,7 +87,7 @@ func (s *Session) deliver(chunks <-chan chunk, deliver func(Message)) {
 			}
 		}
 	}
-	// escape is over when the start of an escape sequence is a key by itself.
+	// Fires when an incomplete escape sequence times out as a standalone Escape key.
 	escape := time.NewTimer(input.EscapeTimeout)
 	escape.Stop()
 	defer escape.Stop()
@@ -113,7 +115,7 @@ func (s *Session) deliver(chunks <-chan chunk, deliver func(Message)) {
 			take(parser.Flush(time.Now()))
 
 		case c := <-chunks:
-			// Events beside the bytes leave the start of a sequence alone.
+			// Structured events do not disturb a pending byte-stream escape sequence.
 			if len(c.data) > 0 {
 				take(parser.Feed(c.data, c.at))
 				if parser.Pending() {
@@ -148,10 +150,10 @@ func (s *Session) deliverResize(ev event.ResizeEvent, deliver func(Message)) {
 	deliver(&ev)
 }
 
-// piped reports whether the input is a file or a pipe rather than a terminal or a connection.
+// piped reports whether input comes from a file or pipe rather than a terminal.
 func (s *Session) piped() bool { return s.dev != nil && s.dev.tty.Piped() }
 
-// receive returns what to deliver for msg, or nil if it was for the session.
+// receive handles internal protocol replies and returns the message to deliver, or nil.
 func (s *Session) receive(msg any) Message {
 	news := false
 	switch msg := msg.(type) {
@@ -176,7 +178,7 @@ func (s *Session) receive(msg any) Message {
 	return nil
 }
 
-// learn takes in what the terminal says about itself, and reports whether there is something to adopt.
+// learn feeds a capability reply to the prober and reports whether [CapsFound] should be emitted.
 func (s *Session) learn(msg any) (news bool) {
 	caps := s.Caps()
 	s.mu.Lock()
@@ -191,7 +193,7 @@ func (s *Session) learn(msg any) (news bool) {
 	return !s.probing
 }
 
-// askSuspend has the program be told that it is to stop, and reports whether it can be.
+// askSuspend queues a [SuspendAsked] notification and reports whether input delivery is still active.
 func (s *Session) askSuspend() bool {
 	select {
 	case <-s.inputDone:
@@ -202,7 +204,7 @@ func (s *Session) askSuspend() bool {
 	return true
 }
 
-// notify puts a token into ch if it has none.
+// notify performs a non-blocking send on ch.
 func notify(ch chan struct{}) {
 	select {
 	case ch <- struct{}{}:

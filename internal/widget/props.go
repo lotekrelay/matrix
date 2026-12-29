@@ -10,7 +10,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Props is component.Props, which converts to it.
+// Props mirrors component.Props and is directly convertible to it.
 type Props struct {
 	Key string
 	ID  string
@@ -38,13 +38,13 @@ type Props struct {
 	event.Listeners
 }
 
-// Dress returns p with its style laid over look, as [Dress] does it.
+// Dress returns a copy of p with p.Style merged over look via [Dress].
 func (p Props) Dress(look style.Style) Props {
 	p.Style = Dress(look, p.Style)
 	return p
 }
 
-// As returns p with role, unless it has one.
+// As returns a copy of p with Role set to role if p.Role is empty.
 func (p Props) As(role string) Props {
 	if p.Role == "" {
 		p.Role = role
@@ -52,10 +52,10 @@ func (p Props) As(role string) Props {
 	return p
 }
 
-// hostType is the identity of an element on the screen. Those of the same kind update in place whatever their name is.
+// hostType identifies host elements by [dom.Kind] so elements of the same kind reconcile in place regardless of tag.
 type hostType dom.Kind
 
-// host has all that an element on the screen consists of, in one piece of memory.
+// host bundles a host element's DOM attributes, style, and event listeners in a single allocation.
 type host struct {
 	attrs     dom.Attrs
 	style     style.Style
@@ -88,8 +88,8 @@ func newHost(kind dom.Kind, tag string, p *Props) *host {
 	return h
 }
 
-// IsWithin reports whether n is outer or in it, as elements are in each other: what a component has opened in a layer
-// of its own is in what it is declared in. Both may be nil, which is in nothing.
+// IsWithin reports whether n equals outer or descends from outer along logical
+// parents (including portal layers). It returns false if either node is nil.
 func IsWithin(n, outer *dom.Node) bool {
 	for ; n != nil; n = n.LogicalParent() {
 		if n == outer {
@@ -99,7 +99,7 @@ func IsWithin(n, outer *dom.Node) bool {
 	return false
 }
 
-// Host returns an element that lays out children. The tag is the name of its component.
+// Host returns a box host element with component name tag and children.
 func Host(tag string, p Props, children ...element.Node) *element.Element {
 	if p.Scroll != nil {
 		return Render(tag, p.Key, renderScrolled, scrolled{Props: p, tag: tag}, children...)
@@ -107,15 +107,15 @@ func Host(tag string, p Props, children ...element.Node) *element.Element {
 	return element.New(nil, newHost(dom.Box, tag, &p), children...)
 }
 
-// HostWith is [Host] for what only the attributes of a node can say. The function set completes them. It has to deal
-// with the Scroll of p by itself, as that takes a hook.
+// HostWith builds a box host element like [Host] and calls set to populate
+// low-level [dom.Attrs]. Callers must handle p.Scroll themselves because
+// scroll binding requires a hook.
 func HostWith(tag string, p Props, set func(a *dom.Attrs), children ...element.Node) *element.Element {
 	h := newHost(dom.Box, tag, &p)
 	set(&h.attrs)
 	return element.New(nil, h, children...)
 }
 
-// scrolled is the props of an element with an offset that someone else has.
 type scrolled struct {
 	Props
 	tag string
@@ -131,24 +131,25 @@ func renderScrolled(c *state.Ctx, p scrolled) element.Node {
 	}, element.Children(c)...)
 }
 
-// Urgently returns a function that runs an update which has to be on the screen before the next event is handled. The
-// wheel can turn several times in a frame, and each turn goes on from where the one before has led.
+// Urgently returns a dispatcher that commits an update as a discrete render
+// before the next input event runs (for example, so consecutive wheel ticks
+// read each prior scroll offset).
 func Urgently(c *state.Ctx) func(update func()) {
 	r := usable.Render(c)
 	root, owner := r.Root(), r.Fiber()
 	return func(update func()) { root.Discrete(owner, update) }
 }
 
-// Render returns an element of a component of the kit. The name is what it is called in stacks, and key is that of its
-// props.
+// Render builds a component element for an internal widget with stack name and reconciliation key.
 func Render[P any](
 	name, key string, render func(c *state.Ctx, props P) element.Node, props P, children ...element.Node,
 ) *element.Element {
 	return element.New(nil, component[P]{name: name, key: key, render: render, props: props}, children...)
 }
 
-// Then returns a handler that calls first, which belongs to the user, and after it then, which is what the component
-// does by itself. As with everything that Matrix does, PreventDefault keeps it from that.
+// Then chains two event handlers, calling first (the caller's handler) before
+// then (the component's default behavior). If first calls PreventDefault, then
+// is skipped.
 func Then[E event.Event](first, then func(ev E)) func(ev E) {
 	switch {
 	case first == nil:
@@ -163,11 +164,11 @@ func Then[E event.Event](first, then func(ev E)) func(ev E) {
 	}
 }
 
-// IsKey reports whether ev is key alone, without any that modifies it.
+// IsKey reports whether ev matches key with no modifier keys held.
 func IsKey(ev *event.KeyEvent, key event.Key) bool { return ev.Key == key && ev.Mod == 0 }
 
-// IsRowKey reports whether ev is one of the keys that go up and down through rows from a text field, where all others
-// are for the text.
+// IsRowKey reports whether ev is an unmodified vertical list-navigation key
+// (Up, Down, PageUp, or PageDown) safe to intercept from a text input.
 func IsRowKey(ev *event.KeyEvent) bool {
 	switch ev.Key {
 	case event.KeyUp, event.KeyDown, event.KeyPageUp, event.KeyPageDown:
@@ -176,7 +177,7 @@ func IsRowKey(ev *event.KeyEvent) bool {
 	return false
 }
 
-// Take marks ev as dealt with: nothing else is to happen because of it.
+// Take stops propagation and prevents the default action of ev.
 func Take(ev event.Event) {
 	ev.StopPropagation()
 	ev.PreventDefault()

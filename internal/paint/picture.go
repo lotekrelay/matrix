@@ -10,20 +10,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// pictureData is what is kept about a node of the kind [dom.Drawing].
+// pictureData caches rendered cell and pixel buffers for a [dom.Drawing] node.
 type pictureData struct {
 	size   style.Size
-	cell   image.Point // Size of a cell in pixels that it was fitted to.
+	cell   image.Point // Cell pixel size used when rendering.
 	cells  graphics.Buffer
-	pixels *graphics.Framebuffer // What cells shows, or nil if it was drawn in cells.
-	under  style.Color           // The background that pixels were laid over.
+	pixels *graphics.Framebuffer // Source framebuffer rasterized into cells, or nil for cell drawings.
+	under  style.Color           // Background color composited behind pixels.
 	drawn  bool
 
-	shown   screen.Image // The same as an image, for Pixel Mode.
+	shown   screen.Image // Cached Pixel Mode image.
 	painted bool
 }
 
-// drawPicture draws what a node of the kind [dom.Drawing] shows.
+// drawPicture renders a [dom.Drawing] node as a Pixel Mode image or cell mosaic.
 func (b *brush) drawPicture(n *dom.Node, in around) {
 	box, picture := n.Content(), n.Attrs().Drawing
 	b.clipTo(n.Clip().Intersect(box))
@@ -58,11 +58,12 @@ func (b *brush) drawPicture(n *dom.Node, in around) {
 	b.stamp(&kept.cells, box.Point, b.ink(textColor(in, theme), dark), dark)
 }
 
-// drawImage shows picture as an image at box. It reports false if it has no pixels, or if the terminal does not take
-// them, and has drawn nothing then.
+// drawImage renders picture as a Pixel Mode image at box. It returns false without
+// drawing if picture has no pixel source or the terminal rejects the image.
 //
-// Nothing is left in the cells for the image to be seen without. A terminal that turns out not to take it leaves a gap
-// for the one frame until [Options.Rejected] knows, which spares any other to be sent the drawing twice.
+// Underlying cells are wiped rather than populated with a cell mosaic; if the
+// terminal later reports rejection via [Options.Rejected], the next frame renders
+// in cells without paying to render both upfront.
 func (b *brush) drawImage(kept *pictureData, picture *dom.Picture, box, clip style.Rect) bool {
 	limit := maxDrawnPixels
 	switch {
@@ -96,7 +97,7 @@ func (b *brush) drawImage(kept *pictureData, picture *dom.Picture, box, clip sty
 	return true
 }
 
-// drawInto draws picture on fb, which has per pixels for each cell.
+// drawInto renders picture into fb at per pixels per cell.
 func (b *brush) drawInto(fb *graphics.Framebuffer, picture *dom.Picture, per image.Point) {
 	switch {
 	case picture.Pixels != nil:
@@ -106,8 +107,7 @@ func (b *brush) drawInto(fb *graphics.Framebuffer, picture *dom.Picture, per ima
 	}
 }
 
-// drawPixels brings kept up to date with the pixels of picture, shown as characters in size cells over the background
-// under.
+// drawPixels renders picture's pixels into kept.cells as a character mosaic over under.
 func (b *brush) drawPixels(kept *pictureData, picture *dom.Picture, size style.Size, under style.Color) {
 	if kept.drawn && kept.under == under {
 		return
@@ -128,7 +128,7 @@ func (b *brush) drawPixels(kept *pictureData, picture *dom.Picture, size style.S
 	}
 	for i := range kept.cells.Cells {
 		if cell := &kept.cells.Cells[i]; cell.BG == under {
-			cell.BG = style.NoColor // It is there already.
+			cell.BG = style.NoColor // Preserve the existing canvas background.
 		}
 	}
 }

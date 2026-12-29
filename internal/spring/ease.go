@@ -2,15 +2,15 @@ package spring
 
 import "math"
 
-// Curves of a timed movement. Their numbers are those of style.Ease.
+// Easing curve identifiers, matching the numeric values of style.Ease.
 const (
-	EaseInOut uint8 = iota // Slow at both ends.
-	EaseIn                 // Slow at the start.
-	EaseOut                // Slow at the end.
-	Linear                 // The same speed throughout.
+	EaseInOut uint8 = iota // Cubic ease-in-out.
+	EaseIn                 // Cubic ease-in.
+	EaseOut                // Cubic ease-out.
+	Linear                 // Constant rate.
 )
 
-// Ease returns how far a movement on a curve has got after the share t of its time.
+// Ease evaluates the easing curve at progress t, clamped to [0, 1].
 func Ease(curve uint8, t float64) float64 {
 	t = min(max(t, 0), 1)
 	switch curve {

@@ -1,4 +1,4 @@
-// Package raster draws on images: single pixels, shapes with smooth edges, and other images.
+// Package raster provides software rasterization for pixels, anti-aliased shapes, and scaled images.
 package raster
 
 import (
@@ -9,7 +9,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Resize makes img w by h pixels and transparent, in the memory it has if that is enough.
+// Resize resets img to a transparent w-by-h image, reusing its backing slice when capacity permits.
 func Resize(img *image.NRGBA, w, h int) {
 	if w <= 0 || h <= 0 || w > math.MaxInt/4/h {
 		w, h = 0, 0
@@ -32,14 +32,14 @@ func Clear(fb *image.NRGBA, c style.Color) {
 	}
 }
 
-// Blend lays c over the pixel at (x, y).
+// Blend alpha-composites c over the pixel at (x, y) if it lies within fb.Rect.
 func Blend(fb *image.NRGBA, x, y int, c style.Color) {
 	if (image.Point{X: x, Y: y}).In(fb.Rect) {
 		over(run(fb, x, x+1, y), channels(c))
 	}
 }
 
-// Copy makes dst a copy of img, with its top left corner at (0, 0). Without an img, dst is empty.
+// Copy copies img into dst with origin (0, 0), or empties dst if img is nil.
 func Copy(dst *image.NRGBA, img image.Image) {
 	if img == nil {
 		Resize(dst, 0, 0)
@@ -72,7 +72,7 @@ func Copy(dst *image.NRGBA, img image.Image) {
 	}
 }
 
-// copyPremultiplied fills dst from pixels whose channels are multiplied by their alpha.
+// copyPremultiplied un-premultiplies RGBA bytes from src into dst.
 func copyPremultiplied(dst, src []uint8) {
 	copy(dst, src)
 	for ; len(dst) >= 4; dst = dst[4:] {
@@ -86,7 +86,7 @@ func copyPremultiplied(dst, src []uint8) {
 	}
 }
 
-// setRun sets every pixel of pix to c.
+// setRun fills pix with repeated copies of c.
 func setRun(pix []uint8, c color.NRGBA) {
 	if len(pix) < 4 {
 		return
@@ -97,7 +97,7 @@ func setRun(pix []uint8, c color.NRGBA) {
 	}
 }
 
-// overRun lays c over every pixel of pix.
+// overRun composites c over every pixel in pix.
 func overRun(pix []uint8, c color.NRGBA) {
 	switch c.A {
 	case 0:
@@ -110,14 +110,14 @@ func overRun(pix []uint8, c color.NRGBA) {
 	}
 }
 
-// overRow lays the pixels of src over those of dst.
+// overRow composites each pixel of src over the corresponding pixel of dst.
 func overRow(dst, src []uint8) {
 	for ; len(dst) >= 4 && len(src) >= 4; dst, src = dst[4:], src[4:] {
 		over(dst, color.NRGBA{R: src[0], G: src[1], B: src[2], A: src[3]})
 	}
 }
 
-// over lays c over the first pixel of pix.
+// over composites c over the first pixel of pix using Porter-Duff source-over.
 func over(pix []uint8, c color.NRGBA) {
 	px := pix[:4:4]
 	switch {
@@ -130,7 +130,7 @@ func over(pix []uint8, c color.NRGBA) {
 		px[1] = uint8((uint32(c.G)*a + uint32(px[1])*(255-a) + 127) / 255)
 		px[2] = uint8((uint32(c.B)*a + uint32(px[2])*(255-a) + 127) / 255)
 	default:
-		// The shares of both colors in the result, in units of 1/255 alpha.
+		// Source-over weights scaled by 255.
 		top, below := uint32(c.A)*255, uint32(px[3])*uint32(255-c.A)
 		sum := top + below
 		px[0] = uint8((uint32(c.R)*top + uint32(px[0])*below + sum/2) / sum)
@@ -140,13 +140,13 @@ func over(pix []uint8, c color.NRGBA) {
 	}
 }
 
-// run returns the bytes of the pixels from x0 to x1 in row y, all of which have to be inside of fb.
+// run returns the pixel byte slice for columns [x0, x1) on row y within fb.
 func run(fb *image.NRGBA, x0, x1, y int) []uint8 {
 	off := fb.PixOffset(x0, y)
 	return fb.Pix[off : off+(x1-x0)*4]
 }
 
-// channels returns the channels of c, all zero for a color that is not set.
+// channels converts c to color.NRGBA, returning zero for [style.NoColor].
 func channels(c style.Color) color.NRGBA {
 	if c == style.NoColor {
 		return color.NRGBA{}

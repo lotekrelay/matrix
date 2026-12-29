@@ -2,7 +2,7 @@
 
 package tty
 
-// waitReadable waits until in or wake can be read.
+// waitReadable blocks until in or wake is readable.
 func waitReadable(in, wake int) (readiness, error) {
 	return pollReadable(in, wake)
 }

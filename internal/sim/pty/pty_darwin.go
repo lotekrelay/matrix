@@ -20,8 +20,8 @@ func openFiles() (master, slave *os.File, err error) {
 		err = unix.IoctlSetInt(fd, unix.TIOCPTYUNLK, 0)
 	}
 	if err == nil {
-		// Package unix has no call for this request, only others that pass a pointer on. The size of what it points
-		// to is a part of the request.
+		// x/sys/unix lacks a dedicated TIOCPTYGNAME helper; IoctlSetWinsize forwards the
+		// pointer directly, and the ioctl code already encodes the 128-byte buffer size.
 		var name [128]byte
 		if err = unix.IoctlSetWinsize(fd, unix.TIOCPTYGNAME, (*unix.Winsize)(unsafe.Pointer(&name))); err == nil {
 			slave, err = openTTYFile(unix.ByteSliceToString(name[:]))
@@ -33,7 +33,7 @@ func openFiles() (master, slave *os.File, err error) {
 	return master, slave, nil
 }
 
-// waitReadable is [pollReadable] by way of select, since poll does not support terminals on macOS.
+// waitReadable uses select instead of poll because macOS poll does not support terminal devices.
 func waitReadable(master, wake int) (hungUp bool, err error) {
 	if max(master, wake) >= unix.FD_SETSIZE {
 		return pollReadable(master, wake)

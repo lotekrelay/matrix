@@ -11,10 +11,10 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// pageSteps is how many steps a page key moves a number by.
+// pageSteps is the step multiplier for PageUp and PageDown.
 const pageSteps = 10
 
-// NumberProps is component.Number.
+// NumberProps holds numeric range and step props (component.Number).
 type NumberProps struct {
 	widget.Field[float64]
 	Min  float64
@@ -22,23 +22,23 @@ type NumberProps struct {
 	Step float64
 }
 
-// NumberInputProps are the props of a component.NumberInput.
+// NumberInputProps holds the props for component.NumberInput.
 type NumberInputProps struct {
 	NumberProps
 	Prefix string
 	Suffix string
 }
 
-// NumberInput is component.NumberInput.
+// NumberInput renders a component.NumberInput.
 func NumberInput(p NumberInputProps) *element.Element {
 	return widget.Render("NumberInput", p.Key, renderNumberInput, p)
 }
 
-// draft is a number as the user is typing it.
+// draft stores in-progress text while the user edits a number.
 type draft struct {
 	on   bool
 	text string
-	of   float64 // The value at that time. With any other, the draft is outdated.
+	of   float64 // Bound value when text was recorded; external value changes invalidate the draft.
 }
 
 func (d *draft) holds(value float64) bool {
@@ -60,7 +60,7 @@ func renderNumberInput(c *state.Ctx, p NumberInputProps) element.Node {
 	if typed.holds(value) {
 		content = typed.text
 	}
-	// put is for a value that is not being typed any longer.
+	// put commits a finalized numeric value and clears any editing draft.
 	put := func(next float64) {
 		setTyped(draft{})
 		if next != value {
@@ -69,7 +69,7 @@ func renderNumberInput(c *state.Ctx, p NumberInputProps) element.Node {
 	}
 	var f *field
 	k.Keys(func(ev *event.KeyEvent) { f.press(ev) })
-	// settle takes what was typed for what it comes to. If that is no number, the value is what it was.
+	// settle parses and clamps the current draft text, reverting to value if invalid.
 	settle := func() {
 		if !typed.on {
 			return
@@ -84,7 +84,8 @@ func renderNumberInput(c *state.Ctx, p NumberInputProps) element.Node {
 		props: k.Props.As("spinbutton"), theme: k.Theme, value: content,
 		rules: edit.Rules{Single: true, ReadOnly: k.ReadOnly}, clean: strings.TrimSpace,
 		calls: calls{accept: n.Partial, set: func(content string) {
-			// A number outside of the limits can be on the way to one that is not, so it is not a value yet.
+			// Defer committing out-of-range intermediates until blur or Enter,
+			// since typing may be heading toward an in-range value.
 			of := value
 			if at, ok := n.Parse(content); ok && at == n.Clamp(at) {
 				of = at
@@ -101,7 +102,7 @@ func renderNumberInput(c *state.Ctx, p NumberInputProps) element.Node {
 				if !p.Required || !isBlank(f.live.Value()) {
 					settle()
 				}
-				return false // The form is to have it as well.
+				return false // Let Enter propagate to submit an enclosing form.
 			case steps == 0 || k.ReadOnly:
 				return false
 			}
@@ -119,7 +120,7 @@ func renderNumberInput(c *state.Ctx, p NumberInputProps) element.Node {
 	return k.Frame(f.line("NumberInput", p.Prefix, p.Suffix, numberCells))
 }
 
-// stepsOf returns by how many steps a key moves a number that is edited as text.
+// stepsOf maps unmodified vertical and page keys to step increments.
 func stepsOf(ev *event.KeyEvent) int {
 	if ev.Mod != 0 {
 		return 0

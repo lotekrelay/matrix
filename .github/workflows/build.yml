@@ -22,15 +22,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet library
+      - name: Vet
         run: go vet ./...
 
-      - name: Test library
+      - name: Test
         run: go test -race -count=1 ./...
 
-      - name: Vet, test and build examples
-        working-directory: examples
-        run: |
-          go vet ./...
-          go test ./...
-          go build ./...
+      - name: Build
+        run: go build ./...

@@ -7,8 +7,8 @@ import (
 	"golang.org/x/text/unicode/bidi"
 )
 
-// Embedding levels of bidirectional text, as of UAX #9. Text at an even level runs left to right, and at an odd one
-// right to left. These are the levels of paragraphs.
+// Base paragraph embedding levels defined by UAX #9.
+// Even levels run left-to-right and odd levels run right-to-left.
 const (
 	LevelLTR uint8 = 0
 	LevelRTL uint8 = 1
@@ -16,8 +16,9 @@ const (
 
 const bidiMaxDepth = 125
 
-// HasRTL reports whether s has any right-to-left characters or controls for bidirectional text. Without them, a
-// left-to-right paragraph is shown in the order that it is written in.
+// HasRTL reports whether s contains any right-to-left characters or explicit
+// bidirectional control characters. When false, an LTR paragraph requires no
+// bidirectional reordering.
 func HasRTL(s string) bool {
 	for i := 0; i < len(s); {
 		if s[i] < utf8.RuneSelf {
@@ -33,12 +34,13 @@ func HasRTL(s string) bool {
 	return false
 }
 
-// BaseLevel returns the level of a paragraph whose direction is that of its first strong character (UAX #9 rules P2 and
-// P3). It is LevelLTR if there is none.
+// BaseLevel returns the paragraph embedding level determined by the first
+// strong directional character in s (UAX #9 rules P2 and P3), defaulting to
+// [LevelLTR].
 func BaseLevel(s string) uint8 { return firstStrong(s, false) }
 
-// firstStrong is [BaseLevel]. If isolated is true, s begins inside of an isolate, and only what comes before its end
-// counts.
+// firstStrong implements [BaseLevel]. When isolated is true, scanning stops at
+// the matching PDI that closes the surrounding isolate.
 func firstStrong(s string, isolated bool) uint8 {
 	depth := 0
 	for i := 0; i < len(s); {
@@ -70,8 +72,9 @@ func firstStrong(s string, isolated bool) uint8 {
 	return LevelLTR
 }
 
-// Levels returns the embedding level of every byte of s, whose paragraphs have the level base. The bytes of one
-// character have the same one, and a cluster has that of its first character.
+// Levels computes the UAX #9 embedding level for every byte in s using base as
+// the paragraph embedding level. All bytes of a rune share its level; callers
+// should index by a cluster's starting byte.
 func Levels(s string, base uint8) []uint8 {
 	levels := make([]uint8, 0, len(s))
 	for s != "" {
@@ -101,9 +104,10 @@ func Levels(s string, base uint8) []uint8 {
 	return levels
 }
 
-// VisualOrder returns the n clusters of a line in the order that they are shown in, from left to right, by their index
-// (UAX #9 rules L1 and L2). A paragraph has the level base, and at returns the first character of a cluster and the
-// level it has in its whole paragraph, not in the line alone. A cluster at an odd level is shown as [Mirror] has it.
+// VisualOrder returns indices 0..n-1 in left-to-right visual display order
+// according to UAX #9 rules L1 and L2. The callback at returns each cluster's
+// first rune and its paragraph-wide embedding level under base. Callers should
+// pass clusters at odd levels through [Mirror].
 func VisualOrder(n int, base uint8, at func(i int) (first rune, level uint8)) []int {
 	order, levels := make([]int, n), make([]uint8, n)
 	for start := 0; start < n; {
@@ -127,7 +131,8 @@ func VisualOrder(n int, base uint8, at func(i int) (first rune, level uint8)) []
 	return order
 }
 
-// reorder reverses the runs of clusters at each odd level and above. The levels are by the index in part.
+// reorder applies UAX #9 rule L2 to part, reversing contiguous runs from the
+// highest level down to the lowest odd level.
 func reorder(part []int, levels []uint8) {
 	highest, lowestOdd := uint8(0), uint8(bidiMaxDepth+2)
 	for _, i := range part {
@@ -147,8 +152,8 @@ func reorder(part []int, levels []uint8) {
 	}
 }
 
-// isTrailing reports whether a cluster that starts with r gets the level of the paragraph at the end of a line, being
-// white space or a control (UAX #9 rule L1).
+// isTrailing reports whether r resets to the paragraph base level at the end of
+// a line under UAX #9 rule L1.
 func isTrailing(r rune) bool {
 	p, _ := bidi.LookupRune(r)
 	return isBidiSpace(p.Class())
@@ -175,7 +180,8 @@ func IsParagraphSeparator(r rune) bool {
 	return false
 }
 
-// paragraphLevels returns the embedding level of every character of a single paragraph.
+// paragraphLevels returns the resolved embedding level for each rune in a
+// single paragraph.
 func paragraphLevels(text string, base uint8) []uint8 {
 	classes := make([]bidi.Class, 0, len(text))
 	hasExplicit := false
@@ -199,12 +205,12 @@ func paragraphLevels(text string, base uint8) []uint8 {
 	}
 
 	var para bidi.Paragraph
-	marked := false // text has a mark before it that forces the level of the paragraph.
+	marked := false // True when an LRM was prepended to force LTR base level.
 	if base == LevelRTL {
 		_, _ = para.SetString(text, bidi.DefaultDirection(bidi.RightToLeft))
 	} else if BaseLevel(text) == LevelRTL {
-		// The default direction leaves the level to the first strong character, so that has to be a left-to-right
-		// mark.
+		// x/text/unicode/bidi applies P2 from the first strong rune, so prepend
+		// an LRM to force an LTR base level when text starts with an RTL rune.
 		marked = true
 		_, _ = para.SetString("\u200e" + text)
 	} else {
@@ -253,8 +259,9 @@ func paragraphLevels(text string, base uint8) []uint8 {
 			levels[i] = level
 		}
 
-		// Numbers in right-to-left text have the level above it (UAX #9 rule I1), which package bidi drops where
-		// they touch another run that is left-to-right.
+		// Under UAX #9 rule I1, numbers in RTL text sit one level above the
+		// preceding odd level. x/text/unicode/bidi drops that level when they
+		// border an LTR run, so restore it here.
 		if runParity == 0 && start > 0 && levels[start-1]&1 == 1 && levels[start] < levels[start-1] {
 			limit := runEnd
 			if hasExplicit {
@@ -390,7 +397,8 @@ func level2NumericPrefix(classes []bidi.Class, prevStrongAL bool) int {
 		return 0
 	}
 
-	// Signs such as $ and % before a number are part of it (UAX #9 rule W5), but not after Arabic letters.
+	// Leading European terminators (e.g. '$', '%') attach to EN numbers under
+	// UAX #9 rule W5 unless a preceding AL rune turned EN into AN (rule W2).
 	if classes[i] == bidi.ET && !prevStrongAL {
 		j := i + 1
 		for j < n && (classes[j] == bidi.ET || classes[j] == bidi.NSM || classes[j] == bidi.BN) {
@@ -472,12 +480,13 @@ func level2NumericPrefix(classes []bidi.Class, prevStrongAL bool) int {
 	return end
 }
 
-// isBidiSpace reports whether rule L1 resets characters of class c.
+// isBidiSpace reports whether UAX #9 rule L1 resets characters of class c.
 func isBidiSpace(c bidi.Class) bool {
 	return c == bidi.WS || c == bidi.BN || isExplicitControl(c)
 }
 
-// applyRuleL1 gives tabs and the white space before them the base level.
+// applyRuleL1 resets segment separators (such as tabs) and any preceding
+// whitespace or controls to base (UAX #9 rule L1).
 func applyRuleL1(levels []uint8, classes []bidi.Class, base uint8) {
 	for i, c := range classes {
 		if c == bidi.S {
@@ -489,7 +498,8 @@ func applyRuleL1(levels []uint8, classes []bidi.Class, base uint8) {
 	}
 }
 
-// Mirror returns cluster as it is shown in right-to-left text, where brackets face the other way.
+// Mirror returns cluster with its leading rune replaced by its Unicode
+// bidirectional mirror pair (such as mirrored brackets) if one exists.
 func Mirror(cluster string) string {
 	r, size := utf8.DecodeRuneInString(cluster)
 	mirrored := mirrorRune(r)

@@ -6,36 +6,37 @@ import (
 	"runtime/debug"
 )
 
-// failure is an error on its way to an error boundary, or in one.
+// failure represents a caught render or callback error routed to an error boundary.
 type failure struct {
 	err    error
 	info   ErrorInfo
-	retry  func() // Has whatever has failed try again, or nil.
-	thrown bool   // The error is the value of something, and did not come from a panic.
+	retry  func() // Optional callback invoked when the error boundary resets.
+	thrown bool   // True for explicit errors (not unexpected panics).
 }
 
-// thrown is what a render panics with to fail in an orderly way.
+// thrown is the panic sentinel used by [Render.Throw].
 type thrown struct {
 	err   error
 	retry func()
 }
 
-// suspension is what a render panics with to wait for something.
+// suspension is the panic sentinel used by [Render.Suspend].
 type suspension struct {
-	on Waiter // Nil waits forever.
+	on Waiter // Nil suspends indefinitely.
 }
 
-// Waiter is something that a component can wait for.
+// Waiter notifies the reconciler when a suspended component can retry rendering.
 type Waiter interface {
-	// OnReady calls wake once there is a reason to render again, which can be right away. It may be called from any
-	// goroutine. A later call with the same key, which is comparable, takes the place of an earlier one.
+	// OnReady registers wake to be called once the waiter is ready, which may
+	// happen immediately and from any goroutine. A subsequent call with the
+	// same comparable key replaces the previous callback.
 	OnReady(key any, wake func())
 }
 
-// errNoSuspense is the error of a component that waits forever, where nothing can take its place.
+// errNoSuspense is thrown when a component suspends indefinitely without an enclosing Suspense boundary.
 var errNoSuspense = errors.New("state: a component needs a running program, and there is no Suspense around it")
 
-// attempt runs fn and returns its error or its panic, or nil.
+// attempt calls fn and converts any returned error or panic into a failure.
 func attempt(fn func() error) (f *failure) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -48,7 +49,8 @@ func attempt(fn func() error) (f *failure) {
 	return nil
 }
 
-// recovered returns the failure for a panic with v. It must be called while that unwinds.
+// recovered converts a recovered panic value v into a failure.
+// Must be called directly during panic unwinding so debug.Stack captures the panic frame.
 func recovered(v any) *failure {
 	if t, ok := v.(thrown); ok {
 		return &failure{err: t.err, retry: t.retry, thrown: true}
@@ -60,7 +62,7 @@ func recovered(v any) *failure {
 	return &failure{err: err, info: ErrorInfo{Stack: string(debug.Stack())}}
 }
 
-// locate notes where in the tree f comes from.
+// locate populates f's component and owner stacks from fiber at if not already set.
 func (f *failure) locate(at *Fiber) {
 	if at != nil && f.info.ComponentStack == "" {
 		f.info.ComponentStack = at.ComponentStack()
@@ -68,30 +70,32 @@ func (f *failure) locate(at *Fiber) {
 	}
 }
 
-// Suspend has the component wait until on is ready. The nearest Suspense shows its fallback in the meantime. With nil
-// it waits forever, which without a Suspense is an error. In a peek it does nothing.
+// Suspend pauses rendering until on becomes ready, causing the nearest Suspense
+// boundary to show its fallback. Passing nil suspends indefinitely and throws
+// an error if no Suspense boundary encloses the component. Suspend is a no-op
+// during a peek.
 func (r *Render) Suspend(on Waiter) {
 	if r.mode != modePeek {
 		panic(suspension{on})
 	}
 }
 
-// Throw sends err to the nearest error boundary. If that is reset, it calls retry, unless it is nil, before it renders
-// the component again. In a peek it does nothing.
+// Throw delivers err to the nearest error boundary. When the boundary resets,
+// it calls retry (if non-nil) before re-rendering. Throw is a no-op during a peek.
 func (r *Render) Throw(err error, retry func()) {
 	if r.mode != modePeek {
 		panic(thrown{err, retry})
 	}
 }
 
-// throw takes f, which comes from rendering w, to the nearest error boundary, and returns that to go on with.
+// throw routes failure f from w to the nearest enclosing error boundary and returns that boundary to resume rendering.
 func (r *Root) throw(w *work, f *failure) *work {
 	w.child = nil
 	var boundary *work
 	for p := w.node.parent; p != nil && boundary == nil; p = p.parent {
 		b := p.rendered(r.pass)
 		if b.flags&flagCapture != 0 {
-			return nil // What is around w waits for something, and is going to be rendered again.
+			return nil // An ancestor is already suspending and will discard this subtree.
 		}
 		if p.kind == KindErrorBoundary && b.failure == nil {
 			boundary = b
@@ -103,7 +107,7 @@ func (r *Root) throw(w *work, f *failure) *work {
 	}
 	switch {
 	case !f.thrown && !r.retrying:
-		// It may be gone when nothing changes in the middle of the render.
+		// Retry synchronously without yielding in case the panic came from an interrupted render.
 		r.recovered = append(r.recovered, f)
 		r.restart = true
 		return nil
@@ -117,7 +121,7 @@ func (r *Root) throw(w *work, f *failure) *work {
 	return boundary
 }
 
-// unwind goes back from w to b, which is around it, to render that anew.
+// unwind exits intermediate fibers between w and ancestor boundary b and prepares b to re-render.
 func (r *Root) unwind(w, b *work) {
 	for p := w.node.parent; p != b.node; p = p.parent {
 		r.leave(p.rendered(r.pass))
@@ -125,7 +129,7 @@ func (r *Root) unwind(w, b *work) {
 	r.recapture(b)
 }
 
-// recapture gets b ready to be rendered anew, to show a fallback.
+// recapture discards queued work from b's failed render attempt and marks b to render its fallback.
 func (r *Root) recapture(b *work) {
 	r.dropQueues(b.queueMark)
 	clear(b.deletions)
@@ -133,7 +137,7 @@ func (r *Root) recapture(b *work) {
 	b.flags = b.flags&^(flagDeletion|flagCapture) | flagCaptured
 }
 
-// route takes an error from outside of a render to the nearest error boundary around its owner.
+// route delivers an out-of-render error report to the nearest mounted error boundary above e.owner.
 func (r *Root) route(e report) {
 	e.locate(e.owner)
 	if e.owner != nil {
@@ -145,7 +149,7 @@ func (r *Root) route(e report) {
 				p.each(func(w *work) { w.failure = e.failure })
 				r.take(schedule{fiber: p, lane: syncLane})
 			} else if !e.owner.unmounted {
-				continue // It comes from the fallback.
+				continue // Error originated inside this boundary's fallback; propagate upward.
 			}
 			r.caught(p, e.failure)
 			return
@@ -156,7 +160,7 @@ func (r *Root) route(e report) {
 	}
 }
 
-// caught tells about f, which the error boundary b has caught.
+// caught notifies root and boundary error callbacks about failure f.
 func (r *Root) caught(b *Fiber, f *failure) {
 	if tell := r.config.OnCaught; tell != nil {
 		tell(f.err, f.info)
@@ -166,7 +170,7 @@ func (r *Root) caught(b *Fiber, f *failure) {
 	}
 }
 
-// die ends the root because of f.
+// die marks the root dead and reports uncaught failure f.
 func (r *Root) die(f *failure) {
 	r.dead = true
 	if r.config.OnUncaught == nil {
@@ -175,7 +179,7 @@ func (r *Root) die(f *failure) {
 	r.config.OnUncaught(f.err, f.info)
 }
 
-// resetBoundary returns the function that has the error boundary b recover from f.
+// resetBoundary returns a reset callback that clears failure f on error boundary b and schedules a re-render.
 func (r *Root) resetBoundary(b *Fiber, f *failure) func() {
 	return func() {
 		if f.retry != nil {

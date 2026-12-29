@@ -7,7 +7,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Item is component.Item.
+// Item mirrors component.Item.
 type Item struct {
 	ID          string
 	Label       string
@@ -19,7 +19,7 @@ type Item struct {
 	Disabled    bool
 }
 
-// Key returns the identity of i among the others.
+// Key returns i.ID if non-empty, or i.Label otherwise.
 func (i *Item) Key() string {
 	if i.ID != "" {
 		return i.ID
@@ -27,7 +27,7 @@ func (i *Item) Key() string {
 	return i.Label
 }
 
-// ItemShape is what component.Item looks like, with component.Icon as I.
+// ItemShape constrains types with the same struct layout as component.Item, parameterized by its icon type I.
 type ItemShape[I ~string] interface {
 	~struct {
 		ID          string
@@ -41,7 +41,7 @@ type ItemShape[I ~string] interface {
 	}
 }
 
-// ItemOf returns a component.Item as an [Item].
+// ItemOf converts a component.Item value to an [Item].
 func ItemOf[S ItemShape[I], I ~string](item S) Item {
 	i := struct {
 		ID          string
@@ -56,7 +56,7 @@ func ItemOf[S ItemShape[I], I ~string](item S) Item {
 	return Item{i.ID, i.Label, Icon(i.Icon), i.Badge, i.Description, i.Group, i.Keywords, i.Disabled}
 }
 
-// ItemAs returns i as a component.Item.
+// ItemAs converts i to a component.Item value.
 func ItemAs[S ItemShape[I], I ~string](i Item) S {
 	return S(struct {
 		ID          string
@@ -70,14 +70,14 @@ func ItemAs[S ItemShape[I], I ~string](i Item) S {
 	}{i.ID, i.Label, I(i.Icon), i.Badge, i.Description, i.Group, i.Keywords, i.Disabled})
 }
 
-// Option is a component.Choice[T], which is a C, taken apart.
+// Option unpacks a component.Choice[T] into its [Item], Value, and original Choice.
 type Option[T comparable, C any] struct {
 	Item
 	Value  T
-	Choice C // The choice itself, for functions of the user that want one.
+	Choice C // Original choice value passed back to caller callbacks.
 }
 
-// Options returns choices taken apart by the function of.
+// Options unpacks choices into a slice of [Option] values using of.
 func Options[T comparable, C any](choices []C, of func(choice C) (Item, T)) []Option[T, C] {
 	options := make([]Option[T, C], len(choices))
 	for i, choice := range choices {
@@ -88,7 +88,7 @@ func Options[T comparable, C any](choices []C, of func(choice C) (Item, T)) []Op
 	return options
 }
 
-// All returns what of makes of each item, for slices of a type of package component.
+// All maps each element of items through of, preserving a nil slice.
 func All[T, U any](items []T, of func(item T) U) []U {
 	if items == nil {
 		return nil
@@ -100,7 +100,7 @@ func All[T, U any](items []T, of func(item T) U) []U {
 	return all
 }
 
-// Entry is component.Entry[T], which converts to it if T is a type of the caller.
+// Entry mirrors component.Entry[T] and converts directly when T matches.
 type Entry[T any] struct {
 	Item    T
 	Key     string
@@ -110,7 +110,7 @@ type Entry[T any] struct {
 	Matches []text.Range
 }
 
-// EntryShape is what component.Entry[T] looks like.
+// EntryShape constrains types with the same struct layout as component.Entry[T].
 type EntryShape[T any] interface {
 	~struct {
 		Item    T
@@ -122,10 +122,10 @@ type EntryShape[T any] interface {
 	}
 }
 
-// EntryAs returns e as a component.Entry[T], for a function of the user that takes one.
+// EntryAs converts e to a component.Entry[T] value.
 func EntryAs[E EntryShape[T], T any](e Entry[T]) E { return E(e) }
 
-// Filter is component.Filter, which converts to it.
+// Filter mirrors component.Filter and is directly convertible to it.
 type Filter struct {
 	Show        bool
 	Query       state.Prop[string]
@@ -135,7 +135,7 @@ type Filter struct {
 	Loading     bool
 }
 
-// Parts is component.Parts, which converts to it.
+// Parts mirrors component.Parts and is directly convertible to it.
 type Parts struct {
 	Title    string
 	Subtitle string
@@ -144,14 +144,14 @@ type Parts struct {
 	Actions  element.Node
 }
 
-// Lines is component.Lines, which converts to it.
+// Lines mirrors component.Lines and is directly convertible to it.
 type Lines struct {
 	LineNumbers bool
 	Gutter      func(line int) element.Node
 	Highlights  func(line int, content string) []text.Range
 }
 
-// ItemHead returns the icon of i, its label in ink with matches marked, and its badge, for a row that has them.
+// ItemHead returns a fragment containing i's icon, highlighted label, and badge.
 func ItemHead(th *style.Theme, i *Item, ink style.Ink, matches []text.Range) *element.Element {
 	var icon, badge element.Node
 	if i.Icon != "" {
@@ -164,15 +164,16 @@ func ItemHead(th *style.Theme, i *Item, ink style.Ink, matches []text.Range) *el
 	return element.Fragment(icon, label, badge)
 }
 
-// ItemLine returns i in a single line: its [ItemHead], and its description at the end if there is room. It has no
-// states of its own, as [RowStyle] is for what is around it.
+// ItemLine renders i on a single row with [ItemHead] followed by a trailing
+// description from [ItemEnd]. Interactive states are left to the enclosing row
+// (see [RowStyle]).
 func ItemLine(th *style.Theme, i *Item, matches []text.Range) *element.Element {
 	return Host("Item", Props{Style: style.Style{FlexDirection: style.Row, Gap: 1, FlexGrow: 1, MinWidth: style.Zero}},
 		ItemHead(th, i, style.Ink{}, matches), ItemEnd(th, i))
 }
 
-// ItemEnd returns the description of i for the end of its row, or nil. It has what the rest leaves, so that the label
-// is not cut for it.
+// ItemEnd returns i's right-aligned description text, or nil if empty.
+// It uses FlexBasis 0 so the description truncates before compressing the label.
 func ItemEnd(th *style.Theme, i *Item) element.Node {
 	if i.Description == "" {
 		return nil

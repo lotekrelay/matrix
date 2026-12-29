@@ -7,9 +7,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Stacked returns the children of n in the order in which they are painted, those in front last: by their ZIndex, then
-// what is sticky after the others, and then in the order of the tree. Some of them may not be [Node.Shown]. The result
-// is the list of children itself if that is in this order, and otherwise it is put into buf. It must not be changed.
+// Stacked returns n's children in back-to-front paint order: sorted by ZIndex,
+// with sticky nodes after non-sticky ones, preserving tree order on ties.
+// The returned slice may include nodes for which [Node.Shown] is false.
+// If n's children are already ordered, Stacked returns the underlying slice directly;
+// otherwise it writes into buf. Callers must not modify the returned slice.
 func (n *Node) Stacked(buf []*Node) []*Node {
 	inOrder := true
 	for i := 1; i < len(n.children) && inOrder; i++ {
@@ -30,9 +32,9 @@ func compareStacking(a, b *Node) int {
 	)
 }
 
-// HitTest returns the innermost node at the cell p that the mouse can hit, or nil. It goes through the layers from the
-// top down and then to the root. A layer without anything there lets the mouse through, unless it traps the focus: then
-// the result is the container of its portal.
+// HitTest returns the deepest pointer-hittable node at cell p, or nil.
+// It searches portal layers from top to bottom before checking the root.
+// If a portal layer misses p but has FocusTrap enabled, HitTest returns the portal container.
 func (t *Tree) HitTest(p style.Point) *Node {
 	for _, layer := range slices.Backward(t.layers) {
 		if hit := layer.hit(p, false); hit != nil {
@@ -45,8 +47,8 @@ func (t *Tree) HitTest(p style.Point) *Node {
 	return t.root.hit(p, false)
 }
 
-// hit returns the innermost node in n at p. The mouse goes through n if through is true, unless its style says
-// otherwise.
+// hit returns the deepest hittable node in n's subtree at p.
+// When through is true, pointer events pass through unless overridden by PointerEvents.
 func (n *Node) hit(p style.Point, through bool) *Node {
 	if !n.laid {
 		return nil

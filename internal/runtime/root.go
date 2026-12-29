@@ -19,55 +19,55 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// defaultSize is that of a terminal that does not tell its own.
+// defaultSize is used when neither options nor the terminal provide dimensions.
 var defaultSize = style.Size{W: 80, H: 24}
 
-// Root is a tree and the terminal that it is drawn on.
+// Root owns a mounted component tree, its DOM, and its terminal session.
 type Root struct {
 	opts   Options
 	clock  Clock
-	static bool         // The tree is drawn once, and no program is running.
-	app    any          // The value of app.Current.
-	origin fiber.Origin // Where r was made, which may be inside of an action.
-	caps   session.Caps // What the terminal can do, as long as there is none to ask.
+	static bool         // True for one-shot static renders without a live loop.
+	app    any          // Value provided to the app.Current context.
+	origin fiber.Origin // Call site where the root was created.
+	caps   session.Caps // Initial terminal capabilities before a session opens.
 
 	turns
 	queue *queue
-	wake  chan struct{} // Has a token in it when there may be something to do.
-	quit  chan struct{} // Closed when the program is to end.
-	ended chan struct{} // Closed when Run is over.
+	wake  chan struct{} // Signaled when work may be ready for the loop.
+	quit  chan struct{} // Closed when the program should stop.
+	ended chan struct{} // Closed when Run exits.
 
 	quitOnce    sync.Once
 	ran         atomic.Bool
 	interrupted atomic.Bool
-	busySince   atomic.Int64 // Since when the loop has been at something, or 0.
+	busySince   atomic.Int64 // Unix nanos when the current loop tick started, or 0 when idle.
 
-	mu       sync.Mutex // Guards the fields up to the next blank line, for other goroutines.
+	mu       sync.Mutex // Guards the fields in this block across goroutines.
 	fibers   *fiber.Root
-	terminal *session.Session // Nil until the root is told how to run.
-	seed     style.Seed       // What the theme has grown from.
-	above    []printed        // What is to be printed above the frame.
-	partial  []byte           // The start of a line that was written to the console.
+	terminal *session.Session // Nil until Run or Drive opens a session.
+	seed     style.Seed       // Current theme seed.
+	above    []printed        // Output queued to print above an inline frame.
+	partial  []byte           // Incomplete console line buffered until '\n'.
 	failure  *failure
 	writeErr error
 
-	// What components can read.
+	// Reactive stores exposed to components.
 
 	viewport  *state.Store[style.Size]
-	focused   *state.Store[bool] // Whether the window has the focus.
+	focused   *state.Store[bool] // Terminal window focus state.
 	active    *state.Store[*element.Host]
 	surrounds *state.Store[surrounds]
-	lastInput atomic.Int64 // On the clock, in nanoseconds since the start.
+	lastInput atomic.Int64 // Clock offset in nanoseconds since start of the last user input.
 	start     time.Time
 
-	// What belongs to the goroutine of the root.
+	// Fields owned exclusively by the root's goroutine.
 
 	tree     *dom.Tree
 	host     *host
 	events   *dispatch.Dispatcher
 	painter  paint.Painter
 	writer   *screen.Writer
-	rejects  func(*screen.Image) bool // Whether the terminal does not take an image, for the painter to ask.
+	rejects  func(*screen.Image) bool // Reports whether the terminal rejected an image.
 	frame    screen.Frame
 	views    animations
 	windows  windows
@@ -77,37 +77,37 @@ type Root struct {
 	watchers registry[func()]
 	idlers   registry[func()]
 	pacing
-	output *output // Nil if frames are written on the spot.
+	output *output // Nil when frames are written synchronously.
 
-	printed   style.Size // Size of a tree that is drawn once.
+	printed   style.Size // Computed size for a static render.
 	inline    bool
-	rows      int  // Rows of the last layout, if that is inline.
-	unsettled bool // The tree has changed since those who want to know about that were told.
-	relayout  bool // The room for the tree is another one.
-	repaint   bool // The next frame is to be painted in full.
-	redraw    bool // There is to be a next frame, whether or not the tree has changed.
-	more      bool // The writer has held something back.
-	away      bool // Another program has the terminal.
-	drawing   bool // A frame is being made.
+	rows      int  // Row count from the last inline layout.
+	unsettled bool // Tree changed since layout watchers were last notified.
+	relayout  bool // Viewport or screen mode changed; full layout needed.
+	repaint   bool // Next frame requires a full repaint.
+	redraw    bool // Next frame should paint even if the tree did not change.
+	more      bool // Screen writer deferred remaining output to the next frame.
+	away      bool // Terminal is currently lent to another process or released.
+	drawing   bool // Reentrancy guard for draw.
 	unmounted bool
-	repairs   bool // A frame that sends images again is due already.
+	repairs   bool // An image-repair repaint timer is already scheduled.
 }
 
-// failure is why the program could not go on.
+// failure records a fatal error or panic that terminated the program.
 type failure struct {
-	value    any // What it has panicked with, or the error.
+	value    any // Recovered panic value, or err if not panicked.
 	err      error
 	info     element.ErrorInfo
 	panicked bool
 }
 
-// Errors of a root that is asked for what it cannot do.
 var (
 	errRan    = errors.New("matrix: a root can run only once")
 	errStatic = errors.New("matrix: no program is running")
 )
 
-// New returns a root that shows nothing yet. It does not touch the terminal.
+// New creates a [Root] configured with opts without opening or touching the
+// terminal.
 func New(opts Options) *Root { return newRoot(opts, opts.detect(), false) }
 
 func newRoot(opts Options, caps session.Caps, static bool) *Root {
@@ -151,7 +151,7 @@ func newRoot(opts Options, caps session.Caps, static bool) *Root {
 	return r
 }
 
-// mounted returns the root of the fibers, which it makes when it is called for the first time.
+// mounted lazily initializes and returns the underlying [*fiber.Root].
 func (r *Root) mounted() *fiber.Root {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -184,16 +184,17 @@ func told(tell func(err error, info element.ErrorInfo)) func(err error, info fib
 	return func(err error, info fiber.ErrorInfo) { tell(err, element.ErrorInfo(info)) }
 }
 
-// Of returns the root that c renders in.
+// Of returns the [Root] owning the render context c.
 func Of(c *state.Ctx) *Root { return ownerOf(usable.Render(c)) }
 
 func ownerOf(r *fiber.Render) *Root { return r.Root().Owner().(*Root) }
 
-// Self is the root as a source, to get to it from whatever can only read one, such as an app.Root.
+// Self is a [state.Usable] that resolves to the active [*Root], allowing
+// callers that only have a readable source (such as app.Root) to access it.
 var Self = usable.Func(ownerOf)
 
-// Render shows node in place of what r has shown before. In a root that is driven by hand it is on the screen when
-// this returns.
+// Render replaces the root element rendered by r with node. Under
+// [Root.Drive], Render flushes and draws before returning.
 func (r *Root) Render(node element.Node) {
 	r.mounted().Render(topOf(node))
 	if r.driven() {
@@ -201,39 +202,40 @@ func (r *Root) Render(node element.Node) {
 	}
 }
 
-// Tree returns the nodes on the screen. They belong to the goroutine of r.
+// Tree returns r's DOM tree. The tree must only be accessed on r's goroutine.
 func (r *Root) Tree() *dom.Tree { return r.tree }
 
-// Fibers returns the tree of elements.
+// Fibers returns r's fiber root, initializing it if needed.
 func (r *Root) Fibers() *fiber.Root { return r.mounted() }
 
-// Events returns what takes events through the tree and has the focus, or nil if r is only drawn once. It belongs to the
-// goroutine of r.
+// Events returns r's event dispatcher, or nil for a static root. The
+// dispatcher must only be accessed on r's goroutine.
 func (r *Root) Events() *dispatch.Dispatcher {
 	r.mounted()
 	return r.events
 }
 
-// Frame returns what was painted last. It belongs to the goroutine of r, and is good until the next frame.
+// Frame returns the most recently painted frame. It must only be accessed on
+// r's goroutine and remains valid until the next frame is painted.
 func (r *Root) Frame() *screen.Frame { return &r.frame }
 
-// Screen returns a copy of what the terminal shows.
+// Screen returns a snapshot of the current screen buffer.
 func (r *Root) Screen() *graphics.Buffer { return r.writer.Screen() }
 
-// Clock returns the clock that r runs on.
+// Clock returns the [Clock] used by r.
 func (r *Root) Clock() Clock { return r.clock }
 
-// Static reports whether the tree is only drawn once, with no program running.
+// Static reports whether r was created for a one-shot static render.
 func (r *Root) Static() bool { return r.static }
 
-// device returns the terminal, or nil if there is none yet, or never will be.
+// device returns the active terminal session, or nil if none is open.
 func (r *Root) device() *session.Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.terminal
 }
 
-// Caps returns what the terminal can do.
+// Caps returns the terminal's current capabilities.
 func (r *Root) Caps() session.Caps {
 	if s := r.device(); s != nil {
 		return s.Caps()
@@ -241,7 +243,7 @@ func (r *Root) Caps() session.Caps {
 	return r.caps
 }
 
-// shownCaps is Caps with the colors that the windows give the terminal.
+// shownCaps returns terminal capabilities with active [Window] color overrides applied.
 func (r *Root) shownCaps() session.Caps {
 	if s := r.device(); s != nil {
 		return s.ShownCaps()
@@ -249,7 +251,7 @@ func (r *Root) shownCaps() session.Caps {
 	return r.Caps()
 }
 
-// stopped reports whether the program is to end.
+// stopped reports whether shutdown has been requested.
 func (r *Root) stopped() bool {
 	select {
 	case <-r.quit:
@@ -259,15 +261,16 @@ func (r *Root) stopped() bool {
 	}
 }
 
-// stop ends the program as soon as whatever it is doing is done.
+// stop closes r.quit to signal shutdown.
 func (r *Root) stop() { r.quitOnce.Do(func() { close(r.quit) }) }
 
-// uncaught takes an error that no boundary has caught.
+// uncaught records an error that escaped all error boundaries.
 func (r *Root) uncaught(err error, info fiber.ErrorInfo) {
 	r.fail(&failure{value: err, err: err, info: element.ErrorInfo(info), panicked: info.Stack != ""})
 }
 
-// fail ends the program because of f. The first failure is the one that counts.
+// fail records f if no earlier failure exists, stops the program, and notifies
+// [Options.OnUncaughtError] on the first failure.
 func (r *Root) fail(f *failure) {
 	r.mu.Lock()
 	first := r.failure == nil
@@ -281,7 +284,7 @@ func (r *Root) fail(f *failure) {
 	}
 }
 
-// Err returns the error that has ended the program and that nothing has caught, or nil.
+// Err returns the first uncaught error that terminated the program, or nil.
 func (r *Root) Err() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

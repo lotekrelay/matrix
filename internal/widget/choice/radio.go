@@ -9,13 +9,13 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// RadioGroupProps are the props of a component.RadioGroup.
+// RadioGroupProps holds the props for component.RadioGroup.
 type RadioGroupProps[T comparable, C any, E widget.EntryShape[C]] struct {
 	widget.Field[T]
 	Choices[T, C, E]
 }
 
-// RadioGroup is component.RadioGroup.
+// RadioGroup renders a component.RadioGroup.
 func RadioGroup[T comparable, C any, E widget.EntryShape[C]](p RadioGroupProps[T, C, E]) *element.Element {
 	return widget.Render("RadioGroup", p.Key, renderRadioGroup[T, C, E], p)
 }
@@ -31,8 +31,8 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 
 	chosen, off := p.indexOf(k.Value.Get()), k.Disabled || k.State.Has(style.Disabled)
 	r := useRows(c, p.source(), &p.Filter, query.Get(), p.OnCustom != nil && !k.ReadOnly)
-	// The mark is on the option that is chosen if that shows, unless the user has gone on to the row for what is typed,
-	// which is not chosen by that.
+	// Keep the cursor on the selected option when visible, unless the user moved
+	// onto the custom-typed row (which is not auto-selected by navigation).
 	at := r.at(marked, chosen)
 	if row := r.rowOf(chosen); chosen >= 0 && row >= 0 && r.key(at) != typedKey {
 		at = row
@@ -86,7 +86,7 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 			widget.Take(ev)
 			move(by)
 		case widget.IsKey(ev, event.KeySpace), widget.IsKey(ev, event.KeyEnter) && r.key(at) == typedKey,
-			// Without a form to submit, Enter chooses like Space does.
+			// Outside a form, Enter selects the highlighted option like Space.
 			widget.IsKey(ev, event.KeyEnter) && !k.InForm() && r.index(at) != chosen:
 			widget.Take(ev)
 			if !ev.Repeat {
@@ -99,8 +99,8 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 
 	content, box := widget.SplitContent(k.Style)
 	across := content.FlexDirection == style.Row || content.FlexDirection == style.RowReverse
-	// Options below each other have a line between them, as those of a form on a page have space, where there is
-	// room for that. So does the label above them, and the heading of a group.
+	// Add vertical spacing between stacked options, group headings, and the field
+	// label when theme density permits.
 	room := style.Cells(widget.Spaced(th, 0, 1, 1))
 	look := style.Style{FlexShrink: style.Off, Gap: room}
 	if across {
@@ -170,12 +170,12 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 		}}, sections...), last))
 }
 
-// radio is the props of an option in a radio group.
+// radio holds props for a single radio button within a [RadioGroup].
 type radio struct {
 	group   *state.RefObject[*element.Host]
-	marked  bool // The keys are on it.
+	marked  bool // Has keyboard highlight.
 	chosen  bool
-	typed   bool // It stands for what is typed.
+	typed   bool // Represents the custom-typed query option.
 	idle    bool
 	invalid bool
 	label   string
@@ -191,7 +191,7 @@ func renderRadio(c *state.Ctx, p radio) element.Node {
 		return s & (style.FocusVisible | style.FocusWithin | style.Focused | style.Disabled)
 	}))
 	accent := widget.Accent(th, p.tone, style.Primary)
-	// From the search field the keys go to the options as well.
+	// Keep the option cursor visible while focus is in the embedded search input.
 	inside := around&(style.FocusWithin|style.Focused) == style.FocusWithin
 	keyed := p.marked && (around.Has(style.FocusVisible) || inside)
 
@@ -214,8 +214,7 @@ func renderRadio(c *state.Ctx, p radio) element.Node {
 			style.Disabled: {Ink: style.Ink{FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed},
 		},
 	}
-	// The option that the keys are on shows it in its mark, as the focus is on the circle of a radio button on a page
-	// and not on its label.
+	// Show keyboard focus on the radio indicator glyph rather than the label.
 	if idle {
 		ink = style.Ink{}
 	} else if keyed {
@@ -228,8 +227,8 @@ func renderRadio(c *state.Ctx, p radio) element.Node {
 	}, widget.Fixed(dot, ink), p.draw(s|style.Focused.If(keyed)|state.Use(c, element.WatchState(ref))&style.Hovered))
 }
 
-// radioLine is [widget.ItemLine] for an option that is not as wide as others, so that what there is to say about it
-// comes right after its label.
+// radioLine renders an option's header with its description stacked directly
+// below, avoiding wide horizontal gaps in compact or row-wrapped radio groups.
 func radioLine(th *style.Theme, i *widget.Item, matches []text.Range) *element.Element {
 	var description element.Node
 	if i.Description != "" {

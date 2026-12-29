@@ -7,77 +7,77 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Node is an element on the screen, or the container of a portal.
+// Node represents an element in the DOM tree or a portal container.
 type Node struct {
-	// Paint is what the painter keeps about the node. The tree marks in it what has to be painted again.
+	// Paint holds painter-owned state and dirty flags updated by the tree.
 	Paint Paint
 
 	tree  *Tree
 	attrs *Attrs
-	shell any // What NewShell has made of it.
+	shell any // Public handle returned by NewShell.
 
-	parent   *Node   // In the layout.
-	children []*Node // In the layout: own, and those of the portals in guests.
-	own      []*Node // The children that SetChildren was given.
-	guests   []*Node // Portals that show their children in here.
+	parent   *Node   // Layout parent.
+	children []*Node // Layout children: own children followed by children of guests.
+	own      []*Node // Direct children set via SetChildren.
+	guests   []*Node // Portal containers projecting their children into this node.
 
-	logical *Node   // Around it in the tree of elements.
-	portals []*Node // Portals that are declared in here.
-	portal  *Portal // Where it shows its children, if it is the container of a portal.
+	logical *Node   // Logical parent in the element tree.
+	portals []*Node // Portal containers declared directly under this node.
+	portal  *Portal // Portal target, non-nil only for portal containers.
 
 	hidden   bool
 	released bool
-	states   style.State // Those that the runtime has set.
+	states   style.State // Runtime-controlled states.
 	inherits inherited
 
 	base     *style.Style
 	rules    []rule
 	looks    []*look
 	lastLook uint32
-	look     *look      // The look that sizes are tried out with.
-	room     style.Size // The room that look is for.
-	shown    *look      // The look on the screen.
-	fits     style.Size // The room that shown is for.
-	relative bool       // Its margins or its padding depend on the room.
-	roomy    bool       // Its look depends on the room.
+	look     *look      // Candidate resolved style used during measurement.
+	room     style.Size // Container size used to resolve look.
+	shown    *look      // Committed resolved style used for layout and painting.
+	fits     style.Size // Container size used to resolve shown.
+	relative bool       // Margins or padding depend on container size.
+	roomy    bool       // Resolved style depends on container size.
 
-	dirty bool // It has to be laid out again.
-	stale bool // It, or something in it, has another place or scroll offset, or has to be laid out again.
+	dirty bool // Requires full re-layout.
+	stale bool // Subtree has a moved, scrolled, or dirty descendant.
 	placement
 
-	want   style.Point // The offset to scroll to, which may be further than it goes.
-	scroll style.Point // The offset that it is scrolled to.
+	want   style.Point // Requested unclamped scroll offset.
+	scroll style.Point // Clamped active scroll offset.
 
 	measures
 	text   textState
 	motion *motion
 
 	watched  bool
-	changed  bool    // It is in the list that Tree.Changed returns.
-	reported *Layout // The layout that Tree.Changed last returned it with.
+	changed  bool    // Queued in tree.touched for Tree.Changed.
+	reported *Layout // Last layout reported by Tree.Changed.
 }
 
-// placement is what the last layout has found out about a node.
+// placement holds the geometry computed during the most recent layout pass.
 type placement struct {
-	laid  bool // It has a place.
+	laid  bool // Node participated in the last layout.
 	slot  slot
-	rel   style.Rect // The box of the slot, counted from the origin of the node.
-	given style.Size // Most that its box could have had.
+	rel   style.Rect // Slot box relative to the node's parent origin.
+	given style.Size // Maximum size the node's box could have occupied.
 
 	bounds  style.Rect
 	content style.Rect
 	visible style.Rect
-	stuck   style.Point // How far it is moved from its place because it is sticky.
+	stuck   style.Point // Offset applied by sticky positioning.
 
-	flow      style.Size // Extent of what is inside, without what sticks out of that.
-	full      style.Size // Extent of what can be scrolled to.
-	run       style.Size // Extent of its text, if that goes on outside of the content box, and zero otherwise.
-	overflows bool       // Something in it paints outside of its bounds.
+	flow      style.Size // Laid-out extent of in-flow children, excluding overflow.
+	full      style.Size // Total scrollable extent, including in-flow overflow.
+	run       style.Size // Unclipped overflowing text extent, or zero if none.
+	overflows bool       // Node or a descendant paints outside bounds.
 	truncated bool
-	clipped   bool // It clipped its children, so that they stuck to it.
+	clipped   bool // Node clipped children on the previous layout (hosting sticky descendants).
 }
 
-// inherited is what a node takes from the one around it.
+// inherited holds properties cascaded from a node's logical parent.
 type inherited struct {
 	theme     *style.Theme
 	disabled  bool
@@ -85,82 +85,81 @@ type inherited struct {
 	align     style.Align
 }
 
-// Layout is the place and size of a node in cells of the terminal. Its fields are those of the type in package element.
+// Layout describes a node's geometry and scroll state in terminal cells.
+// Its fields match the Layout type in package element.
 type Layout struct {
-	Bounds    style.Rect  // The node with border and padding.
-	Content   style.Rect  // The space inside border and padding.
-	Visible   style.Rect  // The part of Bounds that nothing around the node cuts off.
-	Scroll    style.Point // How far the content is scrolled.
-	ScrollMax style.Point // How far it can be scrolled.
-	Truncated bool        // Text in it is cut short.
+	Bounds    style.Rect  // Outer box including border and padding.
+	Content   style.Rect  // Inner box excluding border and padding.
+	Visible   style.Rect  // Intersection of Bounds with ancestor clip rects.
+	Scroll    style.Point // Current scroll offset.
+	ScrollMax style.Point // Maximum scroll offset.
+	Truncated bool        // Whether text in the node or its children is truncated.
 }
 
-// Attrs returns the attributes of the last render. The container of a portal has none but its FocusTrap.
+// Attrs returns the attributes from the most recent render. Portal containers only set FocusTrap.
 func (n *Node) Attrs() *Attrs { return n.attrs }
 
-// Kind returns what n is.
+// Kind returns n's node kind.
 func (n *Node) Kind() Kind { return n.attrs.Kind }
 
-// Parent returns the node that n is laid out in, or nil for the root, for a layer, and for what is not on the screen.
+// Parent returns n's layout parent, or nil for the root, layer containers, and unmounted nodes.
 func (n *Node) Parent() *Node { return n.parent }
 
-// LogicalParent returns the node around n in the tree of elements, which is what events and themes follow. For the
-// children of a portal that is its container, and for the container the node that the portal is declared in.
+// LogicalParent returns n's parent in the element tree, which governs event
+// bubbling and theme inheritance. For portal children this is the portal
+// container; for a portal container it is the node where the portal is declared.
 func (n *Node) LogicalParent() *Node { return n.logical }
 
-// Children returns the nodes that are laid out in n, in the order of the tree. The slice must not be changed.
+// Children returns the nodes laid out inside n in tree order. Callers must not modify the returned slice.
 func (n *Node) Children() []*Node { return n.children }
 
-// Portals returns the containers of the portals that are declared directly in n. The slice must not be changed.
+// Portals returns the portal containers declared directly under n. Callers must not modify the returned slice.
 func (n *Node) Portals() []*Node { return n.portals }
 
-// Portal returns where n shows its children if it is the container of a portal, and nil otherwise.
+// Portal returns the portal target if n is a portal container, or nil otherwise.
 func (n *Node) Portal() *Portal { return n.portal }
 
-// Hidden reports whether n itself is hidden.
+// Hidden reports whether n is hidden.
 func (n *Node) Hidden() bool { return n.hidden }
 
-// Released reports whether n is gone for good.
+// Released reports whether n has been permanently released.
 func (n *Node) Released() bool { return n.released }
 
-// Shown reports whether n takes part in the layout: neither it nor anything around it is hidden, not displayed, or
-// still without a place.
+// Shown reports whether n currently participates in layout.
 func (n *Node) Shown() bool { return n.laid }
 
-// State returns the states that n is in: those of its props, those of the runtime, and [style.Disabled] if anything
-// around it is.
+// State returns n's combined state from its attributes, runtime states, and inherited [style.Disabled].
 func (n *Node) State() style.State {
 	return n.attrs.state() | n.states | style.Disabled.If(n.inherits.disabled)
 }
 
-// Style returns the styles that apply to n, laid over each other. They must not be changed.
+// Style returns n's resolved style. Callers must not modify the returned value.
 func (n *Node) Style() *style.Style { return n.shown.style }
 
-// Theme returns the theme that n is under.
+// Theme returns the active theme for n.
 func (n *Node) Theme() *style.Theme { return n.inherits.theme }
 
-// Bounds returns the box of n with border and padding.
+// Bounds returns n's outer box including border and padding.
 func (n *Node) Bounds() style.Rect { return n.bounds }
 
-// Content returns the box of n inside border and padding.
+// Content returns n's inner box excluding border and padding.
 func (n *Node) Content() style.Rect { return n.content }
 
-// Visible returns the part of the bounds that nothing around n cuts off.
+// Visible returns the portion of n's bounds not clipped by ancestors.
 func (n *Node) Visible() style.Rect { return n.visible }
 
-// Clip returns what everything around n leaves of the screen. What n draws outside of its bounds, such as its shadow,
-// and what is in it stays inside of that.
+// Clip returns the ancestor clip rect constraining n and any out-of-bounds drawing such as shadows.
 func (n *Node) Clip() style.Rect { return n.slot.clip }
 
-// Overflows reports whether something in n paints outside of its bounds. Of a text it means that the lines go on past
-// its content box, as far as [Node.Clip] lets them, because something around it scrolls to them. The lines of any other
-// text are cut off at that box.
+// Overflows reports whether n or a descendant paints outside n's bounds. For
+// text nodes, this indicates lines extend past the content box up to [Node.Clip]
+// inside a scrollable ancestor; other text is clipped to its content box.
 func (n *Node) Overflows() bool { return n.overflows }
 
-// Clips reports whether n cuts off what does not fit into it.
+// Clips reports whether n clips its overflowing content.
 func (n *Node) Clips() bool { return n.shown.box.clips }
 
-// Layout returns the place and size of n, which are zero while it has none.
+// Layout returns n's computed layout, or the zero value if n is not laid out.
 func (n *Node) Layout() Layout {
 	return Layout{
 		Bounds: n.bounds, Content: n.content, Visible: n.visible,
@@ -175,7 +174,7 @@ func (n *Node) scrollMax() style.Point {
 	return style.Point{X: max(0, n.full.W-n.content.W), Y: max(0, n.full.H-n.content.H)}
 }
 
-// Contains reports whether o is n or inside of it in the layout.
+// Contains reports whether o is n or a layout descendant of n.
 func (n *Node) Contains(o *Node) bool {
 	for ; o != nil; o = o.parent {
 		if o == n {
@@ -185,7 +184,8 @@ func (n *Node) Contains(o *Node) bool {
 	return false
 }
 
-// TextContent returns the text in n. Texts in different rows are lines, and those beside each other are words.
+// TextContent concatenates visible text under n, joining text on overlapping
+// rows with spaces and separate rows with newlines.
 func (n *Node) TextContent() string {
 	var sb strings.Builder
 	var last *Node
@@ -209,8 +209,8 @@ func (n *Node) TextContent() string {
 	return sb.String()
 }
 
-// Walk calls visit for n and all that is laid out in it, parents first, but not for what is hidden. If visit returns
-// false it goes no deeper from there.
+// Walk visits n and its layout descendants in pre-order, skipping hidden
+// subtrees. Returning false from visit skips that node's children.
 func (n *Node) Walk(visit func(n *Node) (deeper bool)) {
 	if n.hidden || !visit(n) {
 		return
@@ -220,7 +220,7 @@ func (n *Node) Walk(visit func(n *Node) (deeper bool)) {
 	}
 }
 
-// Update gives n the attributes of a later render. It reports whether that can be seen or changes the layout.
+// Update applies attributes from a new render and reports whether the change affects painting or layout.
 func (n *Node) Update(next *Attrs) (changed bool) {
 	prev := n.attrs
 	if prev == next {
@@ -256,7 +256,7 @@ func (n *Node) Update(next *Attrs) (changed bool) {
 		was := n.roomy
 		n.setBase(next.Style)
 		if was || n.roomy {
-			// What applies now may be the same, and still be something else in the room that a layout tries out.
+			// The current resolved style may match, yet differ for another offered container size during layout.
 			n.markSize(false)
 			changed = true
 		}
@@ -285,8 +285,9 @@ func (n *Node) updatePicture(prev *Picture) (c change) {
 	return c
 }
 
-// SetState puts n into states, or takes it out of them. Only those from [style.Hovered] to [style.Dragged] count, since
-// the others are for the props. It reports whether that can be seen or changes the layout.
+// SetState enables or disables runtime states on n. Only runtime states
+// ([style.Hovered] through [style.Dragged]) are affected; prop-driven states
+// are ignored. It reports whether the change affects painting or layout.
 func (n *Node) SetState(states style.State, on bool) (changed bool) {
 	next := n.states &^ states
 	if on {
@@ -300,8 +301,8 @@ func (n *Node) SetState(states style.State, on bool) (changed bool) {
 	return n.restyle(before)
 }
 
-// SetHidden hides n, or shows it again. While it is hidden it keeps its attributes and its children, but takes no
-// space, draws nothing and gets no input.
+// SetHidden hides or shows n. Hidden nodes retain their attributes and children
+// but take no space, do not paint, and receive no input.
 func (n *Node) SetHidden(hidden bool) {
 	if n.hidden == hidden {
 		return
@@ -316,8 +317,8 @@ func (n *Node) SetHidden(hidden bool) {
 	}
 }
 
-// SetChildren makes children, in this order, all that is directly in n in the tree of elements. The container of a
-// portal shows them where the portal says. The slice is not kept.
+// SetChildren replaces n's direct children in the element tree in the given
+// order. Portal containers project their children to the portal's target. The slice is copied.
 func (n *Node) SetChildren(children []*Node) (changed bool) {
 	if slices.Equal(n.own, children) {
 		return false
@@ -345,7 +346,7 @@ func (n *Node) SetChildren(children []*Node) (changed bool) {
 	return true
 }
 
-// arrange puts together what is laid out in n: its own children and those of the portals that show them here.
+// arrange rebuilds n's layout children from its own children and active portal guests.
 func (n *Node) arrange() {
 	next := n.own
 	if len(n.guests) > 0 {
@@ -385,14 +386,14 @@ func (n *Node) arrange() {
 	n.markSize(false)
 }
 
-// leave takes ch, which goes to another parent, out of the layout of n.
+// leave detaches ch from n's layout children when ch moves to another parent.
 func (n *Node) leave(ch *Node) {
 	n.children = slices.DeleteFunc(slices.Clone(n.children), func(c *Node) bool { return c == ch })
 	n.tree.collapse(ch)
 	n.markSize(false)
 }
 
-// isReordered reports whether the children of parent that are both in prev and in next change their order.
+// isReordered reports whether children retained from prev to next changed relative order.
 func isReordered(prev, next []*Node, parent *Node) bool {
 	at := 0
 	for _, ch := range next {
@@ -410,7 +411,7 @@ func isReordered(prev, next []*Node, parent *Node) bool {
 	return false
 }
 
-// Watch has [Tree.Changed] report n whenever its layout is another one, as Attrs.OnLayout does, or stops that.
+// Watch enables or disables layout change reporting for n in [Tree.Changed], matching Attrs.OnLayout.
 func (n *Node) Watch(on bool) {
 	if n.watched == on {
 		return
@@ -422,7 +423,7 @@ func (n *Node) Watch(on bool) {
 	}
 }
 
-// report puts n into the list that [Tree.Changed] goes through, if anyone wants to know about its layout.
+// report queues n for [Tree.Changed] if it is watched or has an OnLayout callback.
 func (n *Node) report() {
 	if (n.watched || n.attrs.OnLayout != nil) && !n.changed && !n.released {
 		n.changed = true

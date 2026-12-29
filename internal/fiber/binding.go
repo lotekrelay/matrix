@@ -2,15 +2,16 @@ package fiber
 
 import "sync"
 
-// Binding is behind state.Binding, and behind state.Initial if it only has a value for state to start from.
+// Binding backs state.Binding (a readable and optionally writable value) and
+// state.Initial (an initial value for component-owned state).
 type Binding[T any] struct {
 	value  T
-	change func(fn func(prev T) T) (next T) // Nil for a value that cannot be changed.
-	starts bool                             // State starts from it, and told is called with every change of that.
+	change func(fn func(prev T) T) (next T) // Nil for read-only bindings.
+	starts bool                             // True for StartAt bindings; told runs on every state change.
 	told   func(next T)
 }
 
-// Bind is state.Bind.
+// Bind creates a [Binding] holding value. If onChange is nil, the binding is read-only.
 func Bind[T any](value T, onChange func(next T)) Binding[T] {
 	if onChange == nil {
 		return Binding[T]{value: value}
@@ -23,16 +24,16 @@ func Bind[T any](value T, onChange func(next T)) Binding[T] {
 	}}
 }
 
-// StartAt returns a binding for [UseBinding] to make state of.
+// StartAt returns an initial-value [Binding] that [UseBinding] turns into component-owned state.
 func StartAt[T any](initial T) Binding[T] { return Binding[T]{value: initial, starts: true} }
 
-// variable is a value that is changed from any goroutine.
+// variable guards a value updated concurrently from any goroutine.
 type variable[T any] struct {
 	mu    sync.Mutex
 	value T
 }
 
-// update changes the value to what fn makes of it. It calls set with that, unless it is nil, before any other change.
+// update applies fn to v.value and invokes set (if non-nil) while holding v.mu.
 func (v *variable[T]) update(fn func(prev T) T, set func(next T)) T {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -43,7 +44,7 @@ func (v *variable[T]) update(fn func(prev T) T, set func(next T)) T {
 	return v.value
 }
 
-// UseBinding is state.UseBinding. It returns b, or a binding to state of the component if b is from [StartAt].
+// UseBinding returns b directly, or creates component-owned state initialized from b when b comes from [StartAt].
 func UseBinding[T any](r *Render, b Binding[T]) Binding[T] {
 	value, set := UseState(r, b.value)
 	change := UseOnce(r, func() func(fn func(prev T) T) T {
@@ -56,17 +57,17 @@ func UseBinding[T any](r *Render, b Binding[T]) Binding[T] {
 	return Binding[T]{value: value, change: change}.OnChange(b.told)
 }
 
-// Get returns the value as of the render that b is from.
+// Get returns the binding's value from the render that created b.
 func (b Binding[T]) Get() T { return b.value }
 
-// Update changes the value to what fn makes of it.
+// Update transforms the binding's value with fn. It is a no-op on read-only bindings.
 func (b Binding[T]) Update(fn func(prev T) T) {
 	if b.change != nil {
 		b.change(fn)
 	}
 }
 
-// OnChange returns b with fn called after every change through it.
+// OnChange returns a copy of b that calls fn after each update.
 func (b Binding[T]) OnChange(fn func(next T)) Binding[T] {
 	switch {
 	case fn == nil:
@@ -89,7 +90,7 @@ func (b Binding[T]) OnChange(fn func(next T)) Binding[T] {
 	return b
 }
 
-// Field returns a binding to the part of the value whose address at returns.
+// Field returns a [Binding] focused on the field whose address at returns.
 func Field[T, F any](b Binding[T], at func(value *T) *F) Binding[F] {
 	part := Binding[F]{value: *at(&b.value)}
 	if b.change != nil {
@@ -105,7 +106,7 @@ func Field[T, F any](b Binding[T], at func(value *T) *F) Binding[F] {
 	return part
 }
 
-// MapBinding returns a binding to the value in another form.
+// MapBinding adapts b to type U using the conversion functions to and from.
 func MapBinding[T, U any](b Binding[T], to func(value T) U, from func(next U) T) Binding[U] {
 	form := Binding[U]{value: to(b.value)}
 	if b.change != nil {

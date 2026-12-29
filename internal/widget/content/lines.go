@@ -19,21 +19,21 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// useRefresh returns a number, and a function that renders the component again with another one.
+// useRefresh returns a monotonically increasing render counter and a trigger to increment it.
 func useRefresh(c *state.Ctx) (count int, refresh func()) {
 	count, add := state.UseReducer(c, func(prev, by int) int { return prev + by }, 0)
 	return count, func() { add(1) }
 }
 
-// pick is the lines that are selected, by their numbers: from where that began to where the keys go on. Without any,
-// both are -1.
+// pick tracks a line selection by stable sequence numbers: anchor (from) and active end (to).
+// Both fields are -1 when nothing is selected.
 type pick struct{ from, to int }
 
 var noPick = pick{-1, -1}
 
 func (p pick) isNone() bool { return p.from < 0 }
 
-// within returns the lines by their index in log.
+// within converts sequence numbers to a half-open [Start, End) index range in log.
 func (p pick) within(log *history) LineRange {
 	if p.isNone() {
 		return LineRange{}
@@ -41,7 +41,8 @@ func (p pick) within(log *history) LineRange {
 	return LineRange{min(p.from, p.to) - log.first, max(p.from, p.to) - log.first + 1}
 }
 
-// stream is what a Stream keeps from one render to the next. Its handlers work on what the last one has left here.
+// stream holds mutable per-instance state for a [Stream] across renders.
+// Event handlers read the snapshot committed by the most recent render.
 type stream struct {
 	root    *runtime.Root
 	host    *state.RefObject[*element.Host]
@@ -51,25 +52,26 @@ type stream struct {
 	found    *matches
 	picked   pick
 	selected state.Binding[LineRange]
-	told     LineRange   // What selected was last set to, or had.
-	scroll   style.Point // The same for the offset, if someone else has it.
+	told     LineRange   // last LineRange observed on or written to selected
+	scroll   style.Point // last scroll offset observed on or written to the external binding
 
-	// A line that is to show, by its number. Those before it can turn out to take up more rows than they counted for
-	// once they are looked at, so it can take more than one step to get there.
+	// Target sequence number for reveal. Lines above it may wrap to more rows
+	// once measured, so scrolling to aim can take multiple layout passes.
 	aim   int
 	steps int
 
-	jumps bool // It goes to a match as soon as they are known.
-	held  bool // The mouse holds the end of the selection.
+	jumps bool // jump to the first match once an async search finishes
+	held  bool // left mouse button is dragging a selection
 }
 
 func (s *stream) node() *dom.Node { return handle.NodeOf(s.host.Current) }
 
-// maxSteps is how many steps it takes at the most to get to a line.
+// maxSteps caps the number of layout passes used to scroll a wrapped target line into view.
 const maxSteps = 4
 
-// follow returns the selection in the next version of the log. It stays with its lines, and ends when one of them has
-// changed or all of them are gone. If now is not what it was last known to be, someone else has set it.
+// follow reconciles the selection against the next log snapshot.
+// An externally updated now overrides the current selection; otherwise the selection
+// tracks the same sequence numbers and clears if any selected line changed or was dropped.
 func (s *stream) follow(log *history, changed []stretch, now LineRange) pick {
 	p := s.picked
 	if now != s.told {
@@ -89,7 +91,6 @@ func (s *stream) follow(log *history, changed []stretch, now LineRange) pick {
 	return pick{max(p.from, log.first), max(p.to, log.first)}
 }
 
-// pick selects lines.
 func (s *stream) pick(p pick) {
 	if p == s.picked {
 		return
@@ -99,7 +100,7 @@ func (s *stream) pick(p pick) {
 	s.refresh()
 }
 
-// extend selects line i, or with more all lines from where the selection began to there.
+// extend selects line i, or extends the existing selection from its anchor to i when more is true.
 func (s *stream) extend(i int, more bool) {
 	p := pick{s.wraps.log.first + i, s.wraps.log.first + i}
 	if more && !s.picked.isNone() {
@@ -108,7 +109,7 @@ func (s *stream) extend(i int, more bool) {
 	s.pick(p)
 }
 
-// press selects the line in a cell of the screen, and reports whether there is one.
+// press selects the line at screen cell and reports whether a line was hit.
 func (s *stream) press(cell style.Point, more bool) bool {
 	l := s.host.Current.Layout()
 	row := min(max(cell.Y-l.Content.Y, 0), max(l.Content.H-1, 0)) + l.Scroll.Y
@@ -121,7 +122,8 @@ func (s *stream) press(cell style.Point, more bool) bool {
 	return true
 }
 
-// key does what a key is for in a log, except to scroll. It reports whether it is for anything.
+// key handles non-scrolling log shortcuts (match navigation, yank, escape, line movement)
+// and reports whether ev was consumed.
 func (s *stream) key(ev *event.KeyEvent) bool {
 	switch {
 	case s.found.count() > 0 && ev.Matches("n"):
@@ -141,8 +143,8 @@ func (s *stream) key(ev *event.KeyEvent) bool {
 	return true
 }
 
-// move selects another line by a key that goes through the log. Keys that go further than one line only scroll as long
-// as none is selected.
+// move updates the selected line for navigation keys. Multi-line jumps (such as Page Up/Down)
+// fall through to normal scrolling when no line is selected.
 func (s *stream) move(ev *event.KeyEvent) bool {
 	count, l := s.wraps.count(), s.host.Current.Layout()
 	plain := *ev
@@ -157,7 +159,7 @@ func (s *stream) move(ev *event.KeyEvent) bool {
 		if by != 1 && by != -1 && !more {
 			return false
 		}
-		// It begins with what shows.
+		// Start from the first or last visible line when no line is selected.
 		row := l.Scroll.Y
 		if by < 0 || l.AtEnd() {
 			row += l.Content.H - 1
@@ -174,7 +176,7 @@ func (s *stream) move(ev *event.KeyEvent) bool {
 	return true
 }
 
-// text returns the lines that are selected.
+// text returns the plain, ANSI-stripped text of the selected lines.
 func (s *stream) text() string {
 	lines := s.picked.within(s.wraps.log)
 	all := slices.Clone(s.wraps.log.lines[lines.Start:lines.End])
@@ -184,8 +186,8 @@ func (s *stream) text() string {
 	return strings.Join(all, "\n")
 }
 
-// toMatch selects a line that the search has found: the next one or the one before, or with a step of 0 the first one
-// from the line that is selected on.
+// toMatch selects the next (step > 0) or previous (step < 0) matching line,
+// or the first match at or after the current selection when step is 0.
 func (s *stream) toMatch(step int) {
 	count := s.found.count()
 	if count == 0 {
@@ -203,13 +205,12 @@ func (s *stream) toMatch(step int) {
 	s.reveal(i)
 }
 
-// reveal scrolls to line i.
 func (s *stream) reveal(i int) {
 	s.aim, s.steps = s.wraps.log.first+i, maxSteps
 	s.approach()
 }
 
-// approach goes a step towards the line that is to show.
+// approach advances one scroll step toward s.aim and stops once it is measured and visible.
 func (s *stream) approach() {
 	if s.steps == 0 {
 		return
@@ -229,12 +230,12 @@ func (s *stream) approach() {
 	}
 	margin := 0
 	if start < l.Scroll.Y-1 || end > l.Scroll.Y+l.Content.H+1 {
-		margin = l.Content.H / 4 // It comes from further away, so what is around it is new as well.
+		margin = l.Content.H / 4 // Add viewport context when jumping more than one row away.
 	}
 	widget.Reveal(s.host.Current, start, end, 0, margin, style.AlignAuto)
 }
 
-// count returns what stands beside the search field.
+// count builds the spinner and match-count status nodes beside the search input.
 func (s *stream) count(
 	c *state.Ctx, filter *widget.Filter, found *matches, searching bool, current int,
 ) []element.Node {
@@ -262,7 +263,7 @@ func (s *stream) count(
 	return []element.Node{busy, label}
 }
 
-// nothing returns what the caller has to say if nothing was found, or nil.
+// nothing returns filter.Empty when a search finishes with no matches, or nil otherwise.
 func nothing(filter *widget.Filter, found *matches, idle bool) element.Node {
 	if idle || filter.Manual || found.count() > 0 || widget.IsNothing(filter.Empty) {
 		return nil
@@ -270,28 +271,27 @@ func nothing(filter *widget.Filter, found *matches, idle bool) element.Node {
 	return filter.Empty
 }
 
-// leastDigits is how many characters there is room for beside a log, so that its lines do not move all the time while
-// it is short.
+// leastDigits sets the minimum line-number column width so short logs do not shift horizontally as lines arrive.
 const leastDigits = 3
 
-// logLook is what all lines of a log are drawn with.
+// logLook holds shared visual settings for all rendered lines in a [Stream].
 type logLook struct {
 	th      *style.Theme
 	wrap    style.TextWrap
 	query   uni.Query
-	digits  int             // Of the highest number, or 0 for no numbers.
-	gutter  int             // Columns of what stands before the lines, or 0 if nothing does.
-	widen   func(width int) // Hears how many columns that needs.
-	width   int             // Columns of the view.
+	digits  int             // line-number column width, or 0 when disabled
+	gutter  int             // custom gutter column width, or 0 when absent
+	widen   func(width int) // reports measured gutter width to grow the shared column
+	width   int             // viewport width in columns
 	program *app.App
-	flows   bool // The lines are only printed, so they find their places by themselves.
+	flows   bool // static print mode: let lines flow normally instead of absolute positioning
 }
 
-// margin returns how many columns there are before the text of a line.
+// margin returns the total columns reserved for line numbers and gutter before line text.
 func (l *logLook) margin() int {
 	columns := 0
 	if l.digits > 0 {
-		columns += l.digits + 3 // With the line beside them, and a space on both sides of that.
+		columns += l.digits + 3 // digits plus divider and surrounding spaces
 	}
 	if l.gutter > 0 {
 		columns += l.gutter + 1
@@ -301,15 +301,14 @@ func (l *logLook) margin() int {
 
 func (l *logLook) open(url string) { _ = l.program.Open(url) }
 
-// logRow is the props of a line of a log.
 type logRow struct {
 	*logLine
 	look     *logLook
 	number   int
-	top      int // Its first row.
-	left     int // How far the log is scrolled sideways.
+	top      int // first vertical row offset in the virtualized container
+	left     int // horizontal scroll offset in columns
 	selected bool
-	current  bool // The keys go on from it.
+	current  bool // active end of the selection for keyboard navigation
 	marks    []text.Range
 	gutter   element.Node
 }
@@ -322,7 +321,7 @@ func renderLogRow(_ *state.Ctx, r logRow) element.Node {
 	look, th := r.look, r.look.th
 	st := style.Style{FlexDirection: style.Row, FlexShrink: style.Off, MinHeight: 1}
 	if !look.flows {
-		// The row stays in view when the log is scrolled sideways, and only the text in it moves.
+		// Pin the row container to the horizontal scroll offset so gutters stay fixed while text translates.
 		st.Position, st.Top, st.Left = style.PositionAbsolute, style.Cells(r.top), style.Cells(r.left)
 		st.Width, st.Height = style.Cells(look.width), style.Cells(r.rows)
 	}

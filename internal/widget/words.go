@@ -8,7 +8,7 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// Words is component.Words, which converts to it.
+// Words mirrors component.Words and is directly convertible to it.
 type Words struct {
 	Filter          string
 	FilterHint      string
@@ -105,7 +105,7 @@ var english = Words{
 	FileSize: fileSize,
 }
 
-// English is component.English.
+// English implements component.English.
 func English() Words { return english }
 
 func counted(n int, one, many string) string {
@@ -127,18 +127,20 @@ func fileSize(bytes int64) string {
 	return fmt.Sprintf("%.1f %cB", size, "KMGTPE"[unit])
 }
 
-// readWords returns the words that are provided for a component. [Locale] sets it, as it makes the context.
+// readWords reads the active [Words] from context; [Locale] replaces it once the locale context is created.
 var readWords = func(*state.Ctx) Words { return english }
 
-// Locale returns the context for component.Locale, whose type W is component.Words. It is called once.
+// Locale creates the context for component.Locale (where W is component.Words)
+// and wires it into [UseWords]. It must be called once.
 func Locale[W any](words W, from func(words W) Words) *state.Context[W] {
 	locale := state.NewContext(words)
 	readWords = func(c *state.Ctx) Words { return from(state.Use(c, locale)) }
 	return locale
 }
 
-// UseWords returns the words for what a component writes by itself, in English where none are provided. Like
-// [state.Use] it is not a hook, so a component can call it only when it has something to say.
+// UseWords returns the active [Words] for built-in UI copy, filling any zero
+// fields from the English defaults. Like [state.Use], UseWords is not a hook and
+// may be called conditionally.
 func UseWords(c *state.Ctx) Words {
 	words := readWords(c)
 	fields, own := reflect.ValueOf(&words).Elem(), reflect.ValueOf(&english).Elem()

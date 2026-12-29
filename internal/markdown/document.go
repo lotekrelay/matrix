@@ -8,35 +8,37 @@ import (
 	"github.com/lotekrelay/matrix/internal/ansi"
 )
 
-// Document is a document that was read. It is never modified, so it can be shared.
+// Document is a parsed Markdown document. It is immutable and safe to share across goroutines.
 type Document struct {
-	Blocks []*Block // The blocks at the top level, in order.
+	Blocks []*Block // Top-level blocks in document order.
 
 	source    string
 	streaming bool
 	segments  []segment
-	links     map[string]*Link // Link definitions by their label.
+	links     map[string]*Link // Link definitions keyed by normalized label.
 }
 
-// segment is a part of the source that stands for a block at the top level, or only for link definitions.
+// segment represents a top-level block (or link-definition-only slice) in the source.
 type segment struct {
-	start  int          // Offset of its first line.
-	sealed int          // Offset that the source has to be the same up to for a block to start here.
-	block  *Block       // Nil if there is nothing to show.
-	defs   []definition // Link definitions in it.
+	start  int          // Source byte offset of the segment's first line.
+	sealed int          // Source offset that must remain unchanged for parsing to resume safely at start.
+	block  *Block       // Parsed block, or nil if the segment only defines links.
+	defs   []definition // Link definitions declared in this segment.
 	uses   map[string]*Link
 }
 
-// Parse reads a document. If streaming is set, the content is still being written: what is unfinished at its end, such
-// as a code block, a table, a link or emphasis, is read as if the rest of it were there. Escape sequences and control
-// characters in content are left out.
+// Parse parses Markdown content into a [Document].
+// When streaming is true, incomplete constructs at the end of content (such as
+// unclosed code fences, tables, links, or emphasis) are closed speculatively.
+// Escape sequences and control characters are stripped from content.
 func Parse(content string, streaming bool) *Document {
 	return (*Document)(nil).Update(content, streaming)
 }
 
-// Update returns the document for another version of the content, as [Parse] would. It reads only what comes after the
-// part that both versions start with. A block that is the same as in d, at any depth, is the same pointer, so a pointer
-// tells whether a block has changed. If nothing has changed, Update returns d. A nil d is an empty document.
+// Update incrementally parses a new version of content, producing the same tree as [Parse].
+// It reparses only the suffix after the shared prefix and reuses unchanged [Block] pointers
+// at every depth so callers can detect changes by pointer equality.
+// Update returns d unchanged if neither content nor streaming changed. A nil receiver acts as an empty document.
 func (d *Document) Update(content string, streaming bool) *Document {
 	if streaming {
 		content = trimPartialRune(content)
@@ -49,7 +51,7 @@ func (d *Document) Update(content string, streaming bool) *Document {
 		return d
 	}
 
-	// A block is final once another one has started after it, unless what made that one start has changed.
+	// A segment is final once a following segment starts after it and the bytes that opened that segment are unchanged.
 	keep := 0
 	prefix := commonPrefix(d.source, source)
 	for i := len(d.segments) - 1; i > 0; i-- {
@@ -83,7 +85,7 @@ func (d *Document) Update(content string, streaming bool) *Document {
 		case !seg.usesChanged(next.links):
 			continue
 		default:
-			// A link definition elsewhere has changed what the text means, but not what the blocks are.
+			// A changed link definition elsewhere alters this segment's inlines without changing block boundaries.
 			end := len(source)
 			if i+1 < len(next.segments) {
 				end = next.segments[i+1].start
@@ -114,7 +116,7 @@ func (d *Document) Update(content string, streaming bool) *Document {
 	return next
 }
 
-// usesChanged reports whether any of the labels that the segment looked up now leads elsewhere.
+// usesChanged reports whether any link label referenced by s now resolves differently in links.
 func (s *segment) usesChanged(links map[string]*Link) bool {
 	for label, was := range s.uses {
 		now := links[label]
@@ -125,7 +127,7 @@ func (s *segment) usesChanged(links map[string]*Link) bool {
 	return false
 }
 
-// collectLinks returns the link definitions of the segments. The first one for a label wins.
+// collectLinks merges link definitions across segments, keeping the first definition for each label.
 func collectLinks(segments []segment) map[string]*Link {
 	var links map[string]*Link
 	for _, seg := range segments {
@@ -141,7 +143,7 @@ func collectLinks(segments []segment) map[string]*Link {
 	return links
 }
 
-// trimPartialRune returns s without the start of a character at its end that has not been written in full.
+// trimPartialRune strips any incomplete trailing UTF-8 sequence from s.
 func trimPartialRune(s string) string {
 	for i := len(s) - 1; i >= max(0, len(s)-utf8.UTFMax); i-- {
 		if utf8.RuneStart(s[i]) {
@@ -161,7 +163,7 @@ func normalizeNewlines(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
-// commonPrefix returns the number of bytes that a and b have in common at the start.
+// commonPrefix returns the byte length of the longest common prefix of a and b.
 func commonPrefix(a, b string) int {
 	n := min(len(a), len(b))
 	if a[:n] == b[:n] {
@@ -174,7 +176,7 @@ func commonPrefix(a, b string) int {
 	return i
 }
 
-// addOffset returns a+b, where b can be [math.MaxInt].
+// addOffset returns a+b, preserving [math.MaxInt] as a sentinel value.
 func addOffset(a, b int) int {
 	if b == math.MaxInt {
 		return b

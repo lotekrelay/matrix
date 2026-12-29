@@ -7,21 +7,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Fewest cells that it takes for a sequence to be shorter than printing them.
+// Minimum blank run lengths where an erase sequence is shorter than printing spaces.
 const (
 	minErasedTail  = 4
-	minErasedCells = 12 // With the move to the cell after them.
+	minErasedCells = 12 // Accounts for repositioning the cursor past the erased span.
 )
 
-// maxBridge is the most cells to print again in place of a move across them.
+// maxBridge is the maximum number of unchanged cells to re-emit instead of moving the cursor over them.
 const maxBridge = 3
 
-// row is a row that is being drawn.
+// row holds the working slices for a single row during diff emission.
 type row struct {
 	y     int
-	back  []graphics.Cell // What it is to show.
-	front []graphics.Cell // What it shows.
-	tail  int             // First of the blanks at its end that have one background.
+	back  []graphics.Cell // Target cells for this frame.
+	front []graphics.Cell // Current terminal cells.
+	tail  int             // Start column of trailing uniform-background blanks, or -1 if uncomputed.
 }
 
 func (w *Writer) rowAt(y int) row {
@@ -29,7 +29,7 @@ func (w *Writer) rowAt(y int) row {
 	return row{y: y, back: w.back.Cells[from:to:to], front: w.front.Cells[from:to:to], tail: -1}
 }
 
-// findDirty finds the rows in which back differs from front.
+// findDirty marks each row where w.back differs from w.front.
 func (w *Writer) findDirty() {
 	w.dirty = slices.Grow(w.dirty[:0], w.front.H)[:w.front.H]
 	for y := range w.dirty {
@@ -44,10 +44,11 @@ func (w *Writer) findDirty() {
 	}
 }
 
-// drawRow sends the cells of row y that differ from what the terminal shows. It reports whether it has held some back.
+// drawRow emits changes for row y and reports whether any cells were deferred by
+// the glyph budget.
 func (w *Writer) drawRow(y int) (held bool) {
 	r := w.rowAt(y)
-	var n int // Cells that have been dealt with.
+	var n int // Columns consumed in the current iteration.
 	for x := 0; x < len(r.back); x += n {
 		c := &r.back[x]
 		n = 1
@@ -86,14 +87,14 @@ func (w *Writer) drawRow(y int) (held bool) {
 	return held
 }
 
-// keyed reports whether blanks are erased and new glyphs are rationed, for a terminal that draws a glyph anew for every
-// pair of colors. A printed blank would be one, in its background and whichever foreground there was, but an erased one
-// is no glyph at all.
+// keyed reports whether the writer should erase blanks with ECH and rate-limit new
+// glyphs. On KeyedGlyphs terminals, printing a space rasterizes a glyph for its
+// (FG, BG) pair, whereas erasing fills the background without allocating a glyph.
 func (w *Writer) keyed() bool {
 	return w.term.KeyedGlyphs && !w.term.Screen
 }
 
-// put draws the n cells of r from x on, which look like want.
+// put emits the n-column cell want at column x of r.
 func (w *Writer) put(r *row, x, n int, want *graphics.Cell) {
 	g := w.glyphOf(want.Text, n)
 	w.goTo(r, x, g.binds)
@@ -103,8 +104,9 @@ func (w *Writer) put(r *row, x, n int, want *graphics.Cell) {
 	}
 	w.setInk(ink)
 
-	// Where the terminal takes fewer cells for the text than it should have, nothing old may show beside it. Where it
-	// takes more, they are drawn again afterwards, and there must be no new line at the end of the row.
+	// If the terminal renders fewer columns than n, erase all n columns first so stale
+	// cells cannot peek through. If it renders more and would cross the right margin,
+	// disable auto-wrap to prevent scrolling onto the next row.
 	if g.drawn < n {
 		w.out = appendCSI(w.out, n, 'X')
 	}
@@ -124,14 +126,14 @@ func (w *Writer) put(r *row, x, n int, want *graphics.Cell) {
 
 	w.at.X = x + n
 	if !g.sure {
-		const widest = 8 // More cells than any terminal takes for one cluster of a few characters.
+		const widest = 8 // Upper bound on columns any terminal advances for a single cluster.
 		if w.at.X = -1; !w.inline && x+max(g.drawn, widest) > len(r.back) {
-			w.at.Y = -1 // It may be in the next row.
+			w.at.Y = -1 // Uncertain cursor advance may have wrapped to the next row.
 		}
 	}
 }
 
-// putOther draws other in place of the cell at x, if it is not there already.
+// putOther emits substitute cell other at column x of r unless front already shows it.
 func (w *Writer) putOther(r *row, x int, other graphics.Cell) {
 	if r.front[x] != unknown && w.look(r.front, x) == other {
 		return
@@ -144,15 +146,16 @@ func (w *Writer) putOther(r *row, x int, other graphics.Cell) {
 	r.front[x] = other
 }
 
-// overwrite notes that n cells from x on are drawn anew. A terminal blanks the second half of a wide character with
-// the first.
+// overwrite invalidates the trailing cell of any wide character split at x+n.
+// Overwriting the leading cell of a wide character causes the terminal to blank its second half.
 func (r *row) overwrite(x, n int) {
 	if end := x + n; end < len(r.front) && isWide(&r.front[end-1]) {
 		r.front[end] = unknown
 	}
 }
 
-// goTo moves the cursor to column x of r. It prints the cells before x again if that is shorter.
+// goTo positions the cursor at column x of r, re-emitting up to maxBridge
+// unchanged cells when that is shorter than a cursor-move sequence.
 func (w *Writer) goTo(r *row, x int, settle bool) {
 	from := w.at.X
 	if !settle && w.at.Y == r.y && from >= 0 && from < x && x-from <= maxBridge && w.bridges(r, from, x) {
@@ -169,7 +172,8 @@ func (w *Writer) goTo(r *row, x int, settle bool) {
 	w.moveTo(x, r.y, settle)
 }
 
-// bridges reports whether printing the cells of r between two columns in the ink of the pen leaves them as they are.
+// bridges reports whether cells in [from, to) can be re-emitted as plain ASCII
+// using the current pen without altering screen content or touching images.
 func (w *Writer) bridges(r *row, from, to int) bool {
 	if !w.penKnown || w.hasImage(r.y, from, to) {
 		return false
@@ -187,8 +191,8 @@ func (w *Writer) bridges(r *row, from, to int) bool {
 	return true
 }
 
-// swapHalves returns the other half block for want if the pen has its colors the other way around, with ink changed to
-// match.
+// swapHalves flips ▀ and ▄ and swaps ink.FG/ink.BG when the flipped colors match
+// the current pen, avoiding an SGR color change.
 func (w *Writer) swapHalves(want *graphics.Cell, ink *style.Ink) (text string, ok bool) {
 	switch want.Text {
 	case "▀":
@@ -208,8 +212,8 @@ func (w *Writer) swapHalves(want *graphics.Cell, ink *style.Ink) (text string, o
 	return text, true
 }
 
-// eraseBlanks erases the blanks of r from x on, if that is shorter than printing them, and returns how many. All of
-// them have the background bg.
+// eraseBlanks emits EL or ECH for a run of uniform-background blanks starting at x
+// when shorter than printing spaces, returning the number of cells erased.
 func (w *Writer) eraseBlanks(r *row, x int, bg style.Color) int {
 	if w.term.Screen && bg != style.NoColor {
 		return 0
@@ -241,7 +245,8 @@ func (w *Writer) eraseBlanks(r *row, x int, bg style.Color) int {
 	return n
 }
 
-// erase makes n cells of r blank from x on. The cursor stays at the first.
+// erase clears n cells starting at column x of r with background bg using ECH.
+// The cursor remains at column x.
 func (w *Writer) erase(r *row, x, n int, bg style.Color) {
 	w.goTo(r, x, false)
 	w.setInk(w.inkFor(&graphics.Cell{Ink: style.Ink{BG: bg}}))
@@ -251,7 +256,7 @@ func (w *Writer) erase(r *row, x, n int, bg style.Color) {
 	w.touch(r.y, x, x+n)
 }
 
-// tailOf returns the first of the blanks at the end of cells that all have the same background.
+// tailOf returns the start index of the trailing blank run sharing the last cell's background.
 func (w *Writer) tailOf(cells []graphics.Cell) int {
 	tail := len(cells)
 	for tail > 0 && w.blankAt(cells, tail-1) && cells[tail-1].BG == cells[len(cells)-1].BG {
@@ -260,7 +265,7 @@ func (w *Writer) tailOf(cells []graphics.Cell) int {
 	return tail
 }
 
-// differing reports whether at least n cells between two columns are not what the terminal shows.
+// differing reports whether at least n cells in [from, to) differ between back and front.
 func (r *row) differing(from, to, n int) bool {
 	for x := from; x < to && n > 0; x++ {
 		if r.back[x] != r.front[x] {
@@ -270,10 +275,10 @@ func (r *row) differing(from, to, n int) bool {
 	return n <= 0
 }
 
-// repeat has the terminal repeat the character it has just printed at x of r for the cells after it that are the same,
-// if that is shorter, and returns for how many.
+// repeat emits a CSI REP sequence for identical cells following column x when
+// shorter than printing them again, returning the number of repeated cells.
 func (w *Writer) repeat(r *row, x int) int {
-	const most = 5 // Bytes of the sequence, for less than 100 cells.
+	const most = 5 // Byte length of CSI <n> b for n < 100.
 	end, last := x+1, x
 	for ; end < len(r.back) && r.back[end] == r.back[x]; end++ {
 		if r.back[end] != r.front[end] {

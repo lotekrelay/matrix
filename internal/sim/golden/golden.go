@@ -1,4 +1,4 @@
-// Package golden compares results with those in files.
+// Package golden compares test output against saved golden files.
 package golden
 
 import (
@@ -14,8 +14,8 @@ import (
 	"github.com/lotekrelay/matrix/internal/sim"
 )
 
-// Text fails the test if got is not the text in the file at path. With UPDATE_GOLDEN set in the environment
-// it writes the file.
+// Text compares got against the golden file at path and fails tb if they differ.
+// When UPDATE_GOLDEN is non-empty, Text overwrites path with got instead.
 func Text(tb sim.TB, path string, got string) {
 	tb.Helper()
 	got = strings.ReplaceAll(got, "\r\n", "\n")
@@ -23,13 +23,15 @@ func Text(tb sim.TB, path string, got string) {
 	if done {
 		return
 	}
-	// Git may have checked the file out with other line ends.
+	// Normalize CRLF line endings from cross-platform checkouts.
 	if want := strings.ReplaceAll(string(data), "\r\n", "\n"); got != want {
 		tb.Fatalf("utility: the text differs from %s (set UPDATE_GOLDEN=1 to accept it):\n%s", path, diffLines(got, want))
 	}
 }
 
-// PNG fails the test if got is not the image in the file at path, under the terms of [Text].
+// PNG compares got pixel-by-pixel against the PNG golden file at path and fails tb if they differ.
+// On mismatch, it writes got next to path with a .actual.png suffix.
+// When UPDATE_GOLDEN is non-empty, PNG overwrites path with got instead.
 func PNG(tb sim.TB, path string, got image.Image) {
 	tb.Helper()
 	if got == nil || got.Bounds().Empty() {
@@ -63,7 +65,8 @@ func PNG(tb sim.TB, path string, got image.Image) {
 	tb.Fatalf("utility: the image differs from %s (%s; set UPDATE_GOLDEN=1 to accept it): %s", path, saved, diff)
 }
 
-// load returns what is in the file at path. It is done if it has written the file instead, or failed the test.
+// load reads the golden file at path, or writes it when UPDATE_GOLDEN is set.
+// It returns done == true when the caller should stop (file updated or test failed).
 func load(tb sim.TB, path string, encode func() ([]byte, error)) (data []byte, done bool) {
 	tb.Helper()
 	if os.Getenv("UPDATE_GOLDEN") == "" {
@@ -87,10 +90,10 @@ func load(tb sim.TB, path string, encode func() ([]byte, error)) (data []byte, d
 	return nil, true
 }
 
-// maxDiffLines is how many different lines [diffLines] shows.
+// maxDiffLines limits the number of differing lines reported by diffLines.
 const maxDiffLines = 40
 
-// diffLines returns the lines in which got and want differ, by their number.
+// diffLines formats a line-numbered diff between got and want, capped at maxDiffLines.
 func diffLines(got, want string) string {
 	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
 	var sb strings.Builder
@@ -116,7 +119,7 @@ func diffLines(got, want string) string {
 	return sb.String()
 }
 
-// diffPixels returns how got differs from want, or "" if it does not.
+// diffPixels describes the first pixel or dimension mismatch between got and want, or returns "" if equal.
 func diffPixels(got, want *image.NRGBA) string {
 	if got.Rect != want.Rect {
 		return fmt.Sprintf("it is %dx%d pixels large, want %dx%d",
@@ -146,7 +149,7 @@ func pixelString(c color.NRGBA) string {
 	return fmt.Sprintf("#%02x%02x%02x%02x", c.R, c.G, c.B, c.A)
 }
 
-// toNRGBA returns a copy of img with its corner at (0, 0). Pixels that are not premultiplied stay exactly as they are.
+// toNRGBA returns a copy of img normalized to origin (0, 0) in non-premultiplied NRGBA format.
 func toNRGBA(img image.Image) *image.NRGBA {
 	from := img.Bounds()
 	out := image.NewNRGBA(image.Rectangle{Max: from.Size()})

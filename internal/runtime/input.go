@@ -31,22 +31,26 @@ func (r *Root) newDispatcher(fibers *fiber.Root) *dispatch.Dispatcher {
 	})
 }
 
-// Focus moves the focus to n. Like the methods below, it belongs to the goroutine of r.
+// Focus moves focus to n. Focus must be called on r's goroutine.
 func (r *Root) Focus(n *dom.Node) { r.events.Focus(n) }
 
-// FocusIn moves the focus to the first node in nodes that can have it, or with last to the last one.
+// FocusIn focuses the first focusable node in nodes, or the last when last is
+// true. FocusIn must be called on r's goroutine.
 func (r *Root) FocusIn(nodes []*dom.Node, last bool) { r.events.FocusIn(nodes, last) }
 
-// Blur takes the focus away from n, if it has it.
+// Blur removes focus from n if it is currently focused. Blur must be called on
+// r's goroutine.
 func (r *Root) Blur(n *dom.Node) { r.events.Blur(n) }
 
-// BlurIn takes the focus away from whatever has it in nodes.
+// BlurIn removes focus from whichever node in nodes currently holds it. BlurIn
+// must be called on r's goroutine.
 func (r *Root) BlurIn(nodes []*dom.Node) { r.events.BlurIn(nodes) }
 
-// Click does what a click on n does.
+// Click dispatches a click on n. Click must be called on r's goroutine.
 func (r *Root) Click(n *dom.Node) { r.events.Click(n) }
 
-// Listen has listeners, an *event.Listeners, hear the events of whatever nodes returns, until remove is called.
+// Listen attaches listeners (an *event.Listeners) to the nodes returned by
+// nodes and returns a function to remove them.
 func (r *Root) Listen(nodes func() []*dom.Node, listeners any) (remove func()) {
 	if r.static {
 		return func() {}
@@ -54,7 +58,8 @@ func (r *Root) Listen(nodes func() []*dom.Node, listeners any) (remove func()) {
 	return r.events.Listen(nodes, listeners.(*event.Listeners))
 }
 
-// MoveFocus moves the focus to the nearest element toward a side, and reports whether there is one.
+// MoveFocus moves focus to the nearest focusable element in the direction
+// toward and reports whether focus moved.
 func (r *Root) MoveFocus(toward style.Side) (moved bool) {
 	if r.static {
 		return false
@@ -64,8 +69,8 @@ func (r *Root) MoveFocus(toward style.Side) (moved bool) {
 	return moved
 }
 
-// Dispatch handles ev as if it came from the terminal. In a root that is driven by hand all that comes of it is on the
-// screen when this returns.
+// Dispatch delivers ev as if it arrived from the terminal. Under [Root.Drive],
+// Dispatch flushes resulting updates and draws the frame before returning.
 func (r *Root) Dispatch(ev event.Event) {
 	if ev == nil || r.static {
 		return
@@ -77,10 +82,12 @@ func (r *Root) Dispatch(ev event.Event) {
 	r.Do(func() { r.handle(sent{ev}) })
 }
 
-// sent is an event that did not come from the terminal.
+// sent wraps an event injected via [Root.Dispatch] rather than read from the terminal.
 type sent struct{ event.Event }
 
-// handleAll handles what is waiting. The last of what it changes is left to be rendered with the frame.
+// handleAll drains the message queue. Urgent updates caused by one message
+// settle before the next message runs; changes from the final message wait for
+// the frame.
 func (r *Root) handleAll() {
 	for !r.stopped() {
 		msg, ok := r.queue.pop()
@@ -95,7 +102,6 @@ func (r *Root) handleAll() {
 	}
 }
 
-// handle handles one message.
 func (r *Root) handle(msg any) {
 	switch msg := msg.(type) {
 	case call:
@@ -137,7 +143,7 @@ func (r *Root) handle(msg any) {
 	}
 }
 
-// filter returns the event to go on with in place of ev, or nil.
+// filter passes ev through the configured input filter, if any.
 func (r *Root) filter(ev event.Event) event.Event {
 	if r.opts.Filter == nil {
 		return ev
@@ -145,10 +151,10 @@ func (r *Root) filter(ev event.Event) event.Event {
 	return r.opts.Filter(ev)
 }
 
-// receive takes an event through the filter and to where it is for.
+// receive runs ev through the input filter and dispatches it by type.
 func (r *Root) receive(ev event.Event) {
 	if size, ok := ev.(*event.ResizeEvent); ok && size.Resumed {
-		r.resume() // That has happened, whatever the filter makes of it.
+		r.resume() // Always restore terminal state even if the filter suppresses the resize event.
 	}
 	switch ev := r.filter(ev).(type) {
 	case *event.KeyEvent:
@@ -176,8 +182,9 @@ func (r *Root) receive(ev event.Event) {
 	}
 }
 
-// key takes a key through the tree, and does what it does if nothing there has a use for it. It reports whether it has
-// done anything.
+// key dispatches ev through the tree and applies default Ctrl+C / Ctrl+Z
+// handling if unhandled and propagation was not stopped. It reports whether
+// the key was handled.
 func (r *Root) key(ev *event.KeyEvent) (done bool) {
 	r.noteInput()
 	if r.events.Key(ev) {
@@ -196,7 +203,7 @@ func (r *Root) key(ev *event.KeyEvent) (done bool) {
 	return true
 }
 
-// resize has the tree drawn at another size.
+// resize updates the viewport size and schedules a full relayout and repaint.
 func (r *Root) resize(size style.Size) {
 	if size.Empty() || size == r.viewport.Get() {
 		return
@@ -206,7 +213,8 @@ func (r *Root) resize(size style.Size) {
 	r.relayout, r.repaint = true, true
 }
 
-// resume draws everything anew, as the terminal is back from another program.
+// resume restores rendering state after returning from a suspended or lent
+// terminal session and notifies [UseResume] listeners.
 func (r *Root) resume() {
 	r.away, r.moving = false, false
 	r.terminal.Resumed()
@@ -217,8 +225,9 @@ func (r *Root) resume() {
 	}
 }
 
-// repairImages sends images again that the terminal has lost or rejected, once it is time for that. All is painted
-// anew for it, as what the terminal keeps rejecting is drawn with cells then.
+// repairImages schedules a full repaint after the writer's retry backoff when
+// the terminal reports a lost or rejected image. Images that remain rejected
+// render as cells on the retry.
 func (r *Root) repairImages(id uint32) {
 	wait, missing := r.writer.GraphicsError(id)
 	if !missing || r.repairs {
@@ -230,15 +239,17 @@ func (r *Root) repairImages(id uint32) {
 	})
 }
 
-// Copy puts text on the clipboard for the node n that shows it, once the handlers around n for OnCopy have had their
-// say. It belongs to the goroutine of r. An error of the terminal does not matter, as the program can still paste it.
+// Copy dispatches OnCopy handlers for n and writes the resulting text to the
+// clipboard if allowed. Copy must be called on r's goroutine. Terminal write
+// errors are ignored because the session retains the clipboard buffer locally.
 func (r *Root) Copy(n *dom.Node, text string) {
 	if text, ok := r.events.Copy(n, text); ok {
 		_ = Clipboard{Root: r}.Write(text)
 	}
 }
 
-// Cut is [Root.Copy] for text that is about to be cut. It reports whether that is to go on.
+// Cut dispatches OnCut handlers for n, writes the resulting text to the
+// clipboard, and reports whether the caller should remove the cut text.
 func (r *Root) Cut(n *dom.Node, text string) (ok bool) {
 	if text, ok = r.events.Cut(n, text); ok {
 		_ = Clipboard{Root: r}.Write(text)

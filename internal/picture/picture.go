@@ -1,4 +1,4 @@
-// Package picture draws a screen of cells as a terminal would show it.
+// Package picture renders a terminal screen of cells, images, and a caret into a pixel framebuffer.
 package picture
 
 import (
@@ -15,42 +15,42 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Colors of a terminal that does not say which ones it has.
+// Default terminal foreground and background colors when Screen omits them.
 const (
 	defaultFG style.Color = 0xECEFF4
 	defaultBG             = style.Color(chroma.DarkPage)
 )
 
-// defaultCell is the size in pixels of a cell that has none.
+// defaultCell is the fallback cell size in pixels when Screen.Cell is unset.
 var defaultCell = image.Pt(10, 20)
 
-// Screen is what a terminal shows.
+// Screen describes a terminal frame to render into pixels.
 type Screen struct {
 	Cells  *graphics.Buffer
-	Images []Image     // Images over and under the text, from the back to the front.
-	Caret  Caret       // The text caret.
-	Cell   image.Point // Size of a cell in pixels; not set, it is 10 by 20.
-	FG     style.Color // Text that has no color of its own; not set, it is that of a dark terminal.
-	BG     style.Color // Background that has no color of its own; not set, it is that of a dark terminal.
+	Images []Image     // Layered images drawn back-to-front above or below text.
+	Caret  Caret       // Text caret configuration.
+	Cell   image.Point // Cell dimensions in pixels; defaults to 10x20.
+	FG     style.Color // Default text color; defaults to light gray on dark.
+	BG     style.Color // Default background color; defaults to the dark page background.
 }
 
-// Image is an image on a [Screen].
+// Image places a pixel framebuffer onto a [Screen].
 type Image struct {
 	Pixels *graphics.Framebuffer
-	Rect   style.Rect      // The cells that it is stretched over.
-	Source image.Rectangle // The part of it that shows, in pixels from its top left corner. Empty for all of it.
-	Under  bool            // Whether it is under the text, but over the backgrounds.
+	Rect   style.Rect      // Destination cell rectangle.
+	Source image.Rectangle // Source crop rectangle in pixels; empty renders the full image.
+	Under  bool            // Draw behind text (above cell backgrounds) when true.
 }
 
-// Caret is the text caret of a [Screen].
+// Caret configures the text cursor rendered on a [Screen].
 type Caret struct {
 	Visible bool
 	At      style.Point
-	Shape   style.CaretShape // Not set, it is a block.
-	Color   style.Color      // Not set, it is that of the text.
+	Shape   style.CaretShape // Defaults to block when unset.
+	Color   style.Color      // Defaults to Screen.FG when unset.
 }
 
-// Render returns a picture of s. It is safe to call from several goroutines.
+// Render rasterizes s into a pixel framebuffer. It is safe for concurrent use.
 func Render(s Screen) *graphics.Framebuffer {
 	if s.Cells == nil || s.Cells.Empty() {
 		return graphics.NewFramebuffer(0, 0)
@@ -89,15 +89,15 @@ func Render(s Screen) *graphics.Framebuffer {
 	return p.fb
 }
 
-// painter draws one picture, whose pixels are all opaque.
+// painter holds per-frame rendering state for an opaque output framebuffer.
 type painter struct {
 	fb           *graphics.Framebuffer
 	cell         image.Point
 	fg, bg       style.Color
-	light, heavy int // Width of the lines of frames.
+	light, heavy int // Light and heavy box-drawing stroke widths in pixels.
 }
 
-// opaque returns c without alpha and as sRGB, laid over other. Where c leaves the color to the terminal, it is other.
+// opaque resolves c as an opaque sRGB color composited over other, substituting other when c is unset or default.
 func opaque(c, other style.Color) style.Color {
 	if kind := pack.KindOf(uint64(c)); c == style.NoColor || kind == pack.ColorDefault {
 		c = other
@@ -106,7 +106,7 @@ func opaque(c, other style.Color) style.Color {
 	return style.RGB(n.R, n.G, n.B)
 }
 
-// colors returns what a cell with the given ink is drawn in.
+// colors resolves the effective foreground and background colors for ink.
 func (p *painter) colors(ink *style.Ink) (fg, bg style.Color) {
 	bg = opaque(ink.BG, p.bg)
 	fg = p.fg
@@ -122,7 +122,7 @@ func (p *painter) colors(ink *style.Ink) (fg, bg style.Color) {
 	return fg, bg
 }
 
-// area returns the pixels of n cells from p on.
+// area returns the pixel rectangle for n horizontal cells at the given cell coordinate.
 func (p *painter) area(at style.Point, n int) image.Rectangle {
 	x, y := at.X*p.cell.X, at.Y*p.cell.Y
 	return image.Rect(x, y, x+n*p.cell.X, y+p.cell.Y)
@@ -131,7 +131,7 @@ func (p *painter) area(at style.Point, n int) image.Rectangle {
 func (p *painter) drawBackgrounds(cells *graphics.Buffer) {
 	p.fb.Clear(p.bg)
 	for y := range cells.H {
-		// Neighbors with the same background are one rectangle.
+		// Coalesce adjacent cells with identical backgrounds into a single fill.
 		from, shown := 0, p.bg
 		flush := func(to int) {
 			if shown != p.bg {
@@ -182,11 +182,11 @@ func (p *painter) drawCell(area image.Rectangle, c *graphics.Cell) {
 	}
 }
 
-// ruleAlpha is the alpha of the lines under and through text, which would outweigh its thin strokes otherwise.
+// ruleAlpha softens underline and strikethrough strokes so they do not overpower thin glyph stems.
 const ruleAlpha = 0.86
 
-// drawUnderline draws a line at the bottom of area. Its pattern goes by the position in the picture rather than in the
-// cell, so that it runs on from one cell to the next.
+// drawUnderline draws an underline across area, anchoring patterned styles to
+// framebuffer coordinates so they continue across adjacent cells.
 func (p *painter) drawUnderline(area image.Rectangle, kind style.Underline, c style.Color) {
 	thick := p.light
 	top := area.Max.Y - max(thick, p.cell.Y/10)
@@ -233,12 +233,12 @@ func (p *painter) drawCaret(caret *Caret) {
 		c = c.Alpha(0.92)
 	default:
 		area.Min.Y, area.Max.Y = area.Min.Y+h/12, area.Max.Y-h/12
-		c = c.Alpha(0.55) // The character below it stays legible.
+		c = c.Alpha(0.55) // Keep the underlying glyph readable.
 	}
 	p.fill(area, c)
 }
 
-// drawImage draws the part of img that is on a screen of size cells.
+// drawImage clips img to the screen bounds and draws it into p.fb.
 func (p *painter) drawImage(img *Image, size style.Size) {
 	shown := img.Rect.Intersect(style.Rect{Size: size})
 	if img.Pixels == nil || img.Pixels.Rect.Empty() || shown.Empty() {
@@ -257,15 +257,15 @@ func (p *painter) drawImage(img *Image, size style.Size) {
 	raster.DrawImage(p.fb.SubImage(area).(*image.NRGBA), from, raster.FitFill)
 }
 
-// cut returns which of the size pixels from start on belong to the n cells after the first skip of all. It is always at
-// least one.
+// cut maps a sub-range [skip, skip+n) out of all cells onto the pixel interval
+// [start, start+size), guaranteeing at least one pixel.
 func cut(start, size, skip, n, all int) (from, to int) {
 	from = min(skip*size/all, size-1)
 	to = max((skip+n)*size/all, from+1)
 	return start + from, start + to
 }
 
-// fill lays c over the pixels in r.
+// fill blends c over the pixel rectangle r.
 func (p *painter) fill(r image.Rectangle, c style.Color) {
 	if r.Empty() {
 		return
@@ -276,8 +276,8 @@ func (p *painter) fill(r image.Rectangle, c style.Color) {
 	), c)
 }
 
-// shape lays c over what a shape covers of the pixels in r, with smooth edges. distance returns how far a point is
-// outside of the shape, or inside of it if that is negative.
+// shape renders an anti-aliased signed-distance field over r using color c.
+// distance returns negative values inside the shape and positive values outside.
 func (p *painter) shape(r image.Rectangle, c style.Color, distance func(x, y float64) float64) {
 	r = r.Intersect(p.fb.Rect)
 	ink := c.NRGBA()
@@ -290,7 +290,7 @@ func (p *painter) shape(r image.Rectangle, c style.Color, distance func(x, y flo
 	}
 }
 
-// blend lays c with the alpha a over the first pixel of pix, which is opaque.
+// blend alpha-composites c with alpha a over the opaque RGB pixel at pix[:3].
 func blend(pix []uint8, c color.NRGBA, a uint8) {
 	if a == 0 {
 		return
@@ -301,19 +301,18 @@ func blend(pix []uint8, c color.NRGBA, a uint8) {
 	px[2] = uint8((uint32(c.B)*top + uint32(px[2])*below + 127) / 255)
 }
 
-// drawCluster draws a grapheme into area: its first character, and what combines with that.
+// drawCluster renders a normalized grapheme cluster (base rune plus combining marks) into area.
 func (p *painter) drawCluster(area image.Rectangle, text string, attrs style.Attr, c style.Color) {
 	for i, r := range norm.NFC.String(text) {
 		switch {
 		case i > 0 && !isMark(r):
-			return // The rest of a sequence that only a font for it could draw as one.
+			return // Stop at non-mark continuation runes (e.g., ZWJ sequences) that require shaping.
 		case i > 0 || !p.drawBlock(area, r, c):
 			p.drawGlyph(area, r, attrs, c)
 		}
 	}
 }
 
-// drawGlyph draws the character r with a font.
 func (p *painter) drawGlyph(area image.Rectangle, r rune, attrs style.Attr, c style.Color) {
 	g := glyphs.get(glyphKey{r: r, bold: attrs.Has(style.Bold), cell: p.cell, width: area.Dx()})
 	if g.w == 0 {
@@ -328,7 +327,7 @@ func (p *painter) drawGlyph(area image.Rectangle, r rune, attrs style.Attr, c st
 		}
 		x, rest := area.Min.X+g.x, 0
 		if attrs.Has(style.Italic) {
-			// It leans by a fifth around half the height of its capitals, in steps of 1/256 pixels.
+			// Apply a 0.2 horizontal shear around half the cap height in 1/256-pixel fixed point.
 			shift := (2*(baseline-y) - g.capitals) * 256 / 10
 			x, rest = x+shift>>8, shift&0xFF
 		}

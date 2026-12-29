@@ -8,54 +8,55 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Item is what there is to say about one of many: an option, a tab, a command.
+// Item describes an entry in a list, option set, tab bar, or command registry.
 type Item struct {
-	ID          string   // Identity among the others. If it is empty, that is the Label.
-	Label       string   // Name to show.
-	Icon        Icon     // Icon before the label.
-	Badge       string   // Short text after the label, such as a count.
-	Description string   // Secondary text.
-	Group       string   // Heading to list it under.
-	Keywords    []string // Other words that a search finds it by.
-	Disabled    bool     // Cannot be chosen.
+	ID          string   // Unique identifier among sibling items; defaults to Label when empty.
+	Label       string   // Primary display label.
+	Icon        Icon     // Icon displayed before the label.
+	Badge       string   // Short trailing text, such as a count.
+	Description string   // Secondary descriptive text.
+	Group       string   // Group heading under which to list the item.
+	Keywords    []string // Additional search terms for filtering.
+	Disabled    bool     // Prevents selecting or activating the item.
 }
 
-// Choice is an [Item] that stands for a value.
+// Choice pairs an [Item] with a typed value for selection controls.
 //
-// Where nothing has been chosen yet the value is the zero value of T. If an option has that as well, it is chosen from
-// the start.
+// When no selection has been made, the control's value is the zero value of T. If a Choice has that zero value, it
+// starts selected.
 type Choice[T comparable] struct {
 	Item
-	Value T // Value that it stands for.
+	Value T // Value represented by this choice.
 }
 
-// Panel is an [Item] with content, for [Tabs] and [Accordion].
+// Panel pairs an [Item] with body content for [Tabs] and [Accordion].
 type Panel struct {
 	Item
-	Content element.Node // Shown when the panel is chosen.
+	Content element.Node // Body displayed when the panel is active or expanded.
 }
 
-// Entry is an item as a component draws it. Functions that draw or handle a single item get one.
+// Entry wraps an item with rendering and interaction metadata passed to item callbacks.
 type Entry[T any] struct {
-	Item    T            // The item.
-	Key     string       // Identity of the item.
-	Index   int          // Index of the item among those that were given.
-	Depth   int          // Level of the item in a tree, from 0.
-	State   style.State  // States that it is in, such as Selected and Hovered.
-	Matches []text.Range // Parts of its text that the filter has found, in the ink to show them in, for [text.Mark].
+	Item    T            // Underlying item value.
+	Key     string       // Resolved unique key for the item.
+	Index   int          // 0-based index of the item in the input slice.
+	Depth   int          // 0-based nesting depth in a [Tree].
+	State   style.State  // Active visual states, such as Selected and Hovered.
+	Matches []text.Range // Filter match ranges styled for use with [text.Mark].
 }
 
-// Filter is the search field of a component with many items.
+// Filter configures the search input of a collection or choice component.
 type Filter struct {
-	Show        bool               // Has the field.
-	Query       state.Prop[string] // Text in the field.
-	Placeholder string             // Text to show while the field is empty.
-	Empty       element.Node       // Shown when nothing matches. Nil is a line that says so.
-	Manual      bool               // Shows all items as they are, for a caller that searches by Query itself.
-	Loading     bool               // Shows that there are more to come.
+	Show        bool               // Displays the search input.
+	Query       state.Prop[string] // Current search query text.
+	Placeholder string             // Placeholder text displayed when the query is empty.
+	Empty       element.Node       // Content shown when no items match; nil displays a default message.
+	Manual      bool               // Disables built-in filtering so the caller can filter items using Query directly.
+	Loading     bool               // Displays a loading indicator while more results are pending.
 }
 
-// Icon is a picture of one or two cells: one of those below, or any characters, as in Icon: "★".
+// Icon identifies a one- or two-cell glyph: either one of the built-in constants below or any literal string (for
+// example, "★").
 type Icon string
 
 // Built-in icons.
@@ -75,7 +76,7 @@ const (
 	IconChevronDown  Icon = ":chevron-down:"
 )
 
-// Glyph returns the characters that i is drawn with in Text Mode.
+// Glyph returns the text representation used to draw i in Text Mode.
 func (i Icon) Glyph() string {
 	return widget.Icon(i).Glyph()
 }

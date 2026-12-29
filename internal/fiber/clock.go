@@ -5,22 +5,24 @@ import (
 	"time"
 )
 
-// Clock is the clock of a [Root]. It may call back on any goroutine.
+// Clock provides time and timers for a [Root]. Callbacks may run on any goroutine.
 type Clock interface {
 	Now() time.Time
 	AfterFunc(d time.Duration, fn func()) (stop func())
 	Every(d time.Duration, fn func()) (stop func())
 }
 
-// Now returns the time on the clock of r.
+// Now returns the current time from r's [Clock].
 func (r *Root) Now() time.Time { return r.config.Clock.Now() }
 
-// After calls fn after d on the goroutine that drives r. A panic in it goes to the error boundary around owner.
+// After runs fn once after duration d on r's driving goroutine.
+// Panics are routed to the nearest error boundary above owner.
 func (r *Root) After(owner *Fiber, d time.Duration, fn func()) (stop func()) {
 	return r.schedule(owner, fn, func(call func()) func() { return r.config.Clock.AfterFunc(d, call) })
 }
 
-// Every is [Root.After] again and again.
+// Every runs fn repeatedly at interval d on r's driving goroutine.
+// Panics are routed to the nearest error boundary above owner.
 func (r *Root) Every(owner *Fiber, d time.Duration, fn func()) (stop func()) {
 	return r.schedule(owner, fn, func(call func()) func() { return r.config.Clock.Every(d, call) })
 }

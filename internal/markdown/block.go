@@ -7,67 +7,67 @@ import (
 
 const (
 	tabWidth       = 4
-	codeIndent     = 4       // Columns of indentation that make a line code.
-	maxDepth       = 64      // Most quotes and lists around each other.
-	maxColumns     = 128     // Most columns of a table.
-	maxPaddedCells = 1 << 17 // Most cells of a document that its tables only imply.
-	maxListNumber  = 9       // Most digits of the number of an item.
+	codeIndent     = 4       // Indentation columns required for an indented code block.
+	maxDepth       = 64      // Maximum nesting depth for quotes and lists.
+	maxColumns     = 128     // Maximum columns in a table.
+	maxPaddedCells = 1 << 17 // Maximum total implicit empty cells padded across all tables in a document.
+	maxListNumber  = 9       // Maximum digits in an ordered list marker.
 	never          = math.MaxInt
 )
 
-// node is a block while it is being read.
+// node represents a block during parsing.
 type node struct {
 	kind     Kind
-	start    int  // Offset of its first line in the source.
+	start    int  // Byte offset of the first line in source.
 	sealed   int  // See [segment].
-	line     int  // Its first line.
-	end      int  // Its last line that is not blank.
-	empty    bool // There is nothing to show, because it was only link definitions.
-	tail     bool // The document ends in its text, which is still being written.
+	line     int  // First line number (1-based).
+	end      int  // Last non-blank line number.
+	empty    bool // True if the block contained only link definitions.
+	tail     bool // True if streaming input ends inside this block's text.
 	children []*node
 	defs     []definition
 
-	lines      []string // Lines of a paragraph or code.
-	lastStart  int      // Offset of the last one of lines.
+	lines      []string // Content lines for a paragraph, heading, code, or HTML block.
+	lastStart  int      // Source byte offset of the last entry in lines.
 	level      int
-	fence      byte // Zero for indented code.
+	fence      byte // Opening fence character ('`' or '~'), or 0 for indented code.
 	fenceLen   int
-	indent     int // Indentation of a fence.
+	indent     int // Leading indentation of an opening fence.
 	info       string
 	html       htmlKind
 	ordered    bool
 	number     int
 	delimiter  byte
 	loose      bool
-	itemIndent int // Columns that the content of an item is indented by.
+	itemIndent int // Content indentation column for a list item.
 	align      []Align
-	rows       [][]string // Cells of a table, with those of the heading first.
-	openCell   int        // Index of the cell in the last row that the document ends in, or -1.
+	rows       [][]string // Table cells, with the header row at index 0.
+	openCell   int        // Column index of the trailing streaming cell in the last row, or -1.
 }
 
-// isLeafOfLines reports whether n takes every line that belongs to it as it is.
+// isLeafOfLines reports whether n collects verbatim lines without parsing nested blocks.
 func (n *node) isLeafOfLines() bool { return n.kind == CodeBlock || n.kind == HTMLBlock }
 
-// blockParser reads lines into blocks, as the strategy in the appendix of the CommonMark specification does: a line
-// first continues the blocks that are open, then opens new ones, and what is left of it is text.
+// blockParser parses lines into blocks using the CommonMark line-by-line strategy:
+// match open blocks, open any new nested blocks, and append remaining text to the tip.
 type blockParser struct {
 	streaming bool
-	open      []*node // The blocks that can still go on, each in the one before it. The first one is the document.
-	padded    int     // Cells that were added to rows that are too short.
+	open      []*node // Stack of open blocks from the root document down to the innermost block.
+	padded    int     // Total implicit empty cells padded across short table rows.
 
 	line       string
 	lineNumber int
-	lineStart  int  // Offset of the line in the source.
-	last       bool // The line has no line break, and more of it may come.
-	offset     int  // How far the line has been read,
-	column     int  // as a column.
-	inTab      bool // The offset is at a tab of which some columns have been read.
-	next       int  // Offset of the first character from offset on that is not a space or tab.
-	indent     int  // Columns between offset and next.
-	blank      bool // There is no such character.
+	lineStart  int  // Byte offset of line in the source.
+	last       bool // True if line has no trailing newline (final line of input).
+	offset     int  // Current byte offset in line.
+	column     int  // Current visual column in line.
+	inTab      bool // True if offset points at a partially consumed tab.
+	next       int  // Byte offset of the next non-space, non-tab byte at or after offset.
+	indent     int  // Visual columns between offset and next.
+	blank      bool // True if only spaces and tabs remain from offset to end of line.
 }
 
-// parseBlocks reads the blocks in source at the top level.
+// parseBlocks parses source into a slice of top-level block nodes.
 func parseBlocks(source string, streaming bool) []*node {
 	document := &node{kind: Quote}
 	p := blockParser{streaming: streaming, open: []*node{document}}
@@ -93,7 +93,7 @@ func parseBlocks(source string, streaming bool) []*node {
 
 func (p *blockParser) tip() *node { return p.open[len(p.open)-1] }
 
-// lineEnd returns the offset after the line and its line break, or never if it has none.
+// lineEnd returns the source byte offset immediately after the current line's newline, or never on the final line.
 func (p *blockParser) lineEnd() int {
 	if p.last {
 		return never
@@ -101,7 +101,7 @@ func (p *blockParser) lineEnd() int {
 	return p.lineStart + len(p.line) + 1
 }
 
-// findNext looks for the next character that is not a space or tab.
+// findNext locates the next non-space, non-tab byte and updates next, indent, and blank.
 func (p *blockParser) findNext() {
 	i, column := p.offset, p.column
 	for i < len(p.line) {
@@ -117,13 +117,13 @@ func (p *blockParser) findNext() {
 	p.next, p.indent, p.blank = i, column-p.column, i == len(p.line)
 }
 
-// skipToNext moves on to the next character that is not a space or tab.
+// skipToNext advances offset and column to the position computed by findNext.
 func (p *blockParser) skipToNext() {
 	p.offset, p.column, p.inTab = p.next, p.column+p.indent, false
 	p.indent = 0
 }
 
-// skipColumns moves on by at most count columns of characters that are a tab or one column wide.
+// skipColumns advances by up to count visual columns over tabs and single-column ASCII characters.
 func (p *blockParser) skipColumns(count int) {
 	for count > 0 && p.offset < len(p.line) {
 		width := 1
@@ -139,7 +139,7 @@ func (p *blockParser) skipColumns(count int) {
 	}
 }
 
-// rest returns the line from offset on, with the columns of a tab that were not read as spaces.
+// rest returns the unconsumed suffix of the current line, expanding any partially consumed tab into spaces.
 func (p *blockParser) rest() string {
 	if p.inTab {
 		return strings.Repeat(" ", tabWidth-p.column%tabWidth) + p.line[p.offset+1:]
@@ -149,7 +149,6 @@ func (p *blockParser) rest() string {
 
 func isSpaceOrTab(b byte) bool { return b == ' ' || b == '\t' }
 
-// spaceAt reports whether the line has a space or tab at offset i.
 func (p *blockParser) spaceAt(i int) bool { return i < len(p.line) && isSpaceOrTab(p.line[i]) }
 
 func (p *blockParser) readLine() {
@@ -188,7 +187,7 @@ func (p *blockParser) readLine() {
 
 	tip := p.tip()
 	if !opened && matched < len(p.open) && !p.blank && tip.kind == Paragraph {
-		p.addText(tip) // The paragraph goes on without the markers of the blocks around it.
+		p.addText(tip) // Lazy continuation of an open paragraph.
 		return
 	}
 	p.closeTo(matched - 1)
@@ -215,7 +214,7 @@ func (p *blockParser) addText(n *node) {
 	n.end = p.lineNumber
 }
 
-// continues reports whether the line goes on with n, and whether that was all there is to it.
+// continues reports whether the current line continues open block n and whether it fully consumes the line.
 func (p *blockParser) continues(n *node) (goesOn, done bool) {
 	switch n.kind {
 	case Quote:
@@ -264,7 +263,7 @@ func (p *blockParser) continues(n *node) (goesOn, done bool) {
 	case Paragraph:
 		return !p.blank, false
 	case Table:
-		// The other blocks go first, so whether the line is a row is decided once none of them has started.
+		// Other block starters take precedence over table rows; row parsing runs after start().
 		return !p.blank, false
 	}
 	return false, false
@@ -278,7 +277,7 @@ func (p *blockParser) skipQuoteMarker() {
 	}
 }
 
-// add appends n to the innermost block that is open and can hold it, and opens it.
+// add closes incompatible open blocks, attaches n to the innermost container, and pushes n onto p.open.
 func (p *blockParser) add(n *node) *node {
 	for {
 		tip := p.tip()
@@ -295,7 +294,7 @@ func (p *blockParser) add(n *node) *node {
 	return n
 }
 
-// closeTo closes the open blocks after the one at index depth, from the inside out.
+// closeTo closes all open blocks deeper than depth, from innermost to outermost.
 func (p *blockParser) closeTo(depth int) {
 	for i := len(p.open) - 1; i > depth; i-- {
 		p.close(p.open[i])
@@ -324,8 +323,8 @@ func (p *blockParser) close(n *node) {
 	}
 }
 
-// dropEmpty removes the children that turned out to have nothing to show, and notes where the last one ends. The
-// document keeps them for their link definitions, since it is never closed.
+// dropEmpty removes empty children (such as link-definition-only paragraphs) and updates n.end.
+// The root document node is never closed, so it retains empty nodes for their link definitions.
 func (n *node) dropEmpty() {
 	kept := n.children[:0]
 	for _, child := range n.children {
@@ -339,7 +338,7 @@ func (n *node) dropEmpty() {
 	}
 }
 
-// isLoose reports whether there is a blank line between two items of a list, or between two blocks in one of them.
+// isLoose reports whether any two list items, or any two blocks within an item, are separated by a blank line.
 func (n *node) isLoose() bool {
 	hasGap := func(nodes []*node) bool {
 		for i := 1; i < len(nodes); i++ {
@@ -360,7 +359,7 @@ func (n *node) isLoose() bool {
 	return false
 }
 
-// takeDefinitions takes the link definitions that a paragraph starts with out of it.
+// takeDefinitions extracts leading link reference definitions from paragraph n and attaches them to the current top-level block.
 func (p *blockParser) takeDefinitions(n *node) {
 	if len(n.lines) == 0 || n.lines[0][0] != '[' {
 		return
@@ -386,7 +385,7 @@ func (p *blockParser) takeDefinitions(n *node) {
 	}
 }
 
-// finishTail readies the block that the document ends in, which is still being written.
+// finishTail adjusts the innermost open block at the end of streaming input.
 func (p *blockParser) finishTail() {
 	switch n := p.tip(); n.kind {
 	case Paragraph:

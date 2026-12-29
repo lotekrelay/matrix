@@ -15,10 +15,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// copiedTime is how long a button says that it has copied something.
+// copiedTime is how long the copy button displays the "Copied" confirmation.
 const copiedTime = 1500 * time.Millisecond
 
-// center is the props of the list of all toasts.
+// center holds props for the notification center drawer.
 type center struct{ toaster *Toaster }
 
 func renderToastCenter(c *state.Ctx, p center) element.Node {
@@ -32,7 +32,7 @@ func renderToastCenter(c *state.Ctx, p center) element.Node {
 	issues, setIssues := state.UseState(c, false)
 	entries := state.Use(c, state.Select(t.toasts, func(s *toasts) []entry {
 		if !s.open {
-			return nil // Nobody sees them.
+			return nil // Skip re-renders while the center is closed.
 		}
 		return s.entries
 	}))
@@ -46,7 +46,7 @@ func renderToastCenter(c *state.Ctx, p center) element.Node {
 		return nil
 	}, state.On(open, entries))
 	if !open {
-		entries = last.Current // They stay on the list while that slides out.
+		entries = last.Current // Keep prior entries visible during the close slide animation.
 	}
 	entries = slices.Clone(entries)
 	slices.Reverse(entries)
@@ -61,7 +61,7 @@ func renderToastCenter(c *state.Ctx, p center) element.Node {
 	return Dialog(props, widget.Render("ToastList", "", renderToastList, list{center: p, entries: entries}))
 }
 
-// header returns the title with the number of toasts, and below it what to list.
+// header renders the notification center title and All/Issues filter toolbar.
 func (p *center) header(c *state.Ctx, entries []entry, issues bool, set func(issues bool)) element.Node {
 	th, words := widget.UseTheme(c), widget.UseWords(c)
 	bold := style.Ink{Attrs: style.Bold, FG: th.FGHighlight}
@@ -96,14 +96,14 @@ func (p *center) clear(c *state.Ctx) element.Node {
 	return widget.Button(b)
 }
 
-// list is the props of what is in the list of all toasts.
 type list struct {
 	center
-	entries []entry // The newest first.
+	entries []entry // Ordered newest first.
 }
 
-// renderToastList shows a card for each toast. Up and Down go from one to the next, Enter copies what it says, and
-// Delete takes it off the list.
+// renderToastList renders a card for each toast. Up and Down move focus between
+// cards, Enter or Space copies the toast text, and Delete or Backspace removes
+// the entry.
 func renderToastList(c *state.Ctx, p list) element.Node {
 	th := widget.UseTheme(c)
 	cards := state.UseMemo(c, func() map[string]*state.RefObject[*element.Host] {
@@ -146,11 +146,10 @@ func renderToastList(c *state.Ctx, p list) element.Node {
 	return widget.Host("ToastList", widget.Props{Role: "list", Style: style.Style{Gap: 1}}, nodes...)
 }
 
-// record is the props of a toast on the list of all.
 type record struct {
 	toast  Toast
 	ref    *state.RefObject[*element.Host]
-	first  bool // It gets the focus when the list opens.
+	first  bool // Receive initial focus when the list opens.
 	move   func(by int) bool
 	remove func()
 }
@@ -172,11 +171,11 @@ func renderToastRecord(c *state.Ctx, p record) element.Node {
 	}
 
 	shown := p.toast
-	shown.Active = false // Here it is one of those that were.
+	shown.Active = false // Render as a history entry (shows timestamp and focusable controls).
 	shown.Title = cmp.Or(shown.Title, titleFor(&words, shown.Tone))
 	b := widget.ButtonProps{}
 	b.Label, b.Material, b.Height = words.Copy, style.Plain, 1
-	b.Margin.Left = -1 // The bar at its side is in the space before the text.
+	b.Margin.Left = -1 // Pull the plain button's left side bar into the margin so its label aligns with text.
 	if copied {
 		b.Label, b.Tone = words.Copied+" "+widget.IconCheck.Glyph(), style.Success
 	}
@@ -214,7 +213,7 @@ func renderToastRecord(c *state.Ctx, p record) element.Node {
 	return ToastCard(card)
 }
 
-// titleFor returns what to call a toast that has no title.
+// titleFor returns the fallback title for a toast with an empty Title.
 func titleFor(words *widget.Words, tone style.Tone) string {
 	switch tone {
 	case style.Success:
@@ -227,13 +226,13 @@ func titleFor(words *widget.Words, tone style.Tone) string {
 	return words.Notice
 }
 
-// ToastTrigger is component.ToastTrigger. While there are unread toasts it has the tone of the most urgent one, and
-// shows how many there are after its label.
+// ToastTrigger implements component.ToastTrigger. When unread toasts exist, it
+// adopts the tone of the most urgent unread toast and appends the unread count
+// to its label.
 func ToastTrigger(p widget.ButtonProps) *element.Element {
 	return widget.Render("ToastTrigger", p.Key, renderToastTrigger, p)
 }
 
-// unread is what a trigger shows.
 type unread struct {
 	count int
 	tone  style.Tone
@@ -264,7 +263,7 @@ func renderToastTrigger(c *state.Ctx, p widget.ButtonProps) element.Node {
 		p.Tone = cmp.Or(p.Tone, news.tone)
 	}
 	p.Icon = cmp.Or(p.Icon, icon)
-	p.MinWidth = cmp.Or(p.MinWidth, 7) // What is beside it does not move when a number appears.
+	p.MinWidth = cmp.Or(p.MinWidth, 7) // Reserve space so adjacent elements do not shift when the count appears.
 	p.State |= style.Expanded.If(news.open)
 	p.OnClick = widget.Then(p.OnClick, func(*event.MouseEvent) { t.show(!news.open, "") })
 	return widget.Button(p)

@@ -11,7 +11,7 @@ import (
 
 const allSides = style.Top | style.Right | style.Bottom | style.Left
 
-// Border draws border along the inside of r.
+// Border draws border along the inside edges of r.
 func Border[C ~Cell](size style.Size, cells *[]C, r style.Rect, border style.Border) {
 	glyphs, ok := frameGlyphs(border.Frame)
 	r.W, r.H = min(r.W, math.MaxInt32), min(r.H, math.MaxInt32)
@@ -49,14 +49,14 @@ func Border[C ~Cell](size style.Size, cells *[]C, r style.Rect, border style.Bor
 	}
 }
 
-// defaultTitleInset is how far a title is from the side of its frame if nothing says so: a cell of the line, and the
-// space before the title.
+// defaultTitleInset is the default cell offset from the frame corner to the
+// first character of a border title (one border cell plus one padding space).
 const defaultTitleInset = 2
 
-// writeTitle writes the title of border into the top side of r, with a space before and after it. Its text keeps the
-// inset of the border from the side that it is aligned to, as far as there is room.
+// writeTitle renders border.Title onto the top edge of r, padded by one space
+// on each side and aligned according to border.TitleAlign and border.TitleInset.
 func writeTitle[C ~Cell](size style.Size, cells *[]C, r style.Rect, border *style.Border) {
-	left, right := r.X, r.Right() // Between the corners.
+	left, right := r.X, r.Right() // Horizontal bounds excluding drawn corners.
 	if border.Sides&style.Left != 0 {
 		left++
 	}
@@ -90,8 +90,8 @@ func writeTitle[C ~Cell](size style.Size, cells *[]C, r style.Rect, border *styl
 	Write(size, cells, style.Point{X: max(left, min(x, right-width)), Y: r.Y}, spans)
 }
 
-// frameGlyphs returns the character of frame for each side, and for each two sides that meet in a corner. It reports
-// false if frame does not have all eight.
+// frameGlyphs splits frame into its eight border glyphs indexed by side mask.
+// It returns false if frame does not contain exactly eight grapheme clusters.
 func frameGlyphs(frame style.Frame) (glyphs [allSides]string, ok bool) {
 	order := [...]style.Side{
 		style.Top | style.Left, style.Top, style.Top | style.Right,
@@ -106,13 +106,14 @@ func frameGlyphs(frame style.Frame) (glyphs [allSides]string, ok bool) {
 		var width int
 		glyphs[side], rest, width, state = uni.NextCluster(rest, state)
 		if width != 1 {
-			glyphs[side] = " " // Anything else would move what is to the right of it.
+			glyphs[side] = " " // Only single-cell glyphs keep border columns aligned.
 		}
 	}
 	return glyphs, rest == ""
 }
 
-// sideAt returns the sides of r that the cell at (x, y) is on, where last is the bottom right cell of r.
+// sideAt returns the bitmask of edges of r that contain (x, y), where last is
+// r's bottom-right cell.
 func sideAt(r style.Rect, last style.Point, x, y int) (side style.Side) {
 	if y == r.Y {
 		side |= style.Top
@@ -129,7 +130,8 @@ func sideAt(r style.Rect, last style.Point, x, y int) (side style.Side) {
 	return side
 }
 
-// oneCorner drops the second of two opposite sides, which a cell is on where the box is a single row or column.
+// oneCorner resolves opposite-side overlap on single-row or single-column
+// rectangles by preferring top over bottom and left over right.
 func oneCorner(side style.Side) style.Side {
 	if side&style.Top != 0 {
 		side &^= style.Bottom
@@ -140,7 +142,8 @@ func oneCorner(side style.Side) style.Side {
 	return side
 }
 
-// borderColor returns the color of the border of r at (x, y), which is on side. A corner belongs to its row first.
+// borderColor resolves the border color at (x, y) on side.
+// Corner cells prefer top and bottom colors over left and right colors.
 func borderColor(border *style.Border, r style.Rect, side style.Side, x, y int) style.Color {
 	for _, i := range [...]int{0, 2, 3, 1} {
 		if c := border.Colors[i]; side&(1<<i) != 0 && c != style.NoColor {
@@ -158,7 +161,7 @@ func borderColor(border *style.Border, r style.Rect, side style.Side, x, y int) 
 	return style.Gradient(float64(at)/float64(max(1, around-1)), border.Gradient...)
 }
 
-// perimeter returns the number of cells along the inside of a box of size.
+// perimeter returns the number of border cells around a rectangle of size.
 func perimeter(size style.Size) int {
 	switch {
 	case size.W == 1:
@@ -169,7 +172,8 @@ func perimeter(size style.Size) int {
 	return 2*(size.W+size.H) - 4
 }
 
-// clockwise returns the number of cells from the top left corner of r to (x, y), which is on side.
+// clockwise returns the clockwise distance in cells along r's perimeter from
+// the top-left corner to (x, y).
 func clockwise(r style.Rect, side style.Side, x, y int) int {
 	right, down := r.W-1, r.H-1
 	switch {

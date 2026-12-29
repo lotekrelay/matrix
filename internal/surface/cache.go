@@ -7,26 +7,27 @@ import (
 	"sync"
 )
 
-// cache keeps values that take long to make, up to a number of bytes. When it is full, those that have not been used
-// for the longest time go, until half of it is free.
+// cache is a byte-bounded LRU cache. When full, it evicts the least recently
+// used entries until at least half of limit is free.
 type cache[K comparable, V any] struct {
-	limit int         // Most bytes that it holds.
-	size  func(V) int // Bytes of a value.
+	limit int         // Maximum total bytes retained.
+	size  func(V) int // Returns the byte size of a cached value.
 
 	mu      sync.Mutex
 	entries map[K]*entry[V]
 	bytes   int
-	clock   uint64 // Counts up with every use.
+	clock   uint64 // Monotonic access counter for LRU ordering.
 }
 
 type entry[V any] struct {
 	value V
 	bytes int
-	used  uint64 // The clock at its last use.
+	used  uint64 // Value of cache.clock on last access.
 }
 
-// get returns the value of k, which build makes if there is none. Other callers do not wait for that, so two of them
-// may build the same value at once; both get the one that was there first.
+// get returns the cached value for k, calling build outside the lock on a miss.
+// Concurrent misses for the same key may run build more than once; the first
+// stored value is returned to all callers.
 func (c *cache[K, V]) get(k K, build func() V) V {
 	c.mu.Lock()
 	found := c.touch(k)
@@ -57,10 +58,12 @@ func (c *cache[K, V]) get(k K, build func() V) V {
 	return made.value
 }
 
-// entrySize is what an entry counts for beside its pixels, so that the number of small ones is bounded as well.
+// entrySize is the fixed per-entry overhead charged in addition to value bytes
+// so small entries cannot accumulate without bound.
 const entrySize = 1 << 10
 
-// touch returns the entry of k, marked as the last one used, or nil.
+// touch updates the access timestamp for k and returns its entry, or nil if absent.
+// Caller must hold c.mu.
 func (c *cache[K, V]) touch(k K) *entry[V] {
 	c.clock++
 	e := c.entries[k]
@@ -70,8 +73,8 @@ func (c *cache[K, V]) touch(k K) *entry[V] {
 	return e
 }
 
-// evict drops the entries that have not been used for the longest time, until no more than the given number of bytes is
-// left.
+// evict removes the least recently used entries until total bytes do not exceed left.
+// Caller must hold c.mu.
 func (c *cache[K, V]) evict(left int) {
 	byAge := func(a, b K) int { return cmp.Compare(c.entries[a].used, c.entries[b].used) }
 	for _, k := range slices.SortedFunc(maps.Keys(c.entries), byAge) {

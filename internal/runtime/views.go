@@ -14,13 +14,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// animations are the view transitions that are going on, those in front last.
+// animations tracks active view transitions in paint order (back to front).
 type animations struct {
 	all []*animation
 }
 
-// animation takes a view from what it was to what it is. It is drawn over the frame, which shows the view already as it
-// is going to be, and takes that for its last picture. What changes there meanwhile is so in the picture as well.
+// animation blends a view from its pre-commit snapshot to the live rendered
+// frame. It paints over the completed frame and re-snapshots the target region
+// each tick so ongoing updates inside the view stay live during the transition.
 type animation struct {
 	view   *fiber.View
 	how    style.Animation
@@ -29,14 +30,14 @@ type animation struct {
 	glide
 	cleanup state.Cleanup
 
-	from   style.Rect       // Where the old picture is from.
-	old    *graphics.Buffer // The view as it was, or what was there without it.
-	behind *graphics.Buffer // For a view that moves: what was in the place that it moves to.
-	now    *graphics.Buffer // The picture of this frame.
+	from   style.Rect       // Visible bounds of the view before the commit.
+	old    *graphics.Buffer // Pre-commit snapshot of the view (or its background when entering).
+	behind *graphics.Buffer // Pre-commit snapshot of the destination rect for moving views.
+	now    *graphics.Buffer // Live snapshot of the destination rect from the current frame.
 	to     style.Rect
 }
 
-// viewEvent is what happens to a view.
+// viewEvent classifies the lifecycle change triggering a view transition.
 type viewEvent uint8
 
 const (
@@ -46,7 +47,7 @@ const (
 	viewShares
 )
 
-// of returns the animation that a has for e.
+// of returns the animation configured in a for e, falling back to a.Default.
 func (e viewEvent) of(a *element.Animations) style.Animation {
 	own := [...]style.Animation{viewUpdates: a.Update, viewEnters: a.Enter, viewExits: a.Exit, viewShares: a.Share}[e]
 	if own == (style.Animation{}) {
@@ -55,7 +56,7 @@ func (e viewEvent) of(a *element.Animations) style.Animation {
 	return own
 }
 
-// callback returns the function to call when the animation for e starts.
+// callback returns the lifecycle callback in p for e.
 func (e viewEvent) callback(p *element.ViewTransitionProps) func(types []string) state.Cleanup {
 	return [...]func([]string) state.Cleanup{
 		viewUpdates: p.OnUpdate, viewEnters: p.OnEnter, viewExits: p.OnExit, viewShares: p.OnShare,
@@ -72,8 +73,9 @@ func (e viewEvent) change() paint.Change {
 	return paint.Update
 }
 
-// choose returns the animation for e in a commit with transitions of the given types. Those that p has for one of the
-// types come first, and if one of them is none, there is none.
+// choose selects the animation for e given active transition types. Type-specific
+// overrides in p.ByType take precedence; any matching [style.EffectNone]
+// disables the transition.
 func (e viewEvent) choose(p *element.ViewTransitionProps, types []string) style.Animation {
 	how := e.of(&p.Animations)
 	found := false
@@ -96,7 +98,7 @@ func (e viewEvent) choose(p *element.ViewTransitionProps, types []string) style.
 	return how
 }
 
-// viewBox is where a view was before a commit.
+// viewBox records a view's layout and visible bounds prior to a commit.
 type viewBox struct {
 	bounds  style.Rect
 	visible style.Rect
@@ -110,7 +112,8 @@ func boxOf(v *fiber.View) (b viewBox) {
 	return b
 }
 
-// before notes where the views are. Their pictures are in the last frame, until the next one is painted.
+// before records pre-commit bounds for exiting and staying views while the
+// painter still holds the previous frame.
 func (a *animations) before(v *fiber.Views) {
 	for _, views := range [...][]*fiber.View{v.Exit, v.Stay} {
 		for _, view := range views {
@@ -119,7 +122,8 @@ func (a *animations) before(v *fiber.Views) {
 	}
 }
 
-// after starts the animations of a commit.
+// after matches shared, updated, exiting, and entering views from a commit and
+// starts their transitions.
 func (a *animations) after(r *Root, v *fiber.Views) {
 	named := make(map[string]*fiber.View)
 	for _, view := range v.Exit {
@@ -127,7 +131,7 @@ func (a *animations) after(r *Root, v *fiber.Views) {
 			named[name] = view
 		}
 	}
-	shared := make(map[*fiber.View]*fiber.View) // From the view that appears to the one that goes.
+	shared := make(map[*fiber.View]*fiber.View) // Maps entering view to its matching exiting twin.
 	gone := make(map[*fiber.View]bool)
 	for _, view := range v.Enter {
 		name := view.Props.(element.ViewTransitionProps).Name
@@ -158,7 +162,7 @@ func (a *animations) after(r *Root, v *fiber.Views) {
 	}
 }
 
-// start starts the animation of a view, unless it is there at once.
+// start begins a view transition unless disabled, instant, or fully off-screen.
 func (a *animations) start(r *Root, view *fiber.View, types []string, was, is viewBox, e viewEvent) {
 	a.end(r, func(o *animation) bool { return o.view.Fiber == view.Fiber })
 	props := view.Props.(element.ViewTransitionProps)
@@ -175,7 +179,7 @@ func (a *animations) start(r *Root, view *fiber.View, types []string, was, is vi
 		old: r.painter.Snapshot(was.visible),
 	}
 	switch {
-	case n.from.Empty(): // It was somewhere out of sight.
+	case n.from.Empty(): // View was previously clipped off-screen; treat as an enter.
 		n.from, n.change, n.old = n.to, paint.Enter, r.painter.Snapshot(n.to)
 	case n.to.Empty():
 		n.to, n.change = n.from, paint.Exit
@@ -189,12 +193,12 @@ func (a *animations) start(r *Root, view *fiber.View, types []string, was, is vi
 	a.all = append(a.all, n)
 }
 
-// step moves all animations on by dt, and ends those that have arrived.
+// step advances active transitions by dt and completes any that have finished.
 func (a *animations) step(r *Root, dt time.Duration) {
 	a.end(r, func(n *animation) bool { return n.step(n.how.Motion, dt) })
 }
 
-// end ends the animations that match says.
+// end removes transitions matching match and runs their cleanup callbacks.
 func (a *animations) end(r *Root, match func(n *animation) bool) {
 	var over []*animation
 	a.all = slices.DeleteFunc(a.all, func(n *animation) bool {
@@ -212,12 +216,12 @@ func (a *animations) end(r *Root, match func(n *animation) bool) {
 	}
 }
 
-// show draws the animations over the frame that was just painted.
+// show composites active view transitions over the freshly painted frame.
 func (a *animations) show(p *paint.Painter) {
 	for _, n := range a.all {
 		if n.view.Fiber.Visible() && n.change != paint.Exit {
 			if is := boxOf(n.view).visible; !is.Empty() && is != n.to {
-				n.to = is // Something else has moved it meanwhile.
+				n.to = is // Track destination movement caused by concurrent layout changes.
 			}
 		}
 		n.now = p.Snapshot(n.to)

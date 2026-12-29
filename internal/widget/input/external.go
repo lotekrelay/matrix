@@ -11,7 +11,8 @@ import (
 
 var errNoEditor = errors.New("matrix: there is no editor: set $VISUAL or $EDITOR")
 
-// editWith has the user edit value in an editor that run lends the terminal to, and returns what has come of it.
+// editWith writes value to a temporary file, launches the user's external
+// editor via run, and returns the resulting file contents.
 func editWith(run func(cmd *exec.Cmd) error, value string) (edited string, err error) {
 	file, err := os.CreateTemp("", "matrix-*.txt")
 	if err != nil {
@@ -33,7 +34,8 @@ func editWith(run func(cmd *exec.Cmd) error, value string) (edited string, err e
 	return string(content), err
 }
 
-// editorFor returns the command that opens a file in the editor of the user, or in one that is there on most systems.
+// editorFor resolves the editor command from $VISUAL, $EDITOR, or standard
+// platform defaults and returns an [exec.Cmd] targeting path.
 func editorFor(path string) (*exec.Cmd, error) {
 	command := cmp.Or(strings.TrimSpace(os.Getenv("VISUAL")), strings.TrimSpace(os.Getenv("EDITOR")))
 	windows := runtime.GOOS == "windows"
@@ -42,7 +44,7 @@ func editorFor(path string) (*exec.Cmd, error) {
 		name, arguments := splitCommand(command)
 		return exec.Command(name, append(strings.Fields(arguments), path)...), nil
 	case command != "":
-		// It can have arguments and quotes, which are for a shell to read.
+		// Delegate to sh so flags and quoted arguments in $VISUAL/$EDITOR parse properly.
 		return exec.Command("sh", "-c", command+` "$1"`, "sh", path), nil
 	}
 	known := []string{"vi", "nano"}
@@ -57,7 +59,8 @@ func editorFor(path string) (*exec.Cmd, error) {
 	return nil, errNoEditor
 }
 
-// splitCommand returns the program that a command runs, and its arguments. A program with a space in it is in quotes.
+// splitCommand splits a Windows command string into executable name and
+// trailing arguments, respecting double-quoted paths containing spaces.
 func splitCommand(command string) (name, arguments string) {
 	if quoted, ok := strings.CutPrefix(command, `"`); ok {
 		name, arguments, _ = strings.Cut(quoted, `"`)

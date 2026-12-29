@@ -1,4 +1,4 @@
-// Package spring computes how a damped spring moves.
+// Package spring implements damped harmonic spring physics and cubic easing curves.
 package spring
 
 import (
@@ -7,12 +7,12 @@ import (
 )
 
 const (
-	maxSeconds = 0.1     // Time that a spring moves on by at once at the most, as after a pause.
-	maxSteps   = 1 << 12 // Steps that this is divided into at the most.
+	maxSeconds = 0.1     // Maximum simulated duration per Step call to clamp pauses.
+	maxSteps   = 1 << 12 // Maximum explicit substeps before switching to an implicit step.
 )
 
-// Params are what a spring is like. A field that is not above zero takes its value from a smooth spring of mass 1,
-// which does not overshoot.
+// Params configures a damped spring. Non-positive fields default to
+// Stiffness 180, Damping 26, Mass 1, and Precision 0.005.
 type Params struct {
 	Stiffness, Damping, Mass, Precision float64
 }
@@ -29,8 +29,9 @@ func (p Params) settled() Params {
 	return p
 }
 
-// Step moves the spring at value on by dt toward target. It returns where it is then, how fast it moves per second, and
-// whether it has come to rest.
+// Step advances the spring from value and velocity toward target over dt.
+// It returns the updated position, velocity in units per second, and whether
+// the spring has settled within p.Precision.
 func Step(value, velocity, target float64, p Params, dt time.Duration) (newValue, newVelocity float64, resting bool) {
 	p = p.settled()
 	arrived := func() bool { return math.Abs(target-value) <= p.Precision && math.Abs(velocity) <= p.Precision }
@@ -41,12 +42,12 @@ func Step(value, velocity, target float64, p Params, dt time.Duration) (newValue
 		return value, velocity, false
 	}
 	seconds := min(dt.Seconds(), maxSeconds)
-	// The integration is stable only while a step is short against both the damping and the stiffness per unit of mass,
-	// so a heavily damped or a very light spring takes more of them.
+	// Semi-implicit Euler requires a timestep small relative to both mass/damping
+	// and sqrt(mass/stiffness) to remain stable.
 	step := min(1.0/240, p.Mass/p.Damping, math.Sqrt(p.Mass/p.Stiffness))
 	if n := math.Ceil(seconds / step); n > maxSteps {
-		// Too stiff to follow step by step. One implicit step is stable for any spring, and still lets a heavily
-		// overdamped one creep.
+		// Use a single unconditionally stable implicit Euler step when explicit
+		// substepping would exceed maxSteps.
 		velocity = (p.Mass*velocity - p.Stiffness*(value-target)*seconds) /
 			(p.Mass + p.Damping*seconds + p.Stiffness*seconds*seconds)
 		value += velocity * seconds

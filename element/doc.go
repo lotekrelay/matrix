@@ -1,17 +1,19 @@
-// Package element is the tree: the nodes that components return, the boundaries that change how a part of the tree
-// behaves, and the elements that end up on the screen.
+// Package element defines the Matrix component tree primitives: nodes returned
+// by components, structural boundaries ([Portal], [Suspense], [ErrorBoundary],
+// [ViewTransition], [Activity]), and mounted [Host] handles.
 //
-// It has what React has for building a tree:
+// React API equivalents:
 //
 //	createElement                                      New
-//	<Fragment>, and with a ref                         Fragment, FragmentWithRef
+//	<Fragment>, <Fragment ref={...}>                   Fragment, FragmentWithRef
 //	{items.map(...)}                                   Each
 //	<SomeContext value={v}>                            Provide
 //	createPortal                                       Portal
 //	<Suspense>, <Activity>                             Suspense, Activity
 //	<ViewTransition>                                   ViewTransition
 //	<StrictMode>, <Profiler>                           StrictMode, Profiler
-//	getDerivedStateFromError, componentDidCatch        ErrorBoundary, with its Fallback and OnError
+//	getDerivedStateFromError, componentDidCatch        ErrorBoundary (Fallback, OnError)
 //
-// Package component makes components, and has those that show something.
+// For built-in UI components and custom component constructors, see package
+// component.
 package element

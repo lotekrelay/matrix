@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	inspected = 4096 // Values that an [Inspector] shows at the most if nothing is said about it.
-	quoted    = 1000 // Bytes of a string that it shows.
+	inspected = 4096 // Default maximum number of values expanded by [Inspector].
+	quoted    = 1000 // Maximum string byte length shown before truncation.
 )
 
-// InspectorProps are the props of a component.Inspector.
+// InspectorProps holds the properties for component.Inspector.
 type InspectorProps struct {
 	widget.Props
 	Value    any
@@ -28,7 +28,7 @@ type InspectorProps struct {
 	MaxItems int
 }
 
-// Inspector is component.Inspector.
+// Inspector implements component.Inspector.
 func Inspector(p InspectorProps) *element.Element {
 	return widget.Render("Inspector", p.Key, renderInspector, p)
 }
@@ -46,42 +46,42 @@ func renderInspector(c *state.Ctx, p InspectorProps) element.Node {
 		Render:   func(e widget.Entry[*part]) element.Node { return e.Item.line(th) },
 	}
 	props.Props, props.Items = p.Props, []*part{in.part(nil, name, reflect.ValueOf(p.Value))}
-	props.Dense = true // It is a listing of values, as tight as code.
+	props.Dense = true // Render values compactly without inter-row padding.
 	props.ItemKey = func(o *part) string { return o.key }
 	props.ItemText = func(o *part) string { return o.name }
 	return Tree(props)
 }
 
-// part is a value in an [Inspector]: the one that it was given, or one inside of that.
+// part represents one node in an [Inspector] value tree.
 type part struct {
 	up      *part
 	name    string
-	key     string // The names on the way to it.
+	key     string // NUL-separated path of ancestor names.
 	depth   int
-	private bool // It is a field that is not exported.
+	private bool // True for unexported struct fields.
 
-	value  reflect.Value // Behind all interfaces and pointers.
-	kind   string        // Name of its type.
-	short  string        // The value itself, or what it says of itself. It may be empty for one with parts.
-	tone   style.Tone    // Color of that.
-	places []place       // The memory it is in, to tell when a value is inside of itself.
-	again  bool          // It is.
-	rest   int           // It stands for that many more.
+	value  reflect.Value // Underlying value after dereferencing interfaces and pointers.
+	kind   string        // Display type name (with length for maps and slices).
+	short  string        // Inline scalar or Stringer/error summary; may be empty for containers.
+	tone   style.Tone    // Semantic color tone for short.
+	places []place       // Visited pointer, map, and slice addresses along this branch for cycle detection.
+	again  bool          // True if this value forms a reference cycle.
+	rest   int           // Non-zero on truncation placeholders; count of omitted siblings.
 }
 
-// place is something that a pointer, a map or a slice refers to.
+// place identifies a visited pointer, map, or slice address for cycle detection.
 type place struct {
 	of reflect.Type
 	at uintptr
 }
 
-// inspection is how far an [Inspector] goes. It takes a value apart only where the user opens it.
+// inspection tracks depth and item-count limits while lazily expanding values.
 type inspection struct {
-	depth int // Zero is all the way.
-	left  int // How many more parts there can be.
+	depth int // Maximum expansion depth; 0 means unlimited.
+	left  int // Remaining item budget before inserting a truncation placeholder.
 }
 
-// part returns what there is to show of the value v inside of up.
+// part wraps v as a child node of up, dereferencing non-nil interfaces and pointers.
 func (in *inspection) part(up *part, name string, v reflect.Value) *part {
 	in.left--
 	o := &part{up: up, name: name, key: name}
@@ -109,7 +109,7 @@ func (in *inspection) part(up *part, name string, v reflect.Value) *part {
 	return o
 }
 
-// enter notes that o is what v refers to.
+// enter records v's address on o and sets o.again if an ancestor already visited it.
 func (o *part) enter(v reflect.Value) {
 	here := place{v.Type(), v.Pointer()}
 	for up := o; up != nil && !o.again; up = up.up {
@@ -118,7 +118,7 @@ func (o *part) enter(v reflect.Value) {
 	o.places = append(o.places, here)
 }
 
-// describe finds out what o says in its line.
+// describe populates o.short, o.tone, and container metadata from o.value.
 func (o *part) describe() {
 	v := o.value
 	switch v.Kind() {
@@ -156,19 +156,19 @@ func (o *part) describe() {
 	}
 }
 
-// says returns what the String or Error method of v returns, if it has one that can be called.
+// says calls v's Error or String method if accessible, recovering from panics.
 func says(v reflect.Value) (said string) {
 	if !v.CanInterface() {
 		return ""
 	}
 	defer func() {
 		if recover() != nil {
-			said = "" // It was not made for a value like this one.
+			said = "" // Ignore panics from String/Error on zero or invalid receivers.
 		}
 	}()
 	own := v.Interface()
 	if v.CanAddr() {
-		own = v.Addr().Interface() // It has the methods of the value as well.
+		own = v.Addr().Interface() // Pointer method set includes value methods too.
 	}
 	switch s := own.(type) {
 	case error:
@@ -179,7 +179,7 @@ func says(v reflect.Value) (said string) {
 	return ""
 }
 
-// size returns how many parts o has.
+// size returns the number of child entries in o.
 func (o *part) size() int {
 	if o.again || o.rest > 0 {
 		return 0
@@ -197,7 +197,7 @@ func (in *inspection) isLeaf(o *part) bool {
 	return o.size() == 0 || in.depth > 0 && o.depth >= in.depth
 }
 
-// below returns the parts of o.
+// below returns the child nodes of o, stopping at the remaining item budget.
 func (in *inspection) below(o *part) []*part {
 	size := o.size()
 	parts := make([]*part, 0, min(size, max(in.left, 0)+1))
@@ -237,7 +237,7 @@ func (in *inspection) below(o *part) []*part {
 	return parts
 }
 
-// keyName returns the name for the value at a key of a map.
+// keyName formats a map key for display.
 func keyName(key reflect.Value) string {
 	for key.Kind() == reflect.Interface && !key.IsNil() {
 		key = key.Elem()
@@ -248,7 +248,7 @@ func keyName(key reflect.Value) string {
 	return cmp.Or(says(key), fmt.Sprint(key))
 }
 
-// compareKeys has numbers in the order of their value, and everything else in that of its name.
+// compareKeys orders numeric map keys by value and all other keys by formatted name.
 func compareKeys(a, b reflect.Value) int {
 	if a.Kind() == b.Kind() {
 		switch {
@@ -263,7 +263,7 @@ func compareKeys(a, b reflect.Value) int {
 	return strings.Compare(keyName(a), keyName(b))
 }
 
-// line returns o as it shows: its name, its value and its type.
+// line renders o as a single row showing its name, summary value, and type.
 func (o *part) line(th *style.Theme) element.Node {
 	quiet := widget.Quiet(th)
 	if o.rest > 0 {

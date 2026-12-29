@@ -1,27 +1,36 @@
-// Package runtime makes a tree of elements a running program in a terminal. It joins the layers below: package fiber
-// renders the tree, dom lays it out, dispatch takes events through it, paint draws it, screen encodes what has changed,
-// and session has the terminal.
+// Package runtime executes an element tree as a terminal application. It
+// connects the lower-level packages: fiber renders the component tree, dom
+// computes layout, dispatch routes input events, paint draws the frame, screen
+// encodes terminal diffs, and session manages the terminal device.
 //
-// # Three ways to run
+// # Execution modes
 //
-// A [Root] does nothing until it is told how to run, and up to then has not touched the terminal:
+// A [Root] does not touch the terminal until started in one of three modes:
 //
-//   - [Root.Run] runs a loop until the program has quit. This is what a program does.
-//   - [Root.Drive] is for tests. The root then does everything that it is told right away, on the goroutine that
-//     tells it. Time passes only with [Root.Step].
-//   - [Root.RenderString] and [Root.Fprint] draw a tree once, with no program behind it.
+//   - [Root.Run] runs the event and frame loop until the program quits or its
+//     context is canceled.
+//   - [Root.Drive] runs in synchronous test mode without a background loop.
+//     Operations execute immediately on the caller's goroutine, and simulated
+//     time advances only through [Root.Step].
+//   - [Root.RenderString] and [Root.Fprint] render a tree once into static
+//     output without starting a live session.
 //
-// # Goroutines
+// # Concurrency
 //
-// The tree, the fibers and everything that is drawn belong to one goroutine at a time: that of the loop, or
-// whichever has called into a root without one. [Root.Look], [Root.Do] and [Root.Post] get a function there from
-// anywhere, and all exported methods of a Root do so by themselves unless they say otherwise.
+// The DOM tree, fibers, and rendering state are owned by a single goroutine at
+// a time: the loop goroutine when running under [Root.Run], or whichever
+// goroutine currently holds the turn lock otherwise. [Root.Look], [Root.Do],
+// and [Root.Post] schedule work on the owning goroutine, and exported methods
+// on [Root] do so automatically unless documented otherwise.
 //
-// # A frame
+// # Frame lifecycle
 //
-// All that changes the screen goes through the same steps: functions of UseFrame and transitions move on, components
-// render, the tree is laid out, those who watch the layout are told, and if anything looks different it is painted and
-// sent. Then effects run. What an event changes is rendered and laid out before the next event comes, but drawn only
-// when a frame is due. The terminal gets a frame only after it has taken the one before, so one that is slow gets fewer
-// of them and input is not held up.
+// Every frame runs the same pipeline: active [UseFrame] callbacks, view
+// transitions, and style transitions advance; dirty components render; layout
+// runs and notifies layout watchers; changed output is painted and written to
+// the terminal; and passive effects flush. Urgent updates triggered by an input
+// event render and lay out before the next event is processed, while painting
+// waits for the next scheduled frame. The runtime sends at most one frame in
+// flight to the terminal at a time so slow terminals drop frames instead of
+// blocking input.
 package runtime

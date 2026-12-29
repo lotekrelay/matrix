@@ -4,24 +4,24 @@ import (
 	"strings"
 )
 
-// htmlKind is how an HTML block starts, which decides where it ends. The kinds are those of the CommonMark
-// specification, in its order.
+// htmlKind classifies CommonMark HTML block types (types 1-7, in specification order),
+// determining how each block terminates.
 type htmlKind uint8
 
 const (
 	notHTML         htmlKind = iota
-	htmlVerbatim             // An element whose content is not HTML, up to its end tag.
-	htmlComment              // Up to -->.
-	htmlInstruction          // Up to ?>.
-	htmlDeclaration          // Up to >.
-	htmlCDATA                // Up to ]]>.
-	htmlElement              // The tag of an element that is a block, up to a blank line.
-	htmlAnyTag               // Any other tag on a line of its own, up to a blank line.
+	htmlVerbatim             // Type 1: raw-text element (<script>, <pre>, <style>, <textarea>) ending at its closing tag.
+	htmlComment              // Type 2: comment ending at "-->".
+	htmlInstruction          // Type 3: processing instruction ending at "?>".
+	htmlDeclaration          // Type 4: declaration ending at ">".
+	htmlCDATA                // Type 5: CDATA section ending at "]]>".
+	htmlElement              // Type 6: block-level element tag ending at a blank line.
+	htmlAnyTag               // Type 7: standalone open or close tag ending at a blank line.
 )
 
 func (k htmlKind) endsAtBlank() bool { return k >= htmlElement }
 
-// endsIn reports whether a block of kind k ends in line.
+// endsIn reports whether line contains the closing condition for HTML block kind k.
 func (k htmlKind) endsIn(line string) bool {
 	switch k {
 	case htmlVerbatim:
@@ -66,7 +66,7 @@ var blockElements = func() map[string]bool {
 	return names
 }()
 
-// parseHTMLStart returns the kind of the HTML block that s starts, where s starts with '<'.
+// parseHTMLStart returns the HTML block kind opened by s (which must start with '<'), or notHTML.
 func parseHTMLStart(s string, inParagraph bool) htmlKind {
 	switch {
 	case strings.HasPrefix(s, "<!--"):
@@ -102,7 +102,7 @@ func parseHTMLStart(s string, inParagraph bool) htmlKind {
 	return notHTML
 }
 
-// scanTag returns the length of the start or end tag that s starts with, or 0.
+// scanTag returns the byte length of the HTML open or close tag at the start of s, or 0.
 func scanTag(s string) int {
 	i := 1
 	isEnd := i < len(s) && s[i] == '/'
@@ -134,7 +134,7 @@ func scanTag(s string) int {
 	return 0
 }
 
-// scanAttribute returns where the attribute at i of a tag ends, or 0 if its value is not one.
+// scanAttribute scans an HTML tag attribute starting at s[i] and returns its end offset, or 0 if malformed.
 func scanAttribute(s string, i int) int {
 	for i < len(s) && (isLetter(s[i]) || isDigit(s[i]) || strings.IndexByte("_:.-", s[i]) >= 0) {
 		i++
@@ -170,7 +170,7 @@ func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' }
 
-// skipSpace returns the index of the first byte of s from i on that is not a space, tab or line break.
+// skipSpace returns the index of the first byte at or after i that is not a space, tab, or newline.
 func skipSpace(s string, i int) int {
 	for i < len(s) && isSpace(s[i]) {
 		i++

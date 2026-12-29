@@ -5,37 +5,37 @@ import (
 	"github.com/lotekrelay/matrix/internal/names"
 )
 
-// State is what an element is going through, as a set of flags combined with |.
+// State is a bitmask of interactive and semantic element states combined with |.
 //
-// It is the one vocabulary for it. The runtime keeps it for every element on the screen, styles react to it with
-// [When], components are given further states in their props, and lists hand it to the functions that draw their items.
+// The runtime tracks element states for conditional [When] styling, components accept additional state flags via
+// props, and list renderers pass item state to item render functions.
 type State uint16
 
-// States. Those from Hovered to Dragged are kept by the runtime alone.
+// Element states. Flags from Hovered through Dragged are managed exclusively by the runtime.
 const (
-	Selected     State = 1 << iota // It is the chosen one: checked, current or picked.
-	Mixed                          // Part of what it stands for is selected.
-	Expanded                       // What it discloses shows.
-	ReadOnly                       // Its value cannot be changed.
-	Hovered                        // The mouse is over it.
-	FocusWithin                    // It, or something inside it, has the focus.
-	Focused                        // It has the focus.
-	FocusVisible                   // It has the focus and should show it, as after a key press.
-	Editing                        // Keys that are typed go into it.
-	Pressed                        // It is held down.
-	DropTarget                     // Something is dragged over it.
-	Dragged                        // It is being dragged.
-	Invalid                        // Its value is not acceptable.
-	Busy                           // It is working on something.
-	Disabled                       // It takes no input.
+	Selected     State = 1 << iota // Selected, checked, or active item.
+	Mixed                          // Indeterminate or partially selected state.
+	Expanded                       // Disclosed or expanded container.
+	ReadOnly                       // Value is readable but not editable.
+	Hovered                        // Pointer is over the element.
+	FocusWithin                    // Element or one of its descendants has focus.
+	Focused                        // Element has focus.
+	FocusVisible                   // Element has focus and should display a focus indicator (e.g., after keyboard navigation).
+	Editing                        // Element is actively capturing text input.
+	Pressed                        // Element is being pressed or held down.
+	DropTarget                     // A dragged item is hovering over the element.
+	Dragged                        // Element is currently being dragged.
+	Invalid                        // Element value failed validation.
+	Busy                           // Element has an asynchronous operation in progress.
+	Disabled                       // Element is non-interactive and ignores input.
 )
 
-// Has reports whether s includes every state in o.
+// Has reports whether s contains all flags in o.
 func (s State) Has(o State) bool {
 	return s&o == o
 }
 
-// If returns s if on is true and no state otherwise, as in State: style.Busy.If(saving).
+// If returns s when on is true and 0 otherwise, for example State: style.Busy.If(saving).
 func (s State) If(on bool) State {
 	if on {
 		return s
@@ -43,28 +43,28 @@ func (s State) If(on bool) State {
 	return 0
 }
 
-// String returns the names of the states in s joined with "|".
+// String returns the flag names in s joined by "|".
 func (s State) String() string {
 	return names.State(uint16(s))
 }
 
-// When is a set of styles that apply only under a [Condition], like CSS pseudo-classes, media queries and container
-// queries. The runtime applies them without rendering the component again.
+// When maps [Condition] rules to conditional styles, similar to CSS pseudo-classes, media queries, and container
+// queries. The runtime evaluates When rules without re-rendering the component.
 //
-// Where several apply, later ones in this order win: conditions on the theme; on width, then on height, those that are
-// met less often after the others; on states, first by how many states they name and then by the last one in the order
-// of their declaration. [Not] and [Any] rank as what they are made of. A When inside one of the styles adds to its
-// condition.
+// When multiple rules match, later entries in this precedence order win: theme conditions; width conditions then
+// height conditions (narrower ranges win over broader ones); state conditions ordered first by flag count and then by
+// the highest-declared flag in the [State] enum. [Not] and [Any] inherit the precedence of their inner conditions.
+// Nested When maps inside a matched style combine with the outer condition.
 type When map[Condition]Style
 
-// Condition is when a style in [When] applies. A [State] is met by an element that is in all of its states. A [Scheme],
-// a [Density], a [RenderMode] and a [MotionLevel] are met under a theme that has them. The functions below make the
-// others.
+// Condition matches an element or theme state for [When]. [State] matches when all of its flags are active. [Scheme],
+// [Density], [RenderMode], and [MotionLevel] match against the active theme. Size and boolean combinator conditions
+// are created with the functions below.
 type Condition interface {
 	condition()
 }
 
-// MinWidth is met where the parent offers at least that many columns.
+// MinWidth matches when the parent provides at least cells columns.
 func MinWidth(cells int) Condition {
 	return struct {
 		Condition
@@ -72,7 +72,7 @@ func MinWidth(cells int) Condition {
 	}{Rule: cond.Space(cond.MinWidth, cells)}
 }
 
-// MaxWidth is met where the parent offers at most that many columns.
+// MaxWidth matches when the parent provides at most cells columns.
 func MaxWidth(cells int) Condition {
 	return struct {
 		Condition
@@ -80,7 +80,7 @@ func MaxWidth(cells int) Condition {
 	}{Rule: cond.Space(cond.MaxWidth, cells)}
 }
 
-// MinHeight is met where the parent offers at least that many rows.
+// MinHeight matches when the parent provides at least cells rows.
 func MinHeight(cells int) Condition {
 	return struct {
 		Condition
@@ -88,7 +88,7 @@ func MinHeight(cells int) Condition {
 	}{Rule: cond.Space(cond.MinHeight, cells)}
 }
 
-// MaxHeight is met where the parent offers at most that many rows.
+// MaxHeight matches when the parent provides at most cells rows.
 func MaxHeight(cells int) Condition {
 	return struct {
 		Condition
@@ -96,7 +96,7 @@ func MaxHeight(cells int) Condition {
 	}{Rule: cond.Space(cond.MaxHeight, cells)}
 }
 
-// Any is met where one of conditions is, as in Any(Hovered, FocusVisible).
+// Any matches when at least one of conditions matches, for example Any(Hovered, FocusVisible).
 func Any(conditions ...Condition) Condition {
 	return cond.Any(conditions, func(r cond.Rule) Condition {
 		return struct {
@@ -106,7 +106,7 @@ func Any(conditions ...Condition) Condition {
 	})
 }
 
-// Not is met where condition is not.
+// Not matches when condition does not match.
 func Not(condition Condition) Condition {
 	return cond.Not(condition, func(r cond.Rule) Condition {
 		return struct {

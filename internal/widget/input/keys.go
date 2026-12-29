@@ -7,7 +7,8 @@ import (
 	"github.com/lotekrelay/matrix/internal/runtime/handle"
 )
 
-// key does what a key does in every text field, and reports whether that is anything.
+// key applies standard clipboard, navigation, selection, and editing shortcuts,
+// reporting whether ev was handled.
 func (m *editor) key(ev *event.KeyEvent, readOnly bool) bool {
 	if m.copyBy(ev, readOnly) {
 		return true
@@ -31,7 +32,8 @@ func (m *editor) key(ev *event.KeyEvent, readOnly bool) bool {
 	return change != nil
 }
 
-// motionOf returns where a key takes the caret. With Shift it selects on the way, except for the letters.
+// motionOf maps navigation keys to an [edit.Motion]. Non-rune keys combine with
+// Shift to extend the selection.
 func motionOf(ev *event.KeyEvent) (m edit.Motion, ok bool) {
 	ctrl := ev.Mod&^event.ModShift == event.ModCtrl
 	if ev.Key != event.KeyRune && ev.Mod&^event.ModShift != 0 && !ctrl {
@@ -86,7 +88,8 @@ func letterMotion(ev *event.KeyEvent) (m edit.Motion, ok bool) {
 	return 0, false
 }
 
-// changeOf returns what a key does to the text, or nil if it is not one for that.
+// changeOf maps a text-mutating key event (typing, undo/redo, or deletion) to
+// an editor operation, or returns nil if unhandled.
 func changeOf(ev *event.KeyEvent) func(e *edit.Editor) {
 	if content := typed.Text(ev); content != "" {
 		return func(e *edit.Editor) { e.Type(content) }
@@ -103,7 +106,7 @@ func changeOf(ev *event.KeyEvent) func(e *edit.Editor) {
 	return nil
 }
 
-// deletionOf returns up to where a key deletes the text.
+// deletionOf maps deletion shortcuts to the target [edit.Motion] range.
 func deletionOf(ev *event.KeyEvent) (m edit.Motion, ok bool) {
 	switch {
 	case ev.Matches("backspace"), ev.Matches("shift+backspace"):
@@ -122,8 +125,8 @@ func deletionOf(ev *event.KeyEvent) (m edit.Motion, ok bool) {
 	return 0, false
 }
 
-// copyBy copies or cuts the selection if ev is a key for that and there is one. What is masked is not given away, but
-// the key does nothing else either.
+// copyBy handles copy and cut shortcuts when a selection exists. Masked fields
+// return empty selected text so nothing is copied, while still consuming the key.
 func (m *editor) copyBy(ev *event.KeyEvent, readOnly bool) bool {
 	cut := ev.Matches("ctrl+x") || ev.Matches("shift+delete")
 	if !cut && !ev.Matches("ctrl+c") || !m.live.HasSelection() {
@@ -142,7 +145,8 @@ func (m *editor) copyBy(ev *event.KeyEvent, readOnly bool) bool {
 	return true
 }
 
-// completeBy completes the text, or goes to another completion, if ev is a key for that and there is one.
+// completeBy accepts (Tab/Right) or cycles (Ctrl+N/Ctrl+P) autocomplete
+// suggestions from values, reporting whether ev was handled.
 func (m *editor) completeBy(ev *event.KeyEvent, values []string) (done bool) {
 	if len(values) == 0 {
 		return false

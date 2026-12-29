@@ -8,24 +8,23 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// drag is something that is being dragged.
+// drag tracks an in-progress pointer drag operation.
 type drag struct {
-	source []*dom.Node // The node with the Drag prop and what is around it.
+	source []*dom.Node // Dragged node followed by its logical ancestors.
 	data   any
-	last   event.Pointer // Where it is.
-	over   *dom.Node     // What it is over.
-	taken  bool          // It can be dropped there,
-	taker  *dom.Node     // since this node, which is in style.DropTarget, or a listener at the root has said so.
+	last   event.Pointer
+	over   *dom.Node // Current node under the pointer.
+	taken  bool      // True when OnDragOver prevented default to accept a drop.
+	taker  *dom.Node // Node whose OnDragOver accepted the drop (styled with style.DropTarget), or nil for a root listener.
 }
 
-// event returns an event for the drag at its last place.
 func (g *drag) event(related *dom.Node) *event.DragEvent {
 	ev := &event.DragEvent{Pointer: g.last, Data: g.data}
 	ev.RelatedTarget = hostOf(related)
 	return ev
 }
 
-// startDrag starts to drag what is pressed, unless a handler prevents it.
+// startDrag initiates a drag from p unless OnDragStart prevents default.
 func (d *Dispatcher) startDrag(p *press) {
 	source := p.source
 	p.source = nil
@@ -46,7 +45,7 @@ func (d *Dispatcher) startDrag(p *press) {
 	}
 }
 
-// dragOver takes what is dragged to the node hit, or to nothing.
+// dragOver updates the active drag's hover target and dispatches enter, leave, and over events.
 func (d *Dispatcher) dragOver(hit *dom.Node, at *event.MouseEvent) {
 	g := d.drag
 	g.last = pointerAt(at.Point, at.Button)
@@ -84,11 +83,11 @@ func (d *Dispatcher) setTaker(g *drag, n *dom.Node) {
 	}
 }
 
-// drop lets go of what is dragged over the node hit.
+// drop finishes the active drag over hit, firing OnDrop if the target accepted it.
 func (d *Dispatcher) drop(hit *dom.Node, at *event.MouseEvent) {
 	g := d.drag
 	if hit != g.over || at.Point != g.last.Point {
-		// The terminal has not reported the last move.
+		// Synthesize a final dragOver if the terminal skipped the last move event.
 		if d.dragOver(hit, at); d.drag != g {
 			return
 		}
@@ -102,7 +101,7 @@ func (d *Dispatcher) drop(hit *dom.Node, at *event.MouseEvent) {
 	d.endDrag(g, target)
 }
 
-// cancelDrag ends a drag without a drop, and reports whether there was one.
+// cancelDrag aborts any active drag without dropping and reports whether a drag was active.
 func (d *Dispatcher) cancelDrag() bool {
 	if d.drag == nil {
 		return false
@@ -111,7 +110,7 @@ func (d *Dispatcher) cancelDrag() bool {
 	return true
 }
 
-// endDrag ends g, which was dropped on target if that is not nil. What it is over otherwise is told that it leaves.
+// endDrag cleans up drag state, firing OnDragLeave when canceled and OnDragEnd on the surviving source.
 func (d *Dispatcher) endDrag(g *drag, target *dom.Node) {
 	if d.drag != g {
 		return
@@ -127,8 +126,8 @@ func (d *Dispatcher) endDrag(g *drag, target *dom.Node) {
 	}
 }
 
-// settleDrag forgets the nodes that are gone. What is dragged goes on without its source, which may have moved to
-// another list already.
+// settleDrag clears released nodes from the active drag. The drag continues even if
+// its source node unmounted (for example, after moving to another list).
 func (d *Dispatcher) settleDrag() {
 	g := d.drag
 	if g == nil {
@@ -147,9 +146,10 @@ func (d *Dispatcher) settleDrag() {
 	}
 }
 
-// Files deals with files that were dropped from outside of the terminal: at a cell, or if at is nil on the node with
-// the focus. If there is no handler for OnDrop, it pastes text, which is how the terminal has put it, or if that is
-// empty the paths. It reports whether there is a handler.
+// Files dispatches files dropped from outside the terminal at cell at, or on the
+// focused node (or sole OnDrop target) when at is nil. If no OnDrop handler runs,
+// it dispatches text via [Dispatcher.Paste] (or the space-joined file paths if
+// text is empty). It reports whether an OnDrop handler ran.
 func (d *Dispatcher) Files(files []event.File, at *style.Point, text string) (handled bool) {
 	d.noteInput()
 	var to *dom.Node
@@ -174,8 +174,8 @@ func (d *Dispatcher) Files(files []event.File, at *style.Point, text string) (ha
 	return false
 }
 
-// Paste deals with text that was pasted. It is for the node with the focus, or without one for the only node on the
-// screen that has an OnPaste.
+// Paste dispatches a paste event to the focused node, or to the sole visible
+// node with an OnPaste handler when no node is focused.
 func (d *Dispatcher) Paste(ev *event.ClipboardEvent) {
 	d.noteInput()
 	to := receiver(d, onPaste)
@@ -184,13 +184,14 @@ func (d *Dispatcher) Paste(ev *event.ClipboardEvent) {
 	}
 }
 
-// Copy tells the handlers around n that text is about to be copied. It returns the text to put on the clipboard, and
-// false if that was prevented.
+// Copy dispatches an OnCopy event on n with the proposed text.
+// It returns the resulting text and false if a handler prevented the copy.
 func (d *Dispatcher) Copy(n *dom.Node, text string) (final string, ok bool) {
 	return d.take(n, text, onCopy)
 }
 
-// Cut is [Dispatcher.Copy] for text that is about to be cut. If it was prevented, the text should stay.
+// Cut dispatches an OnCut event on n with the proposed text.
+// It returns the resulting text and false if a handler prevented the cut.
 func (d *Dispatcher) Cut(n *dom.Node, text string) (final string, ok bool) {
 	return d.take(n, text, onCut)
 }
@@ -203,8 +204,8 @@ func (d *Dispatcher) take(
 	return ev.Text, !ev.DefaultPrevented()
 }
 
-// receiver returns the node with the focus. If there is none, it returns the only node in sight with a handler of the
-// kind that pick returns, or nil if there are several, since then nobody knows which one is meant.
+// receiver returns the focused node, or the unique visible enabled node listening
+// for pick when nothing is focused. It returns nil if multiple candidates match.
 func receiver[E any](d *Dispatcher, pick func(h *event.Handlers) func(*E)) (only *dom.Node) {
 	if d.active != nil {
 		return d.active
@@ -230,8 +231,7 @@ func receiver[E any](d *Dispatcher, pick func(h *event.Handlers) func(*E)) (only
 	return only
 }
 
-// Arrived sends OnTransitionEnd for the nodes that the last step of the animations has brought to where they were
-// going.
+// Arrived dispatches OnTransitionEnd for each live node whose transition completed.
 func (d *Dispatcher) Arrived(arrivals []dom.Arrival) {
 	for _, a := range arrivals {
 		if !a.Node.Released() {

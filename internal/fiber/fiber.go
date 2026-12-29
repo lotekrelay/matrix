@@ -2,37 +2,37 @@ package fiber
 
 import "time"
 
-// Fiber is a mounted element. It stays the same from one render to the next, for as long as elements of the same thing
-// come to its place.
+// Fiber represents a mounted UI element that persists across renders as long as
+// matching elements occupy its position.
 type Fiber struct {
 	root   *Root
 	parent *Fiber
 	kind   Kind
 	key    string
 	mode   mode
-	owner  *Owner // Component that made the element.
-	self   *Owner // For a component: itself, as the owner of what it renders.
+	owner  *Owner // Component that created this element.
+	self   *Owner // Owner record for elements rendered by this component.
 
-	first   work  // One version of it.
-	second  *work // The other one, once it has rendered again.
-	current *work // The version that is on the screen, or nil if that has not come yet.
+	first   work  // Primary double-buffered work slot.
+	second  *work // Alternate work slot, allocated on the first update.
+	current *work // Committed version currently on screen, or nil before mount.
 
-	instance  any    // Instance of the host, for a host element and a portal.
-	hidden    bool   // The host was told to hide the instance.
-	detach    func() // Detaches the ref.
-	attached  bool   // The ref is attached.
+	instance  any    // Host instance for KindHost and KindPortal fibers.
+	hidden    bool   // Whether host.SetHidden(instance, true) is currently active.
+	detach    func() // Cleanup function returned by Elem.Attach.
+	attached  bool   // Whether the ref is currently attached.
 	subs      []*subscription
 	unmounted bool
 
-	forced     bool   // The suspense list around it has it show its fallback.
-	mountedIn  uint64 // Pass whose commit has mounted it.
-	shownIn    uint64 // Pass whose commit has last shown it, for hidden children.
-	syncedIn   uint64 // Pass whose commit has last set the children of the instance.
-	view       *View  // The view of it, during an animated commit.
-	insideView bool   // Something in it changed in this commit, for a view transition.
+	forced     bool   // Forced to display fallback by an enclosing SuspenseList.
+	mountedIn  uint64 // Pass number in which this fiber was mounted.
+	shownIn    uint64 // Pass number in which a hidden subtree was last revealed.
+	syncedIn   uint64 // Pass number in which host children were last synced.
+	view       *View  // Active view transition state during an animated commit.
+	insideView bool   // Whether any descendant mutated during this commit (for view transitions).
 }
 
-// mode is what elements around a fiber have asked for.
+// mode holds bit flags inherited from enclosing StrictMode and Profiler fibers.
 type mode uint8
 
 const (
@@ -40,75 +40,76 @@ const (
 	modeProfile
 )
 
-// flags tell a commit what there is to do for a fiber.
+// flags record side effects and structural changes pending for a fiber's commit.
 type flags uint16
 
 const (
-	flagPlacement  flags = 1 << iota // It is new among its siblings, or in another place.
-	flagUpdate                       // The host, a profiler or a suspense list has something to do.
-	flagDeletion                     // Children have gone.
-	flagVisibility                   // Its children are hidden now, or no longer are.
-	flagRef                          // The ref is another one.
-	flagEffect                       // It has effects to run.
-	flagInsertion                    // Some of them are insertion effects.
-	flagEvent                        // It has effect events to bring up to date.
-	flagSources                      // It has rendered, and may use other sources.
-	flagCaptured                     // It shows a fallback because of this render.
+	flagPlacement  flags = 1 << iota // Newly mounted or moved among siblings.
+	flagUpdate                       // Host instance, profiler, or suspense list needs updating.
+	flagDeletion                     // One or more children were removed.
+	flagVisibility                   // Hidden state of children changed.
+	flagRef                          // Ref changed and must be re-attached.
+	flagEffect                       // One or more effects need to run.
+	flagInsertion                    // Insertion effects need to run before mutation.
+	flagEvent                        // Effect events need to be updated.
+	flagSources                      // Component rendered and external source subscriptions may have changed.
+	flagCaptured                     // Boundary captured a suspension or error in this pass.
 
-	flagCapture  // Something inside of it has suspended.
-	flagRendered // The function of a component was called.
+	flagCapture  // Descendant suspended during this pass.
+	flagRendered // Component render function executed in this pass.
 
-	flagPortal // It is a portal. This flag and the next one stay.
-	flagView   // It is a view transition.
+	flagPortal // Persistent marker indicating a KindPortal fiber.
+	flagView   // Persistent marker indicating a KindViewTransition fiber.
 
 	staticFlags = flagPortal | flagView
 	commitFlags = flagCapture - 1
 )
 
-// work is one version of a fiber: on the screen, or on the way to it.
+// work holds one version of a fiber (either committed or in-progress).
 type work struct {
 	node    *Fiber
 	elem    *Elem
 	child   *work
 	sibling *work
-	index   int // Place among the children that were passed.
+	index   int // Positional slot among siblings.
 	pass    uint64
 
 	hooks     versioned[Hook]
 	sources   versioned[source]
-	mask      uint64 // Bits of the contexts that it reads, to find it when one has changed.
-	childMask uint64 // Those of everything inside of it.
+	mask      uint64 // Bitmask of context IDs read by this fiber.
+	childMask uint64 // Bitmask of context IDs read by descendants.
 	debug     []any
 
 	effects   []*effect
 	deletions []*Fiber
 
-	failure   *failure // What an error boundary has caught.
-	fallback  bool     // The error boundary has its fallback as its child.
-	suspended bool     // The Suspense shows its fallback.
-	hidden    bool     // The children are hidden.
-	forever   bool     // Something inside waits for what never comes.
+	failure   *failure // Error caught by an error boundary.
+	fallback  bool     // Error boundary is currently rendering its fallback.
+	suspended bool     // Suspense boundary is currently showing its fallback.
+	hidden    bool     // Children are hidden from display.
+	forever   bool     // Descendant suspended with a nil Waiter.
 
-	lanes      lanes // Updates of it.
-	childLanes lanes // Updates of everything inside of it.
-	deferred   lanes // Lanes that hidden children were left out of.
-	force      bool  // It must render even if neither its props nor its state are different.
+	lanes      lanes // Pending update lanes on this fiber.
+	childLanes lanes // Pending update lanes on descendants.
+	deferred   lanes // Lanes skipped while this subtree was hidden.
+	force      bool  // Bypass bailout checks on the next render.
 	flags      flags
-	childFlags flags // Those of everything inside of it.
-	queueMark  int   // Number of queues that were processed before what is inside of it.
+	childFlags flags // Union of flags across descendants.
+	queueMark  int   // Length of Root.passQueues when entering this fiber.
 
-	actual   time.Duration // Time to render it and what is inside of it, this time.
-	self     time.Duration // Time to render it alone, the last time.
-	treeTime time.Duration // Time to render it and what is inside of it, if all of that rendered.
+	actual   time.Duration // Actual render duration for this subtree in the current pass.
+	self     time.Duration // Last render duration for this fiber alone.
+	treeTime time.Duration // Estimated full-subtree render duration without memoization.
 }
 
-// versioned is a list that the versions of a fiber share, until one of them starts a list of its own.
+// versioned stores a double-buffered slice shared between a fiber's two work
+// versions until one version writes a new copy.
 type versioned[T any] struct {
 	items []T
-	buf   []T // Memory for the own list. It may be that of the items of the other version.
+	buf   []T // Reusable backing slice; may alias the other version's items until swapped in renew.
 }
 
-// renew starts an own list. The list of current stays as it is.
+// renew resets v to an empty slice without overwriting current.items.
 func (v *versioned[T]) renew(current *versioned[T]) {
 	if current != nil && len(current.items) > 0 && len(v.buf) > 0 && &current.items[0] == &v.buf[0] {
 		v.buf, current.buf = current.buf, v.buf
@@ -125,16 +126,16 @@ func (v *versioned[T]) add(item T) *T {
 	return &v.items[len(v.items)-1]
 }
 
-// Root returns the root of the tree.
+// Root returns the [Root] owning f.
 func (f *Fiber) Root() *Root { return f.root }
 
-// Parent returns the fiber around f, or nil at the top. That of what is in a portal is the portal.
+// Parent returns f's parent fiber, or nil at the root. For nodes inside a portal, it returns the portal fiber.
 func (f *Fiber) Parent() *Fiber { return f.parent }
 
-// Kind returns the kind of the element.
+// Kind returns f's element [Kind].
 func (f *Fiber) Kind() Kind { return f.kind }
 
-// Elem returns the element that is on the screen, or nil before that.
+// Elem returns f's committed [Elem], or nil if f has not mounted yet.
 func (f *Fiber) Elem() *Elem {
 	if f.current == nil {
 		return nil
@@ -142,11 +143,11 @@ func (f *Fiber) Elem() *Elem {
 	return f.current.elem
 }
 
-// Instance returns the instance of the host for a host element or a portal, and nil for anything else.
+// Instance returns the host instance for a [KindHost] or [KindPortal] fiber, or nil for other kinds.
 func (f *Fiber) Instance() any { return f.instance }
 
-// HostParent returns the instance of the nearest host element around f, or nil if there is none. For what is in a
-// portal that is where events go on to.
+// HostParent returns the host instance of the nearest enclosing [KindHost] fiber, or nil if none exists.
+// For fibers inside a portal, this is the target where events bubble.
 func (f *Fiber) HostParent() any {
 	for p := f.parent; p != nil; p = p.parent {
 		if p.kind == KindHost {
@@ -156,8 +157,8 @@ func (f *Fiber) HostParent() any {
 	return nil
 }
 
-// Instances returns the outermost instances inside of f, in the order of the tree. Those that are hidden or in a portal
-// are not among them.
+// Instances returns the outermost visible host instances under f in tree order,
+// excluding hidden subtrees and portals.
 func (f *Fiber) Instances() []any {
 	if f.current == nil || f.unmounted {
 		return nil
@@ -178,10 +179,10 @@ func appendInstances(to []any, w *work) []any {
 	return to
 }
 
-// Mounted reports whether f is in the tree.
+// Mounted reports whether f is currently mounted in the tree.
 func (f *Fiber) Mounted() bool { return f.current != nil && !f.unmounted }
 
-// Visible reports whether f is in the tree and nothing around it hides it.
+// Visible reports whether f is mounted and not hidden by itself or any ancestor.
 func (f *Fiber) Visible() bool {
 	if !f.Mounted() {
 		return false
@@ -194,7 +195,7 @@ func (f *Fiber) Visible() bool {
 	return true
 }
 
-// DebugValues returns the labels that the component gave its hooks.
+// DebugValues returns the debug values recorded by the component via [Render.AddDebugValue].
 func (f *Fiber) DebugValues() []any {
 	if f.current == nil {
 		return nil
@@ -202,7 +203,7 @@ func (f *Fiber) DebugValues() []any {
 	return f.current.debug
 }
 
-// ComponentStack returns what f is in, with itself, from the innermost out.
+// ComponentStack returns the formatted ancestry stack starting at f and walking up to the root.
 func (f *Fiber) ComponentStack() string {
 	var frames Owner
 	last := &frames
@@ -216,10 +217,10 @@ func (f *Fiber) ComponentStack() string {
 	return frames.parent.stack()
 }
 
-// OwnerStack returns the components that created f, from the innermost out.
+// OwnerStack returns the formatted stack of components that created f, from innermost to outermost.
 func (f *Fiber) OwnerStack() string { return f.owner.stack() }
 
-// latest returns the version that is on the screen, or the only one.
+// latest returns f's committed work version, or its initial unmounted version.
 func (f *Fiber) latest() *work {
 	if f.current != nil {
 		return f.current
@@ -227,7 +228,7 @@ func (f *Fiber) latest() *work {
 	return &f.first
 }
 
-// rendered returns the version that was made in pass.
+// rendered returns the work version created in pass.
 func (f *Fiber) rendered(pass uint64) *work {
 	if f.second != nil && f.second.pass == pass {
 		return f.second
@@ -235,7 +236,7 @@ func (f *Fiber) rendered(pass uint64) *work {
 	return &f.first
 }
 
-// each calls fn with all versions of f.
+// each calls fn on every allocated work version of f.
 func (f *Fiber) each(fn func(w *work)) {
 	fn(&f.first)
 	if f.second != nil {
@@ -243,7 +244,7 @@ func (f *Fiber) each(fn func(w *work)) {
 	}
 }
 
-// newFiber returns a fiber for el, with a version that has still to render.
+// newFiber allocates a new unmounted fiber and initial work node for el under parent.
 func (r *Root) newFiber(parent *Fiber, el *Elem) *work {
 	f := &Fiber{root: r, parent: parent, kind: el.Kind, key: el.Key, mode: parent.mode, owner: el.Owner}
 	w := &f.first
@@ -263,7 +264,7 @@ func (r *Root) newFiber(parent *Fiber, el *Elem) *work {
 	return w
 }
 
-// nextVersion returns a version of a mounted fiber to render, for el, which starts out as a copy of the current one.
+// nextVersion prepares the alternate work slot of current's fiber for el, cloning current's state.
 func (r *Root) nextVersion(current *work, el *Elem) *work {
 	f := current.node
 	w := &f.first
@@ -285,15 +286,16 @@ func (r *Root) nextVersion(current *work, el *Elem) *work {
 	return w
 }
 
-// reconcile gives w a child for each of els. The children start as those of current that are of the same thing:
-// pairwise while they agree, then by key, or by place for those without one.
+// reconcile diffs els against current's children and builds w's child list.
+// It matches children sequentially while keys and slots align, then switches
+// to a map keyed by explicit Key or positional slot.
 func (r *Root) reconcile(w, current *work, els []*Elem, slots []int) *work {
 	var old *work
 	if current != nil {
 		old = current.child
 	}
 	if len(els) == 1 {
-		// A lone child is found wherever it was among its siblings.
+		// Fast path for a single child: scan existing siblings without allocating a map.
 		for old != nil && !matches(old, els[0], slot(slots, 0)) {
 			w.delete(old.node)
 			old = old.sibling
@@ -350,7 +352,7 @@ func (r *Root) reconcile(w, current *work, els []*Elem, slots []int) *work {
 		w.delete(old.node)
 	}
 	if len(others) > 0 {
-		// In the order of the tree, so that they are cleaned up in that.
+		// Delete in tree order so cleanup hooks run in deterministic order.
 		for ch := current.child; ch != nil; ch = ch.sibling {
 			if others[keyOf(ch.node.key, ch.index)] == ch {
 				w.delete(ch.node)
@@ -360,7 +362,7 @@ func (r *Root) reconcile(w, current *work, els []*Elem, slots []int) *work {
 	return w.child
 }
 
-// reconcileOne is [Root.reconcile] for one child, which may be nil.
+// reconcileOne reconciles a single optional child element el.
 func (r *Root) reconcileOne(w, current *work, el *Elem) *work {
 	if el == nil {
 		return r.reconcile(w, current, nil, nil)
@@ -392,14 +394,14 @@ func (w *work) delete(child *Fiber) {
 	w.flags |= flagDeletion
 }
 
-// deleteChildren deletes all children of current, which is the version of w on the screen.
+// deleteChildren marks all children of current for deletion.
 func (w *work) deleteChildren(current *work) {
 	for ch := current.child; ch != nil; ch = ch.sibling {
 		w.delete(ch.node)
 	}
 }
 
-// adoptChildren gives w new versions of the children it has on the screen, as something inside of them has work.
+// adoptChildren clones current's children into w so traversal can descend into pending child work.
 func (r *Root) adoptChildren(w, current *work) *work {
 	w.child = nil
 	var last *work

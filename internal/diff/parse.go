@@ -8,9 +8,9 @@ import (
 	"github.com/lotekrelay/matrix/internal/ansi"
 )
 
-// Parse reads a unified diff, as diff -u and git write it, with or without colors. What is around the files, such as
-// the message of a commit, is left out. Hunks without the name of a file before them are in a file without a name. A
-// hunk can have more or fewer lines than its header says.
+// Parse decodes a unified diff (such as diff -u or git diff output), stripping ANSI color codes.
+// Surrounding text such as commit messages is ignored. Hunks with no preceding file header are
+// grouped into an unnamed [File], and hunks may contain more or fewer lines than declared in their headers.
 func Parse(patch string) []File {
 	p := parser{lines: strings.Split(ansi.StripLines(strings.ReplaceAll(patch, "\r\n", "\n")), "\n")}
 	if last := len(p.lines) - 1; p.lines[last] == "" {
@@ -28,10 +28,10 @@ func Parse(patch string) []File {
 
 type parser struct {
 	lines []string
-	next  int // Index of the line to read.
+	next  int
 	files []File
-	file  *File // The file that is being read, or nil.
-	isGit bool  // The file has the header that git writes.
+	file  *File
+	isGit bool // Current file started with a git diff header.
 }
 
 func (p *parser) startFile() {
@@ -47,7 +47,7 @@ func (p *parser) endFile() {
 	}
 }
 
-// readHeader reads a line that is not in a hunk.
+// readHeader parses a single non-hunk header line at p.next.
 func (p *parser) readHeader() {
 	line := p.lines[p.next]
 	if names, ok := strings.CutPrefix(line, "diff --git "); ok {
@@ -105,19 +105,19 @@ func (p *parser) readHeader() {
 	}
 }
 
-// isCombined reports whether line starts the changes that a merge made to a file. They are to more than one old text,
-// so they have no hunks here.
+// isCombined reports whether line starts a git combined merge diff header.
+// Combined diffs reference multiple parents, so their hunks are not parsed.
 func isCombined(line string) bool {
 	return strings.HasPrefix(line, "diff --cc ") || strings.HasPrefix(line, "diff --combined ")
 }
 
-// isFileHeader reports whether the next two lines have the names of a file.
+// isFileHeader reports whether p.next starts a "--- " / "+++ " file header pair.
 func (p *parser) isFileHeader() bool {
 	return p.next+1 < len(p.lines) && strings.HasPrefix(p.lines[p.next], "--- ") &&
 		strings.HasPrefix(p.lines[p.next+1], "+++ ")
 }
 
-// readHunk reads a hunk, or returns false if the next line does not start one.
+// readHunk parses a hunk starting at p.next, returning false if the line is not a hunk header.
 func (p *parser) readHunk() bool {
 	hunk, ok := parseHunkHeader(p.lines[p.next])
 	if !ok {
@@ -134,7 +134,7 @@ func (p *parser) readHunk() bool {
 			if isFull {
 				break
 			}
-			text = " " // The space of an empty line is easily lost.
+			text = " " // Treat stripped empty lines as blank context lines.
 		}
 		line := Line{Text: text[1:]}
 		switch text[0] {
@@ -143,7 +143,7 @@ func (p *parser) readHunk() bool {
 			old++
 			new++
 		case '-':
-			// What looks like a line that was deleted can also be what follows the hunk.
+			// Distinguish a deleted line from a git email signature ("-- ") or the next file header.
 			if isFull && text == "-- " || p.isFileHeader() && (isFull || p.isBeforeHunk()) {
 				p.endHunk(hunk)
 				return true
@@ -168,7 +168,7 @@ func (p *parser) readHunk() bool {
 	return true
 }
 
-// isBeforeHunk reports whether a hunk starts after the next two lines.
+// isBeforeHunk reports whether a hunk header appears immediately after a two-line file header.
 func (p *parser) isBeforeHunk() bool {
 	if p.next+2 >= len(p.lines) {
 		return false
@@ -184,7 +184,7 @@ func (p *parser) endHunk(h Hunk) {
 	p.file.addHunk(h)
 }
 
-// parseHunkHeader returns the hunk that a line such as "@@ -1,4 +1,5 @@ func main() {" starts.
+// parseHunkHeader parses a unified diff hunk header such as "@@ -1,4 +1,5 @@ func main() {".
 func parseHunkHeader(line string) (h Hunk, ok bool) {
 	rest, ok := strings.CutPrefix(line, "@@ -")
 	if !ok {
@@ -218,7 +218,8 @@ func parseRange(s string) (start, count int, ok bool) {
 	return start, count, err == nil && count >= 0
 }
 
-// parseName returns the name in the header of a file, which can have a time after it. It is empty for no file.
+// parseName extracts the file path from a "--- "/"+++ " header, stripping any trailing timestamp.
+// It returns "" for /dev/null.
 func parseName(s string) string {
 	if !strings.HasPrefix(s, `"`) {
 		s, _, _ = strings.Cut(s, "\t")
@@ -229,7 +230,7 @@ func parseName(s string) string {
 	return s
 }
 
-// unquote returns the name that git has put in quotes, because of special characters in it.
+// unquote decodes a git C-quoted file path and strips ANSI sequences.
 func unquote(s string) string {
 	if end := strings.LastIndexByte(s, '"'); end > 0 && s[0] == '"' {
 		if name, err := strconv.Unquote(s[:end+1]); err == nil {
@@ -239,8 +240,9 @@ func unquote(s string) string {
 	return s
 }
 
-// splitNames returns the two names of a file that git writes in one line. If neither is in quotes, they can only be
-// told apart if they are the same. Otherwise other lines have them.
+// splitNames splits the two file paths from a "diff --git" header line.
+// Unquoted paths with spaces can only be split unambiguously when old and new match;
+// rename/copy or "--- "/"+++ " lines override them when present.
 func splitNames(s string) (old, new string) {
 	if strings.HasPrefix(s, `"`) {
 		for i := 1; i < len(s); i++ {
@@ -265,8 +267,9 @@ func splitNames(s string) (old, new string) {
 	return old, new
 }
 
-// trimPrefixes returns the names without the letters that git puts before them to tell the old and the new one apart.
-// If both have the same one, it is a directory.
+// trimPrefixes strips standard git single-letter path prefixes (a/, b/, i/, w/, etc.)
+// when the two sides use distinct prefixes or one side is empty. Matching prefixes on
+// both sides are treated as real directory names and preserved.
 func trimPrefixes(old, new string) (string, string) {
 	const letters = "abciow12"
 	isPrefixed := func(s string) bool {

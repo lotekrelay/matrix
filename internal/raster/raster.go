@@ -8,37 +8,38 @@ import (
 )
 
 const (
-	// maxCoordinate bounds what a shape may be made of, far outside of any framebuffer and well inside of what the
-	// arithmetic here is exact enough for.
+	// maxCoordinate caps shape coordinates to avoid arithmetic overflow while
+	// staying far beyond any framebuffer size.
 	maxCoordinate = 1 << 30
-	// miterLimit is how many times half the width of a stroke the tip of a corner may be away from it. A sharper corner
-	// is cut off.
+	// miterLimit is the maximum ratio of miter length to half stroke width before
+	// a corner falls back to a bevel join.
 	miterLimit = 4
-	// flatness is how far, in pixels, the straight pieces of a circle may be off the curve.
+	// flatness is the maximum chord error in pixels when flattening curves.
 	flatness = 0.02
-	// maxPieces bounds the number of these pieces.
+	// maxPieces caps the number of segments used to approximate a full circle.
 	maxPieces = 4096
 )
 
-// raster turns outlines into the share of each pixel that is inside of them.
+// raster computes analytical anti-aliased pixel coverage for vector outlines.
 //
-// It holds, for each pixel, how much the winding number, averaged over the pixel, differs from that of the pixel to
-// its left. An edge changes that in the pixels it runs through and nowhere else, so an outline costs as much as it is
-// long, and the running sum of a row gives the exact area.
+// Each cell in deltas stores the difference in pixel-averaged winding number
+// relative to the pixel on its left. Edges update only the pixels they cross,
+// so prefix-summing each row yields exact pixel coverage in time proportional
+// to perimeter.
 type raster struct {
-	win    image.Rectangle // The part of the framebuffer that is drawn on.
-	stride int             // Cells per row of deltas: two more than pixels, for what lies to the right of them.
-	deltas []float32       // All zero between uses.
-	marks  []mark          // For each row, the deltas that are not zero.
+	win    image.Rectangle // Clipped destination bounds in framebuffer coordinates.
+	stride int             // Row stride in deltas: win.Dx()+2 to absorb right-edge spill.
+	deltas []float32       // Winding deltas; zeroed between uses.
+	marks  []mark          // Active column range per row.
 	path   []Vec
 }
 
-// mark is the range of columns [from, to).
+// mark tracks the half-open column range [from, to) modified on a row.
 type mark struct{ from, to int }
 
 var rasters = sync.Pool{New: func() any { return new(raster) }}
 
-// beginRaster returns a raster for an outline that stays within reach of points. Only what is inside of bounds counts.
+// beginRaster borrows a pooled raster clipped to bounds around points expanded by reach.
 func beginRaster(bounds image.Rectangle, reach float64, points ...Vec) *raster {
 	lo, hi := points[0], points[0]
 	for _, p := range points[1:] {
@@ -67,7 +68,7 @@ func (r *raster) release() {
 	rasters.Put(r)
 }
 
-// ring adds the closed outline through points. It winds the other way for a turn of -1.
+// ring rasterizes the closed polygon defined by points with winding sign turn (+1 or -1).
 func (r *raster) ring(points []Vec, turn float64) {
 	from := points[len(points)-1]
 	for _, to := range points {
@@ -76,19 +77,19 @@ func (r *raster) ring(points []Vec, turn float64) {
 	}
 }
 
-// solid adds the outline through points, which may not cross itself. It winds the same way whatever order they are in,
-// so that several of them add up to their union.
+// solid rasterizes a simple closed polygon normalized to positive winding so
+// overlapping pieces combine into their union.
 func (r *raster) solid(points ...Vec) {
 	area, from := 0.0, points[len(points)-1]
 	for _, to := range points {
-		// Relative to a point nearby, as large coordinates would drown the area.
+		// Shift relative to points[0] to avoid cancellation at large coordinates.
 		area += (from.X-points[0].X)*(to.Y-points[0].Y) - (to.X-points[0].X)*(from.Y-points[0].Y)
 		from = to
 	}
 	r.ring(points, math.Copysign(1, area))
 }
 
-// rect adds the rectangle with the corners a and b, with its sides moved outwards by grow.
+// rect rasterizes the axis-aligned rectangle between a and b, expanded by grow on each side.
 func (r *raster) rect(a, b Vec, grow, turn float64) {
 	x0, x1 := min(a.X, b.X)-grow, max(a.X, b.X)+grow
 	y0, y1 := min(a.Y, b.Y)-grow, max(a.Y, b.Y)+grow
@@ -96,14 +97,14 @@ func (r *raster) rect(a, b Vec, grow, turn float64) {
 	r.ring(r.path, turn)
 }
 
-// circle adds the circle around center.
+// circle rasterizes a circle centered at center with winding sign turn.
 func (r *raster) circle(center Vec, radius, turn float64) {
 	r.path = r.path[:0]
 	r.arc(center, radius, 0, 2*math.Pi)
 	r.ring(r.path, turn)
 }
 
-// capsule adds everything within radius of the line from a to b.
+// capsule rasterizes a round-capped segment from a to b with the given radius.
 func (r *raster) capsule(a, b Vec, radius float64) {
 	along := math.Atan2(b.Y-a.Y, b.X-a.X)
 	r.path = r.path[:0]
@@ -112,8 +113,8 @@ func (r *raster) capsule(a, b Vec, radius float64) {
 	r.ring(r.path, 1)
 }
 
-// arc appends points of the circle around center to the path, from an angle on over the given sweep. The end is only
-// among them if the arc is not a whole circle.
+// arc appends flattened circular-arc vertices to r.path starting at angle from
+// through sweep radians, omitting the duplicate closing point on full circles.
 func (r *raster) arc(center Vec, radius, from, sweep float64) {
 	pieces := float64(maxPieces)
 	if ratio := flatness / radius; ratio > 1e-9 {
@@ -131,8 +132,8 @@ func (r *raster) arc(center Vec, radius, from, sweep float64) {
 	}
 }
 
-// outline adds the lines between corners and back to the first, half a stroke to each side of them. There have to be
-// at least three corners, and none may repeat the one before it.
+// outline rasterizes the closed stroke around corners with half-width half.
+// corners must contain at least three points with no consecutive duplicates.
 func (r *raster) outline(corners []Vec, half float64) {
 	n := len(corners)
 	before, reach := direction(corners[n-1], corners[0])
@@ -148,9 +149,10 @@ func (r *raster) outline(corners []Vec, half float64) {
 	}
 }
 
-// sides returns the ends of a line of direction d to the left and right of the corner p, where the direction turns from
-// in to out. On the inside of the turn that is where the two lines meet, so that they do not overlap, unless the
-// shorter one of them, which is room long, does not reach far enough for that.
+// sides returns the left and right stroke offsets at vertex p for a segment
+// with unit direction d where the path turns from in to out. On the inner side
+// of the turn it computes the miter intersection to avoid overlap unless the
+// shorter adjacent edge (length room) cannot accommodate it.
 func sides(p, d, in, out Vec, half, room float64) (left, right Vec) {
 	left, right = Vec{p.X - d.Y*half, p.Y + d.X*half}, Vec{p.X + d.Y*half, p.Y - d.X*half}
 	turn, widen := in.X*out.Y-in.Y*out.X, 1+in.X*out.X+in.Y*out.Y
@@ -167,7 +169,7 @@ func sides(p, d, in, out Vec, half, room float64) (left, right Vec) {
 	return left, right
 }
 
-// join adds the gap that two lines leave on the outside of the corner p, where the direction turns from in to out.
+// join fills the outer corner join at vertex p (miter within miterLimit, bevel otherwise).
 func (r *raster) join(p, in, out Vec, half float64) {
 	if in.X*out.Y-in.Y*out.X > 0 {
 		half = -half
@@ -183,13 +185,13 @@ func (r *raster) join(p, in, out Vec, half float64) {
 	r.solid(p, a, Vec{p.X - (in.Y+out.Y)*reach, p.Y + (in.X+out.X)*reach}, b)
 }
 
-// direction returns the vector of length 1 from a towards b, and how far that is.
+// direction returns the unit vector from a to b and the distance between them.
 func direction(a, b Vec) (d Vec, length float64) {
 	length = math.Hypot(b.X-a.X, b.Y-a.Y)
 	return Vec{(b.X - a.X) / length, (b.Y - a.Y) / length}, length
 }
 
-// edge adds the line from a to b.
+// edge clips the segment from a to b to r.win vertically and accumulates its per-row winding deltas.
 func (r *raster) edge(a, b Vec, turn float64) {
 	if a.Y == b.Y {
 		return
@@ -213,8 +215,8 @@ func (r *raster) edge(a, b Vec, turn float64) {
 	}
 }
 
-// slab adds a part of an edge that stays in row y, runs from x0 to x1 and is as high as the absolute value of rise.
-// What is outside of the window counts as if it was at its left or right side.
+// slab accumulates a single-row edge segment across [x0, x1] with signed height
+// rise, clamping out-of-window portions onto the left or right boundary.
 func (r *raster) slab(y int, x0, x1, rise float64) {
 	right := float64(r.win.Dx())
 	switch {
@@ -240,22 +242,22 @@ func (r *raster) slab(y int, x0, x1, rise float64) {
 	r.deposit(y, x0, x1, rise)
 }
 
-// deposit is slab for what is inside of the window.
+// deposit accumulates exact pixel-area winding deltas for an in-window row segment [x0, x1].
 func (r *raster) deposit(y int, x0, x1, rise float64) {
 	first := int(x0)
-	last := max(int(math.Ceil(x1)), first+1) // The column after those that the edge runs through.
+	last := max(int(math.Ceil(x1)), first+1) // Exclusive end column crossed by the segment.
 	m := &r.marks[y]
 	m.from, m.to = min(m.from, first), max(m.to, last+1)
 	row := r.deltas[y*r.stride:][:r.stride]
 	if last == first+1 {
-		// The pixel is covered to the right of the middle of the edge, the next one all over.
+		// Single-pixel crossing: split coverage between the crossed pixel and full spillover to the next column.
 		beyond := rise * ((x0+x1)/2 - float64(first))
 		row[first] += float32(rise - beyond)
 		row[last] += float32(beyond)
 		return
 	}
-	// Right of the edge, each pixel is covered by all of the rise that is to the left of it, and by a triangle or a
-	// trapezoid of the rise within it.
+	// Multi-pixel crossing: accumulate cumulative coverage using exact triangle
+	// and trapezoid areas across the crossed columns.
 	perColumn := rise / (x1 - x0)
 	in := float64(first+1) - x0
 	covered := in * in / 2 * perColumn
@@ -272,8 +274,8 @@ func (r *raster) deposit(y int, x0, x1, rise float64) {
 	row[last] += float32(rise - covered)
 }
 
-// paint lays c over fb where the outlines are, and leaves r empty. With evenOdd, what they enclose twice is outside
-// again.
+// paint integrates row deltas, composites c over fb, and clears r.deltas.
+// When evenOdd is true, coverage uses the even-odd fill rule; otherwise it uses non-zero winding.
 func (r *raster) paint(fb *image.NRGBA, c color.NRGBA, evenOdd bool) {
 	width, alpha := r.win.Dx(), float32(c.A)
 	for y, m := range r.marks {

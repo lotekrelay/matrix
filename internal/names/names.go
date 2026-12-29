@@ -1,4 +1,4 @@
-// Package names has the names of the values that package style counts from zero.
+// Package names maps style enum and flag values to their string names.
 package names
 
 import (
@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Tables of names, in the order in which style declares the values.
+// Name tables ordered to match the corresponding enum declarations in package style.
 var (
 	tones   = [...]string{"auto", "neutral", "primary", "secondary", "success", "warning", "danger"}
 	schemes = [...]string{"auto", "dark", "light"}
@@ -33,7 +33,7 @@ func RenderMode(m uint8) string { return at(renders[:], m) }
 // MouseShape returns the CSS cursor keyword of a style.MouseShape.
 func MouseShape(m uint8) string { return at(mouse[:], m) }
 
-// State returns the names of the flags in a style.State joined with "|".
+// State returns the names of the flags set in a style.State, joined with "|".
 func State(s uint16) string {
 	if i := bits.TrailingZeros16(s); i < len(states) && s == 1<<i {
 		return states[i]
@@ -51,7 +51,7 @@ func State(s uint16) string {
 	return b.String()
 }
 
-// at returns the name at i, or the first one for a value that has none.
+// at returns names[i], defaulting to names[0] if i is out of range.
 func at(names []string, i uint8) string {
 	if int(i) < len(names) {
 		return names[i]

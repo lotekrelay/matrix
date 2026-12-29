@@ -7,30 +7,31 @@ import (
 	"github.com/lotekrelay/matrix/internal/uni"
 )
 
-// row is the part of a line that is shown in one row.
+// row describes a single visual row representing byte range [start, end) of a logical line.
 type row struct {
 	start, end int
-	line       int  // Index of the line.
-	last       bool // The line ends in this row.
-	seen       int  // Byte after the text that decided where this row and the ones before it end.
+	line       int  // 0-based logical line index.
+	last       bool // Reports whether the logical line ends in this row.
+	seen       int  // Exclusive byte offset of the furthest lookahead read to break this or any earlier row.
 }
 
-// shape is what the rows of a value depend on, other than the value.
+// shape captures the non-content inputs that determine line wrapping.
 type shape struct {
-	width  int  // Cells that a row has. Zero does not wrap.
-	single bool // The value is one line.
-	mask   rune // As in Rules.
+	width  int  // Wrap width in cells; 0 disables wrapping.
+	single bool // Single-line mode.
+	mask   rune // Mask rune from Rules.
 }
 
-// layout is a value in rows. There is at least one. It is never changed.
+// layout holds an immutable visual row layout for value under shape.
+// rows always contains at least one entry.
 type layout struct {
 	shape
 	value string
 	rows  []row
 }
 
-// layoutOf returns the rows for c. It takes from the layout before it what is the same, so that a change to a long text
-// costs little more than one to a short text: where a row ends depends only on what follows its start.
+// layoutOf computes the wrapped row layout for c under shape s, reusing unchanged
+// prefix and suffix rows from old when the shape matches.
 func layoutOf(c *content, s shape, old *layout) *layout {
 	var prefix, suffix, shift int
 	var known []row
@@ -42,7 +43,7 @@ func layoutOf(c *content, s shape, old *layout) *layout {
 		known, shift = old.rows, len(c.value)-len(old.value)
 	}
 
-	// What comes after a character decides whether it ends there.
+	// Leave a UTFMax margin so new bytes that combine with a row's final cluster trigger re-layout.
 	keep := sort.Search(len(known), func(i int) bool { return known[i].seen+utf8.UTFMax > prefix })
 	tail := sort.Search(len(known), func(i int) bool { return known[i].start+shift >= len(c.value)-suffix })
 	tail = max(tail, keep)
@@ -75,7 +76,7 @@ func layoutOf(c *content, s shape, old *layout) *layout {
 		if r.last {
 			read = c.afterBreak(end)
 			if read == end {
-				read++ // Text that is added at the end belongs to this row.
+				read++ // Invalidate this final row if text is appended at EOF.
 			}
 		}
 		seen = max(seen, read)
@@ -93,10 +94,11 @@ func layoutOf(c *content, s shape, old *layout) *layout {
 	return &layout{shape: s, value: c.value, rows: rows}
 }
 
-// rowEnd returns where a row ends that starts at start, in a line that ends at end, and the byte after what it has read
-// to tell. If the next row would start in the middle of a word, or with the space behind one, the row ends after the last
-// space behind an earlier word. Every space has a place in some row, unlike in text that is only shown, since the caret
-// can be before it, so a word that fills the row to its last cell goes to the next one with its space.
+// rowEnd returns the byte offset where a wrapped row starting at start (within line [start, end))
+// breaks, plus the exclusive byte offset read to determine that break.
+// When a cluster overflows s.width, it breaks after the last whitespace run following a word if
+// one exists, otherwise before the overflowing cluster. Unlike read-only text wrapping, trailing
+// spaces are kept in the row so the caret can rest on them.
 func (s shape) rowEnd(value string, start, end int) (rowEnd, read int) {
 	if s.width <= 0 {
 		return end, end
@@ -126,13 +128,13 @@ func (s shape) rowEnd(value string, start, end int) (rowEnd, read int) {
 	return end, end
 }
 
-// find returns the index of the row that shows the caret at a place. Where a line wraps, that is the start of the next
-// row.
+// find returns the row index containing byte offset at.
+// At a soft-wrap boundary, it selects the start of the following row.
 func (l *layout) find(at int) int {
 	return sort.Search(len(l.rows), func(i int) bool { return l.rows[i].start > at }) - 1
 }
 
-// first reports whether a line starts in row i.
+// first reports whether row i begins a new logical line.
 func (l *layout) first(i int) bool {
 	return i == 0 || l.rows[i-1].last
 }

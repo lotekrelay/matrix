@@ -5,23 +5,23 @@ import (
 	"strings"
 )
 
-// historyLimit is the number of steps that can be undone.
+// historyLimit is the maximum number of undo/redo steps retained.
 const historyLimit = 256
 
-// selection is the caret and the other end of what is selected.
+// selection holds the caret and selection anchor byte offsets.
 type selection struct {
 	caret, anchor int
 }
 
-// change is a step of the history: the bytes at a place, before and after it. It has copies of them, since a part of a
-// value would keep all of that in memory.
+// change records a single reversible edit at byte offset at.
+// before and after are cloned strings so history entries do not pin old backing buffers.
 type change struct {
 	at            int
 	before, after string
-	from, to      selection // The selection before and after it.
+	from, to      selection // Selection state before and after the change.
 }
 
-// difference returns the change that turns one value into another.
+// difference builds a minimal change record transforming before into after.
 func difference(before, after string, from, to selection) change {
 	prefix, suffix := common(before, after)
 	return change{
@@ -33,31 +33,31 @@ func difference(before, after string, from, to selection) change {
 	}
 }
 
-// undone returns c with what the change did taken back.
+// undone applies the inverse of ch to c.
 func (ch *change) undone(c *content) content {
 	return c.splice(ch.at, ch.at+len(ch.after), ch.before)
 }
 
-// redone returns c with the change made to it.
+// redone applies ch to c.
 func (ch *change) redone(c *content) content {
 	return c.splice(ch.at, ch.at+len(ch.before), ch.after)
 }
 
-// draft is a value with the selection in it and the way that led there. Its slices are never changed in place, so a
-// copy of it stays as it is.
+// draft bundles text content, selection, and undo/redo history.
+// History slices are never mutated in place, making shallow value copies independent.
 type draft struct {
 	content
 	selection
 	undo, redo []change
 }
 
-// push returns a copy of steps with ch on top, without the oldest step if there are too many.
+// push appends ch to a clipped copy of steps, dropping the oldest entry if historyLimit is exceeded.
 func push(steps []change, ch change) []change {
 	kept := steps[max(0, len(steps)+1-historyLimit):]
 	return append(slices.Clip(kept), ch)
 }
 
-// amend replaces the value with what the owner of it has made of the last change. That stays one step.
+// amend reconciles the draft with an owner-modified value, folding the adjustment into the top undo step.
 func (d *draft) amend(value string) {
 	was, from := d.content, d.selection
 	d.content = newContent(value, was.single)
@@ -76,14 +76,14 @@ func (d *draft) amend(value string) {
 	}
 }
 
-// replace replaces the value with another one, which has nothing to do with it, and puts the caret at its end.
+// replace swaps in an unrelated value as a new undo step and moves the caret to its end.
 func (d *draft) replace(value string) {
 	from, end := d.selection, selection{len(value), len(value)}
 	d.undo, d.redo = push(d.undo, difference(d.value, value, from, end)), nil
 	d.content, d.selection = newContent(value, d.single), end
 }
 
-// carry returns where a place in one value is in another that was made from it.
+// carry maps byte offset at from before to its corresponding position in after.
 func carry(at int, before, after string) int {
 	prefix, suffix := common(before, after)
 	switch {
@@ -95,17 +95,17 @@ func carry(at int, before, after string) int {
 	return min(at, len(after)-suffix)
 }
 
-// run is a kind of small change, many of which in a row are one step of the history.
+// run classifies consecutive small edits that coalesce into a single undo step.
 type run uint8
 
 const (
-	runNone    run = iota // The next change is a step of its own.
-	runType               // Typing.
-	runBack               // Deleting characters before the caret.
-	runForward            // Deleting characters after it.
+	runNone    run = iota // Do not coalesce with the previous undo step.
+	runType               // Consecutive character insertions.
+	runBack               // Consecutive backward deletions.
+	runForward            // Consecutive forward deletions.
 )
 
-// record puts ch on the history, or adds it to the step on top if both are of the same run.
+// record pushes ch onto the undo stack, coalescing it into the top entry when part of the same run.
 func (e *Editor) record(ch change, kind run) {
 	last := len(e.undo) - 1
 	e.redo = nil
@@ -118,13 +118,13 @@ func (e *Editor) record(ch change, kind run) {
 	e.undo = push(e.undo, ch)
 }
 
-// join returns the change that does what top and then ch do.
+// join attempts to merge ch into top under the coalescing rules for kind.
 func join(top, ch change, kind run) (joined change, ok bool) {
 	joined = top
 	joined.to = ch.to
 	switch kind {
 	case runType:
-		// A step ends with the space after a word.
+		// Start a new undo step at the beginning of a new word after whitespace.
 		if ch.before != "" || ch.at != top.at+len(top.after) || startsWord(top.after, ch.after) {
 			return top, false
 		}
@@ -144,13 +144,12 @@ func join(top, ch change, kind run) (joined change, ok bool) {
 	return joined, true
 }
 
-// startsWord reports whether typed starts a word after text.
 func startsWord(text, typed string) bool {
 	return endsInSpace(text) && !startsWithSpace(typed)
 }
 
-// Undo takes back the last change. Typing without moving the caret is one change for each word, and deleting one
-// character after another is a single one.
+// Undo reverts the most recent edit step. Contiguous typing is grouped by word,
+// and consecutive single-character deletions in the same direction form one step.
 func (e *Editor) Undo() {
 	last := len(e.undo) - 1
 	if last < 0 || e.rules.ReadOnly {
@@ -162,7 +161,7 @@ func (e *Editor) Undo() {
 	e.place(ch.from.anchor, ch.from.caret)
 }
 
-// Redo makes the change again that Undo has taken back last.
+// Redo reapplies the most recently undone edit step.
 func (e *Editor) Redo() {
 	last := len(e.redo) - 1
 	if last < 0 || e.rules.ReadOnly {

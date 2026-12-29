@@ -1,21 +1,21 @@
 package fiber
 
-// Source is something that a component can read with state.Use. A state.Usable of another package is one as well, which
-// is how [Read] knows it.
+// Source is a reactive value that a component reads during render (via state.Use).
+// Types implementing state.Usable also satisfy Source so [Read] can dispatch to them directly.
 type Source[T any] interface {
-	// Read returns the value for r. With the methods of that it finds it, and has the component render again when it
-	// changes.
+	// Read returns the current value for r and registers any context or
+	// subscription dependencies needed to re-render when the value changes.
 	Read(r *Render) T
 }
 
-// SourceFunc is a function as a [Source].
+// SourceFunc adapts a function to the [Source] interface.
 type SourceFunc[T any] func(r *Render) T
 
-// Read calls f.
+// Read implements [Source] by calling f(r).
 func (f SourceFunc[T]) Read(r *Render) T { return f(r) }
 
-// Read returns the value of source for r. That is a state.Usable[T], and hidden is its method that is not exported,
-// which takes the *state.Ctx C.
+// Read reads a state.Usable[T] source for r. If source implements [Source], Read
+// calls its Read method directly; otherwise it calls hidden with r's *state.Ctx (C).
 func Read[C, U, T any](r *Render, source U, hidden func(source U, c C) T) T {
 	if r.mode == modeOver {
 		panic(errOver)
@@ -26,7 +26,8 @@ func Read[C, U, T any](r *Render, source U, hidden func(source U, c C) T) T {
 	return hidden(source, r.Ctx().(C))
 }
 
-// Select returns the source that state.Select does. The arguments source and hidden are as for [Read].
+// Select returns a [Source] that derives a value via selector and only triggers
+// re-renders when the selected result changes. Parameters source and hidden match [Read].
 func Select[C, U, T, R any](source U, hidden func(source U, c C) T, selector func(value T) R) Source[R] {
 	read := func(r *Render) R { return selector(Read(r, source, hidden)) }
 	return SourceFunc[R](func(r *Render) R {
@@ -37,15 +38,15 @@ func Select[C, U, T, R any](source U, hidden func(source U, c C) T, selector fun
 	})
 }
 
-// Map returns a source for the value of another in another form.
+// Map returns a [Source] that transforms values read from source with to.
 func Map[T, R any](source Source[T], to func(value T) R) Source[R] {
 	return SourceFunc[R](func(r *Render) R { return to(source.Read(r)) })
 }
 
-// Context is behind state.Context.
+// Context backs state.Context, providing a typed context key and default value.
 type Context[T any] struct {
-	ID      any // Identity of the context, which is the Type of an element of [KindProvider].
-	Initial T   // The value where there is no provider.
+	ID      any // Unique context identifier matching the Type of [KindProvider] elements.
+	Initial T   // Default value returned when no enclosing provider exists.
 }
 
 // Read implements [Source].

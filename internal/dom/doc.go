@@ -1,12 +1,15 @@
-// Package dom is the tree of nodes on the screen: what the elements of a program have become, where each of them is,
-// and what of it has to be drawn again.
+// Package dom implements the retained layout tree of nodes rendered to the screen,
+// tracking each node's resolved style, geometry, and paint invalidation state.
 //
-// A [Tree] has a root and, above it, the layers of portals. The element layer makes a [Node] for each element from its
-// [Attrs], and gives it new ones with every render. The runtime puts nodes into states, asks for a layout, scrolls and
-// looks for the node under the mouse. The painter reads where the nodes are and keeps its own notes in [Node.Paint].
+// A [Tree] consists of a root node and stacked portal layers above it. The element
+// layer creates a [Node] from [Attrs] and supplies updated attributes on each render.
+// The runtime updates interactive states, runs layout, handles scrolling, and performs
+// hit testing. The painter reads resolved node bounds and stores per-node paint state
+// in [Node.Paint].
 //
-// A node finds out by itself what a change costs. New attributes, a new state or a new theme restyle it, and lead to a
-// new layout only if they change the geometry. [Tree.Layout] then lays out what has changed and moves the rest.
+// Nodes track the cost of each mutation incrementally. Attribute, state, or theme
+// changes recompute styles and invalidate layout only when geometry is affected.
+// [Tree.Layout] then re-lays out dirty subtrees and repositions unchanged ones.
 //
-// All of a Tree belongs to one goroutine at a time.
+// A [Tree] is not safe for concurrent use; all operations must happen on one goroutine.
 package dom

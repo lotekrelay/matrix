@@ -5,55 +5,60 @@ import (
 	"slices"
 )
 
-// source is something that a component has read and that is no hook: a context, or whatever [Render.Subscribe] was
-// called for.
+// source records a non-hook dependency read during render: either a context
+// lookup or an external [Subscription].
 type source struct {
 	key     any
 	context bool
-	value   any // Value of a context.
+	value   any // Snapshot of the context value read during render.
 	Subscription
 
-	// selected has the place of all other ways to tell whether the value has changed, for what is read under a
-	// selector.
+	// selected overrides default change detection when this source was read
+	// inside a [Render.BeginSelect]/[Render.EndSelect] block.
 	selected func(again *Render) bool
 }
 
-// Subscription is how a component keeps up with something outside of the tree.
+// Subscription describes an external reactive dependency registered via
+// [Render.Subscribe].
 type Subscription struct {
-	// Key is the identity of what the component reads. It must be comparable. As long as the component reads something
-	// of the same Key in every render, it stays subscribed.
+	// Key uniquely identifies the subscribed source and must be comparable.
+	// The subscription stays active as long as the component subscribes to the
+	// same Key on every render.
 	Key any
 
-	// Start subscribes. From then on notify may be called at any time and from any goroutine.
+	// Start begins listening for external changes and returns an unsubscribe
+	// function. Implementations may invoke notify at any time from any goroutine.
 	Start func(notify func()) (stop func())
 
-	// Changed reports whether the value is another one now than it was when the component read it. It is called on the
-	// goroutine that drives the root, after notify was. Nil always reports true.
+	// Changed reports whether the underlying value differs from the snapshot read
+	// during render. It runs on the root's driver goroutine after notify is
+	// triggered. A nil Changed treats every notification as a change.
 	Changed func() bool
 
-	// Urgent renders a change at once, as that of a store. Otherwise it belongs into the next frame.
+	// Urgent schedules re-renders at [PriorityUrgent] (like a [Store]); otherwise
+	// changes render at [PriorityFrame].
 	Urgent bool
 }
 
-// subscription is a [Subscription] that has started.
+// subscription tracks an active [Subscription] attached to a fiber.
 type subscription struct {
 	fiber  *Fiber
 	key    any
 	lane   lanes
 	stop   func()
 	ended  bool
-	keep   bool // A component that has just rendered still reads it.
-	queued bool // It is in the inbox. Guarded by the root.
+	keep   bool // Mark bit used during commit to retain still-read subscriptions.
+	queued bool // Already queued in root.inbox.checks; guarded by root.mu.
 }
 
-// provided is the value that a provider has for what is inside of it.
+// provided pairs a context ID with the value supplied by an ancestor provider.
 type provided struct {
 	id    any
 	value any
 }
 
-// Context returns the value that the nearest provider of the context id has for the component, or false if there is
-// none around it. The component renders again when that changes.
+// Context returns the value from the nearest enclosing provider for id, or
+// (nil, false) if none exists, and subscribes the component to changes.
 func (r *Render) Context(id any) (value any, ok bool) {
 	if r.mode != modeRender {
 		return r.fiber.lookup(id, r.pass)
@@ -78,8 +83,8 @@ func (r *Render) Context(id any) (value any, ok bool) {
 	return value, ok
 }
 
-// lookup returns the value of a context at f, outside of what renders. It takes what pass has provided already, or else
-// what is on the screen.
+// lookup walks ancestors of f to resolve context id outside an active render,
+// preferring values rendered in pass (when non-zero) over committed values.
 func (f *Fiber) lookup(id any, pass uint64) (value any, ok bool) {
 	for ; f != nil; f = f.parent {
 		if f.kind != KindProvider {
@@ -98,15 +103,17 @@ func (f *Fiber) lookup(id any, pass uint64) (value any, ok bool) {
 	return nil, false
 }
 
-// Subscribe has the component render again when what s describes has changed, for as long as it calls this in every
-// render. Outside of a render it does nothing, and in a static root nothing starts.
+// Subscribe registers an external [Subscription] for the current render so the
+// component re-renders when s changes. It is a no-op outside render; static
+// roots never start subscriptions.
 func (r *Render) Subscribe(s Subscription) {
 	if r.mode == modeRender {
 		r.work.sources.add(source{key: s.Key, Subscription: s})
 	}
 }
 
-// BeginSelect begins to read something of which only a part matters. What it returns is for [Render.EndSelect].
+// BeginSelect marks the start of a selective read whose change check will be
+// supplied to [Render.EndSelect].
 func (r *Render) BeginSelect() (mark int) {
 	if r.mode != modeRender {
 		return 0
@@ -115,8 +122,9 @@ func (r *Render) BeginSelect() (mark int) {
 	return len(r.work.sources.items)
 }
 
-// EndSelect tells how to find out whether the part that matters has changed: changed reads it once more, with again. If
-// it panics, as when something has failed since, that counts as a change.
+// EndSelect attaches changed to all sources read since mark. When re-checking,
+// changed re-reads via again and reports whether the selected slice changed; a
+// panic in changed is treated as a change so the component re-renders.
 func (r *Render) EndSelect(mark int, changed func(again *Render) bool) {
 	if r.mode != modeRender {
 		return
@@ -128,12 +136,12 @@ func (r *Render) EndSelect(mark int, changed func(again *Render) bool) {
 	}
 }
 
-// hasChanged reports whether s has another value for f now than when f read it. A pass other than zero is the render in
-// which that is asked.
+// hasChanged reports whether source s changed for f since its last render.
+// A non-zero pass checks against providers already rendered in that pass.
 func (r *Root) hasChanged(f *Fiber, s *source, pass uint64) (changed bool) {
 	defer func() {
 		if recover() != nil {
-			changed = true // Rendering finds out what is wrong.
+			changed = true // Re-render to surface the panic through normal error handling.
 		}
 	}()
 	switch {
@@ -146,7 +154,7 @@ func (r *Root) hasChanged(f *Fiber, s *source, pass uint64) (changed bool) {
 	return s.Changed == nil || s.Changed()
 }
 
-// sourcesChanged reports whether something that current has read has another value in the render that is going on.
+// sourcesChanged reports whether any source read by current has changed in the active pass.
 func (r *Root) sourcesChanged(current *work) bool {
 	for i := range current.sources.items {
 		if r.hasChanged(current.node, &current.sources.items[i], r.pass) {
@@ -158,11 +166,11 @@ func (r *Root) sourcesChanged(current *work) bool {
 
 var contextSeed = maphash.MakeSeed()
 
-// contextBit returns the bit of a context in the masks of fibers. Several contexts can have the same.
+// contextBit maps a context ID to a bloom-filter bit in a fiber's context mask.
 func contextBit(id any) uint64 { return 1 << (maphash.Comparable(contextSeed, id) & 63) }
 
-// propagate marks everything inside of the provider w that reads its context and does not get it from another provider,
-// so that nothing in between that is left as it is keeps it from rendering.
+// propagate marks descendants of provider w that read its context (stopping at
+// shadowing providers) so bailed-out intermediate fibers do not block updates.
 func (r *Root) propagate(w *work) {
 	id := w.elem.Type
 	r.propagateTo(w, w.node, id, contextBit(id))
@@ -188,7 +196,7 @@ func (r *Root) propagateTo(w *work, provider *Fiber, id any, bit uint64) {
 	}
 }
 
-// subscribe brings the subscriptions of a component that has rendered in line with what it reads now.
+// subscribe reconciles f's active subscriptions with the sources read in its latest render.
 func (r *Root) subscribe(f *Fiber) {
 	if r.config.Static {
 		return
@@ -201,7 +209,7 @@ func (r *Root) subscribe(f *Fiber) {
 		}
 		known := slices.IndexFunc(f.subs, func(sub *subscription) bool { return sub.key == s.key })
 		if known >= 0 {
-			// It may have changed since this render has read it, to what the one before had.
+			// Re-check in case the value changed between render and commit.
 			f.subs[known].keep = true
 			r.check(f.subs[known])
 			continue
@@ -212,7 +220,7 @@ func (r *Root) subscribe(f *Fiber) {
 		}
 		f.subs = append(f.subs, sub)
 		r.guard(f, func() { sub.stop = s.Start(func() { r.notify(sub) }) })
-		r.check(sub) // It can have changed since it was read.
+		r.check(sub) // Guard against changes between render and Start.
 	}
 	f.subs = slices.DeleteFunc(f.subs, func(sub *subscription) bool {
 		if !sub.keep {
@@ -224,7 +232,6 @@ func (r *Root) subscribe(f *Fiber) {
 	})
 }
 
-// unsubscribeAll ends all subscriptions of f.
 func (r *Root) unsubscribeAll(f *Fiber) {
 	for _, sub := range f.subs {
 		r.unsubscribe(sub)
@@ -238,7 +245,7 @@ func (r *Root) unsubscribe(sub *subscription) {
 	r.guard(sub.fiber, sub.stop)
 }
 
-// notify leaves sub in the inbox, to find out later whether its component has to render.
+// notify queues sub in the root inbox to check for changes on the driver goroutine.
 func (r *Root) notify(sub *subscription) {
 	currentScope().touch(r)
 	r.mu.Lock()
@@ -254,7 +261,7 @@ func (r *Root) notify(sub *subscription) {
 	}
 }
 
-// check renders the component of sub again if what it reads has changed.
+// check schedules a forced re-render of sub.fiber if any source matching sub.key has changed.
 func (r *Root) check(sub *subscription) {
 	f := sub.fiber
 	if sub.ended || f.unmounted {

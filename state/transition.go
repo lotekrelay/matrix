@@ -6,77 +6,79 @@ import (
 	"github.com/lotekrelay/matrix/internal/fiber"
 )
 
-// Action is work that the user sets off, such as saving a form. It runs on a goroutine of its own, as a transition.
+// Action is an asynchronous user-triggered operation, such as submitting a form. It runs in its own goroutine as part
+// of a transition.
 //
-// State that it sets shows all at once when it has ended. To show something earlier there are [UseOptimistic] and
-// [FlushSync]. State that other goroutines set is not part of it.
+// State updates made by an Action commit together once it returns; use [UseOptimistic] or [FlushSync] to display
+// intermediate updates earlier. State updates from other goroutines are not grouped into the Action.
 //
-// Its context ends with the program and not with the component that started it, so that closing a dialog does not cut
-// off what it saves. An error that it returns goes to the nearest ErrorBoundary, as a panic does.
+// An Action's context lives until the program exits rather than the originating component unmounting, so closing a
+// dialog does not abort an in-flight save. Any returned error propagates to the nearest ErrorBoundary, like a panic.
 type Action = func(ctx context.Context) error
 
-// Start starts a transition: work that gives way to anything urgent. The state that update sets is rendered in the
-// background, and what is on the screen stays until that is done. Transitions do not wait for each other.
+// Start marks state updates inside update as a non-urgent transition. The updated tree renders in the background while
+// the current screen stays visible until rendering finishes. Concurrent transitions do not block one another.
 type Start func(update func())
 
-// Go starts a transition that lasts until action has returned and what it has set is on the screen.
+// Go runs action in a transition that stays pending until action returns and its state updates commit to the screen.
 func (s Start) Go(action Action) {
 	s(func() { fiber.Go(action) })
 }
 
-// UseTransition returns a function to start transitions with, and whether one of them is still going on.
+// UseTransition returns whether a transition is currently pending and a [Start] function to initiate transitions.
 func UseTransition(c *Ctx) (pending bool, start Start) {
 	return fiber.UseTransition(c.r)
 }
 
-// StartTransition starts a transition that belongs to no component. An [Action] that it starts has no ErrorBoundary
-// either, so its error counts as uncaught.
+// StartTransition runs a transition not associated with any component. Errors from an [Action] started through it have
+// no ErrorBoundary and are treated as uncaught.
 var StartTransition Start = func(update func()) {
 	fiber.StartTransition(nil, nil, update)
 }
 
-// AddTransitionType names the transition that is being started, for a ViewTransition to choose its animation by. Call it
-// inside of the function that starts it. The name is gone once the transition is on the screen.
+// AddTransitionType attaches name to the transition being started so a ViewTransition can select an animation. Call it
+// inside the transition's start function; the name is cleared once the transition commits.
 func AddTransitionType(name string) {
 	fiber.AddTransitionType(name)
 }
 
-// FlushSync runs update and returns when the state that it sets is on the screen, so that refs and layouts are up to
-// date. While rendering and in effects it only runs update.
+// FlushSync runs update and commits any resulting state changes synchronously before returning, ensuring refs and
+// layout are up to date. When called during render or inside effects, it invokes update without flushing.
 func FlushSync(update func()) {
 	fiber.FlushSync(update)
 }
 
-// UseDeferredValue returns value, or the one before as long as rendering with the new one takes time or waits for a
-// [Resource].
+// UseDeferredValue returns value, keeping the previous value while rendering with the new value is slow or suspends on
+// a [Resource].
 func UseDeferredValue[T any](c *Ctx, value T) T {
 	return fiber.UseDeferredValue(c.r, value, value, false)
 }
 
-// UseDeferredValueFrom is [UseDeferredValue] that returns initial at first, and defers the first value as well.
+// UseDeferredValueFrom is like [UseDeferredValue], but returns initial on the first render and defers the initial value
+// as well.
 func UseDeferredValueFrom[T any](c *Ctx, value, initial T) T {
 	return fiber.UseDeferredValue(c.r, value, initial, true)
 }
 
-// Dispatch sends a payload to the action of a [UseActionState]. In a transition the run is part of it, so the
-// transition lasts until the run has ended.
+// Dispatch sends payload to a [UseActionState] action. When called inside a transition, the transition remains pending
+// until the action completes.
 type Dispatch[P any] func(payload P)
 
-// Run is d for where an [Action] is wanted, such as in a form: it returns when the run has ended. Its error goes to the
-// caller and not to the ErrorBoundary.
+// Run invokes d with payload and blocks until the action completes, adapting d for callers expecting an [Action] (such
+// as a form). Errors are returned to the caller instead of propagating to an ErrorBoundary.
 func (d Dispatch[P]) Run(ctx context.Context, payload P) error {
 	return fiber.Watch(ctx, func() { d(payload) })
 }
 
-// UseActionState declares a state variable that changes by an action with side effects. Every dispatch runs action as an
-// [Action], on the value that the run before has returned, and one after the other. An error drops the runs that wait.
+// UseActionState manages state updated by an asynchronous action. Each dispatch runs action sequentially as an
+// [Action], passing the previous result to the next run. If a run returns an error, queued runs are dropped.
 func UseActionState[S, P any](c *Ctx, action func(ctx context.Context, prev S, payload P) (S, error), initial S) (value S, dispatch Dispatch[P], pending bool) {
 	return fiber.UseActionState(c.r, action, initial)
 }
 
-// UseOptimistic returns value with changes that are expected to come true. Call apply in a transition: reduce lays the
-// change over value, whatever that becomes in the meantime, until the transition is on the screen. If it fails, value
-// shows as it is. [Replace] is the reduce for a change that is the whole value.
+// UseOptimistic returns an optimistic view of value while a transition is in flight. Calling apply inside a transition
+// overlays change onto value via reduce until the transition commits; if the transition fails, the display reverts to
+// value. Pass [Replace] as reduce when change replaces the entire value.
 func UseOptimistic[T, A any](c *Ctx, value T, reduce func(current T, change A) T) (optimistic T, apply func(change A)) {
 	return fiber.UseOptimistic(c.r, value, reduce)
 }

@@ -6,7 +6,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// caretOf returns the text caret of n, which is hidden if anything is in front of it or if n is disabled.
+// caretOf computes the terminal caret for n. It returns a hidden caret if n is
+// hidden, disabled, lacks a caret position, or is occluded by a later element.
 func (b *brush) caretOf(t *dom.Tree, n *dom.Node, o *Options) (caret screen.Caret) {
 	if n == nil || !n.Shown() || n.Attrs().CaretAt == nil || n.State().Has(style.Disabled) {
 		return caret
@@ -24,7 +25,7 @@ func (b *brush) caretOf(t *dom.Tree, n *dom.Node, o *Options) (caret screen.Care
 	}
 }
 
-// isCovered reports whether something that is painted after n, and is not in it, draws on the cell at p.
+// isCovered reports whether any overlay, later sibling, or higher layer draws at p.
 func (b *brush) isCovered(t *dom.Tree, n *dom.Node, p style.Point, o *Options) bool {
 	for i := range o.Overlays {
 		if o.Overlays[i].Bounds.Contains(p) {
@@ -59,7 +60,7 @@ func (b *brush) isCovered(t *dom.Tree, n *dom.Node, p style.Point, o *Options) b
 	return false
 }
 
-// drawsAt reports whether n or something in it draws on the cell at p, other than with its shadow.
+// drawsAt reports whether n or any descendant draws non-shadow content at p.
 func (b *brush) drawsAt(n *dom.Node, p style.Point) bool {
 	if !n.Shown() {
 		return false
@@ -81,7 +82,7 @@ func (b *brush) drawsAt(n *dom.Node, p style.Point) bool {
 		}
 	}
 	if n.Style().Material == style.Skeleton {
-		return false // Nothing in it is drawn.
+		return false // Skeleton surfaces suppress child rendering.
 	}
 	if runsOver(n, p, false) {
 		return true

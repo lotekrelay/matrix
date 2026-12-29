@@ -6,28 +6,28 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// VT is a terminal that shows what is written to it. The [graphics.Buffer] in it is its screen.
+// VT emulates a virtual terminal screen backed by an embedded [graphics.Buffer].
 type VT struct {
 	graphics.Buffer
-	Cursor        style.Point // Cell that the cursor is in.
-	CursorVisible bool        // Whether it shows.
-	CursorShape   int         // Its shape as it was asked for, or -1.
-	WrapPending   bool        // Whether the next character goes to a new line.
-	Pen           style.Ink   // Ink that the next character is written in.
-	MarginTop     int         // First row that scrolls.
-	MarginBottom  int         // Last row that scrolls.
-	Title         string      // Title of the window.
-	History       []string    // Lines that have scrolled away, the oldest first.
-	Controls      []rune      // Control characters that a terminal would not expect.
-	OSCs          []string    // Every OSC sequence, without its frame.
-	UsedCUP       bool        // Whether the cursor was sent to an absolute position.
-	UsedAlt       bool        // Whether the alternate screen was entered.
-	KeepBottom    bool        // Whether a smaller size keeps the rows at the bottom.
+	Cursor        style.Point // Current cursor cell coordinate.
+	CursorVisible bool        // Whether the cursor is visible.
+	CursorShape   int         // Requested cursor shape code, or -1 if unset.
+	WrapPending   bool        // Whether the next printable character wraps onto a new line.
+	Pen           style.Ink   // Active text style for subsequent writes.
+	MarginTop     int         // First row of the active scroll region.
+	MarginBottom  int         // Last row of the active scroll region.
+	Title         string      // Window title set via OSC sequences.
+	History       []string    // Scrollback lines, oldest first.
+	Controls      []rune      // Unexpected control characters encountered.
+	OSCs          []string    // Captured OSC payloads without framing delimiters.
+	UsedCUP       bool        // Whether absolute cursor positioning (CUP) was seen.
+	UsedAlt       bool        // Whether the alternate screen buffer was entered.
+	KeepBottom    bool        // Whether shrinking height retains bottom rows instead of top rows.
 
 	m *vt.Machine
 }
 
-// NewVT returns a blank terminal.
+// NewVT creates an empty [VT] with the given dimensions.
 func NewVT(size style.Size) *VT {
 	v := new(VT)
 	v.m = vt.New(size, vt.Screen{
@@ -50,32 +50,32 @@ func NewVT(size style.Size) *VT {
 	return v
 }
 
-// Feed has v show raw.
+// Feed parses raw terminal escape sequences and updates v's screen state.
 func (v *VT) Feed(raw string) {
 	v.m.Feed(raw)
 }
 
-// TypeLine has v show a line that a shell has written before.
+// TypeLine appends s as a pre-existing shell output line.
 func (v *VT) TypeLine(s string) {
 	v.m.TypeLine(s)
 }
 
-// Resize gives v another size.
+// Resize changes v's dimensions to size.
 func (v *VT) Resize(size style.Size) {
 	v.m.Resize(size)
 }
 
-// Diff returns how v differs from want, laid on it from row top on, or "" if it does not.
+// Diff compares v starting at row top against want and returns a human-readable diff, or "" if equal.
 func (v *VT) Diff(want *graphics.Buffer, top int) string {
 	return v.m.Diff(want, top)
 }
 
-// Damage returns the smallest box around everything that has changed since the last call.
+// Damage returns the bounding rectangle of cells modified since the last Damage call.
 func (v *VT) Damage() style.Rect {
 	return v.m.Damage()
 }
 
-// DiffBuffers returns how got differs from want, or "" if it does not.
+// DiffBuffers compares got against want and returns a human-readable diff, or "" if equal.
 func DiffBuffers(got, want *graphics.Buffer) string {
 	return vt.DiffBuffers(got, want)
 }

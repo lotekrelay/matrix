@@ -8,7 +8,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// isHidden reports whether the file at path is one that is not shown without being asked for.
+// isHidden reports whether the file at path is a dotfile or has the Windows
+// FILE_ATTRIBUTE_HIDDEN attribute.
 func isHidden(path, name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true

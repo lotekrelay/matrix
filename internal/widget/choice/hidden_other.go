@@ -4,5 +4,5 @@ package choice
 
 import "strings"
 
-// isHidden reports whether the file at path is one that is not shown without being asked for.
+// isHidden reports whether name is a hidden file (dotfile on non-Windows systems).
 func isHidden(_, name string) bool { return strings.HasPrefix(name, ".") }

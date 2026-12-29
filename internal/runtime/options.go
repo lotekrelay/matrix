@@ -9,16 +9,17 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Clock is the time that a [Root] runs on. It has the methods of app.Clock.
+// Clock provides time and timers for a [Root]. It mirrors app.Clock.
 type Clock interface {
 	Now() time.Time
 	AfterFunc(d time.Duration, fn func()) (stop func())
 	Every(d time.Duration, fn func()) (stop func())
 }
 
-// Options configures a [Root]. The fields are those of app.Options, and after them what only package app has.
+// Options configures a [Root]. It mirrors app.Options and adds internal hooks
+// supplied by package app.
 type Options struct {
-	Window Window // The outermost window.
+	Window Window // Default outer window settings.
 	Theme  style.Seed
 
 	Terminal     session.Terminal
@@ -41,16 +42,16 @@ type Options struct {
 	OnRecoverableError func(err error, info element.ErrorInfo)
 	Repanic            bool
 
-	// Open is session.New for the types that package app declares.
+	// Open creates the terminal session (wired by package app to session.New).
 	Open func(t session.Terminal, cfg session.Config) (*session.Session, error)
 
-	Current any               // The context app.Current,
-	App     func(r *Root) any // and its value in the tree of r.
+	Current any               // Context key for app.Current.
+	App     func(r *Root) any // Constructs the app.Current context value for r.
 
 	Errors Errors
 }
 
-// Errors are those of package app.
+// Errors holds sentinel errors provided by package app.
 type Errors struct {
 	Interrupted, Panic, NoClipboard, InputSignaled error
 }
@@ -61,7 +62,7 @@ const (
 	defaultSlice = 4 * time.Millisecond
 )
 
-// interval returns the least time between two frames.
+// interval returns the minimum duration between consecutive frames.
 func (o *Options) interval() time.Duration {
 	if o.FPS <= 0 {
 		return time.Second / defaultFPS
@@ -76,7 +77,7 @@ func (o *Options) slice() time.Duration {
 	return o.TimeSlice
 }
 
-// detect returns what can be told about the terminal without asking it.
+// detect determines initial terminal capabilities without probing the device.
 func (o *Options) detect() session.Caps {
 	if o.Capabilities != nil {
 		return o.fix(*o.Capabilities)
@@ -84,7 +85,7 @@ func (o *Options) detect() session.Caps {
 	return o.fix(session.Detect(o.Env))
 }
 
-// fix returns caps with the colors that the options ask for.
+// fix applies any explicit [Options.ColorProfile] override to caps.
 func (o *Options) fix(caps session.Caps) session.Caps {
 	if o.ColorProfile != session.ProfileAuto {
 		caps.ColorProfile = o.ColorProfile
@@ -92,7 +93,7 @@ func (o *Options) fix(caps session.Caps) session.Caps {
 	return caps
 }
 
-// CapsOf returns *c as session.Caps, or nil if c is nil.
+// CapsOf converts c to a [*session.Caps], returning nil if c is nil.
 func CapsOf[C session.CapsShape[P], P ~uint8](c *C) *session.Caps {
 	if c == nil {
 		return nil

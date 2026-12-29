@@ -9,21 +9,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// motion is what the transition of a node is moving.
+// motion holds active geometry and color transitions for a node.
 type motion struct {
 	place travel
-	from  boxAt // Where the place moves from.
+	from  boxAt // Starting box for the active place transition.
 	to    boxAt
 
 	fade   travel
-	colors Colors // The colors that the fade starts from.
+	colors Colors // Starting colors for the active fade transition.
 
-	elapsed time.Duration // Time since the node last rested.
-	listed  bool          // It is among the moving nodes of the tree.
-	dropped bool          // It has been stopped, and is not to be reported.
+	elapsed time.Duration // Elapsed time since the node last settled.
+	listed  bool          // Present in tree.moving.
+	dropped bool          // Halted; omit from Tree.Finished.
 }
 
-// travel is a movement on its way from 0 to 1. A spring can overshoot.
+// travel tracks a transition's progress from 0 to 1 (springs may overshoot).
 type travel struct {
 	on    bool
 	at    float64
@@ -31,14 +31,14 @@ type travel struct {
 	spent time.Duration
 }
 
-// boxAt is the place and size of a box in fractions of cells, from the corner of its parent.
+// boxAt stores a box's position and size in fractional cells relative to its parent's origin.
 type boxAt [4]float64
 
 func newBoxAt(r style.Rect) boxAt {
 	return boxAt{float64(r.X), float64(r.Y), float64(r.W), float64(r.H)}
 }
 
-// toward returns the box a share t of the way from b to o.
+// toward linearly interpolates from b to o by fraction t.
 func (b boxAt) toward(o boxAt, t float64) boxAt {
 	for i := range b {
 		b[i] += (o[i] - b[i]) * t
@@ -46,7 +46,7 @@ func (b boxAt) toward(o boxAt, t float64) boxAt {
 	return b
 }
 
-// cells returns b in whole cells.
+// cells rounds b to integer cell coordinates.
 func (b boxAt) cells() style.Rect {
 	return style.Rect{
 		Point: style.Point{X: pack.RoundDim(b[0]), Y: pack.RoundDim(b[1])},
@@ -54,10 +54,10 @@ func (b boxAt) cells() style.Rect {
 	}
 }
 
-// start sets t off, from where it is with some speed.
+// start resets t to 0 and activates it with the given initial velocity.
 func (t *travel) start(speed float64) { *t = travel{on: true, speed: speed} }
 
-// step moves t on by dt as m has it, and reports whether it has arrived.
+// step advances t by dt according to m and reports whether the transition has finished.
 func (t *travel) step(m style.Motion, dt time.Duration) (arrived bool) {
 	if m.Duration > 0 {
 		t.spent += dt
@@ -72,14 +72,14 @@ func (t *travel) step(m style.Motion, dt time.Duration) (arrived bool) {
 	return arrived
 }
 
-// transition returns how n moves, or false if it is wherever it goes at once.
+// transition returns n's active transition configuration, or false if transitions are disabled.
 func (n *Node) transition() (style.Motion, bool) {
 	m := n.shown.style.Transition
 	theme := n.inherits.theme
 	return m, m != (style.Motion{}) && m.Duration >= 0 && theme != nil && theme.Motion != style.MotionReduced
 }
 
-// glide returns the box that n has right now, on its way to its slot, and the most that it could have had.
+// glide updates n's geometry transition for its current slot and returns its active bounds and maximum available room.
 func (p *pass) glide(n *Node) (box style.Rect, room style.Size) {
 	s := &n.slot
 	origin := n.origin()
@@ -121,13 +121,13 @@ func (p *pass) glide(n *Node) (box style.Rect, room style.Size) {
 	return box.Add(origin), room
 }
 
-// headFor moves n from the box was, or wherever it is on its way there, to another one.
+// headFor starts or retargets n's geometry transition from was (or its current interpolated box) to to.
 func (n *Node) headFor(was, to style.Rect) {
 	m := n.anyMotion()
 	from, speed := newBoxAt(was), 0.0
 	target := newBoxAt(to)
 	if m.place.on {
-		// It turns to the new place with as much of its speed as goes there.
+		// Project the current velocity onto the direction toward the new target.
 		from = m.from.toward(m.to, m.place.at)
 		along, length := 0.0, 0.0
 		for i := range from {
@@ -143,10 +143,10 @@ func (n *Node) headFor(was, to style.Rect) {
 	n.setOff()
 }
 
-// box returns the box that a movement has got to, from the corner of the parent.
+// box returns the current interpolated box in parent-relative cells.
 func (m *motion) box() style.Rect { return m.from.toward(m.to, m.place.at).cells() }
 
-// anyMotion returns the motion of n, and makes one if there is none.
+// anyMotion returns n's motion state, allocating it if needed.
 func (n *Node) anyMotion() *motion {
 	if n.motion == nil {
 		n.motion = new(motion)
@@ -154,13 +154,13 @@ func (n *Node) anyMotion() *motion {
 	return n.motion
 }
 
-// isResizing reports whether n is on its way to another size.
+// isResizing reports whether n is currently transitioning to a different size.
 func (n *Node) isResizing() bool {
 	m := n.motion
 	return m != nil && m.place.on && m.box().Size != m.to.cells().Size
 }
 
-// setOff has [Tree.Advance] move n from now on.
+// setOff registers n in tree.moving so [Tree.Advance] steps its transitions.
 func (n *Node) setOff() {
 	m := n.motion
 	if m.dropped || !m.listed {
@@ -173,18 +173,18 @@ func (n *Node) setOff() {
 	}
 }
 
-// halt stops n where it is to go, without that being reported.
+// halt cancels n's active transitions without reporting an [Arrival].
 func (n *Node) halt() {
 	if m := n.motion; m != nil {
 		m.place.on, m.fade.on, m.dropped = false, false, true
 	}
 }
 
-// isFading reports whether the colors of n are on their way to others.
+// isFading reports whether n has an active color transition.
 func (n *Node) isFading() bool { return n.motion != nil && n.motion.fade.on }
 
-// fade starts a transition from the colors that n had before to those that it has now. If n does not move any longer it
-// calls off what is on its way instead, and returns what that changes.
+// fade starts a color transition from before to n's current colors, or halts
+// active transitions if transitions are disabled. It returns the resulting invalidation flags.
 func (n *Node) fade(before appearance) (c change) {
 	if _, moves := n.transition(); !moves {
 		if m := n.motion; m != nil {
@@ -215,9 +215,10 @@ func (n *Node) fade(before appearance) (c change) {
 	return changesPaint
 }
 
-// Advance moves everything that is in transition on by dt, the time since the last frame. After a rest that is the time
-// of a single frame. It reports whether anything is still on its way, and so needs another frame. The nodes then have
-// to be laid out and painted.
+// Advance steps all active transitions by dt, the elapsed time since the
+// previous frame (or one frame duration after idle). It reports whether any
+// transitions remain active and require another frame. Callers must re-layout
+// and repaint the tree afterward.
 func (t *Tree) Advance(dt time.Duration) (active bool) {
 	clear(t.finished)
 	t.finished = t.finished[:0]
@@ -252,22 +253,23 @@ func (t *Tree) Advance(dt time.Duration) (active bool) {
 	return len(moving) > 0
 }
 
-// Moving reports whether anything is in transition, and so whether the tree needs [Tree.Advance] with every frame.
+// Moving reports whether any node has an active transition requiring [Tree.Advance] each frame.
 func (t *Tree) Moving() bool { return len(t.moving) > 0 }
 
-// Finished returns the nodes whose transition the last [Tree.Advance] has brought to its end. The slice is good until
-// the next one.
+// Finished returns the transitions completed by the most recent [Tree.Advance] call.
+// The returned slice is valid until the next call to [Tree.Advance].
 func (t *Tree) Finished() []Arrival { return t.finished }
 
-// Colors are the colors of a node that fade in a transition. Zero is none.
+// Colors holds the node colors interpolated during a color transition.
+// A zero [style.Color] means unset.
 type Colors struct {
 	FG, BG  style.Color
-	Border  style.Color    // Color of the border,
-	Borders [4]style.Color // and of its top, right, bottom and left side, where they differ from that.
+	Border  style.Color    // Default border color.
+	Borders [4]style.Color // Per-side overrides (top, right, bottom, left).
 	Shadow  style.Color
 
-	// The colors that the theme has for the surface of the node in its state, if it has a material: what it is filled
-	// with, the text on it, and its edge. Those above come before them where they are set.
+	// Theme surface colors (fill, text ink, and edge) when the node has a
+	// material. Explicit fields above take precedence when set.
 	Fill, Ink, Edge style.Color
 }
 
@@ -280,11 +282,11 @@ func colorsOf(a appearance) Colors {
 	return c
 }
 
-// Colors returns the colors that n has once it is at rest.
+// Colors returns n's target colors at rest.
 func (n *Node) Colors() Colors { return colorsOf(n.appearance()) }
 
-// Fade returns the colors that n fades from and how far it has got, from 0 to 1. If it is false there is nothing to
-// fade.
+// Fade returns the starting colors and progress in [0, 1] for n's active color
+// transition, or ok=false if no color transition is active.
 func (n *Node) Fade() (from Colors, progress float64, ok bool) {
 	if !n.isFading() {
 		return Colors{}, 1, false
@@ -293,9 +295,9 @@ func (n *Node) Fade() (from Colors, progress float64, ok bool) {
 	return m.colors, min(max(m.fade.at, 0), 1), true
 }
 
-// Toward returns the colors a share t of the way from c to o. A color that only one of them has fades in or out. Where
-// the other has something behind it that shows instead, such as an FG that comes from around the node, fill that in
-// before.
+// Toward interpolates each color field from c toward o by fraction t. A color
+// set on only one side fades in or out; callers should pre-fill inherited
+// colors (such as an ancestor's FG) before calling Toward.
 func (c Colors) Toward(o Colors, t float64) Colors {
 	mix := func(from *style.Color, to style.Color) {
 		if *from != to {

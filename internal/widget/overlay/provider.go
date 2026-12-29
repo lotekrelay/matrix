@@ -14,10 +14,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// toastsVisible is how many toasts show at a time if nothing is said about it.
+// toastsVisible is the default maximum number of visible toasts.
 const toastsVisible = 3
 
-// ToastProviderProps are the props of a component.ToastProvider.
+// ToastProviderProps holds the properties for component.ToastProvider.
 type ToastProviderProps struct {
 	style.Style
 	Side       style.Side
@@ -26,17 +26,18 @@ type ToastProviderProps struct {
 	Duration   time.Duration
 	Render     func(toast Toast, dismiss func()) element.Node
 
-	// Provide returns children with a component.ToastHandle for t around them.
+	// Provide wraps children in a context provider exposing a component.ToastHandle backed by t.
 	Provide func(t *Toaster, children ...element.Node) *element.Element
 }
 
-// toasterContext has what component.Toasts has, for components of this package.
+// toasterContext shares the active Toaster with internal overlay components.
 var toasterContext = state.NewContext[*Toaster](nil)
 
-// ToastProvider is component.ToastProvider.
+// ToastProvider implements component.ToastProvider.
 //
-// The time of all toasts stands still while the mouse is on one of them, and while the list of all is open. Those that
-// there is no room for are counted beside the others.
+// Auto-dismiss timers pause while the pointer hovers over the toast stack or
+// while the notification center is open. Overflowing toasts are collapsed into
+// a summary banner.
 func ToastProvider(p ToastProviderProps, children ...element.Node) *element.Element {
 	return widget.Render("ToastProvider", "", renderToastProvider, p, children...)
 }
@@ -55,13 +56,12 @@ func renderToastProvider(c *state.Ctx, p ToastProviderProps) element.Node {
 	return element.Provide(toasterContext, t, p.Provide(t, inside...))
 }
 
-// stack is the props of the toasts on the screen.
 type stack struct {
 	ToastProviderProps
 	toaster *Toaster
 }
 
-// renderToasts shows the toasts while there are any, and has them go when their time is up.
+// renderToasts schedules toast expiration timers and renders the active toast stack.
 func renderToasts(c *state.Ctx, p stack) element.Node {
 	t := p.toaster
 	s := state.Use(c, t.toasts)
@@ -81,10 +81,9 @@ func renderToasts(c *state.Ctx, p stack) element.Node {
 	return widget.Render("ToastStack", "", renderToastStack, shownStack{stack: p, entries: shown})
 }
 
-// shownStack is the props of a stack with toasts in it.
 type shownStack struct {
 	stack
-	entries []entry // The newest first.
+	entries []entry // Ordered newest first.
 }
 
 func renderToastStack(c *state.Ctx, p shownStack) element.Node {
@@ -94,7 +93,7 @@ func renderToastStack(c *state.Ctx, p shownStack) element.Node {
 	screen := state.Use(c, app.Viewport)
 	heights, setHeights := state.UseReducer(c, measured.with, nil)
 
-	// Toasts that come and go move the others under a mouse that rests, which its events would not tell.
+	// Watch hover state rather than mouse events so layout shifts under a stationary cursor still update hover.
 	pointed := state.Use(c, state.Select(element.WatchState(ref), func(s style.State) bool {
 		return s.Has(style.Hovered)
 	}))
@@ -143,7 +142,7 @@ func renderToastStack(c *state.Ctx, p shownStack) element.Node {
 	if more := len(p.entries) - count; more > 0 {
 		items = append(items, p.rest(c, th, more))
 	}
-	// The newest is next to the side of the screen.
+	// Keep the newest toast closest to the anchored screen edge.
 	if !side.Has(style.Top) {
 		slices.Reverse(items)
 	}
@@ -162,19 +161,19 @@ func renderToastStack(c *state.Ctx, p shownStack) element.Node {
 		Gap: style.Cells(gap), AlignItems: room.AlignItems, MaxWidth: style.Full, PointerEvents: style.PointerHit,
 		FlexShrink: style.Off,
 	}}
-	// A click on a toast leaves the focus where it is, which the user has not come from for good.
+	// Prevent toast clicks from stealing focus from the active element.
 	list.OnMouseDown = func(ev *event.MouseEvent) { ev.PreventDefault() }
 	return layer{style: room, level: toastLevel, lets: true, onClose: func() {}}.element(
 		widget.Host("Toasts", list, items...))
 }
 
-// card returns a toast as the caller wants to have it drawn.
+// card renders a single toast using either the custom Render callback or ToastCard.
 func (p *shownStack) card(e entry, own style.Style) element.Node {
 	dismiss := func() { p.toaster.Dismiss(e.ID) }
 	if p.Render != nil {
 		return widget.Host("Toast", widget.Props{Style: own}, p.Render(e.Toast, dismiss))
 	}
-	own.FlexShrink = style.On // The box around it may have less room than it asks for.
+	own.FlexShrink = style.On // Allow the card to shrink when the viewport is smaller than its preferred height.
 	own.MinHeight = cmp.Or(own.MinHeight, style.Zero)
 	return ToastCard(ToastCardProps{
 		Props: widget.Props{Style: own}, Toast: e.Toast, OnClose: dismiss,
@@ -182,7 +181,8 @@ func (p *shownStack) card(e entry, own style.Style) element.Node {
 	})
 }
 
-// rest returns the line that says how many more toasts there are, which opens the list of all.
+// rest renders the overflow banner showing the hidden toast count; clicking it
+// opens the notification center.
 func (p *shownStack) rest(c *state.Ctx, th *style.Theme, count int) element.Node {
 	words := widget.UseWords(c)
 	props := widget.Props{Key: "matrix-more", Role: "button", Style: style.Style{
@@ -195,16 +195,15 @@ func (p *shownStack) rest(c *state.Ctx, th *style.Theme, count int) element.Node
 	return widget.Host("More", props, widget.Line(label, style.Ink{}))
 }
 
-// measured is how high the toasts are, by the number of their push.
+// measured maps a toast's push sequence number to its measured height in rows.
 type measured map[uint64]int
 
-// height is what one toast has been laid out to.
 type height struct {
 	push uint64
 	rows int
 }
 
-// with returns m with the height of one more toast, without those that are long gone.
+// with records a toast's measured height and prunes stale entries.
 func (m measured) with(h height) measured {
 	if m[h.push] == h.rows {
 		return m
@@ -218,8 +217,9 @@ func (m measured) with(h height) measured {
 	return next
 }
 
-// fitting returns how many of entries fit into free rows, one at least. If those are not all there are, there has to be
-// a line for the number of the others. One that has not been laid out yet counts as if it did fit, to be laid out.
+// fitting returns how many entries (at least 1) fit within free rows, reserving
+// a row for the overflow banner when entries are omitted. Unmeasured entries
+// count as 1 row so they render and get measured.
 func (m measured) fitting(entries []entry, all, free, gap int) int {
 	used := -gap
 	for i := range entries {

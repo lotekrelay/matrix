@@ -7,13 +7,13 @@ import (
 	"unicode/utf8"
 )
 
-// builder makes blocks of nodes.
+// builder converts parsed block nodes into immutable [Block] trees and parses their inline content.
 type builder struct {
 	links map[string]*Link
-	uses  map[string]*Link // The labels that were looked up, and what was found for them.
+	uses  map[string]*Link // Normalized labels looked up during inline parsing and their resolved links.
 }
 
-// block returns the block for n, or nil if there is nothing to show.
+// block converts node n into a [Block], or returns nil if n produces no visible content.
 func (b *builder) block(n *node) *Block {
 	if n.empty {
 		return nil
@@ -63,7 +63,7 @@ func (b *builder) block(n *node) *Block {
 	return blk
 }
 
-// takeTask takes the checkbox that the first paragraph of an item starts with out of it.
+// takeTask strips a leading GFM task list checkbox from paragraph and returns its [Task] state.
 func takeTask(paragraph *node) Task {
 	first := paragraph.lines[0]
 	if paragraph.tail && len(paragraph.lines) == 1 && (first == "[" || first == "[ " || first == "[x" || first == "[X") {
@@ -104,7 +104,7 @@ func (b *builder) lookup(label string) *Link {
 	return link
 }
 
-// The styles that text can have, as an index.
+// Inline style indices into piece.opens and piece.closes.
 const (
 	emphasis = iota
 	strong
@@ -112,55 +112,56 @@ const (
 	styleCount
 )
 
-// piece is a part of the text whose style is known once all of the text has been read.
+// piece is a tokenized inline fragment whose styles and links are resolved after scanning completes.
 type piece struct {
 	kind   InlineKind
 	text   string
-	closes [styleCount]int32 // Styles that end before the piece,
-	opens  [styleCount]int32 // and that start after it.
-	link   *Link             // The link that starts after the piece, or the image that it is,
-	end    int               // and the piece that ends it. It is 0 if there is none.
+	closes [styleCount]int32 // Style nesting counts closed before this piece.
+	opens  [styleCount]int32 // Style nesting counts opened after this piece.
+	link   *Link             // Link opened after this piece, or target for an [Image] piece.
+	end    int               // Index of the closing piece for link or image, or 0 if none.
 }
 
-// delimiter is a run of characters that can start or end a style.
+// delimiter tracks a run of emphasis or strikethrough markers (*, _, ~) in the delimiter stack.
 type delimiter struct {
 	char      byte
 	piece     int
-	length    int // How long it was,
-	left      int // and how much of it stands for nothing yet.
+	length    int // Original run length.
+	left      int // Remaining unmatched marker count.
 	canOpen   bool
 	canClose  bool
 	afterWord bool
-	prev      int // The delimiter before it that is still in the list, or -1.
-	next      int // The one after it, or -1.
+	prev      int // Previous active delimiter index in the doubly linked list, or -1.
+	next      int // Next active delimiter index in the doubly linked list, or -1.
 }
 
-// bracket is an opening bracket that has not been closed.
+// bracket tracks an unclosed '[' or '![' delimiter on the bracket stack.
 type bracket struct {
 	piece      int
-	start      int // Offset of what is in it.
-	delimiter  int // The last delimiter before it, or -1.
+	start      int // Source byte offset immediately after the opening bracket.
+	delimiter  int // Top delimiter index when this bracket opened, or -1.
 	image      bool
-	inactive   bool // It is around a link, so it cannot be one.
-	hasBracket bool // There is a bracket in it.
+	inactive   bool // True if an inner link already closed, preventing nested links.
+	hasBracket bool // True if a nested bracket appeared inside this one.
 }
 
 type inlineParser struct {
 	*builder
 	src        string
-	unfinished bool // More text is going to follow.
+	unfinished bool // True when parsing streaming input that may have more text coming.
 	pos        int
 	pieces     []piece
 	delimiters []delimiter
-	last       int  // The last delimiter in the list, or -1.
-	trailing   int  // Index after the piece that is a delimiter at the end of unfinished text, or 0,
-	startsWord bool // and whether there is space before it.
+	last       int  // Tail index of the active delimiter list, or -1.
+	trailing   int  // 1-based piece index of a trailing delimiter run in unfinished text, or 0.
+	startsWord bool // True if whitespace precedes the trailing delimiter run.
 	brackets   []bracket
 	ticks      tickIndex
-	missing    [htmlAnyTag + 1]bool // HTML that has no end from here on.
+	missing    [htmlAnyTag + 1]bool // HTML construct kinds already known to lack a closing delimiter in src.
 }
 
-// content reads text with styles, links and images. If it is unfinished, what is open at its end is closed.
+// content parses inline Markdown (styles, code spans, links, and images) from src.
+// When unfinished is true, unclosed constructs at the end of src are closed speculatively.
 func (b *builder) content(src string, unfinished bool) Content {
 	if src == "" {
 		return nil
@@ -184,7 +185,6 @@ func (p *inlineParser) add(kind InlineKind, text string) int {
 	return len(p.pieces) - 1
 }
 
-// read reads the next piece.
 func (p *inlineParser) read() {
 	s := p.src[p.pos:]
 	switch s[0] {
@@ -222,7 +222,7 @@ func (p *inlineParser) read() {
 	}
 }
 
-// readText reads plain text, of which the first size bytes are known to be that.
+// readText consumes a plain text span, starting with size already-verified plain bytes.
 func (p *inlineParser) readText(size int) {
 	i := p.pos + size
 	for i < len(p.src) && !p.isSpecial(i) {
@@ -232,7 +232,7 @@ func (p *inlineParser) readText(size int) {
 	p.pos = i
 }
 
-// isSpecial reports whether something other than plain text can start at i.
+// isSpecial reports whether p.src[i] can begin a non-plain inline construct.
 func (p *inlineParser) isSpecial(i int) bool {
 	switch p.src[i] {
 	case '\\', '`', '*', '_', '~', '[', ']', '!', '<', '&', '\n':
@@ -330,7 +330,7 @@ func (p *inlineParser) addLink(text, address string) {
 	p.pieces[i].end = p.add(Text, "")
 }
 
-// scanHTML returns the length of the tag, comment or other markup that s starts with, or 0.
+// scanHTML returns the byte length of an inline HTML construct at the start of s, or 0.
 func (p *inlineParser) scanHTML(s string) int {
 	upTo := func(kind htmlKind, from int, end string) int {
 		if p.missing[kind] {
@@ -415,7 +415,7 @@ func (p *inlineParser) closeBracket() {
 	}
 }
 
-// closeLink makes a link or image of all that follows the bracket.
+// closeLink converts the pieces after open into a link or image pointing to link.
 func (p *inlineParser) closeLink(open bracket, link *Link) {
 	end := p.add(Text, "")
 	first := &p.pieces[open.piece]
@@ -425,7 +425,7 @@ func (p *inlineParser) closeLink(open bracket, link *Link) {
 	}
 }
 
-// readTarget reads where the link leads whose text has just ended. It returns nil if it is not a link.
+// readTarget parses an inline or reference link target immediately after a closing ']', returning nil if none matches.
 func (p *inlineParser) readTarget(open bracket, text string) *Link {
 	after := p.src[p.pos:]
 	canFollow := p.unfinished && p.looksLikeLink(open)
@@ -465,8 +465,8 @@ func (p *inlineParser) readTarget(open bracket, text string) *Link {
 	return nil
 }
 
-// looksLikeLink reports whether a bracket whose link is not there yet is likely to be one, and not a footnote, the
-// number of a source or an index.
+// looksLikeLink reports whether an incomplete bracket in streaming mode looks like a link
+// rather than a footnote, citation number, or array index.
 func (p *inlineParser) looksLikeLink(open bracket) bool {
 	if open.image {
 		return true
@@ -478,7 +478,7 @@ func (p *inlineParser) looksLikeLink(open bracket) bool {
 	return text == "" || !isSpace(text[0]) && text[0] != '^' && text[0] != ']' && !isDigit(text[0])
 }
 
-// finishBrackets makes a link or image of the first bracket that is likely to become one.
+// finishBrackets speculatively closes the outermost active streaming bracket that looks like a link or image.
 func (p *inlineParser) finishBrackets() {
 	for _, open := range p.brackets {
 		if !open.inactive && p.looksLikeLink(open) {
@@ -488,7 +488,7 @@ func (p *inlineParser) finishBrackets() {
 	}
 }
 
-// readDelimiter reads a run of the characters that styles start and end with.
+// readDelimiter scans a run of emphasis or strikethrough markers (*, _, ~) and records its flanking rules.
 func (p *inlineParser) readDelimiter(s string) {
 	length := runLength(s)
 	before, _ := utf8.DecodeLastRuneInString(p.src[:p.pos])
@@ -505,9 +505,8 @@ func (p *inlineParser) readDelimiter(s string) {
 		return
 	}
 
-	// A run opens what follows it if it stands directly before a word, and closes what is before it if it stands
-	// directly after one. Languages without spaces between words have punctuation directly next to one, so there it
-	// says nothing.
+	// Compute CommonMark left/right-flanking rules, relaxing punctuation checks adjacent to
+	// East Asian scripts that do not separate words with spaces.
 	beforeSpace, afterSpace := unicode.IsSpace(before), unicode.IsSpace(after)
 	if p.unfinished && length == len(s) {
 		p.trailing, p.startsWord = i+1, beforeSpace
@@ -533,15 +532,14 @@ func (p *inlineParser) readDelimiter(s string) {
 
 func isPunctuationRune(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) }
 
-// isEastAsian reports whether r is of a script that is written without spaces, or with punctuation that takes their
-// place.
+// isEastAsian reports whether r belongs to a CJK script or CJK/fullwidth punctuation block.
 func isEastAsian(r rune) bool {
 	return r >= 0x1100 && (r >= 0x3000 && r <= 0x303f || r >= 0xff00 && r <= 0xffef ||
 		unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Bopomofo))
 }
 
-// pairDelimiters matches the delimiters after the one at bottom that end a style with those that start it. Only those
-// that can still start one are left in the list.
+// pairDelimiters matches closing and opening emphasis/strikethrough delimiters above bottom,
+// leaving only potential openers in the active list.
 func (p *inlineParser) pairDelimiters(bottom int) {
 	if p.last <= bottom {
 		return
@@ -550,7 +548,7 @@ func (p *inlineParser) pairDelimiters(bottom int) {
 	for p.delimiters[i].prev > bottom {
 		i = p.delimiters[i].prev
 	}
-	// Where the search for the start of a style can stop, since what is before that has been searched in vain.
+	// Track the furthest failed search position per closer key to keep matching linear.
 	var floor [floorCount]int
 	for k := range floor {
 		floor[k] = bottom
@@ -576,7 +574,7 @@ func (p *inlineParser) pairDelimiters(bottom int) {
 			continue
 		}
 		opener := &p.delimiters[open]
-		opener.next, closer.prev = i, open // What is between them pairs with nothing.
+		opener.next, closer.prev = i, open // Drop unmatched delimiters inside the paired span.
 		used := min(opener.left, closer.left, 2)
 		p.applyStyle(opener, closer.piece, used)
 		p.shorten(open, used)
@@ -587,7 +585,7 @@ func (p *inlineParser) pairDelimiters(bottom int) {
 	}
 }
 
-// pairsWith reports whether d can start the style that closer ends.
+// pairsWith reports whether opener d can match closer under CommonMark and GFM rules.
 func (d *delimiter) pairsWith(closer *delimiter) bool {
 	if d.char != closer.char || !d.canOpen {
 		return false
@@ -595,13 +593,13 @@ func (d *delimiter) pairsWith(closer *delimiter) bool {
 	if d.char == '~' {
 		return d.length == closer.length
 	}
-	// Otherwise the middle of **a*b** would end the first half.
+	// CommonMark multiple-of-3 rule: prevent interior runs (like the '*' in "**a*b**") from matching outer runs.
 	return !closer.canOpen && !d.canClose || closer.length%3 == 0 || (d.length+closer.length)%3 != 0
 }
 
 const floorCount = 3 * 2 * 3
 
-// floorKey returns the index of what [delimiter.pairsWith] depends on for a closer.
+// floorKey maps the closer properties inspected by [delimiter.pairsWith] to a floor table index.
 func (d *delimiter) floorKey() int {
 	key := strings.IndexByte("*_~", d.char) * 2
 	if d.canOpen {
@@ -610,7 +608,7 @@ func (d *delimiter) floorKey() int {
 	return key*3 + d.length%3
 }
 
-// applyStyle styles what is between d and the piece at end, by the number of characters that both used.
+// applyStyle marks the pieces between d and end with the style corresponding to d.char and used markers.
 func (p *inlineParser) applyStyle(d *delimiter, end, used int) {
 	apply := func(style int) {
 		p.pieces[d.piece].opens[style]++
@@ -628,7 +626,7 @@ func (p *inlineParser) applyStyle(d *delimiter, end, used int) {
 	}
 }
 
-// shorten takes used characters off the delimiter at i, and removes it from the list if there are none left.
+// shorten consumes used markers from delimiter i and unlinks it when none remain.
 func (p *inlineParser) shorten(i, used int) {
 	d := &p.delimiters[i]
 	d.left -= used
@@ -638,7 +636,7 @@ func (p *inlineParser) shorten(i, used int) {
 	}
 }
 
-// remove takes the delimiter at i out of the list.
+// remove unlinks delimiter i from the active delimiter list.
 func (p *inlineParser) remove(i int) {
 	d := p.delimiters[i]
 	if d.prev >= 0 {
@@ -651,7 +649,7 @@ func (p *inlineParser) remove(i int) {
 	}
 }
 
-// removeAfter takes all delimiters after the one at bottom out of the list.
+// removeAfter truncates the active delimiter list after index bottom.
 func (p *inlineParser) removeAfter(bottom int) {
 	p.last = bottom
 	if bottom >= 0 {
@@ -659,8 +657,8 @@ func (p *inlineParser) removeAfter(bottom int) {
 	}
 }
 
-// finishDelimiters ends the styles that are open at the end of the text. The delimiter that the text ends in is some or
-// all of what ends the innermost one that starts with the same character. If there is none, it is about to start one.
+// finishDelimiters speculatively closes open styles at the end of streaming text.
+// A trailing delimiter run either starts closing the innermost matching opener or begins a new style.
 func (p *inlineParser) finishDelimiters() {
 	end := p.add(Text, "")
 	ended := -1
@@ -678,7 +676,7 @@ func (p *inlineParser) finishDelimiters() {
 	for i := p.last; i >= 0; i = p.delimiters[i].prev {
 		d := &p.delimiters[i]
 		if d.left > 3 || i != ended && d.left == 1 && (d.char == '~' || d.afterWord) {
-			continue // Such as in "~5" or "3*4".
+			continue // Avoid styling literal markers like "~5" or "3*4".
 		}
 		p.applyStyle(d, end, d.left)
 		p.pieces[d.piece].text = ""

@@ -9,15 +9,16 @@ import (
 )
 
 const (
-	minScrollRows = 4  // Fewest rows in a row to look for movement in.
-	scrollProbes  = 4  // Rows of them to look for elsewhere.
-	probeCells    = 12 // Cells of each to compare.
-	scrollSamples = 64 // About how many cells of a row to compare to judge how much a move saves.
+	minScrollRows = 4  // Minimum contiguous dirty rows required to check for vertical scroll.
+	scrollProbes  = 4  // Number of probe rows sampled within a dirty band.
+	probeCells    = 12 // Changed columns checked per probe row.
+	scrollSamples = 64 // Target column samples per row when estimating scroll savings.
 )
 
-// scrollRows has the terminal move the rows that front has elsewhere.
+// scrollRows detects vertically shifted dirty bands and emits scroll-region commands
+// to reuse existing terminal rows.
 func (w *Writer) scrollRows() {
-	// Whole rows scroll, so there can be no image in them.
+	// Skip rows overlapping images because terminal scroll commands move entire rows.
 	eligible := func(y int) bool { return w.dirty[y] && !w.hasImage(y, 0, w.front.W) }
 	for y := 0; y < w.front.H; y++ {
 		top := y
@@ -36,8 +37,9 @@ func cellsOf(b *graphics.Buffer, y int) []graphics.Cell {
 	return b.Cells[y*b.W : (y+1)*b.W]
 }
 
-// findShift returns by how many rows most of the rows from top to bottom have moved up, which is negative if they have
-// moved down, or 0.
+// findShift estimates the dominant vertical shift across rows [top, bottom).
+// Positive values indicate upward scrolling, negative values indicate downward
+// scrolling, and 0 indicates no clear shift.
 func (w *Writer) findShift(top, bottom int) int {
 	n := bottom - top
 	middle := n - 1
@@ -82,7 +84,7 @@ func (w *Writer) findShift(top, bottom int) int {
 	return best
 }
 
-// differing counts the cells that are not the same in two rows, out of every stride-th one.
+// differing counts mismatched cells between a and b, sampling every stride columns.
 func differing(a, b []graphics.Cell, stride int) int32 {
 	n := int32(0)
 	for x := 0; x < len(a); x += stride {
@@ -93,8 +95,9 @@ func differing(a, b []graphics.Cell, stride int) int32 {
 	return n
 }
 
-// shift scrolls those of the rows from top to bottom that look more like the row by rows below them than like
-// themselves, if that saves enough.
+// shift emits a DECSTBM scroll region and DL/IL sequence for the subrange of
+// [top, bottom) that matches w.front shifted by by rows, if doing so saves enough
+// cell updates.
 func (w *Writer) shift(top, bottom, by int) {
 	n := bottom - top
 	w.costs = slices.Grow(w.costs[:0], 2*n)[:2*n]
@@ -120,7 +123,7 @@ func (w *Writer) shift(top, bottom, by int) {
 		return
 	}
 
-	// The rows from first to last come from within the region, and leave blank ones at one end of it.
+	// Rows [first, last] shift within [regionTop, regionBottom], exposing blank rows [blankTop, blankBottom].
 	regionTop, regionBottom, blankTop, blankBottom := first, last+by, last+1, last+by
 	if by < 0 {
 		regionTop, regionBottom, blankTop, blankBottom = first+by, last, first+by, first-1
@@ -144,7 +147,7 @@ func (w *Writer) shift(top, bottom, by int) {
 		return
 	}
 
-	w.setInk(style.Ink{}) // The blank rows take its background.
+	w.setInk(style.Ink{}) // Newly exposed blank rows inherit the active background color.
 	part := regionTop > 0 || regionBottom < w.front.H-1
 	if part {
 		w.out = append(w.out, "\x1b["...)

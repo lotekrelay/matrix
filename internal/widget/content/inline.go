@@ -21,8 +21,8 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// text returns content as a paragraph in the style st. Images that can be loaded are not a part of the lines: they
-// stand between them, those that follow each other side by side.
+// text renders content as a paragraph with style st. Loadable images break out of
+// text runs into wrapped horizontal rows between surrounding text.
 func (g *page) text(content markdown.Content, st style.Style) element.Node {
 	var parts, images []element.Node
 	flush := func() {
@@ -56,7 +56,7 @@ func (g *page) text(content markdown.Content, st style.Style) element.Node {
 	return widget.Host("Paragraph", widget.Props{}, parts...)
 }
 
-// trimmed returns content without the blanks at a side where an image stands.
+// trimmed strips leading or trailing spaces and newlines adjacent to an extracted image.
 func trimmed(content markdown.Content, before, after bool) markdown.Content {
 	content = slices.Clone(content)
 	for before && len(content) > 0 {
@@ -75,7 +75,7 @@ func trimmed(content markdown.Content, before, after bool) markdown.Content {
 	return content
 }
 
-// phrase returns content as text alone, with descriptions in place of images.
+// phrase renders content as rich text, substituting text descriptions for images.
 func (g *page) phrase(content markdown.Content, st style.Style) *element.Element {
 	p := phrase{Props: widget.Props{Style: st}, spans: make([]text.Span, len(content)), open: g.calls.follow}
 	for i := range content {
@@ -91,10 +91,9 @@ func (g *page) phrase(content markdown.Content, st style.Style) *element.Element
 	return p.element()
 }
 
-// follow opens a link in the way that the last render says.
+// follow dispatches url through the latest link handler.
 func (c *calls) follow(url string) { c.open(url) }
 
-// span returns an inline in its ink.
 func (g *page) span(in *markdown.Inline) text.Span {
 	s := text.Span{Text: in.Text}
 	if in.Emphasis {
@@ -108,7 +107,7 @@ func (g *page) span(in *markdown.Inline) text.Span {
 	}
 	switch in.Kind {
 	case markdown.CodeSpan:
-		s.FG, s.BG = g.th.FGHighlight, g.band // A patch of its own, as code has on a page.
+		s.FG, s.BG = g.th.FGHighlight, g.band
 	case markdown.HTMLTag:
 		s.FG = g.th.FGSecondary
 	case markdown.Image:
@@ -123,7 +122,7 @@ func (g *page) span(in *markdown.Inline) text.Span {
 	return s
 }
 
-// describe returns what shows in place of an image.
+// describe returns the placeholder text shown for an image.
 func (g *page) describe(in *markdown.Inline) string {
 	if about := cmp.Or(strings.TrimSpace(in.Text), in.Title, in.Source); about != "" {
 		return "[" + g.image + ": " + about + "]"
@@ -131,7 +130,7 @@ func (g *page) describe(in *markdown.Inline) string {
 	return "[" + g.image + "]"
 }
 
-// width returns how many cells content takes up in the longest of its lines, and in the longest of its words.
+// width returns the widest line width and the widest single-word width of content in cells.
 func (g *page) width(content markdown.Content) (widest, word int) {
 	spans := make([]text.Span, len(content))
 	for i := range content {
@@ -143,14 +142,13 @@ func (g *page) width(content markdown.Content) (widest, word int) {
 	return typeset.MaxWidth(spans), typeset.MinWidth(spans, style.WrapWord)
 }
 
-// picture is the props of an image in a document.
 type picture struct {
 	*markdown.Inline
 	page *page
-	ink  style.Ink // That of the text around it.
+	ink  style.Ink // surrounding paragraph ink for the placeholder
 }
 
-// The most cells that an image in a document takes up.
+// Maximum cell dimensions for an inline document image.
 const (
 	pictureColumns = 60
 	pictureRows    = 16
@@ -161,7 +159,7 @@ func renderPicture(c *state.Ctx, p picture) element.Node {
 	loading := state.UseResource(c, func(ctx context.Context) (image.Image, error) {
 		img, err := load(ctx, source)
 		if err != nil {
-			return nil, nil // Its description says all there is to say.
+			return nil, nil // Render the text description on load errors.
 		}
 		return img, nil
 	}, state.On(source))
@@ -170,7 +168,6 @@ func renderPicture(c *state.Ctx, p picture) element.Node {
 		widget.Render("LoadedImage", "", renderLoaded, loaded{p, loading, description}))
 }
 
-// loaded is the props of an image that waits for what is loading.
 type loaded struct {
 	picture
 	loading     *state.Resource[image.Image]

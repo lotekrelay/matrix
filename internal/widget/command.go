@@ -14,7 +14,7 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// Command is component.Command.
+// Command mirrors component.Command.
 type Command struct {
 	Item
 	Keys   []string
@@ -22,13 +22,13 @@ type Command struct {
 	Run    func()
 }
 
-// Runs reports whether there is anything to run.
+// Runs reports whether k is enabled and has a Run callback.
 func (k *Command) Runs() bool { return !k.Disabled && k.Run != nil }
 
-// Matches reports whether ev is one of the keys of k.
+// Matches reports whether ev matches any shortcut in k.Keys.
 func (k *Command) Matches(ev *event.KeyEvent) bool { return slices.ContainsFunc(k.Keys, ev.Matches) }
 
-// CommandOf returns the component.Command at k, which is a C, by the function of. It is nil if k is.
+// CommandOf converts a non-nil pointer k to a *[Command] using of, returning nil if k is nil.
 func CommandOf[C any](k *C, of func(k C) Command) *Command {
 	if k == nil {
 		return nil
@@ -37,20 +37,20 @@ func CommandOf[C any](k *C, of func(k C) Command) *Command {
 	return &command
 }
 
-// registry is the commands of a root.
+// registry tracks all commands registered under a single [runtime.Root].
 type registry struct {
-	all  *state.Store[[]registered] // By place.
+	all  *state.Store[[]registered] // Sorted by place.
 	last int
 }
 
-// registered is the commands of one component.
+// registered holds the commands registered by a single component instance.
 type registered struct {
-	place    int // Components that render first come first, which is their order in the tree when they mount together.
+	place    int // Registration order; matches tree order for components mounted together.
 	commands []Command
 }
 
-// registries has the registry of every root for as long as that is in use.
-var registries sync.Map // Has a *registry for a weak.Pointer[runtime.Root].
+// registries maps weak.Pointer[runtime.Root] to *registry until the root is collected.
+var registries sync.Map
 
 func registryOf(root *runtime.Root) *registry {
 	key := weak.Make(root)
@@ -82,14 +82,14 @@ func (r *registry) set(place int, commands []Command) {
 	})
 }
 
-// UseCommands is component.UseCommands.
+// UseCommands implements component.UseCommands.
 func UseCommands(c *state.Ctx, commands []Command) {
 	r := registryOf(runtime.Of(c))
 	place := state.UseMemo(c, func() int { r.last++; return r.last }, state.OnMount)
 	latest := state.UseMemo(c, func() *[]Command { return new([]Command) }, state.OnMount)
 
-	// A function is another one in every render. Those who list the commands get one that stays the same, or every
-	// render of this component would render them as well.
+	// Wrap each Run callback in a stable closure forwarding to latest so subscribers
+	// listing commands do not re-render when the caller passes fresh closures.
 	shown := make([]Command, len(commands))
 	runs := make([]bool, len(commands))
 	for i, k := range commands {
@@ -137,7 +137,7 @@ func UseCommands(c *state.Ctx, commands []Command) {
 	})
 }
 
-// Commands is all commands of the components that are mounted, in the order of the tree.
+// Commands provides all commands registered by mounted components in tree order.
 var Commands = usable.Func(func(r *fiber.Render) (all []Command) {
 	c := r.Ctx().(*state.Ctx)
 	for _, o := range state.Use(c, registryOf(r.Root().Owner().(*runtime.Root)).all) {
@@ -146,7 +146,7 @@ var Commands = usable.Func(func(r *fiber.Render) (all []Command) {
 	return all
 })
 
-// CommandsAs returns [Commands] as the source for component.Commands. The function of makes a component.Command.
+// CommandsAs adapts [Commands] to a [state.Usable] slice of component.Command using of.
 func CommandsAs[C any](of func(k Command) C) state.Usable[[]C] {
 	return state.Select(Commands, func(all []Command) []C { return All(all, of) })
 }

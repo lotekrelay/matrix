@@ -7,11 +7,11 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// layer is a shadow, or a light, that is cast by the outline of a surface.
+// layer describes a blurred shadow or highlight cast from a surface outline.
 type layer struct {
-	offset float64 // Pixels that it is moved along each axis.
-	sigma  float64 // Softness: the standard deviation of its blur in pixels.
-	spread float64 // Pixels that its outline is moved inwards.
+	offset float64 // Translation along each axis in pixels.
+	sigma  float64 // Gaussian blur standard deviation in pixels.
+	spread float64 // Inward shrink of the outline in pixels.
 	color  [3]float64
 	alpha  float64
 }
@@ -21,13 +21,15 @@ func newLayer(offset, sigma, spread float64, c style.Color, alpha float64) layer
 	return layer{offset: offset, sigma: sigma, spread: spread, color: [3]float64{r, g, b}, alpha: min(a*alpha, 1)}
 }
 
-// layers are the light and the shadow that a surface casts around itself, and those that fall on it.
+// layers holds the outer cast layers and inner shading layers for a surface.
 type layers struct {
-	outer [2]layer // The light toward the corner that the light comes from, and the shadow away from it.
-	inner [2]layer // One from the edge away from the light, and one from the edge next to it.
+	outer [2]layer // Index 0 shifts toward the light; index 1 shifts away.
+	inner [2]layer // Index 0 shades from the far edge; index 1 shades from the lit edge.
 }
 
-// Offset and blur of the light and the shadow around a raised surface, by level, in pixels of a cell that is 16 high.
+// Per-elevation outer shadow parameters at referenceHeight (16 px cell height):
+// raisedShadow stores {darkOffset, darkBlur, lightOffset, lightBlur};
+// glassShadow stores {farOffset, blur}.
 var (
 	raisedShadow = [...][4]float64{
 		{0, 0, 0, 0},
@@ -48,12 +50,12 @@ var (
 )
 
 const (
-	glassNearOffset = 0.32 // Offset of the closer one of the two shadows of glass.
-	domeSpread      = 1.6  // How far the shading of a dome reaches in from its edge.
-	defaultDepth    = 0.06 // The ShadowIntensity of a theme that sets none.
+	glassNearOffset = 0.32 // Offset of the tighter shadow layer on glass surfaces, at referenceHeight.
+	domeSpread      = 1.6  // Inward spread for convex relief shading, at referenceHeight.
+	defaultDepth    = 0.06 // Default ShadowIntensity when unset.
 )
 
-// atLevel returns the entry of table for a level, in between two of them if the level is.
+// atLevel linearly interpolates table at elevation level, clamping to the last entry.
 func atLevel[T [2]float64 | [4]float64](table []T, level float64) (v T) {
 	at := min(level, float64(len(table)-1))
 	i := int(at)
@@ -66,7 +68,7 @@ func atLevel[T [2]float64 | [4]float64](table []T, level float64) (v T) {
 	return v
 }
 
-// layers returns the shadows of a look, whose sizes are for cells of the given height and width.
+// layers computes the outer and inner shading layers for l scaled to cellW by cellH pixels.
 func (l *Look) layers(cellW, cellH float64) (s layers) {
 	scale := cellH / referenceHeight
 	level := l.Elevation
@@ -87,16 +89,16 @@ func (l *Look) layers(cellW, cellH float64) (s layers) {
 	return s
 }
 
-// castLayers returns what a surface casts on what is behind it.
+// castLayers returns the outer shadow and highlight layers cast behind the surface.
 func (l *Look) castLayers(level, scale float64) (outer [2]layer) {
 	if l.ShadowColor != style.NoColor {
-		// A shadow of its own color falls alone, without a light on the other side.
+		// Custom shadow colors render a single drop shadow with no opposite highlight.
 		outer[1] = newLayer((2.0+1.4*level)*scale, (3.2+1.5*level)*scale, 0, l.ShadowColor, l.intensity())
 		return outer
 	}
 	light, dark := l.shades()
 	if l.isGlass() {
-		// Light would show through it, so it has two shadows instead.
+		// Translucent glass uses two dark shadow layers instead of a bright opposite highlight.
 		size := atLevel(glassShadow[:], level)
 		outer[0] = newLayer(glassNearOffset*scale, size[1]/2*scale, 0, dark, 1)
 		outer[1] = newLayer(size[0]*scale, size[1]/2*scale, 0, dark, 1)
@@ -108,7 +110,7 @@ func (l *Look) castLayers(level, scale float64) (outer [2]layer) {
 	return outer
 }
 
-// domeLayers returns the shading of a surface that bulges out: dark along the edges away from the light.
+// domeLayers returns inner shading for convex relief, darkening edges away from the light.
 func (l *Look) domeLayers(level, scale float64) (inner [2]layer) {
 	size := atLevel(raisedShadow[:], level)
 	light, dark := l.shades()
@@ -118,8 +120,8 @@ func (l *Look) domeLayers(level, scale float64) (inner [2]layer) {
 	return inner
 }
 
-// wellLayers returns the shading of a surface that is sunk in: dark along the edges next to the light, which are higher
-// than it.
+// wellLayers returns inner shading for recessed surfaces, darkening the lit edge
+// where the surrounding lip casts a shadow inward.
 func (l *Look) wellLayers(depth, cellW, cellH float64) (inner [2]layer) {
 	lip, dark := l.shades()
 	if !l.isGlass() {
@@ -137,8 +139,8 @@ func (l *Look) wellLayers(depth, cellW, cellH float64) (inner [2]layer) {
 	return inner
 }
 
-// bevelLayers returns the shading of slanted edges around a flat surface: narrow, bright next to the light and dark
-// away from it.
+// bevelLayers returns tight inner shading for beveled edges: lit toward the light
+// source and darkened opposite it.
 func (l *Look) bevelLayers(level, scale float64) (inner [2]layer) {
 	strength := (0.45 + 0.09*level) * min(level, 1)
 	light, dark := l.shades()
@@ -147,8 +149,8 @@ func (l *Look) bevelLayers(level, scale float64) (inner [2]layer) {
 	return inner
 }
 
-// shades returns the colors that light and shadow have on the surface and around it. Those of glass are translucent, as
-// it is itself.
+// shades returns the highlight and shadow colors for l, using translucent
+// variants for glass surfaces.
 func (l *Look) shades() (light, dark style.Color) {
 	if !l.isGlass() {
 		return l.ShadowLight, l.ShadowDark
@@ -160,7 +162,7 @@ func (l *Look) shades() (light, dark style.Color) {
 	return l.ShadowLight.Alpha(0.60), style.Black.Alpha(min(alpha*l.intensity(), 1))
 }
 
-// intensity returns how strong shadows are that do not have the colors of the theme, which take it into account.
+// intensity returns the relative shadow strength multiplier for custom and glass shadows.
 func (l *Look) intensity() float64 {
 	if l.ShadowIntensity > 0 {
 		return min(l.ShadowIntensity/defaultDepth, 1.6)
@@ -168,19 +170,19 @@ func (l *Look) intensity() float64 {
 	return 1
 }
 
-// isLight reports whether the surface is on a light page.
+// isLight reports whether l.Page has light-mode luminance.
 func (l *Look) isLight() bool {
 	return chroma.Luminance(uint64(l.Page)) > 0.179
 }
 
-// isGlass reports whether what is behind the surface shows through it.
+// isGlass reports whether l.Fill is translucent (alpha strictly between 0 and 1).
 func (l *Look) isGlass() bool {
 	_, _, _, a := channels(l.Fill)
 	return a > 0 && a < 1
 }
 
-// Differences from what is behind them that the edge of an image, or of the room for shadows, must not go beyond, for
-// it not to show: in the outermost pixel, and one pixel further in. They are in steps of an 8-bit channel.
+// Maximum visible 8-bit channel deltas permitted at the outermost pixel (Edge)
+// and one pixel inward (NearEdge) of the shadow bounds to prevent visible clipping.
 const (
 	castEdge       = 2.0
 	castNearEdge   = 8.0
@@ -189,29 +191,30 @@ const (
 )
 
 const (
-	edgeGuard    = 2.0 // Pixels over which shadows fade out along the edge of the room for them.
-	softSigma    = 1.6 // Sigma that a shadow keeps where there is little room, for a cell that is 16 high.
-	rippleMargin = 2.5 // Pixels between the widest ring of a ripple and the edge of the room.
+	edgeGuard    = 2.0 // Fade width in pixels along the area boundary.
+	softSigma    = 1.6 // Minimum preferred shadow sigma at referenceHeight when space is tight.
+	rippleMargin = 2.5 // Pixel clearance between the widest ripple ring and the area boundary.
 )
 
-// cast is a layer around a surface, fitted into the room that there is for it.
+// cast is an outer shadow layer fitted within the available pixel margin.
 type cast struct {
-	hx, hy, radius float64 // Half the size of its outline, and the radius of its corners.
-	dx, dy         float64 // Its offset.
-	sx, sy         float64 // Its sigma on each axis.
+	hx, hy, radius float64 // Outline half-extents and corner radius.
+	dx, dy         float64 // Shadow offset in pixels.
+	sx, sy         float64 // Blur sigma per axis in pixels.
 	color          [3]float64
 	alpha          float64
 }
 
-// room is the space around an outline that shadows can take up.
+// room describes the surface outline and surrounding pixel margin available for shadows.
 type room struct {
-	hx, hy, radius float64 // Half the size of the outline, and the radius of its corners.
-	x, y           float64 // Pixels beside it, and above and below.
-	soft           float64 // Sigma that shadows keep if possible.
+	hx, hy, radius float64 // Outline half-extents and corner radius.
+	x, y           float64 // Available margin in pixels horizontally and vertically.
+	soft           float64 // Minimum preferred blur sigma.
 }
 
-// fit returns s within the room r, as offset and blurred by a factor. It lies in the direction dx, dy. strength is how
-// much it changes what is behind it, in steps of a channel, and edge and nearEdge bound that at the end of the room.
+// fit scales layer s by factor in direction (dx, dy) and shrinks its offset,
+// sigma, or outline so its 8-bit channel impact stays within edge and nearEdge
+// at the boundaries of r.
 func (r *room) fit(s layer, factor, dx, dy, strength, edge, nearEdge float64) cast {
 	z0, z1 := 0.0, 0.0
 	if strength > 0 {
@@ -230,9 +233,10 @@ func (r *room) fit(s layer, factor, dx, dy, strength, edge, nearEdge float64) ca
 	return c
 }
 
-// fitAxis returns the offset and the sigma of a shadow on one axis, made smaller until it has faded out at the end of
-// room. z0 and z1 are how many sigmas that takes, for the last pixel and the one before it. Where the shadow would get
-// harder than soft, its outline is moved in by inset instead.
+// fitAxis scales offset and sigma along one axis so the shadow decays within
+// room pixels, given required sigma counts z0 (outermost pixel) and z1 (one
+// pixel inward). If scaling would drop sigma below soft, it keeps soft and
+// returns a positive outline inset instead.
 func fitAxis(offset, sigma, room, z0, z1, soft float64) (o, s, inset float64) {
 	k := 1.0
 	if end := offset + z0*sigma; end > room-0.5 {
@@ -254,7 +258,7 @@ func fitAxis(offset, sigma, room, z0, z1, soft float64) (o, s, inset float64) {
 	return o, s, inset
 }
 
-// tail returns how many sigmas from its edge a blurred shape has faded to a share t.
+// tail returns the distance in sigmas at which a Gaussian-blurred edge falls to t.
 func tail(t float64) float64 {
 	if t >= 0.5 {
 		return 0
@@ -271,8 +275,8 @@ func tail(t float64) float64 {
 	return hi
 }
 
-// strengths returns how far each of two layers takes something behind them from its color, in steps of a channel.
-// Layers that both make it lighter, or both darker, add up.
+// strengths returns each layer's peak 8-bit channel delta over behind.
+// Layers shifting the background in the same direction combine additively.
 func strengths(pair [2]layer, behind [3]float64) [2]float64 {
 	var strength, sign [2]float64
 	for i, s := range pair {
@@ -297,7 +301,7 @@ func strengths(pair [2]layer, behind [3]float64) [2]float64 {
 	return strength
 }
 
-// weight returns how much of c there is at a point relative to the center of the surface.
+// weight evaluates c's blurred coverage in [0, 1] at center-relative point (x, y).
 func (c *cast) weight(x, y float64) float64 {
 	x, y = math.Abs(x-c.dx), math.Abs(y-c.dy)
 	if c.sx == c.sy {
@@ -316,8 +320,8 @@ func (c *cast) weight(x, y float64) float64 {
 	return w
 }
 
-// blurred returns how much there is of a shape with an edge that is blurred by a Gaussian, at the distance d outside of
-// that edge. It is accurate to 1e-7.
+// blurred evaluates a Gaussian-blurred step edge (0.5*erfc(d/(sigma*sqrt(2))))
+// at signed distance d outside the edge, accurate to 1e-7.
 func blurred(d, sigma float64) float64 {
 	if sigma <= 0.001 {
 		if d <= 0 {

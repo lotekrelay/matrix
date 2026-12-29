@@ -7,7 +7,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Props are the props of a component.List.
+// Props holds the properties for component.List.
 type Props[T any, E widget.EntryShape[T]] struct {
 	Collection[T, E]
 	Render    func(E) element.Node
@@ -15,7 +15,7 @@ type Props[T any, E widget.EntryShape[T]] struct {
 	Group     func(item T) string
 }
 
-// List is component.List.
+// List implements component.List.
 func List[T any, E widget.EntryShape[T]](p Props[T, E]) *element.Element {
 	return widget.Render("List", p.Key, renderList[T, E], p)
 }
@@ -29,7 +29,7 @@ func renderList[T any, E widget.EntryShape[T]](c *state.Ctx, p Props[T, E]) elem
 	}
 	o := f.filter(v.search, p.ItemText)
 	if p.Group != nil {
-		// With space around the rows, the line after a group is the half line that ends its last row.
+		// Account for the trailing half-line padding of each group's last row.
 		v.gap = groupGap(th, v.pad)
 		o = f.group(o, v.gap, p.Group)
 	}
@@ -48,7 +48,7 @@ func renderList[T any, E widget.EntryShape[T]](c *state.Ctx, p Props[T, E]) elem
 	return v.render(c)
 }
 
-// useFinder returns the finder of a component, for items.
+// useFinder returns a persistent [finder] synced to items.
 func useFinder[T any](c *state.Ctx, items []T) *finder[T] {
 	f := state.UseMemo(c, func() *finder[T] { return new(finder[T]) }, state.OnMount)
 	f.take(items)

@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	maxListed = 20 // Elements that a message lists.
-	maxQuoted = 60 // Characters of a text that it quotes.
+	maxListed = 20 // maximum elements listed in failure diagnostics
+	maxQuoted = 60 // maximum runes of element text quoted in diagnostics
 )
 
-// Query describes an element to look for. It has the fields of utility.Query, and those that are not set do not matter.
+// Query specifies criteria for matching elements, mirroring utility.Query.
+// Zero-valued fields are ignored.
 type Query struct {
 	ID    string
 	Role  string
@@ -25,7 +26,7 @@ type Query struct {
 	State style.State
 }
 
-// Get returns the element that q describes. It fails the test if there is none, or more than one.
+// Get returns the unique element matching q, failing the test if zero or multiple elements match.
 func (h *Harness) Get(q Query) *element.Host {
 	h.Helper()
 	found := h.Find(q)
@@ -40,8 +41,8 @@ func (h *Harness) Get(q Query) *element.Host {
 	return nil
 }
 
-// Find returns all elements that q describes, in the order of the tree. The text of an element is also in everything
-// around it, so of elements inside of each other that q describes by their text only the innermost ones count.
+// Find returns all visible elements matching q in tree order.
+// Because an element's text includes its descendants' text, text queries keep only the innermost matching element in each ancestor chain.
 func (h *Harness) Find(q Query) (found []*element.Host) {
 	h.Helper()
 	h.check()
@@ -49,7 +50,7 @@ func (h *Harness) Find(q Query) (found []*element.Host) {
 		if !q.describes(host) {
 			continue
 		}
-		// What is around host comes right before it.
+		// Ancestors appear immediately before their descendants in tree order.
 		for q.Text != "" && len(found) > 0 && found[len(found)-1].Contains(host) {
 			found = found[:len(found)-1]
 		}
@@ -58,7 +59,7 @@ func (h *Harness) Find(q Query) (found []*element.Host) {
 	return found
 }
 
-// ExpectText fails the test if want is not on the screen.
+// ExpectText fails the test if want does not appear on the current screen.
 func (h *Harness) ExpectText(want string) {
 	h.Helper()
 	if !h.check() {
@@ -69,7 +70,7 @@ func (h *Harness) ExpectText(want string) {
 	}
 }
 
-// hosts returns all elements that are on the screen or can be scrolled there.
+// hosts collects all shown host elements in tree order.
 func (h *Harness) hosts() (hosts []*element.Host) {
 	h.rt.Look(func() {
 		tree := h.rt.Tree()
@@ -94,7 +95,7 @@ func (q *Query) describes(host *element.Host) bool {
 		(q.Text == "" || strings.Contains(host.Text(), q.Text))
 }
 
-// String returns the fields that are set, for a message.
+// String formats the non-zero fields of q for diagnostic messages.
 func (q Query) String() string {
 	var parts []string
 	add := func(name, value string) {
@@ -115,8 +116,8 @@ func (q Query) String() string {
 	return strings.Join(parts, ", ")
 }
 
-// candidates returns what may have been meant by q, which describes nothing: the elements that come closest to it, or
-// else all that have a name, or else the screen.
+// candidates formats diagnostic suggestions for an unmatched query: closest partial matches,
+// or all named elements (with ID, role, or label), or the rendered screen.
 func (h *Harness) candidates(q Query) string {
 	type candidate struct {
 		host  *element.Host
@@ -146,7 +147,7 @@ func (h *Harness) candidates(q Query) string {
 	return show(h.Screen())
 }
 
-// resemblance returns how close host comes to what q describes, and 0 if they have nothing in common.
+// resemblance scores how closely host matches q, returning 0 if no fields match.
 func (q *Query) resemblance(host *element.Host) (score int) {
 	compare := func(want, got string) {
 		switch {
@@ -170,7 +171,7 @@ func (q *Query) resemblance(host *element.Host) (score int) {
 	return score
 }
 
-// list returns a line about each of hosts, unless there are too many.
+// list formats up to maxListed hosts as a bulleted list.
 func list(hosts []*element.Host) string {
 	lines := make([]string, 0, min(len(hosts), maxListed)+1)
 	for _, host := range hosts[:min(len(hosts), maxListed)] {
@@ -182,7 +183,7 @@ func list(hosts []*element.Host) string {
 	return indent(strings.Join(lines, "\n"), "  - ")
 }
 
-// describe returns what there is to know about host, in the words of a [Query].
+// describe formats host's tag, queryable attributes, and layout bounds for diagnostics.
 func describe(host *element.Host) string {
 	about := Query{ID: host.ID(), Role: host.Role(), Label: host.Label(), Text: host.Text(), State: host.State()}
 	if text := []rune(about.Text); len(text) > maxQuoted {

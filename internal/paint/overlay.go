@@ -8,12 +8,12 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Overlay is a box above everything else that is no node, such as a tooltip.
+// Overlay describes a standalone box painted above the DOM tree, such as a tooltip.
 type Overlay struct {
-	Bounds style.Rect    // The box with border and padding. A shadow falls outside of it.
-	Style  *style.Style  // Its border, its padding, its surface and its ink. It is kept, so it must not change.
-	Theme  *style.Theme  // The theme that it is under. Never nil.
-	Lines  [][]text.Span // Text in it, line by line in the order that it is shown in. It is kept as well.
+	Bounds style.Rect    // Outer box including border and padding; shadows extend outside it.
+	Style  *style.Style  // Surface, border, padding, and ink style; must not be mutated after passing to Paint.
+	Theme  *style.Theme  // Active theme; must not be nil.
+	Lines  [][]text.Span // Styled text lines in visual order; must not be mutated after passing to Paint.
 }
 
 func (o *Overlay) equal(p *Overlay) bool {
@@ -21,13 +21,13 @@ func (o *Overlay) equal(p *Overlay) bool {
 		slices.EqualFunc(o.Lines, p.Lines, slices.Equal[[]text.Span])
 }
 
-// pulses reports whether o is a placeholder or has a ripple, and moves.
+// pulses reports whether o has an active animated skeleton pulse or ripple.
 func (o Overlay) pulses() bool {
 	ripples := isRippling(o.Style.Pixel.Ripple) && o.Theme.Render == style.PixelMode
 	return (o.Style.Material == style.Skeleton || ripples) && !isStill(o.Theme)
 }
 
-// extent returns the cells that o may paint on.
+// extent returns o's painted bounds, expanded by 1 cell on each side when shadowed.
 func (o *Overlay) extent() style.Rect {
 	r := o.Bounds
 	if o.Style.Shadow != style.On || r.Empty() {
@@ -38,7 +38,7 @@ func (o *Overlay) extent() style.Rect {
 	}
 }
 
-// content returns the box of o inside border and padding.
+// content returns o's interior bounds after subtracting border and padding.
 func (o *Overlay) content(r *rim) style.Rect {
 	edge := func(side style.Side) style.Dimension {
 		if r.sides&side == 0 {
@@ -74,7 +74,7 @@ func (b *brush) paintOverlay(o *Overlay, in around) {
 	box := o.content(&s.rim)
 	b.clipTo(box)
 	base := o.Style.Ink
-	base.BG = style.NoColor // It is in the fill.
+	base.BG = style.NoColor // Surface fill already painted the background.
 	base.FG = b.ink(textColor(inside, o.Theme), s.dark)
 	base.UnderlineColor = b.ink(base.UnderlineColor, s.dark)
 	for i := range min(len(o.Lines), box.H) {

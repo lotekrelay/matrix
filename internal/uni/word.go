@@ -5,23 +5,25 @@ import (
 	"unicode/utf8"
 )
 
-// WordClass is what kind of word a grapheme cluster belongs to. A run of clusters of one class is a word.
+// WordClass categorizes a grapheme cluster for word-boundary navigation.
+// Contiguous clusters of the same class form a word.
 type WordClass uint8
 
-// Word classes.
+// Word classes returned by [ClassOf].
 const (
-	WordSpace  WordClass = iota // White space, which separates words.
-	WordIdent                   // Letters, numbers and underscores.
+	WordSpace  WordClass = iota // Whitespace separating words.
+	WordIdent                   // Letters, numbers, combining marks, and connector punctuation.
 	WordPunct                   // Punctuation.
 	WordSymbol                  // Symbols and emoji.
 )
 
-// ClassOf returns the class of a grapheme cluster.
+// ClassOf returns the [WordClass] of a grapheme cluster.
 func ClassOf(cluster string) WordClass {
 	if cluster == "" {
 		return WordSpace
 	}
-	// An emoji can begin with a digit, as a keycap does, so what follows decides first.
+	// Inspect multi-byte clusters for emoji markers first, since keycap
+	// sequences start with an ASCII digit or symbol.
 	if len(cluster) > 1 {
 		for _, r := range cluster {
 			if r == '\u200d' || r == '\ufe0f' || r == '\u20e3' ||
@@ -42,8 +44,8 @@ func ClassOf(cluster string) WordClass {
 	return WordPunct
 }
 
-// PrevWord returns where the last word that starts before offset starts, or 0. White space between that word and offset
-// is skipped.
+// PrevWord returns the starting byte offset of the previous word before offset,
+// skipping intervening whitespace, or 0 if none exists.
 func PrevWord(s string, offset int) int {
 	offset = min(offset, len(s))
 	class := WordSpace
@@ -58,8 +60,8 @@ func PrevWord(s string, offset int) int {
 	return 0
 }
 
-// NextWord returns where the first word that ends after offset ends, or len(s). White space between offset and that
-// word is skipped.
+// NextWord returns the ending byte offset of the next word after offset,
+// skipping leading whitespace, or len(s) if none exists.
 func NextWord(s string, offset int) int {
 	offset, _ = ClusterAt(s, offset)
 	class := WordSpace

@@ -19,25 +19,25 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Window is what a program sets about the window of the terminal. A field at its zero value leaves it as it is without
-// the program.
+// Window describes terminal window properties managed by a [Session].
+// Zero-valued fields leave or reset the corresponding terminal property.
 type Window struct {
 	Title  string
-	FG, BG style.Color // The terminal's own colors. One that depends on the scheme is taken for the dark one.
+	FG, BG style.Color // Terminal default foreground and background colors; adaptive colors resolve using the dark variant.
 	Status *Status
 	Resume *Resume
 }
 
-// Status is what the program is doing.
+// Status reports the program's current activity to the terminal via OSC 9;4 and OSC 7501.
 type Status struct {
-	ID       string  // Identity, for a program that has several.
-	State    string  // One of the states below.
-	Reason   string  // What it waits for, if it is StatusBlocked: "permission", "question" or "auth".
-	Message  string  // What it is doing in a few words.
-	Progress float64 // Share that is done, from 0 to 1, if it is StatusWorking. Zero is not known.
+	ID       string  // Optional identifier when a program reports multiple statuses.
+	State    string  // One of the Status* constants.
+	Reason   string  // Wait reason when State is StatusBlocked: "permission", "question", or "auth".
+	Message  string  // Brief status description.
+	Progress float64 // Completion fraction in [0, 1] when State is StatusWorking; zero means indeterminate.
 }
 
-// States of a program. The values are those of app.StatusState.
+// Status states matching app.StatusState.
 const (
 	StatusIdle    = "idle"
 	StatusWorking = "working"
@@ -46,7 +46,7 @@ const (
 	StatusError   = "error"
 )
 
-// StatusShape is a struct laid out as app.Status is.
+// StatusShape constrains types whose struct layout matches app.Status.
 type StatusShape[S, R ~string] interface {
 	~struct {
 		ID       string
@@ -57,7 +57,7 @@ type StatusShape[S, R ~string] interface {
 	}
 }
 
-// StatusOf returns a copy of s as a Status, or nil if s is nil.
+// StatusOf converts a structurally compatible status struct pointer s to [*Status], or returns nil if s is nil.
 func StatusOf[T StatusShape[S, R], S, R ~string](s *T) *Status {
 	if s == nil {
 		return nil
@@ -72,13 +72,13 @@ func StatusOf[T StatusShape[S, R], S, R ~string](s *T) *Status {
 	return &Status{f.ID, string(f.State), string(f.Reason), f.Message, f.Progress}
 }
 
-// Resume is how the terminal can start the program again. It has the fields of app.Resume, so that a pointer to one
-// converts.
+// Resume describes how the terminal can restart the session via OSC 7577.
+// Its struct layout matches app.Resume for direct pointer conversion.
 type Resume struct {
-	Command string   // Program to run.
-	Args    []string // Arguments for it.
-	Dir     string   // Directory to run it in.
-	Label   string   // Name of the session.
+	Command string   // Executable to run.
+	Args    []string // Command arguments.
+	Dir     string   // Working directory.
+	Label   string   // Human-readable session label.
 }
 
 func (r *Resume) equal(o *Resume) bool {
@@ -88,19 +88,19 @@ func (r *Resume) equal(o *Resume) bool {
 	return r.Command == o.Command && r.Dir == o.Dir && r.Label == o.Label && slices.Equal(r.Args, o.Args)
 }
 
-// Sequences that take back what a window has set.
+// Reset sequences for window properties.
 const (
 	resetFG  = "\x1b]110\x07"
 	resetBG  = "\x1b]111\x07"
 	resetBar = "\x1b]9;4;0\x07"
 )
 
-// windowState is a Window as the terminal is told about it.
+// windowState holds the normalized, encoded representation of a [Window] last sent to the terminal.
 type windowState struct {
 	title    string
-	fg, bg   string // As hexadecimal numbers, or "".
-	bar      string // Sequence for the progress bar, or "".
-	status   string // Sequence for the status, or "".
+	fg, bg   string // Hex "#rrggbb" strings, or "".
+	bar      string // Encoded OSC 9;4 progress bar sequence, or "".
+	status   string // Encoded OSC 7501 status sequence, or "".
 	statusID string
 	resume   *Resume
 }
@@ -118,7 +118,7 @@ func (w Window) state() windowState {
 	return s
 }
 
-// hexOf returns c for a sequence, or "" if it is no color of its own.
+// hexOf formats c as "#rrggbb", or returns "" for unset, default, or transparent colors.
 func hexOf(c style.Color) string {
 	kind := pack.KindOf(uint64(c))
 	if c == style.NoColor || kind == pack.ColorDefault || kind == pack.ColorTransparent {
@@ -128,7 +128,7 @@ func hexOf(c style.Color) string {
 	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B)
 }
 
-// change returns what turns the window from what it is in s to next. token signs what has to be signed.
+// change returns the escape sequences needed to transition window state from s to next.
 func (s windowState) change(next windowState, token string) string {
 	var sb strings.Builder
 	if next.title != s.title {
@@ -160,7 +160,7 @@ func (s windowState) change(next windowState, token string) string {
 	return sb.String()
 }
 
-// percent returns how much is done, and whether that is known.
+// percent returns the rounded completion percentage (0-100) and whether progress is determinate.
 func (s *Status) percent() (int, bool) {
 	if s.State != StatusWorking || !(s.Progress > 0) {
 		return 0, false
@@ -168,7 +168,7 @@ func (s *Status) percent() (int, bool) {
 	return int(math.Round(min(s.Progress, 1) * 100)), true
 }
 
-// bar returns the sequence for a progress bar, OSC 9;4, or "" if there is none to show.
+// bar returns the OSC 9;4 progress bar sequence for s, or "" if none applies.
 func (s *Status) bar() string {
 	switch s.State {
 	case StatusWorking:
@@ -184,11 +184,10 @@ func (s *Status) bar() string {
 	return ""
 }
 
-// maxStatusMessage is how many bytes the message of a status may have.
+// maxStatusMessage caps the raw byte length of an OSC 7501 status message before base64 encoding.
 const maxStatusMessage = 2048
 
-// sequence returns the sequence of the program status protocol, OSC 7501: pairs of keys and values with colons between
-// them.
+// sequence encodes s as an OSC 7501 colon-separated key=value status sequence.
 func (s *Status) sequence() string {
 	var sb strings.Builder
 	sb.WriteString("\x1b]7501;state=" + statusValue(s.State))
@@ -215,7 +214,7 @@ func (s *Status) sequence() string {
 	return sb.String()
 }
 
-// clearStatus returns the sequence that takes back the status with an ID in the form of statusPath.
+// clearStatus returns the OSC 7501 sequence clearing the status identified by a normalized id.
 func clearStatus(id string) string {
 	if id != "" {
 		id = ":id=" + id
@@ -223,7 +222,7 @@ func clearStatus(id string) string {
 	return "\x1b]7501;state=clear" + id + "\x07"
 }
 
-// statusValue returns s with only the characters that the protocol allows in a value.
+// statusValue strips characters not allowed in OSC 7501 values.
 func statusValue(s string) string {
 	return strings.Map(func(r rune) rune {
 		if isWordOr(r, "_.,+/=-") {
@@ -233,8 +232,8 @@ func statusValue(s string) string {
 	}, s)
 }
 
-// statusPath returns id as the protocol has it: at most 8 segments with a slash between them, each of 1 to 32
-// characters, and 128 bytes in all.
+// statusPath normalizes id into an OSC 7501 path: at most 8 slash-separated
+// segments of 1 to 32 allowed bytes each, capped at 128 bytes total.
 func statusPath(id string) string {
 	var path []string
 	size := 0
@@ -255,7 +254,7 @@ func statusPath(id string) string {
 	return strings.Join(path, "/")
 }
 
-// isWordOr reports whether r is an ASCII letter or digit, or one of extra.
+// isWordOr reports whether r is an ASCII alphanumeric character or appears in extra.
 func isWordOr(r rune, extra string) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(extra, r)
 }
@@ -263,15 +262,15 @@ func isWordOr(r rune, extra string) bool {
 func base64Of(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
 const (
-	// tokenEnv is the variable with which a terminal gives a program the right to say how it is started again.
-	// Programs that are run by it must not get it.
+	// tokenEnv names the environment variable carrying the terminal's OSC 7577
+	// signing token. It must be stripped from child process environments.
 	tokenEnv = "OSC7577_TOKEN"
 
-	maxResume     = 2048 // Bytes in the sequence.
+	maxResume     = 2048 // Maximum payload bytes in an OSC 7577 sequence.
 	maxResumeArgs = 64
 )
 
-// signed returns the sequence OSC 7577 with fields about this process, or "" without a token to sign it with.
+// signed wraps fields in a MAC-authenticated OSC 7577 sequence, or returns "" if token is empty.
 func signed(token, fields string) string {
 	if token == "" {
 		return ""
@@ -281,8 +280,8 @@ func signed(token, fields string) string {
 	return "\x1b]7577;" + body + ":mac=" + hex.EncodeToString(mac[:]) + "\x1b\\"
 }
 
-// sequence returns the sequence that tells how to start the program again. If that is too long to be sent, it takes
-// back what was told before.
+// sequence encodes r as a signed OSC 7577 resume sequence, returning a clear
+// sequence if the argument count or payload exceeds protocol limits.
 func (r *Resume) sequence(token string) string {
 	argv := r.Args
 	if r.Command != "" {
@@ -311,7 +310,7 @@ func (r *Resume) sequence(token string) string {
 
 func clearResume(token string) string { return signed(token, "clear=1") }
 
-// x11Shapes are the names of the shapes of the pointer in the cursor font of X11, which is what xterm takes.
+// x11Shapes maps mouse shapes to the X11 cursor font names expected by xterm.
 var x11Shapes = map[style.MouseShape]string{
 	style.MouseShapeDefault:    "left_ptr",
 	style.MouseShapePointer:    "hand2",
@@ -328,8 +327,8 @@ var x11Shapes = map[style.MouseShape]string{
 	style.MouseShapeHelp:       "question_arrow",
 }
 
-// pointerSequence returns the sequence that gives the mouse pointer a shape, OSC 22. MouseShapeAuto is the terminal's
-// own.
+// pointerSequence returns the OSC 22 sequence for setting the mouse cursor shape.
+// [style.MouseShapeAuto] resets the cursor to the terminal default.
 func pointerSequence(shape style.MouseShape, caps Caps) string {
 	var name string
 	if xtermVersion(strings.ToLower(caps.Name)) > 0 {

@@ -9,39 +9,40 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// manner is how an event is sent.
+// manner controls dispatch priority and disabled-node filtering.
 type manner uint8
 
 const (
-	urgent manner = 1 << iota // What the handlers update is expected at once, not only in the next frame.
-	user                      // It comes from the user, so that what is disabled does not get it.
+	urgent manner = 1 << iota // Dispatch handlers with discrete (urgent) priority instead of continuous.
+	user                      // Skip disabled nodes during tree propagation.
 )
 
-// listener is a set of listeners that is not among the props of an element.
+// listener represents an externally registered listener set (root-level or via Listen).
 type listener struct {
 	*event.Listeners
 	owner   *fiber.Fiber
-	nodes   func() []*dom.Node // Whose events it hears, unless it is at the root.
+	nodes   func() []*dom.Node // Target node resolver for non-root listeners; nil for root listeners.
 	removed bool
 }
 
-// outcome is what has come of sending an event.
+// outcome summarizes the result of dispatching an event.
 type outcome struct {
-	ran         bool      // A handler has got it.
-	stopped     bool      // One has stopped it,
-	stoppedAt   *dom.Node // that of this node, or one at the root if it is nil.
-	prevented   bool      // One has prevented the default,
-	preventedAt *dom.Node // that of this node, or one at the root if it is nil.
+	ran         bool      // True if at least one handler ran.
+	stopped     bool      // True if a handler called StopPropagation.
+	stoppedAt   *dom.Node // Node that stopped propagation, or nil if stopped by a root listener.
+	prevented   bool      // True if a handler called PreventDefault.
+	preventedAt *dom.Node // Node that first called PreventDefault, or nil if called by a root listener.
 }
 
-// answered reports whether a handler in the tree has stopped the event or prevented the default.
+// answered reports whether a tree node handler stopped propagation or prevented default.
 func (o outcome) answered() bool {
 	return o.stopped && o.stoppedAt != nil || o.prevented && o.preventedAt != nil
 }
 
-// AddRoot adds listeners at the root, for the component owner. The handlers in Capture get events before they go
-// through the tree, and the others those that have come back up. Those added last come first. What l points at may
-// change. OnMouseEnter and OnMouseLeave are not called, as they are for a single element.
+// AddRoot registers root-level event listeners owned by owner and returns a removal function.
+// Capture handlers run before tree propagation and bubble handlers run afterward,
+// in LIFO registration order. Callers may mutate *l after registration.
+// OnMouseEnter and OnMouseLeave do not fire on root listeners.
 func (d *Dispatcher) AddRoot(owner *fiber.Fiber, l *event.Listeners) (remove func()) {
 	added := &listener{Listeners: l, owner: owner}
 	d.roots = append([]*listener{added}, d.roots...)
@@ -51,8 +52,8 @@ func (d *Dispatcher) AddRoot(owner *fiber.Fiber, l *event.Listeners) (remove fun
 	}
 }
 
-// Listen adds listeners to the nodes that the given function returns, which is called again when the tree has changed.
-// They come after those from the props of a node.
+// Listen attaches l to the nodes returned by nodes and returns a removal function.
+// The nodes callback is re-evaluated after tree commits. Attached listeners run after each node's own prop listeners.
 func (d *Dispatcher) Listen(nodes func() []*dom.Node, l *event.Listeners) (remove func()) {
 	added := &listener{Listeners: l, nodes: nodes}
 	d.late = append(slices.Clip(d.late), added)
@@ -64,12 +65,12 @@ func (d *Dispatcher) Listen(nodes func() []*dom.Node, l *event.Listeners) (remov
 	}
 }
 
-// without returns a new list, since an event may be on its way through the old one.
+// without returns a copy of all excluding gone so in-flight dispatches iterate safely.
 func without(all []*listener, gone *listener) []*listener {
 	return slices.DeleteFunc(slices.Clone(all), func(l *listener) bool { return l == gone })
 }
 
-// lateListeners returns the listeners that were added to n.
+// lateListeners returns dynamic listeners attached to n, rebuilding the index when stale.
 func (d *Dispatcher) lateListeners(n *dom.Node) []*listener {
 	if d.stale {
 		d.stale = false
@@ -94,7 +95,7 @@ func listenersOf(n *dom.Node) *event.Listeners {
 	return l
 }
 
-// hears reports whether n has a handler of the kind that pick returns.
+// hears reports whether n has a prop or attached handler matching pick.
 func hears[E any](d *Dispatcher, n *dom.Node, pick func(h *event.Handlers) func(*E)) bool {
 	has := func(l *event.Listeners) bool { return pick(&l.Handlers) != nil || pick(&l.Capture) != nil }
 	if l := listenersOf(n); l != nil && has(l) {
@@ -103,19 +104,19 @@ func hears[E any](d *Dispatcher, n *dom.Node, pick func(h *event.Handlers) func(
 	return slices.ContainsFunc(d.lateListeners(n), func(l *listener) bool { return has(l.Listeners) })
 }
 
-// delivery is an event on its way.
+// delivery holds state for a single in-flight event dispatch.
 type delivery[E any] struct {
 	d    *Dispatcher
 	ev   *E
 	p    *event.Propagation
-	at   *event.Pointer // The same for an event that has a place, otherwise nil.
+	at   *event.Pointer // Pointer fields to update with local coordinates, or nil.
 	pick func(h *event.Handlers) func(*E)
 	how  manner
 	outcome
 }
 
-// send takes ev from the root down to the node to and back up again. With nil only the listeners at the root get it.
-// The event is given by itself and by the parts of it that all events have, and pick returns its handler.
+// send dispatches ev through root capture, tree capture to target to, tree bubble,
+// and root bubble phases. If to is nil, only root listeners run.
 func send[E any](
 	d *Dispatcher, to *dom.Node, ev *E, p *event.Propagation, at *event.Pointer,
 	pick func(h *event.Handlers) func(*E), how manner,
@@ -125,7 +126,7 @@ func send[E any](
 	if p.TimeStamp.IsZero() {
 		p.TimeStamp = d.root.Now()
 	}
-	// A handler may send another event, which goes on behind this one and may move the list.
+	// Re-entrant dispatches append to d.path and may reallocate it, so track our slice range by index.
 	start := len(d.path)
 	for n := to; n != nil; n = n.LogicalParent() {
 		if d.isElement(n) {
@@ -152,7 +153,7 @@ func send[E any](
 	return w.outcome
 }
 
-// sendOnly has only the handlers of n get ev, those for both ways.
+// sendOnly dispatches ev directly to n's capture and bubble handlers without tree propagation.
 func sendOnly[E any](
 	d *Dispatcher, n *dom.Node, ev *E, p *event.Propagation, at *event.Pointer,
 	pick func(h *event.Handlers) func(*E), how manner,
@@ -167,7 +168,6 @@ func sendOnly[E any](
 	p.CurrentTarget, p.Phase = nil, event.PhaseNone
 }
 
-// visit calls the handlers of n for one way.
 func (w *delivery[E]) visit(n *dom.Node, capture, target bool) {
 	if w.how&user != 0 && isDisabled(n) {
 		return
@@ -187,8 +187,7 @@ func (w *delivery[E]) visit(n *dom.Node, capture, target bool) {
 	}
 }
 
-// call calls the handler in l, which belongs to the node n or is at the root. Unless l is among the props of n, added
-// is how it has come there.
+// call invokes the handler selected by w.pick from l for node n (or root if n is nil).
 func (w *delivery[E]) call(n *dom.Node, added *listener, l *event.Listeners, capture bool, phase event.Phase) {
 	if w.p.PropagationStopped() || added != nil && added.removed {
 		return
@@ -224,12 +223,11 @@ func (w *delivery[E]) call(n *dom.Node, added *listener, l *event.Listeners, cap
 	}
 }
 
-// invoke is a function of its own so that only a handler that is there costs a closure.
+// invoke is split out so closure allocation happens only when a handler is present.
 func invoke[E any](d *Dispatcher, owner *fiber.Fiber, how manner, fn func(*E), ev *E) {
 	d.run(owner, how, func() { fn(ev) })
 }
 
-// run runs a function of the program, for owner.
 func (d *Dispatcher) run(owner *fiber.Fiber, how manner, fn func()) {
 	if how&urgent != 0 {
 		d.root.Discrete(owner, fn)
@@ -256,7 +254,7 @@ func (d *Dispatcher) sendClipboard(to *dom.Node, ev *event.ClipboardEvent,
 	return send(d, to, ev, &ev.Propagation, nil, pick, urgent|user)
 }
 
-// The handlers of each event, for send to pick.
+// Handler selectors passed to send.
 
 func onClick(h *event.Handlers) func(*event.MouseEvent)       { return h.OnClick }
 func onDoubleClick(h *event.Handlers) func(*event.MouseEvent) { return h.OnDoubleClick }

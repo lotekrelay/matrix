@@ -6,7 +6,7 @@ import (
 	"sync"
 )
 
-// Language returns the name of the language that a file is in, by the name of the file, or "" if it is not known.
+// Language returns the canonical language name inferred from filename, or "" if unrecognized.
 func Language(filename string) string {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(filename)))
 	switch base {
@@ -18,7 +18,8 @@ func Language(filename string) string {
 	return languageByName(strings.TrimPrefix(filepath.Ext(base), "."))
 }
 
-// canonicalLanguage returns the name that the highlighter has for a language or for the one that a file is in.
+// canonicalLanguage resolves a language name, alias, extension, or filename to
+// its canonical highlighter name, or "" if unrecognized.
 func canonicalLanguage(language string) string {
 	key := strings.ToLower(strings.TrimSpace(language))
 	if name := languageByName(key); name != "" {
@@ -27,7 +28,7 @@ func canonicalLanguage(language string) string {
 	return Language(key)
 }
 
-// languageByName returns the language that a name, an alias or a file extension stands for.
+// languageByName maps a lowercase language name, alias, or extension to its canonical name.
 func languageByName(key string) string {
 	switch key {
 	case "go", "golang":
@@ -110,7 +111,7 @@ func (w words) has(word string) bool {
 	return ok
 }
 
-// langSpecs has the languages that the generic lexer reads.
+// langSpecs maps canonical language names to configurations for [codeLexer].
 var langSpecs = sync.OnceValue(func() map[string]*langSpec {
 	return map[string]*langSpec{
 		"go": {

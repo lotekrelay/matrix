@@ -7,10 +7,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// span is the columns from one up to another.
+// span represents a half-open column range [from, to).
 type span struct{ from, to int }
 
-// findImages notes where the images are, in this frame and in the last.
+// findImages records per-row column spans covered by images in the current and previous frames.
 func (w *Writer) findImages() {
 	w.runs = w.runs[:0]
 	if len(w.places) == 0 && len(w.stamps) == 0 && len(w.kitty.shown) == 0 {
@@ -40,7 +40,7 @@ func (w *Writer) findImages() {
 	}
 }
 
-// hasImage reports whether there is or was an image between two columns of row y.
+// hasImage reports whether row y overlaps any current or previous image in [from, to).
 func (w *Writer) hasImage(y, from, to int) bool {
 	if len(w.spans) == 0 {
 		return false
@@ -53,7 +53,8 @@ func (w *Writer) hasImage(y, from, to int) bool {
 	return false
 }
 
-// touch notes that the cells of row y between two columns were written to. Rows come in their order.
+// touch records that cells in [from, to) on row y were written, if that range overlaps an image.
+// Callers must invoke touch in ascending row order.
 func (w *Writer) touch(y, from, to int) {
 	if !w.hasImage(y, from, to) {
 		return
@@ -65,7 +66,7 @@ func (w *Writer) touch(y, from, to int) {
 	w.runs = append(w.runs, span{from, to})
 }
 
-// touched reports whether any cell of r was written to in this frame.
+// touched reports whether any cell in r was written during the current frame.
 func (w *Writer) touched(r style.Rect) bool {
 	if len(w.runs) == 0 {
 		return false
@@ -80,7 +81,8 @@ func (w *Writer) touched(r style.Rect) bool {
 	return false
 }
 
-// forget marks the cells of r as unknown.
+// forget marks all cells in r as unknown in the front buffer, expanding to include
+// any wide characters split by r's horizontal edges.
 func (w *Writer) forget(r style.Rect) {
 	r = r.Intersect(style.Rect{Size: w.front.Size})
 	for y := r.Y; y < r.Bottom(); y++ {

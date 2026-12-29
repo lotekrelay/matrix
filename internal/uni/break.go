@@ -5,16 +5,17 @@ import (
 	"unicode/utf8"
 )
 
-// Breaker is the one rule for where text may break. Fed the clusters of a paragraph in order, it tells the segments
-// apart that a line has to keep whole. Its zero value is ready for the start of a paragraph.
+// Breaker identifies line-break opportunities across grapheme clusters in a
+// paragraph. Its zero value is ready for the start of a paragraph.
 type Breaker struct {
 	prev    rune
-	inWord  bool // prev is part of a segment, not a space.
-	content bool // The segment holds more than break characters and opening brackets.
+	inWord  bool // True when prev belonged to a non-space segment.
+	content bool // True once the current segment contains a non-break, non-opening rune.
 }
 
-// Next takes the next cluster. It reports whether that begins a new segment, and whether it is a space to break at,
-// which belongs to none.
+// Next advances b with the next grapheme cluster. It reports whether cluster
+// begins a new indivisible segment (starts) and whether cluster is breaking
+// whitespace (space).
 func (b *Breaker) Next(cluster string) (starts, space bool) {
 	r, _ := utf8.DecodeRuneInString(cluster)
 	if isBreakingSpace(r, len(cluster)) {
@@ -27,8 +28,9 @@ func (b *Breaker) Next(cluster string) (starts, space bool) {
 	return starts, false
 }
 
-// isBreakingSpace reports whether a cluster of size bytes that starts with r is a space to break at. One that has a
-// combining mark on it is not, but \r\n is.
+// isBreakingSpace reports whether a cluster of size bytes starting with r is
+// breaking whitespace. Non-breaking spaces and spaces with combining marks
+// return false; "\r\n" returns true.
 func isBreakingSpace(r rune, size int) bool {
 	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f' &&
 		(size == utf8.RuneLen(r) || r == '\r')
@@ -75,15 +77,18 @@ func canBreakBetween(prev, next rune, hasContent bool) bool {
 	return hasContent && isBreakAfterChar(prev) && !isBreakAfterChar(next)
 }
 
-// Segment is one wrapped line: the positions from From up to To of its paragraph, and the cells they take up.
+// Segment describes a single wrapped line as a byte range [From, To) and its
+// cell width.
 type Segment struct{ From, To, Width int }
 
-// Wrapper breaks one paragraph into lines, at the ends of words if it can, and between clusters if a word is wider than
-// a line or it wraps at characters. Spaces at a break belong to no line.
+// Wrapper breaks a single paragraph into lines of bounded cell width.
+// It breaks at word boundaries when possible, or between clusters when a word
+// exceeds the line width or character wrapping is enabled. Breaking spaces at
+// line breaks are omitted from emitted segments.
 type Wrapper struct {
-	Lines  []Segment // The lines so far, unless the wrapper only counts them.
-	Count  int       // How many there are.
-	Widest int       // The cells that the widest of them takes up.
+	Lines  []Segment // Emitted line segments (empty when CountOnly is enabled).
+	Count  int       // Total number of emitted lines.
+	Widest int       // Maximum cell width among emitted lines.
 
 	start    int
 	maxWidth int
@@ -91,21 +96,23 @@ type Wrapper struct {
 	counting bool
 	breaker  Breaker
 
-	from, width int     // The open line and its width up to the last visible cluster.
-	gap         int     // The width of the spaces after that cluster.
-	inner       bool    // The paragraph is past its leading spaces, which stay on their line.
-	broken      bool    // The open line can end at a break:
-	brk         Segment // the line if it does,
-	next, nextW int     // and the start and width of what then follows.
+	from, width int     // Start offset and cell width of the open line up to the last visible cluster.
+	gap         int     // Cell width of pending breaking spaces after the last visible cluster.
+	inner       bool    // True once the paragraph has seen a non-space cluster (leading spaces are kept).
+	broken      bool    // True when brk holds a valid word-break candidate for the open line.
+	brk         Segment // Line segment emitted if the open line breaks at the candidate.
+	next, nextW int     // Start offset and width of content following brk.
 }
 
-// NewWrapper returns a wrapper for the paragraph at position start, for lines of at most width cells. It wraps at
-// characters rather than at words if chars is true.
+// NewWrapper returns a [Wrapper] for a paragraph beginning at offset start with
+// lines of at most width cells. If chars is true, lines wrap at grapheme cluster
+// boundaries instead of word boundaries.
 func NewWrapper(start, width int, chars bool) Wrapper {
 	return Wrapper{start: start, from: start, maxWidth: width, chars: chars}
 }
 
-// CountOnly makes w count the lines without keeping them.
+// CountOnly configures w to track [Wrapper.Count] and [Wrapper.Widest] without
+// appending to [Wrapper.Lines].
 func (w *Wrapper) CountOnly() { w.counting = true }
 
 func (w *Wrapper) emit(line Segment) {
@@ -116,7 +123,7 @@ func (w *Wrapper) emit(line Segment) {
 	}
 }
 
-// Put adds the cluster at position at, which takes up width cells.
+// Put feeds the next grapheme cluster at byte offset at with the given cell width.
 func (w *Wrapper) Put(at, width int, cluster string) {
 	if !w.chars {
 		inWord := w.breaker.inWord
@@ -146,14 +153,16 @@ func (w *Wrapper) Put(at, width int, cluster string) {
 	w.gap = 0
 }
 
-// Exceeds reports whether the paragraph is sure to have more than n lines, as an open line follows those in Count. Only
-// leading spaces do not count, since they may turn out to be all there is.
+// Exceeds reports whether the paragraph is guaranteed to produce more than n
+// lines (accounting for the open line following Count). A paragraph containing
+// only leading spaces does not trigger Exceeds because [Wrapper.Finish]
+// collapses it to a single empty line.
 func (w *Wrapper) Exceeds(n int) bool {
 	return w.Count >= n && (w.chars || w.inner)
 }
 
-// Finish ends the paragraph at position end, and with it the last line. A paragraph of nothing but spaces is one empty
-// line.
+// Finish terminates the paragraph at byte offset end and emits the final line.
+// A paragraph containing only breaking spaces emits a single empty line.
 func (w *Wrapper) Finish(end int) {
 	switch {
 	case w.chars || w.breaker.inWord:

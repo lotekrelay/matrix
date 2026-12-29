@@ -8,14 +8,14 @@ import (
 	"github.com/lotekrelay/matrix/internal/raster"
 )
 
-// drawFitted lays img over fb as fit says. The cells that fb is shown in are cell pixels large, and it has per pixels
-// for each of them. So its own pixels need not be as wide as they are high, which the image makes up for.
+// drawFitted draws img into fb according to fit, compensating for non-square
+// framebuffer pixels when per pixels per cell differs in aspect ratio from cell.
 func drawFitted(fb *image.NRGBA, img image.Image, fit graphics.Fit, cell, per image.Point) {
 	if own, ok := img.(*graphics.Framebuffer); ok {
 		if own == nil {
 			return
 		}
-		img = &own.NRGBA // It is read faster as what it is made of.
+		img = &own.NRGBA // Unwrap to hit raster's *image.NRGBA fast path.
 	}
 	room, size := fb.Rect.Size(), img.Bounds().Size()
 	if room.X <= 0 || room.Y <= 0 || size.X <= 0 || size.Y <= 0 {
@@ -39,7 +39,7 @@ func drawFitted(fb *image.NRGBA, img image.Image, fit graphics.Fit, cell, per im
 	raster.DrawImage(fb, img, raster.FitFill)
 }
 
-// middleOf returns the middle of r that is w by h large, in whole pixels and at least one.
+// middleOf returns a centered sub-rectangle of r rounded to whole pixels (at least 1x1).
 func middleOf(r image.Rectangle, w, h float64) image.Rectangle {
 	within := func(v float64, limit int) int { return min(max(int(math.Round(v)), 1), limit) }
 	size := image.Pt(within(w, r.Dx()), within(h, r.Dy()))
@@ -47,7 +47,7 @@ func middleOf(r image.Rectangle, w, h float64) image.Rectangle {
 	return image.Rectangle{Min: at, Max: at.Add(size)}
 }
 
-// cropped returns the part r of img.
+// cropped returns the sub-image of img bounded by r, copying if img does not implement SubImage.
 func cropped(img image.Image, r image.Rectangle) image.Image {
 	if r == img.Bounds() {
 		return img

@@ -11,7 +11,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// ConfirmProps are the props of a component.Confirm.
+// ConfirmProps holds the properties for component.Confirm.
 type ConfirmProps struct {
 	widget.Props
 	widget.Parts
@@ -21,7 +21,8 @@ type ConfirmProps struct {
 	OnSubmit func(yes bool)
 }
 
-// Confirm is component.Confirm. In a dialog or a popover it is a part of that, unless it is given a surface of its own.
+// Confirm implements component.Confirm. Inside a [Dialog] or [Popover], it
+// renders with a plain surface unless a custom surface or background is set.
 func Confirm(p ConfirmProps, children ...element.Node) *element.Element {
 	return widget.Render("Confirm", p.Key, renderConfirm, p, children...)
 }
@@ -34,7 +35,7 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 	answer := value.Get()
 	single := p.FlexDirection == style.Row || p.FlexDirection == style.RowReverse
 
-	// The focus goes along with the highlight, so that there is one place to look at.
+	// Keep focus synchronized with the selected button.
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		if ref.Current.State().Has(style.FocusWithin) {
 			if answer {
@@ -75,7 +76,7 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 	}
 	yesTone, noTone := cmp.Or(p.Tone, style.Primary), cmp.Or(p.Tone, style.Primary)
 	if p.Tone == style.Danger {
-		noTone = style.Primary // The tone is that of what is done, and not of leaving it.
+		noTone = style.Primary // Danger applies only to the confirm action, not cancel.
 	}
 	answers := widget.Host("Answers", widget.Props{Style: style.Style{
 		FlexDirection: style.Row, Gap: 1, AlignItems: style.Center, FlexShrink: style.Off,
@@ -85,7 +86,7 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 	props := p.Props
 	props.Ref = state.JoinRefs(p.Ref, ref)
 	props.Label = cmp.Or(p.Label, p.Title)
-	props.TabIndex, props.AutoFocus = 0, false // Those are for the answers.
+	props.TabIndex, props.AutoFocus = 0, false // Forwarded to the selected answer button.
 	props.OnKeyDown = widget.Then(p.OnKeyDown, func(ev *event.KeyEvent) {
 		switch {
 		case p.Disabled:
@@ -118,7 +119,7 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 	return widget.Panel(th, "Confirm", widget.CardProps{Props: props, Parts: parts}, children...)
 }
 
-// row returns the question in a single row, with the answers right behind it.
+// row renders the confirmation prompt and answer buttons on a single horizontal row.
 func (p *ConfirmProps) row(
 	th *style.Theme, props widget.Props, answers element.Node, children []element.Node,
 ) *element.Element {
@@ -129,7 +130,7 @@ func (p *ConfirmProps) row(
 			title = widget.Line(p.Title, style.Ink{Attrs: style.Bold})
 		}
 		if p.Subtitle != "" {
-			// It gets the space that is left over, up to its length, so that it gives way before the title does.
+			// Shrink the subtitle before the title by flexing up to its intrinsic width.
 			subtitle = widget.Text(p.Subtitle, style.Style{
 				Ink: widget.Quiet(th), TextWrap: style.WrapTruncate, FlexGrow: 1, FlexBasis: style.Zero,
 				MinWidth: style.Zero, MaxWidth: style.Cells(text.Width(p.Subtitle)),

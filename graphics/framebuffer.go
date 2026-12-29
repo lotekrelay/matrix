@@ -8,21 +8,21 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Framebuffer is an image to draw on.
+// Framebuffer is a pixel drawing surface backed by [image.NRGBA].
 type Framebuffer struct {
 	image.NRGBA
 }
 
 var _ draw.Image = (*Framebuffer)(nil)
 
-// NewFramebuffer returns a transparent framebuffer of w by h pixels.
+// NewFramebuffer allocates a transparent w-by-h [Framebuffer].
 func NewFramebuffer(w, h int) *Framebuffer {
 	fb := new(Framebuffer)
 	fb.Resize(w, h)
 	return fb
 }
 
-// FromImage returns a copy of img.
+// FromImage returns a new [Framebuffer] copied from img.
 func FromImage(img image.Image) *Framebuffer {
 	if src, ok := img.(*Framebuffer); ok {
 		img = &src.NRGBA
@@ -32,32 +32,33 @@ func FromImage(img image.Image) *Framebuffer {
 	return fb
 }
 
-// Resize makes fb w by h pixels and transparent.
+// Resize resets fb to w-by-h transparent pixels.
 func (fb *Framebuffer) Resize(w, h int) {
 	raster.Resize(&fb.NRGBA, w, h)
 }
 
-// Clear sets every pixel to c.
+// Clear fills every pixel in fb with c.
 func (fb *Framebuffer) Clear(c style.Color) {
 	raster.Clear(&fb.NRGBA, c)
 }
 
-// Blend lays c over the pixel at (x, y). Set replaces it.
+// Blend alpha-blends c over the pixel at (x, y). Use Set to replace the pixel
+// directly.
 func (fb *Framebuffer) Blend(x, y int, c style.Color) {
 	raster.Blend(&fb.NRGBA, x, y, c)
 }
 
-// Fill lays c over the inside of shape.
+// Fill composites c across the interior of shape.
 func (fb *Framebuffer) Fill(shape Shape, c style.Color) {
 	raster.Fill(&fb.NRGBA, shape.s, c)
 }
 
-// Stroke lays c over the outline of shape, width pixels wide.
+// Stroke composites c along the outline of shape with the given pixel width.
 func (fb *Framebuffer) Stroke(shape Shape, width float64, c style.Color) {
 	raster.Stroke(&fb.NRGBA, shape.s, width, c)
 }
 
-// DrawImage lays img over fb, scaled to its size.
+// DrawImage scales and composites img onto fb according to fit.
 func (fb *Framebuffer) DrawImage(img image.Image, fit Fit) {
 	if src, ok := img.(*Framebuffer); ok {
 		img = &src.NRGBA
@@ -65,61 +66,67 @@ func (fb *Framebuffer) DrawImage(img image.Image, fit Fit) {
 	raster.DrawImage(&fb.NRGBA, img, raster.Fit(fit))
 }
 
-// Vec is a point in pixels, which may lie between them.
+// Vec is a 2D point in sub-pixel coordinates.
 type Vec struct {
 	X float64
 	Y float64
 }
 
-// Shape is an outline for [Framebuffer.Fill] and [Framebuffer.Stroke]. Edges are smoothed where they cross a pixel.
+// Shape represents a geometric path for [Framebuffer.Fill] and
+// [Framebuffer.Stroke]. Edges are anti-aliased.
 type Shape struct {
 	s raster.Shape
 }
 
-// Line returns the line from a to b.
+// Line returns a line segment [Shape] from a to b.
 func Line(a, b Vec) Shape {
 	return Shape{raster.Line(raster.Vec(a), raster.Vec(b))}
 }
 
-// Rect returns the rectangle with the corners a and b.
+// Rect returns an axis-aligned rectangle [Shape] defined by opposite corners a
+// and b.
 func Rect(a, b Vec) Shape {
 	return Shape{raster.Rect(raster.Vec(a), raster.Vec(b))}
 }
 
-// Circle returns the circle around center.
+// Circle returns a circle [Shape] centered at center with the given radius.
 func Circle(center Vec, radius float64) Shape {
 	return Shape{raster.Circle(raster.Vec(center), radius)}
 }
 
-// Polygon returns the closed shape with the given corners.
+// Polygon returns a closed polygon [Shape] connecting corners in order.
 func Polygon(corners ...Vec) Shape {
 	return Shape{raster.Polygon(corners)}
 }
 
-// Fit is how an image fills a space of another shape.
+// Fit controls how an image scales to fill a target rectangle with a different
+// aspect ratio.
 type Fit uint8
 
-// Ways to fit an image.
+// Image scaling modes.
 const (
-	FitContain Fit = iota // All of it shows, with space left over on two sides.
-	FitCover              // It fills the space, cut off on two sides.
-	FitFill               // It fills the space, stretched.
+	FitContain Fit = iota // Scale proportionally to fit entirely inside, letterboxing if needed.
+	FitCover              // Scale proportionally to fill the target, cropping overflow.
+	FitFill               // Stretch independently on each axis to fill the target.
 )
 
-// CellSize returns the most cells within room that show an image of the given size in pixels undistorted, for cells of
-// cell pixels.
+// CellSize returns the largest cell dimensions within room that display a
+// size-pixel image without aspect distortion, given cell pixel dimensions.
 func CellSize(size, cell image.Point, room style.Size) style.Size {
 	return raster.CellSize(size, cell, room)
 }
 
-// Detail is what Text Mode favors when it has to show pixels with characters. Pixel Mode shows them as they are.
+// Detail selects the trade-off between color fidelity and geometric resolution
+// when rendering pixel images in Text Mode. Pixel Mode always renders native
+// pixels directly.
 type Detail uint8
 
-// Kinds of detail, from the truest color to the finest shape.
+// Text Mode pixel rendering detail levels, ordered from highest color fidelity
+// to highest spatial resolution.
 const (
-	DetailAuto     Detail = iota // Whatever suits the component and the terminal.
-	DetailColor                  // Every color, in coarse shapes. For photos and gradients.
-	DetailBalanced               // Two colors per cell, in finer shapes.
-	DetailShape                  // One color per cell, in the finest shapes. For lines and plots.
-	DetailASCII                  // Plain letters by brightness. For fonts with nothing else.
+	DetailAuto     Detail = iota // Choose automatically for the component and terminal.
+	DetailColor                  // Full color with coarse block shapes; suited for photos and gradients.
+	DetailBalanced               // Two colors per cell with finer sub-cell shapes.
+	DetailShape                  // One color per cell with maximum sub-cell resolution; suited for lines and plots.
+	DetailASCII                  // Luminance-mapped ASCII characters for minimal fonts.
 )

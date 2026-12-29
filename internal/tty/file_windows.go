@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// fileSource reads a file with calls that wait, and that CancelIoEx stops.
+// fileSource reads from an os.File using blocking calls interrupted via CancelIoEx.
 type fileSource struct {
 	f       *os.File
 	reading atomic.Bool
@@ -28,7 +28,7 @@ func (s *fileSource) read(p []byte) (n int, err error) {
 	return 0, err
 }
 
-// cancelable runs read. It returns errWoken if wake keeps that from starting or cuts it short.
+// cancelable runs read and returns errWoken if wake preempts or cancels it.
 func (s *fileSource) cancelable(read func() error) error {
 	s.reading.Store(true)
 	defer s.reading.Store(false)

@@ -13,12 +13,12 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// unixDevice is a pseudo-terminal of a Unix system.
+// unixDevice implements [device] using a Unix pseudo-terminal pair.
 type unixDevice struct {
 	master *os.File
 	slave  *os.File
-	wake   *os.File // Has something to read once the terminal is hung up.
-	hang   *os.File // The other end of wake.
+	wake   *os.File // Read end of the hangup pipe; becomes readable when hang is closed.
+	hang   *os.File // Write end of the hangup pipe, closed by hangUp.
 }
 
 func openDevice(style.Size) (device, *os.File, error) {
@@ -33,8 +33,8 @@ func openDevice(style.Size) (device, *os.File, error) {
 	return &unixDevice{master: master, slave: slave, wake: wake, hang: hang}, slave, nil
 }
 
-// openTTYFile opens a terminal without making it the one that controls this process. It stays in blocking mode, since
-// a program that inherits it would inherit the other mode too.
+// openTTYFile opens a terminal device without making it the controlling terminal.
+// It uses blocking mode so child processes inheriting the descriptor do not receive a non-blocking TTY.
 func openTTYFile(path string) (*os.File, error) {
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -44,7 +44,7 @@ func openTTYFile(path string) (*os.File, error) {
 }
 
 func (t *unixDevice) Read(p []byte) (int, error) {
-	// Closing a file does not end a read that blocks, so this waits first, for the pipe as well.
+	// Wait for master or the hangup pipe before reading, since closing a descriptor does not unblock a blocking Read.
 	hungUp, err := waitReadable(int(t.master.Fd()), int(t.wake.Fd()))
 	switch {
 	case err != nil:
@@ -87,12 +87,12 @@ func (t *unixDevice) hangUp() {
 func (t *unixDevice) close() error {
 	slaveErr := t.slave.Close()
 	if errors.Is(slaveErr, os.ErrClosed) {
-		slaveErr = nil // It may well be closed once a program has it.
+		slaveErr = nil // The child process or caller may have already closed Slave.
 	}
 	return errors.Join(t.master.Close(), slaveErr, t.wake.Close())
 }
 
-// pollReadable waits until there is something to read from a terminal, or until wake is closed on the other end.
+// pollReadable blocks until master is readable or the write end of wake is closed.
 func pollReadable(master, wake int) (hungUp bool, err error) {
 	fds := []unix.PollFd{
 		{Fd: int32(master), Events: unix.POLLIN},

@@ -4,8 +4,8 @@ import (
 	"strings"
 )
 
-// start opens the block that the rest of the line starts with, if it does so in container, which is the open block at
-// index depth-1. It reports whether there is nothing left of the line for what is in the block.
+// start attempts to open a new block inside container (at p.open[depth-1]) from the remainder of the current line.
+// It returns the opened node and whether the line was completely consumed.
 func (p *blockParser) start(container *node, depth int) (n *node, isLeaf bool) {
 	if p.blank {
 		return nil, false
@@ -77,8 +77,9 @@ func (p *blockParser) start(container *node, depth int) (n *node, isLeaf bool) {
 	return nil, false
 }
 
-// undecided reports whether the line may still become something other than it looks like, so that it is better left out
-// until more of it is there: a dash can start an item, a rule or the frame of a table, but not underline a heading yet.
+// undecided reports whether an incomplete trailing line in streaming mode is still ambiguous
+// (for example, leading dashes that could become a list item, thematic break, table delimiter, or heading underline)
+// and should be held back until more input arrives.
 func (p *blockParser) undecided(container *node) bool {
 	if !p.streaming || !p.last || p.blank || p.indent >= codeIndent {
 		return false
@@ -87,7 +88,7 @@ func (p *blockParser) undecided(container *node) bool {
 	text := strings.TrimRight(rest, " \t")
 	continuesText := p.tip().kind == Paragraph
 	if text[0] != '-' && isRule(text) {
-		return true // It is as likely to start bold italics.
+		return true // "***" or "___" may still become bold-italic emphasis.
 	}
 	switch text[0] {
 	case '-', '*', '+':
@@ -116,7 +117,7 @@ func (p *blockParser) undecided(container *node) bool {
 	return len(text)-len(digits) <= maxListNumber && (digits == "" || digits == "." || digits == ")")
 }
 
-// parseHeading returns the level and the text of a heading that starts with number signs.
+// parseHeading parses an ATX heading (1-6 '#' markers) from s.
 func parseHeading(s string) (level int, text string, ok bool) {
 	for level < len(s) && s[level] == '#' {
 		level++
@@ -131,7 +132,7 @@ func parseHeading(s string) (level int, text string, ok bool) {
 	return level, text, true
 }
 
-// parseUnderline returns the level of the heading that s underlines, or 0.
+// parseUnderline returns the Setext heading level (1 for '=', 2 for '-') matched by s, or 0.
 func parseUnderline(s string) int {
 	line := strings.TrimRight(s, " \t")
 	switch {
@@ -158,7 +159,7 @@ func isRule(s string) bool {
 	return count >= 3
 }
 
-// runLength returns how many times s has its first byte at the start.
+// runLength returns the count of consecutive leading bytes equal to s[0].
 func runLength(s string) int {
 	n := 1
 	for n < len(s) && s[n] == s[0] {
@@ -187,13 +188,13 @@ func isClosingFence(s string, n *node) bool {
 	return length >= n.fenceLen && strings.Trim(s[length:], " \t") == ""
 }
 
-// isPartOfFence reports whether line can become the closing fence of n.
+// isPartOfFence reports whether an incomplete streaming line could be the prefix of n's closing fence.
 func isPartOfFence(line string, n *node) bool {
 	s := strings.TrimLeft(line, " ")
 	return s != "" && len(line)-len(s) < codeIndent && s[0] == n.fence && runLength(s) == len(s) && len(s) < n.fenceLen
 }
 
-// marker is what an item of a list starts with.
+// marker describes a parsed bullet or ordered list item marker.
 type marker struct {
 	size      int
 	ordered   bool
@@ -201,8 +202,8 @@ type marker struct {
 	delimiter byte
 }
 
-// parseMarker returns the marker that s starts with. One that would end a paragraph has to be the first of a list and
-// have text after it.
+// parseMarker parses a list marker at the start of s.
+// To interrupt a paragraph, an ordered marker must be 1 and any marker must be followed by non-blank content.
 func parseMarker(s string, inParagraph bool) (m marker, ok bool) {
 	switch {
 	case s[0] == '-' || s[0] == '*' || s[0] == '+':
@@ -227,7 +228,7 @@ func parseMarker(s string, inParagraph bool) (m marker, ok bool) {
 	return m, true
 }
 
-// startItem opens an item, in the list that container is if it is of the same type, or in a new one.
+// startItem opens a list item, reusing container if it is a matching list or starting a new list otherwise.
 func (p *blockParser) startItem(container *node, depth int, m marker) *node {
 	p.closeTo(depth - 1)
 	markerIndent := p.indent
@@ -241,7 +242,7 @@ func (p *blockParser) startItem(container *node, depth int, m marker) *node {
 	p.findNext()
 	space := p.indent
 	if p.blank || space > codeIndent {
-		space = 1 // Nothing follows, or code that is indented itself.
+		space = 1 // Blank line or indented code block after the marker uses a 1-column offset.
 	}
 	p.skipColumns(space)
 	item.itemIndent = markerIndent + m.size + space

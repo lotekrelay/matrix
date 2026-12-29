@@ -6,47 +6,50 @@ import (
 	"github.com/lotekrelay/matrix/state"
 )
 
-// Handlers are the functions that an element answers events with. Any of them may be nil.
+// Handlers holds event callback functions for an element. Any field may be nil.
 type Handlers struct {
-	OnClick       func(*MouseEvent) // Clicked with the left button, or Enter or Space was pressed while it had the focus.
-	OnDoubleClick func(*MouseEvent) // Clicked twice in a row.
-	OnContextMenu func(*MouseEvent) // Pressed with the right button, or the menu key was while it had the focus.
-	OnMouseDown   func(*MouseEvent) // A button was pressed on it.
-	OnMouseUp     func(*MouseEvent) // The button that was pressed on it was released, wherever the mouse is by then.
-	OnMouseMove   func(*MouseEvent) // The mouse moved across it. While a button is held, moves are for the element it was pressed on.
-	OnMouseEnter  func(*MouseEvent) // The mouse came onto it. This is for no other element.
-	OnMouseLeave  func(*MouseEvent) // The mouse left it. This is for no other element.
-	OnWheel       func(*WheelEvent) // The wheel was turned over it.
+	OnClick       func(*MouseEvent) // Left-click, or Enter/Space while focused.
+	OnDoubleClick func(*MouseEvent) // Two consecutive clicks on the same cell.
+	OnContextMenu func(*MouseEvent) // Right-click, or Menu key while focused.
+	OnMouseDown   func(*MouseEvent) // Mouse button pressed on the element.
+	OnMouseUp     func(*MouseEvent) // Mouse button released after pressing on the element, regardless of cursor position.
+	OnMouseMove   func(*MouseEvent) // Pointer moved over the element, or anywhere while a button pressed on it is held.
+	OnMouseEnter  func(*MouseEvent) // Pointer entered the element (does not bubble).
+	OnMouseLeave  func(*MouseEvent) // Pointer left the element (does not bubble).
+	OnWheel       func(*WheelEvent) // Scroll wheel turned over the element.
 
-	OnKeyDown func(*KeyEvent) // A key was pressed, or repeats.
-	OnKeyUp   func(*KeyEvent) // A key was released, where the terminal reports it.
+	OnKeyDown func(*KeyEvent) // Key pressed or repeated.
+	OnKeyUp   func(*KeyEvent) // Key released, when reported by the terminal.
 
-	OnFocus func(*FocusEvent) // It, or something inside it, got the focus.
-	OnBlur  func(*FocusEvent) // It, or something inside it, lost the focus.
+	OnFocus func(*FocusEvent) // Element or a descendant gained focus.
+	OnBlur  func(*FocusEvent) // Element or a descendant lost focus.
 
-	OnCopy  func(*ClipboardEvent) // The selection is about to be copied.
-	OnCut   func(*ClipboardEvent) // The selection is about to be cut.
+	OnCopy  func(*ClipboardEvent) // Selection is being copied.
+	OnCut   func(*ClipboardEvent) // Selection is being cut.
 	OnPaste func(*ClipboardEvent) // Text was pasted.
 
-	OnDragStart func(*DragEvent) // It is about to be dragged.
-	OnDragEnd   func(*DragEvent) // It was let go of.
-	OnDragEnter func(*DragEvent) // Something is dragged onto it.
-	OnDragOver  func(*DragEvent) // Something is dragged across it. PreventDefault lets it be dropped here.
-	OnDragLeave func(*DragEvent) // Something is dragged off it.
-	OnDrop      func(*DragEvent) // Something was dropped on it.
+	OnDragStart func(*DragEvent) // Drag gesture started on the element.
+	OnDragEnd   func(*DragEvent) // Drag gesture ended.
+	OnDragEnter func(*DragEvent) // Dragged item entered the element.
+	OnDragOver  func(*DragEvent) // Dragged item moved over the element; call PreventDefault to allow dropping.
+	OnDragLeave func(*DragEvent) // Dragged item left the element.
+	OnDrop      func(*DragEvent) // Dragged item dropped on the element.
 
-	OnTransitionEnd func(*TransitionEvent) // It has arrived where its Transition took it.
+	OnTransitionEnd func(*TransitionEvent) // Style transition completed.
 }
 
-// Listeners are the handlers of an element for both ways of an event. Those for the way up, where handlers usually
-// belong, are its own fields. Those in Capture are for the way down, ahead of the elements inside.
+// Listeners pairs bubble-phase and capture-phase event handlers for an element.
+// Embedded [Handlers] fields run during the bubble phase; Capture fields run
+// during the capture phase before descendants.
 type Listeners struct {
 	Handlers
 	Capture Handlers
 }
 
-// Listen adds listeners to elements that are on the screen, for a component that wraps children it knows nothing about.
-// Those of a fragment are added to elements that appear in it later as well. For an element of your own, use its props.
+// Listen attaches listeners imperatively to mounted elements, useful for
+// wrapper components that do not construct their own children. When target is
+// an [element.FragmentHandle], listeners also apply to elements mounted into
+// the fragment later. Prefer element props when attaching listeners directly.
 func Listen(target element.Mounted, listeners Listeners) state.Cleanup {
 	return late.Listen(target, &listeners)
 }

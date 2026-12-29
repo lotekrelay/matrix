@@ -1,4 +1,4 @@
-// Package mosaic shows pixels as characters, for Text Mode.
+// Package mosaic renders pixel framebuffers as terminal character cells for Text Mode.
 package mosaic
 
 import (
@@ -13,13 +13,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// maxSubcells is the most pixels that a cell shows.
+// maxSubcells is the maximum number of subcell pixels represented by a single character cell.
 const maxSubcells = 8
 
-// visibleAlpha is the alpha from which on a pixel counts for details that show it or leave it out.
+// visibleAlpha is the minimum alpha for a pixel to be drawn in binary-visibility detail modes.
 const visibleAlpha = 64
 
-// Subcells returns how many pixels of a framebuffer one cell shows across and down for a detail.
+// Subcells returns the horizontal and vertical pixel resolution per cell for detail.
 func Subcells(detail graphics.Detail) image.Point {
 	switch detail {
 	case graphics.DetailColor:
@@ -32,12 +32,14 @@ func Subcells(detail graphics.Detail) image.Point {
 	return image.Pt(2, 2)
 }
 
-// Render shows fb as characters: it fills dst, whose size is the number of cells, favoring what detail says. An fb that
-// does not have the size that [Subcells] asks for is scaled to it.
+// Render converts fb into character cells in dst using the subcell mode
+// selected by detail. If fb's dimensions do not match dst's cell size times
+// [Subcells] for detail, Render scales fb to fit.
 //
-// under is the background that translucent pixels lie over, or [style.NoColor]. A cell keeps it wherever fb is
-// transparent. Where it is not known, or the terminal's own, translucent pixels are mixed with the color that stands in
-// for that. All other colors in dst are opaque sRGB.
+// Translucent pixels are blended over under; fully transparent regions retain
+// under as the cell background. When under is [style.NoColor], default, or
+// transparent, translucent pixels blend against the default dark background.
+// All emitted non-transparent colors are opaque sRGB.
 func Render(dst *graphics.Buffer, fb *graphics.Framebuffer, detail graphics.Detail, under style.Color) {
 	if dst == nil || dst.Empty() {
 		return
@@ -87,36 +89,35 @@ func Render(dst *graphics.Buffer, fb *graphics.Framebuffer, detail graphics.Deta
 	}
 }
 
-// scaledImages holds the memory for framebuffers that have to be scaled.
+// scaledImages pools scratch images used when scaling a framebuffer to match dst.
 var scaledImages = sync.Pool{New: func() any { return new(image.NRGBA) }}
 
-// rgb is an opaque color.
 type rgb [3]uint8
 
 func (c rgb) color() style.Color {
 	return style.RGB(c[0], c[1], c[2])
 }
 
-// distance returns the square of the distance between two colors.
+// distance returns the squared Euclidean distance between a and b in RGB space.
 func distance(a, b rgb) int {
 	dr, dg, db := int(a[0])-int(b[0]), int(a[1])-int(b[1]), int(a[2])-int(b[2])
 	return dr*dr + dg*dg + db*db
 }
 
-// tile is the pixels of one cell, row by row, and what they lie over. A set of its pixels is a mask with a bit for
-// each.
+// tile holds the row-major subcell pixels and background state for a single cell.
+// Pixel subsets are represented as bitmasks indexed in row-major order.
 type tile struct {
-	per    image.Point // Pixels across and down.
-	n      int         // Pixels in all.
-	under  style.Color // Background of the cell, as it is given.
-	ground rgb         // The same to compute with.
-	known  bool        // Whether ground is what the terminal shows there.
+	per    image.Point // Subcell dimensions (width, height).
+	n      int         // Total subcell count (per.X * per.Y).
+	under  style.Color // Original cell background color.
+	ground rgb         // Resolved RGB background used for alpha compositing.
+	known  bool        // Reports whether ground matches the terminal's actual background.
 
-	raw    [maxSubcells]rgb // The pixels without their alpha.
-	pixels [maxSubcells]rgb // The pixels over ground.
+	raw    [maxSubcells]rgb // Unblended source RGB channels.
+	pixels [maxSubcells]rgb // Source pixels composited over ground.
 	alpha  [maxSubcells]uint8
-	clear  uint8 // The pixels that are transparent.
-	opaque bool  // Whether every pixel is opaque.
+	clear  uint8 // Bitmask of fully transparent pixels (alpha == 0).
+	opaque bool  // Reports whether every pixel has alpha 255.
 }
 
 func newTile(per image.Point, under style.Color) tile {
@@ -132,7 +133,7 @@ func newTile(per image.Point, under style.Color) tile {
 	return t
 }
 
-// load reads the pixels at the start of pix, whose rows are stride bytes apart. It reports whether any of them shows.
+// load populates t from a cell-sized region at pix with the given row stride, reporting whether any pixel is visible.
 func (t *tile) load(pix []uint8, stride int) bool {
 	i, seen, solid := 0, uint8(0), uint8(255)
 	t.clear = 0
@@ -160,7 +161,6 @@ func (t *tile) load(pix []uint8, stride int) bool {
 	return seen != 0
 }
 
-// blank returns a cell that is bg all over.
 func blank(bg style.Color) graphics.Cell {
 	return graphics.Cell{Ink: style.Ink{BG: bg}}
 }
@@ -169,7 +169,7 @@ func glyph(text string, fg, bg style.Color) graphics.Cell {
 	return graphics.Cell{Text: text, Width: 1, Ink: style.Ink{FG: fg, BG: bg}}
 }
 
-// halves draws one pixel above the other.
+// halves renders a 1x2 tile using upper/lower half-block glyphs.
 func (t *tile) halves() graphics.Cell {
 	top, bottom := t.pixels[0].color(), t.pixels[1].color()
 	switch {
@@ -190,7 +190,7 @@ var quadrantGlyphs = [16]string{
 	"▄", "▙", "▟", "█",
 }
 
-// quadrants draws two by two pixels in the two colors that suit them best.
+// quadrants renders a 2x2 tile using quadrant block glyphs and two representative colors.
 func (t *tile) quadrants() graphics.Cell {
 	mask, fg, bg := t.split()
 	switch mask {
@@ -202,7 +202,7 @@ func (t *tile) quadrants() graphics.Cell {
 	return glyph(quadrantGlyphs[mask], fg, bg)
 }
 
-// dotGlyphs are the braille patterns, by the pixels that have a dot.
+// dotGlyphs maps an 8-bit row-major 2x4 subcell mask to its Unicode braille character.
 var dotGlyphs = func() (glyphs [256]string) {
 	order := [maxSubcells]rune{0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80}
 	for mask := range glyphs {
@@ -217,11 +217,12 @@ var dotGlyphs = func() (glyphs [256]string) {
 	return glyphs
 }()
 
-// groundDistance is the square of how far a pixel has to be from the background to show as a dot on it.
+// groundDistance is the squared RGB distance threshold for a pixel to appear as a braille dot against a known background.
 const groundDistance = 400
 
-// dots draws a dot for each pixel that stands out from the background, all in one color. Where the pixels hide the
-// background, they are what stands out from each other.
+// dots renders a 2x4 tile using Unicode braille patterns. For partially
+// transparent tiles it lights dots that differ from the background; for opaque
+// tiles it splits the pixels into two clusters and draws the minority as dots.
 func (t *tile) dots() graphics.Cell {
 	var mask uint8
 	for i, c := range t.raw[:t.n] {
@@ -231,8 +232,8 @@ func (t *tile) dots() graphics.Cell {
 	}
 	switch {
 	case t.opaque:
-		// The cell is part of a picture with a background of its own. A dot for every pixel would lose the lines in it
-		// and turn what is flat into a screen of dots, so only the pixels of the color that has fewer of them are dots.
+		// Opaque cells carry their own background; lighting all pixels would turn
+		// flat regions into dot grids, so draw only the smaller cluster as dots.
 		part, fg, bg := t.partition()
 		switch {
 		case part == 0:
@@ -249,7 +250,7 @@ func (t *tile) dots() graphics.Cell {
 
 const letters = " .:-=+*#%@"
 
-// letter draws the one pixel of a cell as a character that is the denser the brighter it is.
+// letter renders a 1x1 tile as an ASCII character selected by pixel luminance.
 func (t *tile) letter() graphics.Cell {
 	if t.alpha[0] < visibleAlpha {
 		return blank(t.under)
@@ -263,8 +264,8 @@ func (t *tile) letter() graphics.Cell {
 	return glyph(letters[i:i+1], c.color(), t.under)
 }
 
-// split divides the pixels into two colors as partition does, but leaves the background of the cell as it is where one
-// of the two consists of transparent pixels.
+// split partitions pixels into two colors like partition, preserving t.under as
+// the background whenever one of the two clusters consists solely of transparent pixels.
 func (t *tile) split() (mask uint8, fg, bg style.Color) {
 	mask, fg, bg = t.partition()
 	all := uint8(1)<<t.n - 1
@@ -280,12 +281,12 @@ func (t *tile) split() (mask uint8, fg, bg style.Color) {
 	return mask, fg, bg
 }
 
-// minContrast is the square of how far apart two pixels have to be to get a color each.
+// minContrast is the squared RGB distance threshold required to split a tile into two colors.
 const minContrast = 6
 
-// partition sorts the pixels by which of the two that differ most they are nearer to. The mask has those near the
-// second, whose mean is fg; bg is that of the others. If all are much the same, the mask is empty and both colors are
-// the mean of all.
+// partition clusters the tile's pixels around the two most distant pixels.
+// Bits set in mask belong to fg; unset bits belong to bg. When no two pixels
+// exceed minContrast, mask is 0 and both colors equal the overall mean.
 func (t *tile) partition() (mask uint8, fg, bg style.Color) {
 	pixels := t.pixels[:t.n]
 	most := minContrast
@@ -311,7 +312,7 @@ func (t *tile) partition() (mask uint8, fg, bg style.Color) {
 	return 0, all, all
 }
 
-// mean returns the average color of the pixels in mask, which has to have one.
+// mean returns the rounded average color of the pixels selected by mask. mask must have at least one bit set.
 func mean(pixels []rgb, mask uint8) style.Color {
 	var sum [3]uint32
 	n := uint32(0)

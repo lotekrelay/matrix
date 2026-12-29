@@ -9,65 +9,65 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// TextField is what [Input] and [TextArea] have in common: a [Field] of text.
+// TextField holds common props shared by [Input] and [TextArea].
 type TextField struct {
 	Field[string]
-	Ref         state.Ref[TextHandle] // Gets hold of the field while it is mounted.
-	Placeholder string                // Text to show while the value is empty.
-	MaxLength   int                   // Most characters to take. Zero takes any number.
-	OnSubmit    func(value string)    // Called when the user submits. Without it, that submits the [Form] around it.
-	OnCaretMove func(TextCaret)       // Called when the caret or the selection has changed.
+	Ref         state.Ref[TextHandle] // Receives a [TextHandle] while the field is mounted.
+	Placeholder string                // Placeholder text displayed when the value is empty.
+	MaxLength   int                   // Maximum character count; zero means unlimited.
+	OnSubmit    func(value string)    // Called on submit; if nil, submits the enclosing [Form].
+	OnCaretMove func(TextCaret)       // Called when the caret position or selection changes.
 }
 
-// TextHandle is a mounted [Input] or [TextArea], to edit by hand. The zero handle does nothing.
+// TextHandle provides programmatic editing for a mounted [Input] or [TextArea]. Its zero value is a no-op.
 type TextHandle struct {
 	*element.Host
 }
 
-// Caret returns where the caret is, and what is selected.
+// Caret returns the current caret position and selection range.
 func (h TextHandle) Caret() TextCaret {
 	return TextCaret(input.CaretOf(h.Host))
 }
 
-// Select selects the text between the bytes at anchor and at offset, where the caret goes. If they are the same, it only
-// moves the caret.
+// Select sets the selection between byte offsets anchor and offset, placing the caret at offset. Passing equal offsets
+// moves the caret without selecting text.
 func (h TextHandle) Select(anchor, offset int) {
 	input.Select(h.Host, anchor, offset)
 }
 
-// Insert puts text in place of what is selected, or at the caret.
+// Insert replaces the current selection with text, or inserts text at the caret if nothing is selected.
 func (h TextHandle) Insert(text string) {
 	input.Insert(h.Host, text)
 }
 
-// Replace puts text in place of the bytes from start up to end, and the caret after it.
+// Replace replaces the byte range [start, end) with text and places the caret after the inserted text.
 func (h TextHandle) Replace(start, end int, text string) {
 	input.Replace(h.Host, start, end, text)
 }
 
-// TextCaret is where the caret of a [TextField] is.
+// TextCaret describes the caret position and selection in a [TextField].
 type TextCaret struct {
-	Line   int        // Line that it is in, from 0.
-	Column int        // Characters before it in the line.
-	Offset int        // Bytes before it in the value.
-	Anchor int        // Offset of the other end of the selection. It is Offset if nothing is selected.
-	Screen style.Rect // Cell that it is in on the screen, for the Anchor of a [Popover]. It is empty while the caret is out of view.
+	Line   int        // 0-based line index containing the caret.
+	Column int        // 0-based character column within the line.
+	Offset int        // Byte offset of the caret within the text value.
+	Anchor int        // Byte offset of the selection anchor; equals Offset when nothing is selected.
+	Screen style.Rect // Screen cell bounds of the caret, suitable for [PopoverProps.Anchor]; empty when scrolled out of view.
 }
 
-// InputProps are the props of an [Input].
+// InputProps configures an [Input].
 type InputProps struct {
 	TextField
-	Prefix      string   // Fixed text before the value.
-	Suffix      string   // Fixed text after the value.
-	Mask        rune     // Shown in place of each character, such as '•' for a password, which then cannot be copied either.
-	Suggestions []string // Values to complete what is typed to.
+	Prefix      string   // Static text displayed before the value.
+	Suffix      string   // Static text displayed after the value.
+	Mask        rune     // Replacement rune displayed for each character (for example, '•' for passwords); masked input cannot be copied.
+	Suggestions []string // Autocomplete candidates for the typed text.
 }
 
-// NoEcho is the Mask that shows nothing, so that not even the length of the value can be seen.
+// NoEcho is an [InputProps.Mask] value that hides all input, concealing its length.
 const NoEcho rune = -1
 
-// Input edits a line of text, and submits it on Enter. It is a box as high as a [Button], a single row if its Height is
-// 1, and has no box around it if its Material is [style.Plain].
+// Input renders a single-line text input that submits on Enter. By default it matches the height of a [Button]; set
+// Height to 1 for a single row, or Material to [style.Plain] to omit its border box.
 func Input(props InputProps) *element.Element {
 	return input.Input(input.InputProps{
 		TextProps: input.TextProps{
@@ -82,20 +82,20 @@ func Input(props InputProps) *element.Element {
 	})
 }
 
-// TextAreaProps are the props of a [TextArea].
+// TextAreaProps configures a [TextArea].
 type TextAreaProps struct {
 	TextField
 	Lines
-	Rows           int         // Lines of text to show. Zero is 3.
-	MaxRows        int         // Lines of text to grow to. Zero does not grow.
-	MaxLines       int         // Most lines to take. Zero takes any number.
-	ActiveLine     bool        // Highlights the line of the caret. LineNumbers does so as well.
-	SubmitOnEnter  bool        // Submits on Enter, and breaks the line on Shift+Enter. Otherwise Enter breaks it, and Ctrl+Enter submits.
-	ExternalEditor bool        // Opens the value in the user's $EDITOR on Ctrl+G.
-	OnEditorError  func(error) // Called when that has failed. The value stays as it was.
+	Rows           int         // Visible line count; zero defaults to 3.
+	MaxRows        int         // Maximum height in lines when auto-growing; zero disables auto-growth.
+	MaxLines       int         // Maximum number of lines accepted; zero means unlimited.
+	ActiveLine     bool        // Highlights the caret's line; LineNumbers also enables this.
+	SubmitOnEnter  bool        // Makes Enter submit and Shift+Enter insert a newline; otherwise Enter inserts a newline and Ctrl+Enter submits.
+	ExternalEditor bool        // Opens the text in $EDITOR when the user presses Ctrl+G.
+	OnEditorError  func(error) // Called if launching or reading from the external editor fails; the value remains unchanged.
 }
 
-// TextArea edits text of any number of lines.
+// TextArea renders a multi-line text editor.
 func TextArea(props TextAreaProps) *element.Element {
 	return input.TextArea(input.TextAreaProps{
 		TextProps: input.TextProps{
@@ -112,23 +112,22 @@ func TextArea(props TextAreaProps) *element.Element {
 	})
 }
 
-// Number is what [NumberInput] and [Slider] have in common: a [Field] of a number. For an int there is
-// [state.Binding.Map].
+// Number holds common numeric field props shared by [NumberInput] and [Slider]. Use [state.Binding.Map] to bind an int.
 type Number struct {
 	Field[float64]
-	Min  float64 // Lowest value.
-	Max  float64 // Highest value. If Min and Max are both zero, a slider goes from 0 to 100 and an input takes any number.
-	Step float64 // Distance between values. Zero is a twentieth of the range for a slider, and 1 for an input.
+	Min  float64 // Minimum allowed value.
+	Max  float64 // Maximum allowed value; when both Min and Max are zero, [Slider] defaults to [0, 100] and [NumberInput] is unbounded.
+	Step float64 // Increment size; zero defaults to 1/20 of the range for [Slider] and 1 for [NumberInput].
 }
 
-// NumberInputProps are the props of a [NumberInput].
+// NumberInputProps configures a [NumberInput].
 type NumberInputProps struct {
 	Number
-	Prefix string // Fixed text before the value.
-	Suffix string // Fixed text after the value, such as a unit.
+	Prefix string // Static text displayed before the value.
+	Suffix string // Static text displayed after the value, such as a unit.
 }
 
-// NumberInput edits a number as text. The arrow keys move it by a step.
+// NumberInput renders a text input for numeric values. Arrow keys increment or decrement the value by Step.
 func NumberInput(props NumberInputProps) *element.Element {
 	return input.NumberInput(input.NumberInputProps{
 		NumberProps: input.NumberProps{
@@ -142,14 +141,14 @@ func NumberInput(props NumberInputProps) *element.Element {
 	})
 }
 
-// SliderProps are the props of a [Slider].
+// SliderProps configures a [Slider].
 type SliderProps struct {
 	Number
-	Ticks     int  // Parts for marks to divide the track into.
-	ShowValue bool // Shows the value after the track.
+	Ticks     int  // Number of intervals marked along the track.
+	ShowValue bool // Displays the current value after the track.
 }
 
-// Slider picks a number along a track, in its FlexDirection.
+// Slider renders a track for selecting a numeric value, oriented along FlexDirection.
 func Slider(props SliderProps) *element.Element {
 	return input.Slider(input.SliderProps{
 		NumberProps: input.NumberProps{
@@ -163,14 +162,14 @@ func Slider(props SliderProps) *element.Element {
 	})
 }
 
-// ToggleProps are the props of a [Checkbox], a [Switch] and a [Toggle]. Their value is whether they are on. A State of
-// [style.Mixed] shows them as neither on nor off.
+// ToggleProps configures a [Checkbox], [Switch], or [Toggle]. Value indicates whether the control is on; setting State
+// to [style.Mixed] renders an indeterminate state.
 type ToggleProps struct {
 	Field[bool]
-	Icon Icon // Icon before the label.
+	Icon Icon // Icon displayed before the label.
 }
 
-// Checkbox is a box that is checked or not.
+// Checkbox renders a checkable boolean input.
 func Checkbox(props ToggleProps) *element.Element {
 	return input.Checkbox(input.ToggleProps{
 		Field: widget.Field[bool]{
@@ -181,7 +180,7 @@ func Checkbox(props ToggleProps) *element.Element {
 	})
 }
 
-// Switch is a switch that is on or off.
+// Switch renders an on/off toggle switch.
 func Switch(props ToggleProps) *element.Element {
 	return input.Switch(input.ToggleProps{
 		Field: widget.Field[bool]{
@@ -192,7 +191,7 @@ func Switch(props ToggleProps) *element.Element {
 	})
 }
 
-// Toggle is a button that stays pressed while it is on.
+// Toggle renders a button that stays pressed while active.
 func Toggle(props ToggleProps) *element.Element {
 	return input.Toggle(input.ToggleProps{
 		Field: widget.Field[bool]{
@@ -203,21 +202,21 @@ func Toggle(props ToggleProps) *element.Element {
 	})
 }
 
-// Choices is what [RadioGroup], [Select] and [MultiSelect] have in common: options to choose from.
+// Choices holds common option-list props shared by [RadioGroup], [Select], and [MultiSelect].
 type Choices[T comparable] struct {
-	Options  []Choice[T]                                // The options.
-	Render   func(option Entry[Choice[T]]) element.Node // Draws an option. Nil draws its [Item].
-	Filter   Filter                                     // Search field for the options. The best matches come first.
-	OnCustom func(query string)                         // Called when the user chooses what is in the filter instead of an option. Nil does not offer it.
+	Options  []Choice[T]                                // Available options.
+	Render   func(option Entry[Choice[T]]) element.Node // Renders an option; nil uses the default [Item] layout.
+	Filter   Filter                                     // Search input for filtering options; results are ranked by match quality.
+	OnCustom func(query string)                         // Called when the user submits the raw filter query instead of an option; nil disables custom values.
 }
 
-// RadioGroupProps are the props of a [RadioGroup].
+// RadioGroupProps configures a [RadioGroup].
 type RadioGroupProps[T comparable] struct {
 	Field[T]
 	Choices[T]
 }
 
-// RadioGroup shows all options, in its FlexDirection, one of which is chosen.
+// RadioGroup renders a single-selection list of options laid out along FlexDirection.
 func RadioGroup[T comparable](props RadioGroupProps[T]) *element.Element {
 	return choice.RadioGroup(choice.RadioGroupProps[T, Choice[T], Entry[Choice[T]]]{
 		Field: widget.Field[T]{
@@ -233,14 +232,14 @@ func RadioGroup[T comparable](props RadioGroupProps[T]) *element.Element {
 	})
 }
 
-// SelectProps are the props of a [Select].
+// SelectProps configures a [Select].
 type SelectProps[T comparable] struct {
 	Field[T]
 	Choices[T]
-	Placeholder string // Text to show while no option has the value.
+	Placeholder string // Text displayed when no option matches the current value.
 }
 
-// Select shows the option that is chosen, and opens a list of all of them to choose another.
+// Select renders a dropdown button showing the selected option and opening a list to pick another.
 func Select[T comparable](props SelectProps[T]) *element.Element {
 	return choice.Select(choice.SelectProps[T, Choice[T], Entry[Choice[T]]]{
 		Field: widget.Field[T]{
@@ -257,16 +256,16 @@ func Select[T comparable](props SelectProps[T]) *element.Element {
 	})
 }
 
-// MultiSelectProps are the props of a [MultiSelect].
+// MultiSelectProps configures a [MultiSelect].
 type MultiSelectProps[T comparable] struct {
 	Field[[]T]
 	Choices[T]
-	Min      int             // Fewest options to choose.
-	Max      int             // Most options to choose. Zero is any number.
-	OnSubmit func(value []T) // Called on Enter if Min are chosen. Without it, Enter submits the [Form] around it.
+	Min      int             // Minimum number of selections required.
+	Max      int             // Maximum number of selections allowed; zero means unlimited.
+	OnSubmit func(value []T) // Called on Enter once at least Min options are selected; if nil, Enter submits the enclosing [Form].
 }
 
-// MultiSelect shows a list of options, any number of which are chosen.
+// MultiSelect renders a list of options allowing multiple selections.
 func MultiSelect[T comparable](props MultiSelectProps[T]) *element.Element {
 	return choice.MultiSelect(choice.MultiSelectProps[T, Choice[T], Entry[Choice[T]]]{
 		Field: widget.Field[[]T]{
@@ -283,29 +282,29 @@ func MultiSelect[T comparable](props MultiSelectProps[T]) *element.Element {
 	})
 }
 
-// Pick is what can be chosen in a [FilePicker].
+// Pick specifies which filesystem entries a [FilePicker] allows selecting.
 type Pick uint8
 
-// Things to pick.
+// Selection modes for [FilePicker].
 const (
-	PickFiles Pick = iota // Files.
-	PickDirs              // Directories.
-	PickAny               // Both.
+	PickFiles Pick = iota // Files only.
+	PickDirs              // Directories only.
+	PickAny               // Files or directories.
 )
 
-// FilePickerProps are the props of a [FilePicker]. Its value is the path that is chosen.
+// FilePickerProps configures a [FilePicker]. Value holds the chosen path.
 type FilePickerProps struct {
 	Field[string]
-	Dir             state.Prop[string] // Directory to show. If it is empty, that is the working directory.
-	Selected        state.Prop[string] // Path of the entry that the user is on.
-	Pick            Pick               // What can be chosen.
-	Extensions      []string           // Extensions of files that can be chosen, such as ".go". None is any.
-	ShowHidden      bool               // Shows hidden files before the user asks for them.
-	ShowSize        bool               // Shows the size of files.
-	ShowPermissions bool               // Shows the permissions of files and directories.
+	Dir             state.Prop[string] // Directory to display; defaults to the current working directory when empty.
+	Selected        state.Prop[string] // Path of the currently highlighted entry.
+	Pick            Pick               // Entry kinds that can be selected.
+	Extensions      []string           // Allowed file extensions (for example, ".go"); empty allows all files.
+	ShowHidden      bool               // Displays hidden entries initially.
+	ShowSize        bool               // Displays file sizes.
+	ShowPermissions bool               // Displays file and directory permissions.
 }
 
-// FilePicker browses directories to choose a file from.
+// FilePicker renders a directory browser for selecting files or directories.
 func FilePicker(props FilePickerProps) *element.Element {
 	return choice.FilePicker(choice.FilePickerProps{
 		Field: widget.Field[string]{

@@ -10,10 +10,10 @@ import (
 	"github.com/lotekrelay/matrix/internal/sim/term"
 )
 
-// probe asks t what it can do, which t knows from then on. A root that is driven by hand does not ask by itself, so
-// this does what one with a loop does before its first frame.
+// probe runs terminal capability detection on t and records the detected capabilities on t.
+// Manually driven roots skip startup probing, so this mirrors what the main run loop does before the first frame.
 func probe(t *term.Terminal, opts *app.Options) error {
-	early := t.TakeInput() // It is for the program.
+	early := t.TakeInput() // preserve pre-queued test input for the application
 	defer func() {
 		for _, data := range early {
 			t.PushInput(data)
@@ -34,13 +34,13 @@ func probe(t *term.Terminal, opts *app.Options) error {
 	return nil
 }
 
-// asked is a terminal for as long as it is asked what it can do. Closing it leaves the terminal itself open, with
-// nobody left who waits in Read.
+// asked wraps a [term.Terminal] for the duration of a capability probe.
+// Closing it unblocks Read with [io.EOF] without closing the underlying terminal.
 type asked struct {
 	*term.Terminal
 	once  sync.Once
 	over  chan struct{}
-	input []byte // What was taken from the terminal and not read yet.
+	input []byte // unread bytes drained from the terminal
 }
 
 func (a *asked) Read(p []byte) (int, error) {

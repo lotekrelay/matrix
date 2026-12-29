@@ -1,5 +1,6 @@
-// Package surface draws surfaces for Pixel Mode: their round corners, rims, relief and shadows, as images around an
-// inside that stays cells. It also draws the built-in icons.
+// Package surface renders Pixel Mode surfaces (rounded corners, rims, relief,
+// and shadows) as edge images surrounding an interior cell region, along with
+// built-in vector icons.
 package surface
 
 import (
@@ -12,56 +13,59 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Look is everything that the picture of a surface depends on. Its colors must not depend on the scheme.
+// Look specifies all visual inputs for rendering a surface. Colors must already
+// be resolved for the active light or dark scheme.
 type Look struct {
-	Size style.Size  // Cells that the element takes up.
-	Cell image.Point // Size of a cell in pixels; not set, it is 10 by 20.
+	Size style.Size  // Element size in terminal cells.
+	Cell image.Point // Cell dimensions in pixels; defaults to 10x20 if non-positive.
 
-	Page style.Color // What the surface is on, for the most part. It counts as the color of cells without one.
-	Fill style.Color // What it is filled with. One with alpha makes it glass; not set or transparent, it has none.
-	Rim  style.Color // Hairline around it; not set or transparent, it has none.
-	// Glint leaves only the sides of the rim that the light falls on.
+	Page style.Color // Dominant background color, used for unset cells.
+	Fill style.Color // Surface fill color; translucent fills render as glass; zero or transparent omits fill.
+	Rim  style.Color // Hairline border color; zero or transparent omits the rim.
+	// Glint restricts the rim to edges facing the light source.
 	Glint bool
 
-	Radius style.Radius // Rounding of its corners; RadiusAuto counts as RadiusMD.
-	Relief style.Relief // Shape that Elevation gives it; with ReliefAuto it is flat where it is raised.
-	// Elevation is a [style.Elevation], or a value in between two of them for a surface that is moving.
+	Radius style.Radius // Corner rounding; RadiusAuto behaves as RadiusMD.
+	Relief style.Relief // Surface contour driven by Elevation; ReliefAuto renders raised surfaces flat.
+	// Elevation is a [style.Elevation] value, or a fractional value during animation.
 	Elevation float64
 
-	Shadow          bool        // Whether it casts a shadow.
-	ShadowColor     style.Color // Color of that; not set, it is a light and a shadow in the colors below.
-	Light           style.Side  // Corner that light falls from; not set, it is the top left.
-	ShadowLight     style.Color // Color of lit edges.
-	ShadowDark      style.Color // Color of shaded edges.
-	ShadowIntensity float64     // That of the theme. Not set, it is 0.06.
+	Shadow          bool        // Enables outer drop shadows.
+	ShadowColor     style.Color // Custom single-color shadow; zero uses ShadowLight and ShadowDark.
+	Light           style.Side  // Corner from which light originates; defaults to top-left.
+	ShadowLight     style.Color // Highlight color for lit edges.
+	ShadowDark      style.Color // Shadow color for shaded edges.
+	ShadowIntensity float64     // Theme shadow intensity; defaults to 0.06 if non-positive.
 
-	Ripple style.Ripple // Rings that keep running from its edge or toward it.
-	Phase  float64      // How far they have got, of which only the fraction counts.
+	Ripple style.Ripple // Direction of animated ripple rings around the surface.
+	Phase  float64      // Ripple animation progress; only the fractional part is used.
 }
 
-// Picture is a surface as a terminal shows it. Its rectangles are in cells from the top left corner of the element.
+// Picture is the rendered representation of a surface. All rectangles are in
+// cell coordinates relative to the element's top-left corner.
 type Picture struct {
-	Area  style.Rect // All cells that it shows in. A shadow takes up one more on each side of the element.
-	Fill  style.Rect // Cells to give Look.Fill as their background. The others keep that of what is behind them.
-	Parts []Part     // Images for the cells of Area around Fill, none of which overlap.
+	Area  style.Rect // Bounding cells occupied by the surface, including any 1-cell shadow halo.
+	Fill  style.Rect // Interior cells painted with Look.Fill as their cell background.
+	Parts []Part     // Non-overlapping edge images covering Area outside Fill.
 }
 
-// Part is an image that shows a part of a surface.
+// Part is one rendered edge image of a [Picture].
 type Part struct {
 	Rect   style.Rect
-	Pixels *graphics.Framebuffer // Shared by all surfaces that look the same, so it must not be changed.
-	Hash   uint64                // The same for the same pixels, and never 0.
-	Opaque bool                  // Whether every pixel is opaque.
+	Pixels *graphics.Framebuffer // Shared across cached draws; callers must treat it as read-only.
+	Hash   uint64                // Non-zero content hash of Pixels.
+	Opaque bool                  // True when every pixel in Pixels has alpha 255.
 }
 
-// Draw returns the picture of a surface.
+// Draw renders a surface described by look.
 //
-// Its images are transparent where what is behind the surface shows. For terminals that cannot show it through an
-// image, behind has the cells of the screen before the surface is drawn, and the element is at the given point in them:
-// the images are then drawn over the backgrounds of these cells, and are opaque.
+// By default, the returned edge images preserve alpha transparency where the
+// background shows through. For terminals that cannot alpha-blend images over
+// cells, pass the underlying screen buffer in behind with the element's position
+// at; Draw then pre-composites the edge images against those cell backgrounds
+// and produces opaque framebuffers.
 //
-// Images are kept for the next time that a surface with the same look is drawn. Draw may be called from several
-// goroutines.
+// Rendered images are cached by appearance. Draw is safe for concurrent use.
 func Draw(look Look, behind *graphics.Buffer, at style.Point) Picture {
 	look.settle()
 	c := look.cut()
@@ -103,7 +107,7 @@ func Draw(look Look, behind *graphics.Buffer, at style.Point) Picture {
 	return pic
 }
 
-// Bounds returns the Area and the Fill of the picture of a surface without drawing it.
+// Bounds returns the [Picture.Area] and [Picture.Fill] rectangles for l without rendering images.
 func (l Look) Bounds() (area, fill style.Rect) {
 	l.settle()
 	c := l.cut()
@@ -111,14 +115,14 @@ func (l Look) Bounds() (area, fill style.Rect) {
 }
 
 const (
-	referenceHeight = 16.0 // Height of a cell that lengths are given for. For others, they are scaled.
-	phaseSteps      = 240  // Different pictures of a ripple.
-	levelSteps      = 16   // Different pictures between two levels.
+	referenceHeight = 16.0 // Reference cell height in pixels for scaling shadow and radius lengths.
+	phaseSteps      = 240  // Quantization steps per ripple cycle for cache reuse.
+	levelSteps      = 16   // Quantization steps per elevation unit for cache reuse.
 )
 
 var defaultCell = image.Pt(10, 20)
 
-// settle gives everything in l that is not set its value, and one value to everything that looks the same.
+// settle applies defaults and canonicalizes l so visually identical inputs share a cache key.
 func (l *Look) settle() {
 	if l.Cell.X <= 0 || l.Cell.Y <= 0 {
 		l.Cell = defaultCell
@@ -140,7 +144,7 @@ func (l *Look) settle() {
 		l.Light |= style.Top
 	}
 	switch {
-	case !(l.Elevation > float64(style.Flat)): // Also what is not a number.
+	case !(l.Elevation > float64(style.Flat)): // Covers Flat and NaN.
 		l.Elevation = 0
 	default:
 		l.Elevation = min(max(l.Elevation, float64(style.MinElevation)), float64(style.MaxElevation))
@@ -159,18 +163,18 @@ func (l *Look) settle() {
 	}
 }
 
-// isUnset reports whether c leaves the color to what is behind it, or to the terminal.
+// isUnset reports whether c has no concrete color (zero, default, or transparent).
 func isUnset(c style.Color) bool {
 	kind := pack.KindOf(uint64(c))
 	return c == style.NoColor || kind == pack.ColorDefault || kind == pack.ColorTransparent
 }
 
-// shared returns l without what its images do not depend on.
+// shared strips fields from l that do not affect its rendered edge images.
 func (l *Look) shared() Look {
 	if l.Size.H > 1 {
 		return *l
 	}
-	// Only the ends of a single row are images, and nothing but its fill shows in them.
+	// Single-row surfaces only render rounded end caps using Fill, so strip other fields.
 	return Look{
 		Size: style.Size{W: min(l.Size.W, smallWidth+1), H: 1},
 		Cell: l.Cell, Page: l.Page, Fill: l.Fill, Radius: l.Radius,
@@ -181,16 +185,18 @@ func (l *Look) ripples() bool {
 	return l.Ripple != style.RippleAuto && l.Size.H > 1
 }
 
-// casts reports whether the surface has a shadow. One that is sunk in has only if it has a raised rim.
+// casts reports whether l draws an outer shadow. Recessed surfaces cast one
+// only when using ReliefWell.
 func (l *Look) casts() bool {
 	return l.Shadow && (l.Elevation >= 0 || l.Relief == style.ReliefWell)
 }
 
-// cut is how a surface is divided into images and cells, relative to its element.
+// cut partitions a surface into its cell fill region and surrounding image
+// strips, in element-relative cell coordinates.
 type cut struct {
 	area, fill style.Rect
-	edged      bool // Whether there are images around the fill.
-	halo       int  // Cells around the element that its shadow takes up.
+	edged      bool // True when edge images are needed around fill.
+	halo       int  // Extra cell ring around the element for outer shadows.
 }
 
 func (l *Look) cut() (c cut) {
@@ -211,7 +217,7 @@ func (l *Look) cut() (c cut) {
 	return c
 }
 
-// isEdged reports whether the edge of the surface is anything but the end of its fill.
+// isEdged reports whether the surface requires edge images rather than plain cell fills.
 func (l *Look) isEdged() bool {
 	rimmed := !isClear(l.Rim)
 	rounded := !isClear(l.Fill) && l.Radius != style.RadiusNone
@@ -221,7 +227,7 @@ func (l *Look) isEdged() bool {
 	case l.Size.H == 1:
 		return rounded
 	case l.Size.H == 2:
-		return rimmed // An edge takes half a row on each side, which would leave only one of two.
+		return rimmed // Only rimmed 2-row surfaces render edges; rounded fills and shadows need at least 3 rows.
 	}
 	return rimmed || rounded || l.Elevation != 0 || l.casts() || l.ripples()
 }
@@ -230,7 +236,7 @@ func isClear(c style.Color) bool {
 	return c == style.NoColor || pack.Opacity(uint64(c)) == 0
 }
 
-// grown returns r with x more cells to the left and right, and y above and below.
+// grown expands r by x cells horizontally and y cells vertically on each side.
 func grown(r style.Rect, x, y int) style.Rect {
 	return style.Rect{
 		Point: style.Point{X: r.X - x, Y: r.Y - y},
@@ -238,7 +244,8 @@ func grown(r style.Rect, x, y int) style.Rect {
 	}
 }
 
-// parts returns the rectangles between area and fill: above, below, to the left and to the right. Some may be empty.
+// parts returns the top, bottom, left, and right strips between area and fill.
+// Any strip may be empty.
 func (c *cut) parts() [4]style.Rect {
 	a, f := c.area, c.fill
 	rect := func(x, y, w, h int) style.Rect {

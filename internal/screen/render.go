@@ -6,8 +6,9 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Render appends the rows of f to dst, with line breaks between them, for output that nothing is drawn over again. Each
-// row ends without any color, and without the blanks at its end that have none. Images are drawn with cells.
+// Render appends f's rows to dst separated by newlines for static output (such as
+// logs or snapshots). Each row resets text styling and trims unstyled trailing
+// blanks. Images are rendered into cells using half blocks.
 func Render(dst []byte, f *Frame, term Terminal) []byte {
 	from := len(dst)
 	if dst = printFrame(dst, f, term, "\n"); len(dst) > from {
@@ -16,7 +17,7 @@ func Render(dst []byte, f *Frame, term Terminal) []byte {
 	return dst
 }
 
-// printFrame appends the rows of f to dst, each with eol after it.
+// printFrame appends each row of f to dst followed by eol, rendering images into cells.
 func printFrame(dst []byte, f *Frame, term Terminal, eol string) []byte {
 	if f.Cells == nil || f.Cells.Empty() {
 		return dst

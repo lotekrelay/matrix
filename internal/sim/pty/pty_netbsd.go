@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ioctlPtsName is TIOCPTSNAME, _IOR('t', 72, struct ptmget). The one in package unix is from when names were shorter,
-// and does not fit the struct there.
+// ioctlPtsName is TIOCPTSNAME (_IOR('t', 72, struct ptmget)).
+// x/sys/unix defines a legacy constant sized for older, shorter device names that mismatches unix.Ptmget.
 const ioctlPtsName = 0x40000000 | uint(unsafe.Sizeof(unix.Ptmget{}))<<16 | 't'<<8 | 72
 
 func openFiles() (master, slave *os.File, err error) {

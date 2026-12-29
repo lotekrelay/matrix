@@ -7,13 +7,12 @@ import (
 	"os"
 )
 
-// Here nothing is a terminal, and these files do not exist.
+// Placeholder paths for platforms without terminal support.
 const (
 	inputPath  = "/dev/tty"
 	outputPath = "/dev/tty"
 )
 
-// system is what a terminal needs on a system that has none.
 type system struct{}
 
 func isTerminal(*os.File) bool { return false }
@@ -26,20 +25,19 @@ func (t *Terminal) setCooked() error { return nil }
 
 func (t *Terminal) size() (Size, error) { return Size{}, ErrNoTerminal }
 
-// newFileSource returns a source that reads f like any other stream.
 func newFileSource(f *os.File) (source, error) { return newStream(io.Reader(f)), nil }
 
-// StartSignals does nothing on a system without terminals.
+// StartSignals is a no-op on platforms without terminal support.
 func (t *Terminal) StartSignals() {}
 
-// StopSignals undoes [Terminal.StartSignals].
+// StopSignals is a no-op on platforms without terminal support.
 func (t *Terminal) StopSignals() {}
 
-// CanSuspend reports whether [Terminal.Suspend] works, which it does not.
+// CanSuspend always returns false on platforms without terminal support.
 func (t *Terminal) CanSuspend() bool { return false }
 
-// Suspend returns [ErrUnsupported].
+// Suspend always returns [ErrUnsupported] on platforms without terminal support.
 func (t *Terminal) Suspend() error { return ErrUnsupported }
 
-// Raise returns [ErrUnsupported], and the caller has to exit.
+// Raise always returns [ErrUnsupported] on platforms without terminal support.
 func Raise(os.Signal) error { return ErrUnsupported }

@@ -11,8 +11,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// takeAway writes what clear returns and takes back what was set about the window. From then on nothing but the
-// session itself writes to the terminal.
+// takeAway runs mark, writes any cleanup bytes from clear, and resets window state
+// so the terminal can be handed off to another process or the shell.
 func (s *Session) takeAway(clear func() []byte, mark func()) error {
 	if !s.lock() {
 		return ErrStalled
@@ -31,7 +31,7 @@ func (s *Session) takeAway(clear func() []byte, mark func()) error {
 	return s.write([]byte(seq))
 }
 
-// regained says that the terminal is back from the shell. It shows nothing of what was set.
+// regained marks the terminal as reclaimed from the shell with stale screen and window state.
 func (s *Session) regained() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -39,8 +39,9 @@ func (s *Session) regained() {
 	s.shown, s.pointer = windowState{}, style.MouseShapeAuto
 }
 
-// Resumed says that everything will be drawn anew, so that [Session.WriteFrame] writes again. It also sets the window
-// as it was. It is to be called for a [*event.ResizeEvent] that is Resumed, and before a last frame.
+// Resumed clears the stale state so [Session.WriteFrame] resumes writing and
+// reapplies window properties. Call it upon receiving a [*event.ResizeEvent]
+// with Resumed set, before painting the next frame.
 func (s *Session) Resumed() {
 	s.mu.Lock()
 	back := s.stale && !s.lent && !s.away
@@ -53,7 +54,7 @@ func (s *Session) Resumed() {
 	}
 }
 
-// handOver returns what takes the program off the screen when it has not done so itself.
+// handOver returns cleanup and window-reset sequences for forced handoff to the shell.
 func (s *Session) handOver() string {
 	caps := s.Caps()
 	s.mu.Lock()
@@ -69,16 +70,19 @@ func (s *Session) handOver() string {
 	return seq + s.takeOff(caps)
 }
 
-// Suspend stops the process and returns when it is continued, with the terminal in its modes again. It returns
-// [errors.ErrUnsupported] if there is no shell that could continue it. clear is as for [Session.Close], and is not
-// called if the process will not be stopped. Frames that were handed to another goroutine are to be written before.
+// Suspend stops the process and blocks until it is resumed, restoring terminal
+// modes afterward. It returns [errors.ErrUnsupported] when job control is not
+// available. clear works like the callback in [Session.Close] and is skipped if
+// the process cannot be suspended. Flush any asynchronously queued frames before
+// calling Suspend.
 //
-// A resize that is Resumed follows among the messages.
+// A [*event.ResizeEvent] with Resumed set is delivered after resuming.
 func (s *Session) Suspend(clear func() []byte) error {
 	return s.suspendProcess(clear, false)
 }
 
-// SuspendAsked is [Session.Suspend] for a message [SuspendAsked]. It does nothing if the process was stopped meanwhile.
+// SuspendAsked suspends the process in response to a [SuspendAsked] message.
+// It is a no-op if the suspend signal was already handled.
 func (s *Session) SuspendAsked(clear func() []byte) error {
 	return s.suspendProcess(clear, true)
 }
@@ -110,15 +114,17 @@ func (s *Session) suspendProcess(clear func() []byte, asked bool) error {
 	return nil
 }
 
-// comeBack has everything drawn anew after the terminal was about to be given away, but was not.
+// comeBack restores session state and triggers a resumed resize event after a failed or canceled handoff.
 func (s *Session) comeBack() {
 	s.regained()
 	notify(s.resumed)
 }
 
-// Release stops reading input and puts the terminal back as it was before the program, for another one to use. clear
-// is as for [Session.Close]. Frames that were handed to another goroutine are to be written before. Until
-// [Session.Restore], the keys that interrupt or quit a program are for the other one only.
+// Release pauses input reading and restores the terminal so another process can
+// use it. clear works like the callback in [Session.Close]. Flush any
+// asynchronously queued frames before calling Release. Until [Session.Restore],
+// terminal interrupt and quit signals are ignored by this process so they affect
+// only the foreground process.
 func (s *Session) Release(clear func() []byte) error {
 	s.mu.Lock()
 	raw := s.raw
@@ -161,8 +167,9 @@ func (s *Session) Release(clear func() []byte) error {
 	return err
 }
 
-// Restore undoes [Session.Release]. If it fails, the terminal remains with the other program. A resize that is Resumed
-// follows among the messages.
+// Restore reclaims the terminal after [Session.Release]. If re-entering raw
+// mode fails, the session remains released. On success, a [*event.ResizeEvent]
+// with Resumed set is delivered.
 func (s *Session) Restore() error {
 	s.mu.Lock()
 	lent, started, closed := s.lent, s.started, s.closed
@@ -185,7 +192,7 @@ func (s *Session) Restore() error {
 	return nil
 }
 
-// takeInput has the input and the keys that interrupt a program be for this one again.
+// takeInput stops ignoring interrupt signals and resumes terminal input reading.
 func (s *Session) takeInput() {
 	signal.Stop(s.interrupts)
 	if s.releaser != nil {
@@ -193,8 +200,8 @@ func (s *Session) takeInput() {
 	}
 }
 
-// catchInterrupts takes the signals for keys such as Ctrl+C. The system sends them to this process as well as to the
-// one that has the terminal, and they would end it.
+// catchInterrupts absorbs terminal interrupt signals (such as Ctrl+C) while a
+// child process owns the terminal, preventing them from terminating this process.
 func (s *Session) catchInterrupts() {
 	in, out, _ := s.files()
 	if s.Modes().Without&FeatureSignals != 0 || !IsTerminal(in) && !IsTerminal(out) {
@@ -207,7 +214,7 @@ func (s *Session) catchInterrupts() {
 	}
 }
 
-// files returns the files with which another program uses the terminal.
+// files returns the standard I/O files to attach to a child process.
 func (s *Session) files() (in, out, errOut *os.File) {
 	in, out, errOut = os.Stdin, os.Stdout, os.Stderr
 	if s.releaser != nil {
@@ -222,8 +229,9 @@ func (s *Session) files() (in, out, errOut *os.File) {
 	return in, out, errOut
 }
 
-// Exec lends the terminal to cmd, and returns when that has ended. The standard streams that cmd does not set are the
-// terminal. clear is as for [Session.Release].
+// Exec runs cmd with exclusive access to the terminal, releasing the session
+// before execution and restoring it afterward. Any nil Stdin, Stdout, or Stderr
+// fields on cmd default to the terminal's files. clear works as in [Session.Release].
 func (s *Session) Exec(cmd *exec.Cmd, clear func() []byte) error {
 	if cmd == nil {
 		return nil

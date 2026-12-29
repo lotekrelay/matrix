@@ -9,8 +9,8 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// reserveRows makes room for the frame below the prompt, or takes away what it no longer needs. What is to be printed
-// above it comes first.
+// reserveRows adjusts the inline region below the prompt to match the current frame
+// height, flushing any queued scrollback lines above the frame first.
 func (w *Writer) reserveRows() {
 	height := w.front.H
 	if len(w.above) > 0 || !w.known || w.rows == 0 && height > 0 {
@@ -58,8 +58,8 @@ func (w *Writer) setRows(n int) {
 	w.shared.parked.Store(false)
 }
 
-// park has the terminal save the position of the last row, so that whoever has to give the terminal back finds the end
-// of the frame. Without a caret the cursor stays there.
+// park moves to the last inline row and saves the cursor position so [Writer.HandOver]
+// can locate the end of the frame. When caret is false, the cursor remains parked there.
 func (w *Writer) park(caret bool) {
 	saved := w.shared.parked.Load()
 	if saved && caret || w.rows == 0 {
@@ -72,9 +72,10 @@ func (w *Writer) park(caret bool) {
 	}
 }
 
-// Print adds text to what the next frame below the prompt prints above itself, where it stays in the scrollback. It
-// ends with a new line, can have more of them, and can have the escape sequences of colors, attributes and links. On
-// the alternate screen it does nothing.
+// Print queues text to be printed above the inline region on the next frame, where
+// it persists in terminal scrollback. text may contain newlines and SGR or OSC 8
+// hyperlink escape sequences, and a trailing newline is appended. Print is a no-op
+// outside inline mode.
 func (w *Writer) Print(text string) {
 	if !w.inline {
 		return
@@ -85,7 +86,9 @@ func (w *Writer) Print(text string) {
 	}
 }
 
-// PrintFrame is [Writer.Print] for the rows of f, which have no images from the terminal.
+// PrintFrame queues f's rendered rows to be printed above the inline region on the
+// next frame, like [Writer.Print]. Native terminal images are rendered into cells.
+// PrintFrame is a no-op outside inline mode.
 func (w *Writer) PrintFrame(f *Frame) {
 	if !w.inline {
 		return
@@ -97,8 +100,9 @@ func (w *Writer) PrintFrame(f *Frame) {
 	w.above = printFrame(w.above, f, w.term, eol)
 }
 
-// HandOver appends to dst what gives the terminal to the shell when the goroutine that uses w is stuck, and cannot call
-// [Writer.Release]. Any goroutine can call it, but w is of no use afterwards.
+// HandOver appends emergency terminal restoration sequences to dst for use when
+// the owning goroutine is blocked and cannot call [Writer.Release]. HandOver is
+// safe to call concurrently from any goroutine, after which w must not be used.
 func (w *Writer) HandOver(dst []byte) []byte {
 	term := *w.shared.term.Load()
 	if term.Profile == ProfilePlain || !w.shared.live.Load() {
@@ -125,13 +129,13 @@ func (w *Writer) HandOver(dst []byte) []byte {
 	return dst
 }
 
-// inkAt returns ink as the terminal gets it for text.
+// inkAt normalizes ink for visible text under the terminal's color profile.
 func (w *Writer) inkAt(ink style.Ink) style.Ink {
 	letter := [1]graphics.Cell{{Text: "a", Width: 1, Ink: ink}}
 	return w.look(letter[:], 0).Ink
 }
 
-// printLine encodes a line to be printed above the frame. The ink at its end is that of the next one.
+// printLine encodes a single scrollback line into w.above, updating ink across lines.
 func (w *Writer) printLine(line string, ink *style.Ink) {
 	plain := w.term.Profile == ProfilePlain
 	var pen style.Ink

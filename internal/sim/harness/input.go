@@ -11,14 +11,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Dispatch sends ev through the tree.
+// Dispatch delivers ev to the mounted tree and checks for unexpected errors.
 func (h *Harness) Dispatch(ev event.Event) {
 	h.Helper()
 	h.rt.Dispatch(ev)
 	h.check()
 }
 
-// Type presses and releases the key for each character of text. A new line is Enter, and a tab is Tab.
+// Type sends a key press and release for each grapheme cluster in text, mapping newlines to Enter and tabs to Tab.
 func (h *Harness) Type(text string) {
 	h.Helper()
 	for state := -1; text != ""; {
@@ -30,19 +30,19 @@ func (h *Harness) Type(text string) {
 	}
 }
 
-// Press presses the key that pattern describes.
+// Press dispatches a key-down event for the key described by pattern.
 func (h *Harness) Press(pattern string) {
 	h.Helper()
 	h.key(h.parse(pattern), false)
 }
 
-// Release lets go of the key that pattern describes.
+// Release dispatches a key-up event for the key described by pattern.
 func (h *Harness) Release(pattern string) {
 	h.Helper()
 	h.key(h.parse(pattern), true)
 }
 
-// key sends k, unless that is nil.
+// key dispatches k as a press or release event, ignoring nil.
 func (h *Harness) key(k *event.KeyEvent, release bool) {
 	h.Helper()
 	if k == nil {
@@ -51,12 +51,12 @@ func (h *Harness) key(k *event.KeyEvent, release bool) {
 	ev := *k
 	ev.TimeStamp = h.clock.Now()
 	if release {
-		ev.Release, ev.Text = true, "" // A key enters its text when it goes down.
+		ev.Release, ev.Text = true, "" // text is only emitted on key press
 	}
 	h.Dispatch(&ev)
 }
 
-// parse returns the key that pattern describes. If there is none it fails the test, and returns nil.
+// parse decodes pattern into an [event.KeyEvent], failing the test and returning nil if invalid.
 func (h *Harness) parse(pattern string) *event.KeyEvent {
 	h.Helper()
 	k := keyOf(pattern)
@@ -67,7 +67,7 @@ func (h *Harness) parse(pattern string) *event.KeyEvent {
 	return k
 }
 
-// typed returns the key that enters a character.
+// typed constructs the [event.KeyEvent] corresponding to a single grapheme cluster.
 func typed(character string) *event.KeyEvent {
 	switch character {
 	case "\n", "\r", "\r\n":
@@ -83,7 +83,7 @@ func typed(character string) *event.KeyEvent {
 	return k
 }
 
-// keyOf returns the key that pattern stands for, as a terminal reports it, or nil if it is no pattern.
+// keyOf parses pattern into a normalized [event.KeyEvent], or returns nil if invalid.
 func keyOf(pattern string) *event.KeyEvent {
 	k, ok := keys.Parse(pattern)
 	if !ok {
@@ -92,7 +92,7 @@ func keyOf(pattern string) *event.KeyEvent {
 	return reported(event.KeyEvent{Key: event.Key(k.Code), Rune: k.Rune, Mod: event.ModMask(k.Mod)})
 }
 
-// reported returns k with all that a terminal tells about it.
+// reported normalizes k to match terminal key-reporting conventions (BackTab, Space, shifted runes, and Text).
 func reported(k event.KeyEvent) *event.KeyEvent {
 	switch {
 	case k.Key == event.KeyTab && k.Mod.Has(event.ModShift):
@@ -113,12 +113,12 @@ func reported(k event.KeyEvent) *event.KeyEvent {
 		}
 	}
 	if k.Mod&^event.ModShift != 0 {
-		k.Text = "" // It is a shortcut.
+		k.Text = "" // modified shortcuts do not produce text
 	}
 	return &k
 }
 
-// Click clicks in the middle of what shows of host.
+// Click clicks the center of host's visible rectangle, failing the test if host is nil or not visible.
 func (h *Harness) Click(host *element.Host) {
 	h.Helper()
 	if host == nil {
@@ -139,20 +139,20 @@ func (h *Harness) Click(host *element.Host) {
 	h.ClickAt(style.Point{X: r.X + (r.W-1)/2, Y: r.Y + (r.H-1)/2})
 }
 
-// ClickAt clicks on a cell.
+// ClickAt sends a left mouse button press and release at cell at.
 func (h *Harness) ClickAt(at style.Point) {
 	h.Helper()
 	h.mouse(at, event.MouseLeft, event.MousePress)
 	h.mouse(at, event.MouseLeft, event.MouseRelease)
 }
 
-// MoveMouse moves the mouse to a cell.
+// MoveMouse sends a mouse move event to cell to.
 func (h *Harness) MoveMouse(to style.Point) {
 	h.Helper()
 	h.mouse(to, event.MouseNone, event.MouseMove)
 }
 
-// Drag moves the mouse from one cell to another with the left button held, by way of the cells in between.
+// Drag presses the left mouse button at from, moves step-by-step across intermediate cells to to, and releases.
 func (h *Harness) Drag(from, to style.Point) {
 	h.Helper()
 	h.mouse(from, event.MouseLeft, event.MousePress)
@@ -175,19 +175,19 @@ func (h *Harness) pointer(at style.Point, button event.MouseButton) event.Pointe
 	}
 }
 
-// Drop drops files from outside on a cell.
+// Drop dispatches a file-drop event containing files at cell at.
 func (h *Harness) Drop(at style.Point, files ...event.File) {
 	h.Helper()
 	h.Dispatch(&event.DragEvent{Pointer: h.pointer(at, event.MouseNone), Files: files})
 }
 
-// Wheel turns the wheel over a cell, to scroll by delta.
+// Wheel dispatches a scroll-wheel event with offset delta at cell at.
 func (h *Harness) Wheel(at, delta style.Point) {
 	h.Helper()
 	h.Dispatch(&event.WheelEvent{Pointer: h.pointer(at, event.MouseNone), Delta: delta})
 }
 
-// Paste pastes text.
+// Paste dispatches a clipboard paste event with text.
 func (h *Harness) Paste(text string) {
 	h.Helper()
 	h.Dispatch(&event.ClipboardEvent{Text: text, Propagation: event.Propagation{TimeStamp: h.clock.Now()}})

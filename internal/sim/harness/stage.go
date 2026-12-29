@@ -14,31 +14,31 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Scene is what a [Stage] is told between its frames. The fields of utility.Stage are behind the pointers.
+// Scene holds pointer bindings to the mutable configuration fields of utility.Stage.
 type Scene struct {
-	VT      func() *vt.Machine // The terminal.
-	Node    *element.Node      // What to draw.
-	Height  *int               // Rows to draw it in. If there are none it gets the whole terminal.
-	CaretAt **style.Point      // Where the caret has to be; nil is nowhere.
-	Caret   *style.Caret       // How it has to look. What is not set in it does not matter.
-	Mounted func(h *Harness)   // Is given the harness before the first frame returns.
+	VT      func() *vt.Machine // returns the target terminal emulator
+	Node    *element.Node      // root element to render
+	Height  *int               // stage height in rows; <= 0 uses full terminal height
+	CaretAt **style.Point      // expected caret position, or nil for a hidden caret
+	Caret   *style.Caret       // expected caret style; unset fields are not checked
+	Mounted func(h *Harness)   // invoked with the [Harness] before the first [Stage.Frame] returns
 }
 
-// Stage has a [Harness] draw to a terminal emulator, and checks that this shows what was drawn.
+// Stage renders a [Harness] into a virtual terminal and verifies that the emulator matches the rendered buffer.
 type Stage struct {
 	Scene
 	sim.TB
 	opts     Options
 	h        *Harness
-	controls []rune // Control characters in the output of the last frame.
+	controls []rune // control characters emitted during the last frame
 }
 
-// NewStage returns a stage with nothing on it.
+// NewStage returns an unmounted [Stage] configured with opts and scene.
 func NewStage(tb sim.TB, opts Options, scene Scene) *Stage {
 	return &Stage{TB: tb, Scene: scene, opts: opts}
 }
 
-// Frame draws the node, and returns the output that the terminal got for it.
+// Frame renders the scene's node, feeds the output to the virtual terminal, and returns the emitted bytes.
 func (s *Stage) Frame() string {
 	s.Helper()
 	if s.h != nil {
@@ -56,7 +56,7 @@ func (s *Stage) Frame() string {
 	return s.drawn()
 }
 
-// Redraw draws everything again, as after a change of the size, and returns the output for that.
+// Redraw forces a full repaint, feeds the output to the virtual terminal, and returns the emitted bytes.
 func (s *Stage) Redraw() string {
 	s.Helper()
 	if s.h == nil {
@@ -67,7 +67,7 @@ func (s *Stage) Redraw() string {
 	return s.drawn()
 }
 
-// drawn is [Stage.Sync] for the output of a frame. The bell can ring between frames, but not because of one.
+// drawn syncs frame output to the virtual terminal and records any control characters emitted during the frame.
 func (s *Stage) drawn() string {
 	before := len(*s.VT().Controls)
 	output := s.Sync()
@@ -75,7 +75,7 @@ func (s *Stage) drawn() string {
 	return output
 }
 
-// Sync hands the terminal output that did not come from a frame, and returns it.
+// Sync drains pending terminal output into the virtual terminal and returns it.
 func (s *Stage) Sync() string {
 	if s.h == nil {
 		return ""
@@ -85,7 +85,7 @@ func (s *Stage) Sync() string {
 	return output
 }
 
-// Mismatch returns how the terminal differs from what was drawn, with the stage from row top on, or "" if it does not.
+// Mismatch compares the virtual terminal (starting at row top) against the rendered buffer, returning "" if they match.
 func (s *Stage) Mismatch(top int) string {
 	if s.h == nil {
 		return "nothing was drawn yet"
@@ -104,7 +104,8 @@ func (s *Stage) Mismatch(top int) string {
 	return strings.Join(parts, "\n")
 }
 
-// caretMismatch returns what is wrong about the caret. One outside of the stage does not show.
+// caretMismatch checks caret visibility, position, shape, blink, and color against screen.
+// A caret positioned outside the stage bounds is expected to be hidden.
 func (s *Stage) caretMismatch(screen *vt.Machine, top int) (wrong []string) {
 	say := func(format string, args ...any) { wrong = append(wrong, fmt.Sprintf(format, args...)) }
 	at := *s.CaretAt
@@ -139,7 +140,8 @@ func (s *Stage) caretMismatch(screen *vt.Machine, top int) (wrong []string) {
 	return wrong
 }
 
-// caretShape returns the look that DECSCUSR has for n. A terminal decides by itself about 0, and before it was told.
+// caretShape decodes DECSCUSR parameter n into a caret shape and blink setting.
+// Zero and out-of-range values map to terminal defaults.
 func caretShape(n int) (shape style.CaretShape, blink style.Switch) {
 	shapes := [...]style.CaretShape{style.CaretBlock, style.CaretUnderline, style.CaretBar}
 	if n < 1 || n > 2*len(shapes) {
@@ -160,7 +162,7 @@ func shapeName(shape style.CaretShape) string {
 	return "that of the terminal"
 }
 
-// caretColor returns the color that the caret has after the sequences oscs, or "" if it is that of the terminal.
+// caretColor returns the effective cursor color set by OSC 12/112 in oscs, or "" for the terminal default.
 func caretColor(oscs []string) string {
 	for _, body := range slices.Backward(oscs) {
 		if color, ok := strings.CutPrefix(body, "12;"); ok && color != "?" {
@@ -173,7 +175,7 @@ func caretColor(oscs []string) string {
 	return ""
 }
 
-// rows returns how many rows the stage has.
+// rows returns the configured stage height, defaulting to the virtual terminal height.
 func (s *Stage) rows() int {
 	if *s.Height > 0 {
 		return *s.Height
@@ -181,7 +183,7 @@ func (s *Stage) rows() int {
 	return s.VT().H
 }
 
-// tree returns the node on the stage. The stage has the caret itself unless something on it has the focus.
+// tree wraps the scene's node in a sized Stage container that hosts the caret unless a descendant takes focus.
 func (s *Stage) tree() element.Node {
 	return element.New[boards](nil, boards{
 		Tag: "Stage", Focusable: *s.CaretAt != nil, TabIndex: -1, CaretAt: *s.CaretAt,
@@ -192,7 +194,7 @@ func (s *Stage) tree() element.Node {
 	}, *s.Node)
 }
 
-// boards are the props of the element that a stage is.
+// boards implements [fiber.Builder] for the wrapper host element of a [Stage].
 type boards dom.Attrs
 
 // Build implements [fiber.Builder].

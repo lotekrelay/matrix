@@ -7,11 +7,14 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Encode appends to dst what has the terminal show f in place of the last frame, or nothing if it does already. The
-// terminal has to get all of it before anything else that the writer returns; if it does not, call [Writer.Invalidate].
+// Encode appends the terminal output needed to transition from the previous frame
+// to f, or appends nothing if the terminal already shows f. The caller must write
+// all returned bytes to the terminal in order before any subsequent output from w;
+// if delivery is interrupted, call [Writer.Invalidate].
 //
-// If more is true, some cells look different for now, to spare the terminal. The next frame is to be encoded soon then,
-// also if nothing has changed.
+// If more is true, some cells were temporarily approximated to stay within the
+// terminal's glyph budget, and the caller should encode another frame soon even
+// if f has not changed.
 func (w *Writer) Encode(dst []byte, f *Frame) (out []byte, more bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -89,7 +92,8 @@ func (w *Writer) Encode(dst []byte, f *Frame) (out []byte, more bool) {
 	return w.out, more
 }
 
-// fit gives front the size of back. Below the prompt, a frame with the same width keeps the rows that it has.
+// fit resizes the front buffer to match back. In inline mode, a height change at the
+// same width preserves existing rows in front; any other resize invalidates front.
 func (w *Writer) fit() {
 	if w.front.Size == w.back.Size {
 		return
@@ -104,7 +108,8 @@ func (w *Writer) fit() {
 	w.front.Size = w.back.Size
 }
 
-// drawCells sends the cells that have changed. It reports whether it has held some back.
+// drawCells emits updates for changed cells and reports whether any cells were
+// deferred by the glyph budget.
 func (w *Writer) drawCells(noScroll bool, now time.Time) (held bool) {
 	w.findImages()
 	w.findDirty()
@@ -128,8 +133,9 @@ func (w *Writer) drawCells(noScroll bool, now time.Time) (held bool) {
 	return held
 }
 
-// drawCaret puts the cursor where it belongs. If cells have been drawn it is somewhere else, and it is hidden if hidden
-// is true.
+// drawCaret updates cursor visibility, shape, color, and position. drawn reports
+// whether cell output moved the cursor, and hidden reports whether the cursor was
+// already hidden at the start of this frame.
 func (w *Writer) drawCaret(caret *Caret, drawn, hidden bool) {
 	next := *caret
 	next.Visible = caret.Visible && style.Rect{Size: w.front.Size}.Contains(caret.At)
@@ -184,7 +190,7 @@ func (w *Writer) drawCaret(caret *Caret, drawn, hidden bool) {
 	w.caret = next
 }
 
-// encodePlain prints all rows again if any text has changed, for output that is no terminal.
+// encodePlain prints all rows as plain text whenever any text changes, for non-terminal output.
 func (w *Writer) encodePlain() {
 	changed := !w.known || len(w.above) > 0
 	for i := range w.back.Cells {
@@ -202,9 +208,11 @@ func (w *Writer) encodePlain() {
 	}
 }
 
-// Release appends to dst what gives the terminal back, at the end or before another program has it: the images are
-// deleted, and the cursor and its look are as they were. Below the prompt, the last frame stays above the cursor, or is
-// erased if erase is true. The next frame is drawn in full.
+// Release appends the escape sequences needed to restore the terminal at shutdown
+// or before handing control to another program. It deletes uploaded images, resets
+// text styling, and restores the cursor's visibility, shape, and color. In inline
+// mode, the last frame remains above the cursor unless erase is true, in which case
+// the inline region is erased. The next encoded frame redraws in full.
 func (w *Writer) Release(dst []byte, erase bool) []byte {
 	if !w.shared.live.Swap(false) {
 		return dst

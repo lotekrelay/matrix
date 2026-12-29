@@ -7,13 +7,13 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// ThemeProviderProps are the props of a [ThemeProvider].
+// ThemeProviderProps configures a [ThemeProvider].
 type ThemeProviderProps struct {
 	Props
-	Seed state.Prop[style.Seed] // What differs from the theme around it. Components inside can change it with [app.ThemeSeed].
+	Seed state.Prop[style.Seed] // Theme overrides applied over the enclosing theme; descendants can modify it via [app.ThemeSeed].
 }
 
-// ThemeProvider is a [Box] with a theme of its own for what is inside.
+// ThemeProvider renders a [Box] that applies a scoped theme to its descendants.
 func ThemeProvider(props ThemeProviderProps, children ...element.Node) *element.Element {
 	return widget.ThemeProvider(widget.ThemeProviderProps{
 		Props: widget.Props(props.Props), Seed: props.Seed,

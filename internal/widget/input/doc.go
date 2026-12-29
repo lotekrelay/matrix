@@ -1,13 +1,15 @@
-// Package input is the controls of package component that edit a text or a single value: Input, TextArea, NumberInput,
-// Slider, Checkbox, Switch and Toggle.
+// Package input implements text and scalar input widgets for package component:
+// Input, TextArea, NumberInput, Slider, Checkbox, Switch, and Toggle.
 //
 // # Text
 //
-// All text fields share an [editor], which joins the model in package edit with the keyboard, the mouse, the clipboard
-// and the layout. The model that the handlers change is ahead of what is on the screen: a render works on a copy of it,
-// and does the same to the model itself once it is committed.
+// All text widgets share an [editor] that connects the text model in package
+// edit with keyboard, mouse, clipboard, and layout events. Event handlers
+// mutate the live model ahead of rendering; each render computes its layout
+// against a copy and applies the settled state back to the live model on commit.
 //
 // # Other components
 //
-// [Search] is the field to search in something, for components that have many items.
+// [Search] and [SearchBar] provide embedded filter inputs for multi-item
+// widgets such as lists and pickers.
 package input

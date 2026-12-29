@@ -6,20 +6,20 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Profile is which colors a terminal can show. The values are those of app.ColorProfile.
+// Profile identifies the color depth supported by a terminal. Its values match app.ColorProfile.
 type Profile uint8
 
-// Color profiles.
+// Supported color profiles.
 const (
-	ProfileAuto      Profile = iota // Not set.
-	ProfileTrueColor                // All colors.
-	ProfileANSI256                  // 256 colors.
-	ProfileANSI16                   // The 16 colors of its palette.
-	ProfileNone                     // No colors, but bold and the like.
-	ProfilePlain                    // Text without any escape sequences.
+	ProfileAuto      Profile = iota // Unset; detect from the environment.
+	ProfileTrueColor                // 24-bit RGB color.
+	ProfileANSI256                  // 256-color palette.
+	ProfileANSI16                   // 16-color ANSI palette.
+	ProfileNone                     // Monochrome; SGR attributes like bold are still allowed.
+	ProfilePlain                    // Plain text with no escape sequences.
 )
 
-// capsFields are the fields of app.Capabilities, with P in place of app.ColorProfile.
+// capsFields mirrors app.Capabilities with a generic color profile type P.
 type capsFields[P ~uint8] struct {
 	ColorProfile      P
 	SyncOutput        bool
@@ -52,7 +52,7 @@ type capsFields[P ~uint8] struct {
 	InSSH    bool
 }
 
-// CapsShape is a struct laid out as app.Capabilities is.
+// CapsShape constrains types whose struct layout matches app.Capabilities.
 type CapsShape[P ~uint8] interface {
 	~struct {
 		ColorProfile      P
@@ -87,20 +87,19 @@ type CapsShape[P ~uint8] interface {
 	}
 }
 
-// Caps is what a terminal can do. The fields are those of app.Capabilities, which says what they mean.
+// Caps describes a terminal's capabilities. Its fields mirror app.Capabilities.
 type Caps capsFields[Profile]
 
-// CapsOf returns c as Caps.
+// CapsOf converts a structurally compatible capabilities struct c to [Caps].
 func CapsOf[C CapsShape[P], P ~uint8](c C) Caps {
 	return Caps(withProfile[Profile](capsFields[P](c)))
 }
 
-// CapsAs returns c as the public type C.
+// CapsAs converts c to a structurally compatible capabilities type C.
 func CapsAs[C CapsShape[P], P ~uint8](c Caps) C {
 	return C(withProfile[P](capsFields[Profile](c)))
 }
 
-// withProfile returns c with another type for the color profile.
 func withProfile[To, From ~uint8](c capsFields[From]) capsFields[To] {
 	return capsFields[To]{
 		ColorProfile:      To(c.ColorProfile),
@@ -133,17 +132,16 @@ func withProfile[To, From ~uint8](c capsFields[From]) capsFields[To] {
 	}
 }
 
-// Pixels reports whether the terminal can show images.
+// Pixels reports whether the terminal supports any graphics protocol (Kitty, iTerm2, or Sixel).
 func (c Caps) Pixels() bool {
 	return c.KittyGraphics || c.ITerm2Graphics || c.Sixel
 }
 
-// plain reports whether the terminal gets text without any escape sequences.
 func (c Caps) plain() bool {
 	return c.ColorProfile == ProfilePlain
 }
 
-// normal returns c without what takes escape sequences if there are to be none.
+// normal disables all escape-sequence capabilities when c uses [ProfilePlain].
 func (c Caps) normal() Caps {
 	if !c.plain() {
 		return c
@@ -155,7 +153,7 @@ func (c Caps) normal() Caps {
 	return c
 }
 
-// schemeOf returns the scheme of a page with the color bg.
+// schemeOf classifies a background color as dark or light by luminance.
 func schemeOf(bg style.Color) style.Scheme {
 	if bg.Luminance() < 0.5 {
 		return style.Dark

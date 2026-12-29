@@ -5,8 +5,8 @@ import (
 	"github.com/lotekrelay/matrix/internal/keys"
 )
 
-// Package keys cannot import event, which uses it, so it has the values of its keys and modifiers again. This does not
-// compile unless they are the same: any difference is an index outside of the array.
+// Compile-time check that internal/keys and event define identical key and modifier constants.
+// Package event imports internal/keys, so any mismatch produces a non-zero XOR and fails to compile.
 var (
 	_ = [1]struct{}{}[keys.Unknown^uint16(event.KeyUnknown)]
 	_ = [1]struct{}{}[keys.Rune^uint16(event.KeyRune)]

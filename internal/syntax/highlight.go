@@ -1,4 +1,4 @@
-// Package syntax highlights code. It splits lines into tokens by the language, and gives those the colors of a theme.
+// Package syntax highlights source code by tokenizing lines for a language and styling them with a theme.
 package syntax
 
 import (
@@ -9,8 +9,9 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Highlight returns the lines of code with the syntax of language in the colors of th. The language can also be the
-// name of a file. An empty line has no spans, and the escape sequences in code are left out.
+// Highlight tokenizes code for language and styles each line using th.
+// The language argument may be a language name, alias, extension, or filename.
+// ANSI escape sequences are stripped from code, and empty lines produce no spans.
 func Highlight[S span.Of](code, language string, th style.Theme) [][]S {
 	pal := newPalette(th)
 	lines := strings.Split(ansi.StripLines(unixBreaks(code)), "\n")
@@ -27,7 +28,7 @@ func Highlight[S span.Of](code, language string, th style.Theme) [][]S {
 	return out
 }
 
-// tokenize returns the tokens of each line, which are all of it.
+// tokenize lexes lines for language, returning contiguous tokens covering each non-empty line.
 func tokenize(lines []string, language string) [][]token {
 	switch language {
 	case "json":
@@ -80,7 +81,6 @@ const (
 	tokKindCount
 )
 
-// palette has the ink of each kind of token.
 type palette [tokKindCount]style.Ink
 
 func newPalette(th style.Theme) palette {
@@ -107,13 +107,13 @@ func newPalette(th style.Theme) palette {
 	}
 }
 
-// token is the bytes of a line from start up to end.
+// token identifies a [start, end) byte span within a line.
 type token struct {
 	start, end int
 	kind       tokKind
 }
 
-// whole returns all of a line as one token.
+// whole returns a single token covering line, or nil if line is empty.
 func whole(line string, kind tokKind) []token {
 	if line == "" {
 		return nil
@@ -121,7 +121,7 @@ func whole(line string, kind tokKind) []token {
 	return []token{{0, len(line), kind}}
 }
 
-// lineBuilder gathers the tokens of a line. Those of one kind in a row become one.
+// lineBuilder accumulates tokens for a line, merging adjacent tokens of the same kind.
 type lineBuilder struct {
 	tokens []token
 }

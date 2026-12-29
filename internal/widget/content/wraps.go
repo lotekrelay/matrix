@@ -10,9 +10,9 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// extra counts the rows that lines take up beyond one for each. It is a binary tree over the numbers of the lines, in
-// which nothing stands for all that have a single row or have not been measured. A change makes new nodes on the way to
-// it and shares all others, so an older tree stays as it was.
+// extra is a persistent binary segment tree indexed by line sequence number, storing
+// the count of extra wrapped rows beyond 1 per line. A nil subtree represents lines
+// that take a single row or have not yet been measured.
 type extra struct {
 	left, right *extra
 	rows        int
@@ -32,7 +32,7 @@ func joinExtra(left, right *extra) *extra {
 	return &extra{left, right, left.total() + right.total()}
 }
 
-// with returns the tree over size lines with rows for the given one.
+// with returns a new tree over [0, size) with line set to rows extra rows.
 func (e *extra) with(size, line, rows int) *extra {
 	switch {
 	case e == nil && rows == 0:
@@ -59,7 +59,7 @@ func (e *extra) with(size, line, rows int) *extra {
 	return joinExtra(left, right)
 }
 
-// without returns the tree without what is known of the lines from lo up to hi.
+// without returns a new tree with entries in [lo, hi) cleared.
 func (e *extra) without(size, lo, hi int) *extra {
 	if e == nil || lo >= hi || lo >= size || hi <= 0 {
 		return e
@@ -71,15 +71,15 @@ func (e *extra) without(size, lo, hi int) *extra {
 	return joinExtra(e.left.without(half, lo, hi), e.right.without(half, lo-half, hi-half))
 }
 
-// logLine is a line of a log as it shows.
+// logLine caches parsed spans and measured dimensions for a single log line.
 type logLine struct {
 	spans []text.Span
 	text  string
-	width int // Cells that it takes up in a single row.
-	rows  int // Rows that it takes up.
+	width int // unwrapped display width in cells
+	rows  int // wrapped height in rows (0 when invalidated)
 }
 
-// readLine returns a line without what is known only for a width.
+// readLine parses raw into spans and measures its unwrapped width without applying wrap layout.
 func readLine(raw string, ansi bool) *logLine {
 	raw = strings.TrimRight(raw, "\r\n")
 	if strings.IndexByte(raw, '\n') >= 0 {
@@ -91,7 +91,7 @@ func readLine(raw string, ansi bool) *logLine {
 		l.text = plain(l.spans)
 		for i := range l.spans {
 			if span := &l.spans[i]; span.Link != "" && span.Underline == style.UnderlineAuto {
-				span.Underline = style.UnderlineSingle // It is to be seen that there is something to click on.
+				span.Underline = style.UnderlineSingle // visually mark clickable ANSI hyperlinks
 			}
 		}
 	} else if l.text = text.Strip(raw); l.text != "" {
@@ -101,31 +101,32 @@ func readLine(raw string, ansi bool) *logLine {
 	return l
 }
 
-// anchor is a place in a log that stays with its line, whatever is dropped or takes up other rows before it.
+// anchor pins a viewport position to a specific line and byte offset so scrolling
+// remains stable across line drops and re-wrapping above it.
 type anchor struct {
-	line   int // The number of the line.
-	offset int // The byte in it that the row starts with.
+	line   int // stable line sequence number
+	offset int // byte offset where the anchored wrapped row begins
 }
 
-// layout is how the lines of a log are laid out.
+// layout captures the settings that affect line parsing and wrapping.
 type layout struct {
 	ansi  bool
-	wrap  style.TextWrap // What wraps the lines, or [style.WrapNone].
-	width int            // Cells for a line that wraps.
+	wrap  style.TextWrap // wrap mode, or [style.WrapNone]
+	width int            // available cell width when wrapping
 }
 
-// wraps is the rows that the lines of a log are in. Lines that have not been looked at count as one row, so that
-// nothing depends on how long the log is.
+// wraps tracks wrapped row heights and cached parsed lines for a [Stream].
+// Unmeasured lines default to 1 row so operations stay independent of total log length.
 type wraps struct {
 	layout
 	log    *history
-	size   int // Lines that extra is for, which is a power of two.
+	size   int // power-of-two capacity of the extra tree
 	extra  *extra
-	lines  map[int]*logLine // Those around the ones that show, by their number.
-	widest int              // Cells of the widest line that has been looked at.
+	lines  map[int]*logLine // recently visible parsed lines, keyed by sequence number
+	widest int              // widest unwrapped line measured so far, in cells
 }
 
-// follow returns the rows of log, in which the lines at changed are others than before.
+// follow derives a new wraps cache for log and how, invalidating changed, dropped, or re-wrapped lines.
 func (w *wraps) follow(log *history, changed []stretch, how layout) *wraps {
 	next := &wraps{layout: how, log: log, size: max(w.size, 1), extra: w.extra, widest: w.widest}
 	if how.ansi == w.ansi {
@@ -162,7 +163,7 @@ func (w *wraps) follow(log *history, changed []stretch, how layout) *wraps {
 	return next
 }
 
-// line returns line i, and from then on it is known how many rows it takes up.
+// line returns the parsed and measured logLine at index i, caching its wrapped row count.
 func (w *wraps) line(i int) *logLine {
 	number := w.log.first + i
 	l := w.lines[number]
@@ -182,20 +183,19 @@ func (w *wraps) line(i int) *logLine {
 	return l
 }
 
-// keep forgets the text of all lines but those from lo up to hi. Their rows stay known.
+// keep evicts cached parsed lines outside [lo, hi) while retaining their row counts in extra.
 func (w *wraps) keep(lo, hi int) {
 	maps.DeleteFunc(w.lines, func(number int, _ *logLine) bool {
 		return number < w.log.first+lo || number >= w.log.first+hi
 	})
 }
 
-// count returns the number of lines.
 func (w *wraps) count() int { return len(w.log.lines) }
 
-// total returns the number of rows.
+// total returns the total display row count across all lines.
 func (w *wraps) total() int { return w.start(w.count()) }
 
-// start returns the first row of line i.
+// start returns the first display row of line i.
 func (w *wraps) start(i int) int {
 	row, line := i, w.log.first+i
 	e := w.extra
@@ -214,13 +214,13 @@ func (w *wraps) start(i int) int {
 	return row
 }
 
-// locate returns the line in a row, or the closest one, and which of its rows that is.
+// locate maps a display row to its line index (clamped) and sub-row offset within that line.
 func (w *wraps) locate(row int) (i, sub int) {
 	last := w.count() - 1
 	if row <= 0 || last < 0 {
 		return 0, 0
 	}
-	// Lines that were dropped have a row each in the tree.
+	// Dropped lines still occupy 1 base row each in the sequence-indexed tree.
 	row, line := row+w.log.first, -w.log.first
 	e := w.extra
 	for size := w.size; e != nil; size /= 2 {
@@ -246,7 +246,7 @@ func clampLine(line, last, sub int) (int, int) {
 	return line, sub
 }
 
-// starts returns the bytes that the rows of line i start with.
+// starts returns the starting byte offset of each wrapped row in line i.
 func (w *wraps) starts(i int) []int {
 	rows, _ := typeset.Wrap(w.line(i).spans, typeset.Options{Width: w.width, Wrap: w.wrap})
 	starts := make([]int, len(rows))
@@ -256,7 +256,7 @@ func (w *wraps) starts(i int) []int {
 	return starts
 }
 
-// anchor returns the anchor of a row.
+// anchor converts a display row into a stable line-and-byte anchor.
 func (w *wraps) anchor(row int) anchor {
 	i, sub := w.locate(row)
 	a := anchor{line: w.log.first + i}
@@ -267,7 +267,7 @@ func (w *wraps) anchor(row int) anchor {
 	return a
 }
 
-// row returns the row of an anchor. That of a line which is gone is the closest one.
+// row resolves an anchor back to its current display row, clamping if the line was dropped.
 func (w *wraps) row(a anchor) int {
 	i := a.line - w.log.first
 	if i < 0 || w.count() == 0 {
@@ -287,11 +287,11 @@ func (w *wraps) row(a anchor) int {
 	return row
 }
 
-// show returns the row at the top of a view of page rows, and the lines from first up to last that show in it. It
-// changes v to where the view is if it cannot be where v has it.
+// show returns the top display row and visible line index range [first, last) for a viewport
+// of height page, clamping v if its anchor is out of range.
 //
-// A page before and after that is looked at as well, so that the next step of the wheel or a page key goes exactly as
-// far as it is meant to.
+// It pre-measures one page above and below the viewport so wheel and page-scroll steps
+// land accurately on wrapped lines.
 func (w *wraps) show(v *view, page int) (top, first, last int) {
 	count := w.count()
 	back := func(i int) int {
@@ -308,7 +308,7 @@ func (w *wraps) show(v *view, page int) (top, first, last int) {
 			rows += w.line(i).rows
 		}
 		top = w.row(v.top)
-		v.follows = w.total() <= page // There is nothing to scroll, so it is at the end.
+		v.follows = w.total() <= page // Content fits in one page, so stay pinned to the bottom.
 	}
 	if most := max(w.total()-page, 0); v.follows || top > most {
 		first = back(count)

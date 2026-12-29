@@ -10,61 +10,68 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Options are what a frame depends on beside the tree.
+// Options configures how a frame is painted.
 type Options struct {
-	// Page is what is behind everything. Not set, it is the terminal's own background.
+	// Page sets the backdrop color behind the tree. When unset, unpainted cells
+	// use the terminal's default background.
 	Page style.Color
 
-	// FG and BG are what the terminal's own colors are, if that is known. They are only used to mix other colors with
-	// them. Otherwise the theme of the root stands in for them.
+	// FG and BG supply the terminal's default foreground and background colors
+	// for alpha blending. When unset, the root theme's colors are used instead.
 	FG, BG style.Color
 
-	Images ImageKind   // Where images can be shown. Without it, all is drawn as in Text Mode, whatever the theme says.
-	Cell   image.Point // Size of a cell in pixels; not set, it is 10 by 20.
-	// Colorless is for a terminal that shows no colors. What a surface is filled with does not show there, so a line
-	// stands in for the half cells at its edge.
+	Images ImageKind   // Terminal image capability; [NoImages] forces Text Mode regardless of theme.
+	Cell   image.Point // Cell dimensions in pixels; defaults to 10x20 when zero.
+
+	// Colorless indicates a terminal without color support, replacing filled
+	// half-block border edges with thin edge lines.
 	Colorless bool
-	// Rejected reports whether the terminal does not take an image, which is then drawn in cells. It is only asked when
-	// the image is painted. Nil is for a terminal that takes all.
+
+	// Rejected reports whether the terminal cannot display img, causing the
+	// painter to render that element in cells instead. It is called only when
+	// painting an image. A nil function accepts all images.
 	Rejected func(img *screen.Image) bool
 
-	Caret    *dom.Node     // The node whose text caret shows, if it has one, or nil.
-	Overlays []Overlay     // What is above everything else, the topmost last.
-	Now      time.Duration // The time on any clock, by which placeholders pulse and ripples run.
-	Full     bool          // Paints everything again, whatever has changed.
+	Caret    *dom.Node     // Focused node whose text caret should be displayed, or nil.
+	Overlays []Overlay     // Top-level overlays painted after the tree, back to front.
+	Now      time.Duration // Monotonic timestamp driving skeleton pulses and ripples.
+	Full     bool          // Forces a full repaint regardless of tracked damage.
 }
 
-// Result is what painting a frame has come to.
+// Result summarizes the outcome of painting a frame.
 type Result struct {
-	Changed bool         // The frame is not the same as the last one.
-	Damage  []style.Rect // The parts that were painted again. They are good until the next frame.
+	Changed bool         // True if the frame differs from the previous one.
+	Damage  []style.Rect // Repainted rectangles; valid until the next [Painter.Paint] call.
 
-	// Next is the time until something will look different without any change to the tree, and so needs another frame.
-	// It is 0 if nothing will. Transitions are not in it, since [dom.Tree.Advance] tells about them.
+	// Next is the duration until an animated skeleton or ripple requires another
+	// frame, or 0 if none is active. Style transitions are excluded because
+	// [dom.Tree.Advance] schedules them separately.
 	Next time.Duration
 }
 
-// Painter paints the frames of a tree. The zero Painter is ready to use. It belongs to the goroutine of its tree.
+// Painter incrementally renders frames of a [dom.Tree]. The zero value is ready
+// to use and must only be accessed from the tree's goroutine.
 type Painter struct {
 	brush
 
-	painted  bool // The canvas has the last frame.
+	painted  bool // True after at least one frame has been painted.
 	tree     *dom.Tree
 	page     style.Color
 	caret    screen.Caret
 	overlays []Overlay
-	frame    *screen.Frame // The last one, whose images [Painter.Show] cuts.
-	touched  []style.Rect  // Where [Painter.Show] has drawn over the last frame.
+	frame    *screen.Frame // Most recent output frame, updated if [Painter.Show] cuts images.
+	touched  []style.Rect  // Regions overwritten by [Painter.Show] since the last Paint.
 
 	damage   damage
-	stale    []*dom.Node // Nodes whose layer is out of date.
+	stale    []*dom.Node // Nodes with stale layer caches to settle after painting.
 	released []*dom.Node
 }
 
-// Paint paints what has changed in t since the last call, and has f show the whole of it on a screen of the given size.
-// The tree has to be laid out.
+// Paint updates the retained canvas with changes in the laid-out tree t and
+// populates f for a screen of the given size.
 //
-// The cells and the images of f belong to the painter and are good until the next call.
+// The cell buffer and image slice in f are owned by p and remain valid until
+// the next call to Paint.
 func (p *Painter) Paint(t *dom.Tree, size style.Size, f *screen.Frame, o *Options) Result {
 	theme := t.Root().Theme()
 	pulse, phase, fg, bg := p.pulse, p.phase, p.fg, p.bg
@@ -78,7 +85,7 @@ func (p *Painter) Paint(t *dom.Tree, size style.Size, f *screen.Frame, o *Option
 
 	p.collect(t, o, pulse, phase)
 	if full {
-		p.epoch++ // Layers have been painted on something else.
+		p.epoch++ // Invalidate cached layers after global environment or size changes.
 	}
 	regions := p.damage.merge(style.Rect{Size: size})
 	total := 0
@@ -109,7 +116,7 @@ func (p *Painter) Paint(t *dom.Tree, size style.Size, f *screen.Frame, o *Option
 	return result
 }
 
-// untilNext returns how long it takes until a placeholder or a ripple that shows looks different, or 0 without any.
+// untilNext returns the shortest delay until any visible skeleton or ripple advances, or 0 if none.
 func (p *Painter) untilNext(o *Options) (next time.Duration) {
 	note := func(st *style.Style) {
 		wait := untilRipple(o.Now)
@@ -133,7 +140,7 @@ func (p *Painter) untilNext(o *Options) (next time.Duration) {
 	return next
 }
 
-// collect finds out what has to be painted, where pulse and phase are those of the last frame.
+// collect gathers damage from released nodes, tree changes, overlays, and animations since pulse and phase.
 func (p *Painter) collect(t *dom.Tree, o *Options, pulse, phase float64) {
 	p.damage.rects, p.damage.moved = p.damage.rects[:0], false
 	for _, r := range p.touched {
@@ -159,7 +166,8 @@ func (p *Painter) collect(t *dom.Tree, o *Options, pulse, phase float64) {
 	p.addOverlays(o.Overlays, p.pulse != pulse || p.phase != phase)
 }
 
-// paintRegions paints what is in regions. It reports false if that does not work out, and everything has to be painted.
+// paintRegions repaints each dirty region, expanding on clipped graphemes or images.
+// It returns false if any region exceeds [maxAttempts], signaling a full repaint.
 func (p *Painter) paintRegions(regions []style.Rect, t *dom.Tree, o *Options) bool {
 	for i, r := range regions {
 		for attempt := 0; ; attempt++ {
@@ -177,8 +185,8 @@ func (p *Painter) paintRegions(regions []style.Rect, t *dom.Tree, o *Options) bo
 	return true
 }
 
-// Print paints t, which has to be laid out, in a frame of the given size. It can be used on a tree that a [Painter]
-// paints as well, which takes no notice of it.
+// Print renders a laid-out tree t into a standalone frame of the given size
+// without mutating any [Painter] state.
 func Print(t *dom.Tree, size style.Size, o *Options) screen.Frame {
 	var b brush
 	theme := t.Root().Theme()

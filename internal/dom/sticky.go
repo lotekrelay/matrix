@@ -2,13 +2,13 @@ package dom
 
 import "github.com/lotekrelay/matrix/style"
 
-// stickyOffsets are the cells that a sticky node keeps from the sides of what it sticks to.
+// stickyOffsets holds the edge insets for a sticky node relative to its clipping container.
 type stickyOffsets struct {
-	sides                    style.Side // The sides that it is held at.
+	sides                    style.Side // Active sticky edges.
 	top, right, bottom, left int
 }
 
-// stickyOffsets returns the offsets of n inside a view of the given size. Without any it is held at the top.
+// stickyOffsets resolves n's sticky edge insets within view, defaulting to [style.Top] if none are specified.
 func (n *Node) stickyOffsets(view style.Size) (o stickyOffsets) {
 	b := &n.shown.box
 	set := func(d style.Dimension, length int, side style.Side) int {
@@ -26,7 +26,7 @@ func (n *Node) stickyOffsets(view style.Size) (o stickyOffsets) {
 	return o
 }
 
-// stick moves what is sticky in n, which clips it, to where it is held.
+// stick positions sticky descendants within clipping container n.
 func (n *Node) stick() {
 	if len(n.children) == 0 {
 		return
@@ -56,7 +56,7 @@ func (n *Node) stickIn(up *Node, around style.Rect) {
 	}
 }
 
-// hold keeps n inside the view of port, as long as it stays inside of around.
+// hold shifts sticky node n so it stays within port's content box while remaining inside around.
 func (n *Node) hold(port *Node, around style.Rect) {
 	view, flow := port.content, n.unstuck()
 	o := n.stickyOffsets(view.Size)
@@ -69,7 +69,7 @@ func (n *Node) hold(port *Node, around style.Rect) {
 	n.shiftTo(style.Point{X: to.X - flow.X, Y: to.Y - flow.Y}, port)
 }
 
-// shiftTo sets how far n is moved for being sticky inside of port.
+// shiftTo updates n's sticky offset within port, moving its subtree and refreshing ancestor overflow.
 func (n *Node) shiftTo(stuck style.Point, port *Node) {
 	by := style.Point{X: stuck.X - n.stuck.X, Y: stuck.Y - n.stuck.Y}
 	if by == (style.Point{}) {
@@ -85,8 +85,9 @@ func (n *Node) shiftTo(stuck style.Point, port *Node) {
 	}
 }
 
-// holdAlong returns where a box at pos goes along one axis to stay inside of a view, and of the box around it. It is
-// held at the start, at the end, or at both, in which case the start wins.
+// holdAlong computes a sticky box's clamped coordinate along one axis within
+// [view, view+viewSize] and containing bounds [around, around+aroundSize].
+// When both atStart and atEnd are set, start takes precedence.
 func holdAlong(pos, size, view, viewSize, around, aroundSize int, atStart, atEnd bool, start, end int) int {
 	if atStart {
 		if least := view + start; pos < least {
@@ -105,7 +106,7 @@ func holdAlong(pos, size, view, viewSize, around, aroundSize int, atStart, atEnd
 	return pos
 }
 
-// unstick puts what is sticky in up back in its place, since port, which it stuck to, does not clip any longer.
+// unstick resets sticky offsets for descendants under up when port stops clipping.
 func unstick(up, port *Node) {
 	for _, ch := range up.children {
 		if !ch.laid {

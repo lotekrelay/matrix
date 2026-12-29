@@ -16,28 +16,28 @@ import (
 )
 
 const (
-	sliderSteps = 20  // Steps of a slider that says nothing about them.
-	sliderMax   = 100 // Highest value of one that has no limits.
-	sliderPage  = 4   // Steps that a page key moves it by.
-	sliderCells = 20  // Length that it likes to have,
-	sliderRows  = 6   // or that from top to bottom.
-	mostPlaces  = 12  // Decimal places up to which a value is written in full.
+	sliderSteps = 20  // Default step divisions when Step is 0.
+	sliderMax   = 100 // Default upper bound when both Min and Max are 0.
+	sliderPage  = 4   // Step multiplier for PageUp and PageDown.
+	sliderCells = 20  // Default horizontal track width in cells.
+	sliderRows  = 6   // Default vertical track height in cells.
+	mostPlaces  = 12  // Maximum decimal precision before clamping floating-point noise.
 )
 
-// SliderProps are the props of a component.Slider.
+// SliderProps holds the props for component.Slider.
 type SliderProps struct {
 	NumberProps
 	Ticks     int
 	ShowValue bool
 }
 
-// Slider is component.Slider.
+// Slider renders a component.Slider.
 func Slider(p SliderProps) *element.Element { return widget.Render("Slider", p.Key, renderSlider, p) }
 
-// scale is the numbers along a track.
+// scale represents a normalized slider range and step increment.
 type scale struct{ edit.Number }
 
-// scaleOf returns the scale of p with nothing left open.
+// scaleOf normalizes Min, Max, and Step from p, filling in default bounds and step size.
 func scaleOf(p *SliderProps) scale {
 	s := scale{edit.Number{Min: min(p.Min, p.Max), Max: max(p.Min, p.Max), Step: math.Abs(p.Step)}}
 	if s.Min == 0 && s.Max == 0 {
@@ -49,7 +49,7 @@ func scaleOf(p *SliderProps) scale {
 	return s
 }
 
-// share returns how far along the track a value is, from 0 to 1.
+// share maps value to a normalized position in [0, 1] along the track.
 func (s scale) share(value float64) float64 {
 	if s.Max <= s.Min || math.IsNaN(value) {
 		return 0
@@ -57,7 +57,7 @@ func (s scale) share(value float64) float64 {
 	return (s.Clamp(value) - s.Min) / (s.Max - s.Min)
 }
 
-// at returns the value on a step, or the highest one, that is nearest to a share of the track.
+// at snaps normalized track position share in [0, 1] to the nearest step value.
 func (s scale) at(share float64) float64 {
 	if share >= 1 || s.Step == 0 {
 		return s.Max
@@ -65,7 +65,8 @@ func (s scale) at(share float64) float64 {
 	return s.Add(s.Min, int(math.Round(max(share, 0)*(s.Max-s.Min)/s.Step)))
 }
 
-// format returns value with as many decimal places as the steps have, and width is the most cells that any value takes.
+// format formats value using the decimal precision of Min and Step, and returns
+// the maximum formatted width across the slider's range for stable layout.
 func (s scale) format(value float64) (content string, width int) {
 	places := 0
 	for _, v := range [...]float64{s.Min, s.Step} {
@@ -73,7 +74,7 @@ func (s scale) format(value float64) (content string, width int) {
 		places = max(places, len(fraction))
 	}
 	if places > mostPlaces {
-		places = max(2, -int(math.Floor(math.Log10(s.Step)))) // It has no exact form.
+		places = max(2, -int(math.Floor(math.Log10(s.Step)))) // Guard against binary float representation tails.
 	}
 	write := func(v float64) string { return strconv.FormatFloat(v, 'f', places, 64) }
 	return write(value), max(len(write(s.Min)), len(write(s.Max)))
@@ -99,7 +100,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 
 	direction := k.FlexDirection
 	vertical := direction == style.Column || direction == style.ColumnReverse
-	backward := direction == style.Column || direction == style.RowReverse // The lowest value is at the end.
+	backward := direction == style.Column || direction == style.RowReverse // Minimum value starts at the far end (bottom or right).
 	color := widget.Accent(k.Theme, p.Tone, style.Primary)
 	if off || p.Disabled {
 		color = k.Theme.FGDisabled
@@ -134,7 +135,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 	}
 	bar.OnMouseDown = func(ev *event.MouseEvent) {
 		if ev.Button == event.MouseLeft {
-			ev.PreventDefault() // Nothing around it is to be dragged.
+			ev.PreventDefault() // Prevent ancestor drag handling while scrubbing.
 			host.Current.Focus()
 			seek(ev.Point)
 		}
@@ -156,7 +157,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 		shown = widget.Text(content, st)
 	}
 
-	// The track begins in the column of the label above it, so the focus from the keyboard shows in the thumb.
+	// Keep the track flush with the field label; keyboard focus is indicated on the thumb instead.
 	look := style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1,
 		When: style.When{style.FocusVisible: {Ink: style.Ink{FG: color}}},
@@ -176,7 +177,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 	props := k.Props.Dress(look).As("slider")
 	props.FlexDirection = style.Row
 	if vertical {
-		props.FlexDirection = style.Column // The value is after the track, whichever end that starts at.
+		props.FlexDirection = style.Column // Always place the value readout below the track regardless of reverse direction.
 	}
 	props.Ref, props.Focusable = state.JoinRefs[*element.Host](props.Ref, host), true
 	return k.Frame(widget.Host("Slider", props, widget.Drawing("Track", bar, dom.Picture{
@@ -184,7 +185,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 	}), shown))
 }
 
-// by returns the value that a key leads to from another one.
+// by computes the next slider value for an unmodified navigation key event.
 func (s scale) by(ev *event.KeyEvent, value float64) (next float64, ok bool) {
 	if ev.Mod != 0 {
 		return value, false
@@ -206,20 +207,21 @@ func (s scale) by(ev *event.KeyEvent, value float64) (next float64, ok bool) {
 	return value, false
 }
 
-// rail is the track of a slider.
+// rail holds the drawing parameters for a slider track.
 type rail struct {
-	share    float64 // Where the thumb is.
+	share    float64 // Normalized thumb position in [0, 1].
 	ticks    int
 	vertical bool
-	backward bool // It starts at the right, or at the bottom.
-	keyed    bool // It has the focus from the keyboard.
+	backward bool // Origin is at the right or bottom edge.
+	keyed    bool // Keyboard focus indicator is active.
 	color    style.Color
-	rest     style.Color // Color of the part past the thumb.
+	rest     style.Color // Unfilled track color past the thumb.
 }
 
-// draw draws the line up to the thumb heavier than the rest, so that the value shows without colors as well. A tick is
-// a mark at one side of the line, as below the track of a slider on a page, and does not cross it. The thumb has the
-// color of the element, and a ring around it with the focus from the keyboard.
+// draw paints the slider track, tick marks, and thumb into b. The filled
+// segment uses heavier box-drawing strokes so progress remains distinguishable
+// without color, ticks protrude from one side of the track, and keyboard focus
+// switches the thumb glyph to a ringed circle.
 func (r rail) draw(b *graphics.Buffer) {
 	length, line, heavy, tick, heavyTick := b.W, "─", "━", "┬", "┳"
 	if r.vertical {

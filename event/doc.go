@@ -1,9 +1,13 @@
-// Package event is what happens: keys, the mouse, focus, the clipboard, and things that are dragged.
+// Package event defines Matrix input and UI event types (keyboard, mouse,
+// wheel, focus, clipboard, drag-and-drop, transition, and resize) along with
+// event listener types.
 //
-// Events go through the tree as they do in React: down to the element they are for, through the handlers for capture,
-// and back up through the others. [Listeners] are the handlers for both ways. Every element has them among its props,
-// and app.UseEvents has them listen at the root.
+// Events follow a two-phase dispatch model: they descend from the root to the
+// target through capture handlers, then bubble back up through standard
+// handlers. [Listeners] groups both phases, attached via element props or
+// globally with app.UseEvents.
 //
-// There are no events for touch, composition and media: a terminal reports a touch as the mouse, composes input by
-// itself, and plays no media.
+// Touch, IME composition, and media events are omitted because terminals
+// translate touch input to mouse events, handle IME composition locally, and do
+// not play media.
 package event

@@ -2,27 +2,28 @@ package edit
 
 import "github.com/lotekrelay/matrix/internal/uni"
 
-// Motion is a way for the caret to go.
+// Motion specifies a caret navigation or deletion direction.
 type Motion uint8
 
-// Motions.
+// Caret motions supported by [Editor.Move] and [Editor.Delete].
 const (
-	Back        Motion = iota // To the character before, or to the start of the selection.
-	Forward                   // To the character after, or to the end of the selection.
-	WordBack                  // To the start of the word before.
-	WordForward               // To the end of the word after.
-	LineStart                 // To the start of the line, in whatever row that is.
-	LineEnd                   // To the end of the line.
-	RowUp                     // To the row above.
-	RowDown                   // To the row below.
-	PageUp                    // Up by as many rows as are in view, but one.
-	PageDown                  // Down by as many.
-	TextStart                 // To the start of the text.
-	TextEnd                   // To the end of the text.
+	Back        Motion = iota // Previous grapheme cluster, or selection start when collapsing.
+	Forward                   // Next grapheme cluster, or selection end when collapsing.
+	WordBack                  // Start of the previous word.
+	WordForward               // End of the next word.
+	LineStart                 // Start of the current logical line.
+	LineEnd                   // End of the current logical line.
+	RowUp                     // Previous visual row.
+	RowDown                   // Next visual row.
+	PageUp                    // Up by one viewport height minus one row.
+	PageDown                  // Down by one viewport height minus one row.
+	TextStart                 // Start of the entire text.
+	TextEnd                   // End of the entire text.
 )
 
-// Move moves the caret. The selection ends there if extend is true, and is dropped otherwise. It reports whether there
-// is such a motion: a single line has no other rows to go to.
+// Move repositions the caret according to m. If extend is true, the selection anchor stays fixed
+// to extend the selection; otherwise any active selection is cleared.
+// It returns false for vertical row/page motions in single-line mode.
 func (e *Editor) Move(m Motion, extend bool) bool {
 	if rows := e.climb(m); rows != 0 {
 		if e.single {
@@ -54,7 +55,7 @@ func (e *Editor) moveTo(to int, extend bool) {
 	e.place(anchor, to)
 }
 
-// target returns where a motion within the text takes the caret.
+// target computes the destination byte offset for non-vertical motions.
 func (e *Editor) target(m Motion) int {
 	switch m {
 	case Back:
@@ -65,7 +66,7 @@ func (e *Editor) target(m Motion) int {
 		at := e.caret
 		start := e.lineStart(at)
 		if e.rules.Mask != 0 {
-			return start // Where the words are would tell something about the value.
+			return start // Avoid leaking word boundaries in masked input.
 		}
 		if at == start {
 			at = e.prev(at)
@@ -96,7 +97,7 @@ func (e *Editor) target(m Motion) int {
 	return e.caret
 }
 
-// climb returns by how many rows a motion goes down, or 0 if it is not one from row to row.
+// climb returns the signed visual row delta for vertical motions, or 0 for other motions.
 func (e *Editor) climb(m Motion) int {
 	switch m {
 	case RowUp:
@@ -111,8 +112,8 @@ func (e *Editor) climb(m Motion) int {
 	return 0
 }
 
-// rowAway returns the place that is a number of rows below the caret, or as many as there are, and the column that it
-// aims for: the one that the caret had before the first of such moves.
+// rowAway returns the target byte offset rows visual rows away from the caret (clamped to the
+// first or last row) along with the preserved goal display column.
 func (e *Editor) rowAway(rows int) (at, goal int) {
 	r := e.reader()
 	y := e.layout.find(e.caret)
@@ -127,29 +128,29 @@ func (e *Editor) rowAway(rows int) (at, goal int) {
 	return r.place(e.layout.rows[to], goal), goal
 }
 
-// Select selects the text between two places, and puts the caret at the second one. If they are the same, it only moves
-// the caret.
+// Select sets the selection anchor and caret to the given byte offsets.
+// If anchor equals caret, the selection is cleared and the caret moves to that offset.
 func (e *Editor) Select(anchor, caret int) {
 	e.place(e.snap(anchor), e.snap(caret))
 }
 
-// Unit is a part of a text to select as a whole.
+// Unit identifies the granularity of a text selection.
 type Unit uint8
 
-// Units.
+// Selection units for [Editor.SelectUnit].
 const (
-	Character Unit = iota // Nothing but the place itself.
-	Word                  // A word, or the white space between two.
-	Line                  // A line, without its line break.
-	All                   // The whole text.
+	Character Unit = iota // Collapsed selection at a single position.
+	Word                  // Word or whitespace run around the position.
+	Line                  // Logical line excluding its line break.
+	All                   // Entire text value.
 )
 
-// SelectUnit selects the unit that the caret is in, and puts the caret at its end.
+// SelectUnit selects the unit containing the caret and places the caret at its end.
 func (e *Editor) SelectUnit(unit Unit) {
 	e.place(e.around(e.caret, unit))
 }
 
-// around returns where the unit that surrounds a place starts and ends.
+// around returns the [from, to) byte range of the unit enclosing at.
 func (e *Editor) around(at int, unit Unit) (from, to int) {
 	switch {
 	case unit == Word && e.rules.Mask == 0:
@@ -162,15 +163,16 @@ func (e *Editor) around(at int, unit Unit) (from, to int) {
 	return at, at
 }
 
-// hold is a mouse button that is held down on the text.
+// hold tracks an active pointer-drag selection gesture.
 type hold struct {
 	on       bool
 	unit     Unit
-	from, to int // What was selected when it was pressed. That stays selected.
+	from, to int // Initial anchor unit selected on press, kept selected while dragging.
 }
 
-// Press is a mouse button that goes down on a cell of the view. It puts the caret there, or selects the word with two
-// clicks in a row and the line with three. If extend is true, the selection goes from its anchor to there instead.
+// Press handles a mouse press at viewport cell (x, y). Single clicks place the caret,
+// double clicks select a word, and triple clicks select a line. If extend is true, the
+// selection extends from the existing anchor instead.
 func (e *Editor) Press(x, y, clicks int, extend bool) {
 	at := e.at(x, y)
 	unit := Unit((max(clicks, 1) - 1) % 3)
@@ -184,9 +186,9 @@ func (e *Editor) Press(x, y, clicks int, extend bool) {
 	e.place(from, to)
 }
 
-// Drag is the mouse going to a cell, which can be outside of the view, with the button held down. The selection goes
-// from where it was pressed to there, by whole words or lines after two or three clicks. It reports whether the button
-// was pressed on the text.
+// Drag extends an active pointer selection to viewport cell (x, y), which may lie outside
+// the viewport, snapping to the unit established on [Editor.Press]. It reports whether a
+// drag gesture is active.
 func (e *Editor) Drag(x, y int) bool {
 	if e.hold.on {
 		e.dragTo(e.at(x, y))
@@ -194,7 +196,7 @@ func (e *Editor) Drag(x, y int) bool {
 	return e.hold.on
 }
 
-// Release is the mouse button going up.
+// Release ends any active pointer-drag selection gesture.
 func (e *Editor) Release() { e.hold = hold{} }
 
 func (e *Editor) dragTo(at int) {
@@ -208,10 +210,10 @@ func (e *Editor) dragTo(at int) {
 	}
 }
 
-// at returns the place that a cell of the view shows. The cell can be outside of it.
+// at maps viewport coordinates (x, y), clamped to the layout, to a byte offset in the text.
 func (e *Editor) at(x, y int) int {
 	if e.rules.Mask < 0 {
-		return e.caret // There is nothing to point at.
+		return e.caret // Hidden text has no rendered cells to hit-test.
 	}
 	i := min(max(e.top+y, 0), len(e.layout.rows)-1)
 	r := e.reader()

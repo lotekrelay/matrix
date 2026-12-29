@@ -8,82 +8,84 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// Kind is what a node is.
+// Kind identifies the role of a [Node].
 type Kind uint8
 
-// Kinds of nodes.
+// Node kinds.
 const (
-	Box     Kind = iota // It lays out children.
-	Text                // It shows a text, and has no children.
-	Drawing             // It shows cells or pixels that are drawn by hand, and has no children.
+	Box     Kind = iota // Container that lays out child nodes.
+	Text                // Leaf node that displays formatted text.
+	Drawing             // Leaf node that displays custom cell or pixel graphics.
 )
 
-// runtimeStates are the states that only the runtime knows.
+// runtimeStates are interactive states managed exclusively by the runtime.
 const runtimeStates = style.Hovered | style.FocusWithin | style.Focused | style.FocusVisible | style.Editing |
 	style.Pressed | style.DropTarget | style.Dragged
 
-// Attrs are what an element says about its node. They are made anew for each render and never change after that. The
-// Kind of a node stays the same.
+// Attrs holds the immutable attributes produced by an element for a [Node] on each render.
+// A node's Kind must not change across renders.
 type Attrs struct {
 	Kind Kind
-	Tag  string // Name of the component, such as "Box".
-	ID   string // Name to find it by.
+	Tag  string // Component name, such as "Box".
+	ID   string // Optional lookup identifier.
 
-	Label    string // What it is called.
-	Role     string // What it is, as an ARIA role.
-	Tooltip  string // Hint to show beside it.
-	Shortcut string // Key that does what a press on it does, which the hint shows.
+	Label    string // Accessible label.
+	Role     string // ARIA role.
+	Tooltip  string // Hint text displayed alongside the node.
+	Shortcut string // Keyboard shortcut for activating the node, shown in tooltips.
 
-	State style.State // States that the props set. Those that only the runtime knows are ignored.
+	State style.State // States set by element props; runtime-managed states are ignored.
 
-	Focusable bool // Can have the focus.
-	AutoFocus bool // Takes the focus when it mounts.
-	FocusTrap bool // Keeps the focus inside.
-	TabIndex  int  // Place in the order of the Tab key. A negative one leaves it out.
+	Focusable bool // Allows the node to receive focus.
+	AutoFocus bool // Focuses the node when it mounts.
+	FocusTrap bool // Traps focus navigation within this subtree.
+	TabIndex  int  // Tab order position; negative values exclude the node from tab navigation.
 
-	// Scroll is the offset that whoever has it wants the node to be at. If it is nil the node keeps its own, which
-	// starts at StartScroll. OnScroll is called with the offset that the node is to scroll to, or has scrolled to if it
-	// is its own. With a Scroll and no OnScroll the node cannot be scrolled.
+	// Scroll controls the node's scroll offset externally. When nil, the node
+	// manages its own scroll offset starting from StartScroll. OnScroll is called
+	// with the requested offset (when controlled) or the new offset (when
+	// uncontrolled). If Scroll is non-nil and OnScroll is nil, scrolling is disabled.
 	Scroll      *style.Point
 	StartScroll style.Point
 	OnScroll    func(offset style.Point)
 
-	CaretAt *style.Point // Cell of the content that has the text caret, or nil.
-	Drag    any          // Data of a drag that starts here, or nil.
+	CaretAt *style.Point // Content cell position of the text caret, or nil.
+	Drag    any          // Payload for a drag starting on this node, or nil.
 
-	Style *style.Style // How it looks. Never nil, and kept, so it must not change.
-	Theme *style.Theme // Theme of the node and of everything in it, or nil for the one around it.
+	Style *style.Style // Resolved base style; must be non-nil and treated as immutable.
+	Theme *style.Theme // Theme override for this subtree, or nil to inherit the parent theme.
 
-	Listeners any // For the runtime: what is called on events.
-	OnLayout  any // For the runtime: what is called on a new layout. With one, the node is reported in [Tree.Changed].
+	Listeners any // Runtime-owned event listeners.
+	OnLayout  any // Runtime-owned layout callback; when set, layout changes are reported in [Tree.Changed].
 
-	Text    []text.Span // One paragraph, without escape sequences, of a node of the kind Text.
-	Drawing *Picture    // What a node of the kind Drawing shows.
+	Text    []text.Span // Single paragraph of text without escape sequences, for [Text] nodes.
+	Drawing *Picture    // Custom graphics content, for [Drawing] nodes.
 }
 
-// Picture is what a [Drawing] shows. One of Cells, Pixels and Image is set, or both Cells and Pixels, one for each
-// render mode.
+// Picture describes the graphics rendered by a [Drawing] node.
+// Set one of Cells, Pixels, or Image, or both Cells and Pixels to provide
+// separate implementations for each render mode.
 type Picture struct {
-	Cells  func(b *graphics.Buffer)       // Draws it in cells.
-	Pixels func(fb *graphics.Framebuffer) // Draws it in pixels.
-	Image  image.Image                    // Shows an image,
-	Fit    graphics.Fit                   // fitted like this.
-	Detail graphics.Detail                // What Text Mode favors when it shows pixels.
+	Cells  func(b *graphics.Buffer)       // Renders cell graphics.
+	Pixels func(fb *graphics.Framebuffer) // Renders pixel graphics.
+	Image  image.Image                    // Static image to render.
+	Fit    graphics.Fit                   // Scaling mode for Image.
+	Detail graphics.Detail                // Detail preference when rendering pixels in Text Mode.
 
-	// Size is how many cells it likes to have, in a direction that the style leaves open. Zero takes what there is. If
-	// there are fewer columns for an Image, or its width is given, its height keeps in proportion.
+	// Size specifies the preferred size in cells along any axis not constrained by style.
+	// Zero takes available space. For an Image, height preserves aspect ratio when width
+	// is fixed or constrained.
 	Size style.Size
 
-	Revision uint64 // Another number means that it has to be drawn again.
+	Revision uint64 // Changing Revision triggers a redraw.
 }
 
-// state returns the states that a sets.
+// state returns the prop-controlled states in a, excluding runtimeStates.
 func (a *Attrs) state() style.State { return a.State &^ runtimeStates }
 
-// samePoint reports whether a and b are the same point, or both nil.
 func samePoint(a, b *style.Point) bool {
 	return a == b || a != nil && b != nil && *a == *b
 }
 
-// Disabled reports whether a disables the node and what is in it.
+// Disabled reports whether a marks the node and its subtree as disabled.
 func (a *Attrs) Disabled() bool { return a.State.Has(style.Disabled) }

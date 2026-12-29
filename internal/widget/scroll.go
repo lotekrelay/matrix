@@ -13,31 +13,32 @@ import (
 )
 
 const (
-	// columnStep is how many cells a key and a turn of the wheel scroll sideways.
+	// columnStep is the default horizontal scroll step in cells for arrow keys and wheel events.
 	columnStep = 4
 
-	// atEnd is an offset past the end of everything. An element that is to be there is at its end after every layout,
-	// whatever has been added to it.
+	// atEnd is a sentinel scroll offset clamped by layout to the bottom of the
+	// content, keeping FollowEnd pinned as new content is appended.
 	atEnd = 1 << 30
 )
 
-// ScrollOptions is what there is to say about something that scrolls.
+// ScrollOptions configures [UseScroller].
 type ScrollOptions struct {
-	Tag       string // Name of the component.
-	FollowEnd bool   // Stays at the end while content is added, unless the user has scrolled up.
-	HideBar   bool   // Leaves out the scrollbar.
-	Step      int    // Cells to scroll sideways at a time; zero is 4.
-	KeepKeys  bool   // Leaves the keys to the component, which can call Scroller.Key.
-	UnderBar  bool   // Goes on below the scrollbar, and keeps its last cell clear for that by itself.
-	NoFocus   bool   // Never takes the focus, as something around it or beside it has it.
+	Tag       string // Host element tag name.
+	FollowEnd bool   // Keep scrolled to the bottom as content grows until the user scrolls up.
+	HideBar   bool   // Omit the vertical scrollbar.
+	Step      int    // Horizontal scroll step in cells; 0 defaults to 4.
+	KeepKeys  bool   // Let the component handle key events directly (via [Scroller.Key]).
+	UnderBar  bool   // Skip right padding when the component reserves space under the scrollbar itself.
+	NoFocus   bool   // Prevent the scroll container from taking keyboard focus.
 }
 
-// Scroller is an element that scrolls, in one render.
+// Scroller holds the per-render state for a scrollable host element.
 //
-// It is a single element with an Overflow of [style.OverflowScroll], so that the runtime scrolls it with the wheel, and
-// what is inside into view. Its own part is the keys, the scrollbar, and to follow the end.
+// It renders a single host element with [style.OverflowScroll] so the runtime
+// handles wheel scrolling and scroll-into-view, while Scroller adds keyboard
+// scrolling, an interactive scrollbar, and FollowEnd tracking.
 type Scroller struct {
-	Ref *state.RefObject[*element.Host] // Has the element while it is mounted.
+	Ref *state.RefObject[*element.Host] // Points to the mounted scroll container.
 
 	props   Props
 	options ScrollOptions
@@ -45,20 +46,21 @@ type Scroller struct {
 	bar     element.Node
 }
 
-// follow is whether the end is followed, and where to go when that has ended.
+// follow tracks whether FollowEnd is active and the target offset when detaching.
 type follow struct {
 	on    bool
 	leave *style.Point
 }
 
-// sight is what is known of the offset that a caller has.
+// sight tracks the caller-owned scroll offset to detect external scroll changes.
 type sight struct {
-	seen style.Point // It was that in the last render.
-	told style.Point // It was set to that last.
+	seen style.Point // Offset observed during the previous render.
+	told style.Point // Last offset written back by the scroller.
 }
 
-// UseScroller returns a scroller for an element with the props p. Their Scroll is used if there is one. While it
-// follows the end, an offset that the caller sets takes it there. It follows again whenever it is at the end.
+// UseScroller initializes a [Scroller] for props p, honoring p.Scroll if set.
+// When o.FollowEnd is true, external writes to p.Scroll detach from the bottom;
+// scrolling back to the bottom re-engages FollowEnd.
 func UseScroller(c *state.Ctx, p Props, o ScrollOptions) Scroller {
 	ref := state.UseRef[*element.Host](c, nil)
 	owned := p.Scroll != nil
@@ -99,7 +101,7 @@ func UseScroller(c *state.Ctx, p Props, o ScrollOptions) Scroller {
 		a.OnScroll = func(to style.Point) {
 			end := to.Y >= ref.Current.Layout().ScrollMax.Y
 			if !owned && !on && !(o.FollowEnd && end) {
-				return // The element has moved by itself, and nothing here depends on it.
+				return // Uncontrolled scroll with no FollowEnd transition needs no re-render.
 			}
 			urgently(func() {
 				put(to)
@@ -123,9 +125,9 @@ func UseScroller(c *state.Ctx, p Props, o ScrollOptions) Scroller {
 		s.props.OnLayout = func(l element.Layout) {
 			switch {
 			case on && owned && l.Scroll != at:
-				put(l.Scroll) // Whoever has the offset is told where the end is by now.
+				put(l.Scroll) // Sync the resolved bottom offset back to the bound Scroll prop.
 			case !on && l.AtEnd() && !l.Bounds.Empty():
-				setFollowing(follow{on: true}) // It has come to the end without having been scrolled there.
+				setFollowing(follow{on: true}) // Re-engage FollowEnd when layout shrinkage reaches the bottom.
 			}
 			if p.OnLayout != nil {
 				p.OnLayout(l)
@@ -151,25 +153,25 @@ func UseScroller(c *state.Ctx, p Props, o ScrollOptions) Scroller {
 	return s
 }
 
-// Element returns the element with children in it.
+// Element returns the scrollable host element containing children.
 func (s *Scroller) Element(children ...element.Node) *element.Element {
 	if s.bar == nil {
 		return HostWith(s.options.Tag, s.props, s.set, children...)
 	}
-	// The scrollbar comes first, so that it keeps its place whatever children there are.
+	// Place the scrollbar at index 0 so its fiber identity stays stable as children change.
 	all := make([]element.Node, 0, len(children)+1)
 	return HostWith(s.options.Tag, s.props, s.set, append(append(all, s.bar), children...)...)
 }
 
-// Key scrolls by the keys that go through a view, and reports whether that moves anything. If not, the key is for what
-// is around.
+// Key handles scroll navigation keys and reports whether the scroll offset changed.
+// Unhandled keys or keys at the scroll boundary propagate to ancestors.
 func (s *Scroller) Key(ev *event.KeyEvent) bool {
 	return ScrollKey(s.Ref.Current, ev, s.options.Step)
 }
 
-// ScrollKey scrolls host by the keys that go through a view: the arrows, the page keys, Home and End. Sideways it goes
-// by step cells at a time, or by 4 if that is zero. It reports whether that moves anything, and takes the key then.
-// It is for an element that scrolls without being a [Scroller].
+// ScrollKey scrolls host on arrow, PageUp, PageDown, Home, and End keys using
+// horizontal step size step (defaulting to 4 when <= 0). If the scroll position
+// changes, it consumes ev via [Take] and returns true.
 func ScrollKey(host *element.Host, ev *event.KeyEvent, step int) bool {
 	l := host.Layout()
 	by := style.Point{}
@@ -186,7 +188,7 @@ func ScrollKey(host *element.Host, ev *event.KeyEvent, step int) bool {
 	return scrollBy(host, by, ev)
 }
 
-// wheel scrolls sideways by the step of the caller.
+// wheel applies the custom horizontal step size to horizontal wheel events.
 func (s *Scroller) wheel(ev *event.WheelEvent) {
 	by := style.Point{X: s.options.Step, Y: ev.Delta.Y}
 	switch {
@@ -198,7 +200,7 @@ func (s *Scroller) wheel(ev *event.WheelEvent) {
 	scrollBy(s.Ref.Current, by, ev)
 }
 
-// scrollBy scrolls host by the given cells, as far as it goes. If that moves it, the event that asked for it is taken.
+// scrollBy clamps and applies delta by to host, consuming ev and returning true if the offset changed.
 func scrollBy(host *element.Host, by style.Point, ev event.Event) bool {
 	l := host.Layout()
 	to := style.Point{
@@ -213,8 +215,10 @@ func scrollBy(host *element.Host, by style.Point, ev event.Event) bool {
 	return true
 }
 
-// NavKey returns by how many rows a key goes through a view of page out of total rows, or 0 for any other key. With
-// letters that includes j and k, for a view in which nothing is typed. Keys with Shift are for what selects.
+// NavKey returns the signed row delta for navigation keys (arrows, PageUp,
+// PageDown, Home, End) within a viewport of page out of total rows, or 0 if ev
+// is not a navigation key. When letters is true, j and k move down and up.
+// Modified keys (including Shift for selection) return 0.
 func NavKey(ev *event.KeyEvent, total, page int, letters bool) int {
 	switch {
 	case ev.Mod != 0:
@@ -234,19 +238,21 @@ func NavKey(ev *event.KeyEvent, total, page int, letters bool) int {
 	return 0
 }
 
-// pageStep returns how many rows a page key goes in a view of page rows. One stays in view for context.
+// pageStep returns the page-scroll distance, keeping one overlap row for context.
 func pageStep(page int) int { return max(1, page-1) }
 
-// Reveal scrolls host so that the rows of its content from start up to end show, with margin more on both sides if
-// there is room, and returns the offset that it goes to. Something that stays at the top covers that many rows there.
-// It goes no further than it takes, unless align says where the rows are to be. If they do not fit, their start shows.
+// Reveal scrolls host vertically to show content rows [start, end), accounting
+// for covered sticky header rows and padding by margin rows when space permits,
+// and returns the new vertical offset. By default it scrolls the minimum distance
+// needed; align forces alignment to Start, Center, or End. If the range exceeds
+// the viewport height, its start is shown.
 func Reveal(host *element.Host, start, end, covered, margin int, align style.Align) (offset int) {
 	l := host.Layout()
 	top, page := l.Scroll.Y, l.Content.H-covered
 	if page <= 0 {
 		return top
 	}
-	start, end = start-covered, end-covered // As offsets that have them right below what is covered.
+	start, end = start-covered, end-covered // Shift into coordinates below the sticky header.
 	margin = min(margin, max(page-(end-start), 0)/2)
 	switch first, last := start-margin, end+margin-page; align {
 	case style.Start:
@@ -263,9 +269,10 @@ func Reveal(host *element.Host, start, end, covered, margin int, align style.Ali
 	return top
 }
 
-// Step returns the item that moving a selection from at by delta leads to: the enabled one there or past it, or else
-// the nearest before. With wrap, one step past the last enabled one goes on from the other end. An at of -1 is none,
-// and disabled may be nil.
+// Step returns the next enabled index when moving from at by delta within count
+// items, scanning past disabled items (or reversing direction if none remain
+// ahead). When wrap is true, stepping one item past either end wraps to the
+// other end. Pass at == -1 for no current selection; disabled may be nil.
 func Step(count, at, delta int, wrap bool, disabled func(i int) bool) int {
 	if count == 0 || delta == 0 {
 		return at
@@ -290,7 +297,7 @@ func Step(count, at, delta int, wrap bool, disabled func(i int) bool) int {
 	return min(at, count-1)
 }
 
-// next returns the first enabled item from start on in the direction dir, or -1.
+// next returns the first enabled index at or past start in direction dir, or -1.
 func next(count, start, dir int, disabled func(i int) bool) int {
 	for i := start; i >= 0 && i < count; i += dir {
 		if disabled == nil || !disabled(i) {
@@ -300,16 +307,15 @@ func next(count, start, dir int, disabled func(i int) bool) int {
 	return -1
 }
 
-// scrollbar is the props of the bar at the right side of an element that scrolls.
 type scrollbar struct {
 	of   *state.RefObject[*element.Host]
 	tone style.Tone
 }
 
-// thumb is the part of a scrollbar that stands for what is in view.
+// thumb represents the scrollbar indicator's starting cell and height.
 type thumb struct{ start, size int }
 
-// thumbOf returns the thumb in a bar of length cells, which is empty if there is nothing to scroll.
+// thumbOf computes the thumb position and size for a track of length cells, returning zero when non-scrollable.
 func thumbOf(l *element.Layout, length int) thumb {
 	page, most := l.Content.H, l.ScrollMax.Y
 	if most <= 0 || page <= 0 || length < 2 {
@@ -319,16 +325,16 @@ func thumbOf(l *element.Layout, length int) thumb {
 	return thumb{int(math.Round(float64(l.Scroll.Y) * float64(length-size) / float64(most))), size}
 }
 
-// scrollView is what a scrollbar has to know about what it belongs to.
+// scrollView holds the layout and hover/focus state subscribed to by a scrollbar.
 type scrollView struct {
 	scroll, most, page int
-	used               bool // The mouse is over it, or it has the focus from the keyboard.
+	used               bool // True when the scroll container is hovered or keyboard-focused.
 }
 
 func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 	th := UseTheme(c)
 	bar := state.UseRef[*element.Host](c, nil)
-	grab := state.UseRef(c, 0) // The cell of the thumb that the mouse holds.
+	grab := state.UseRef(c, 0) // Pointer offset within the thumb during drag.
 	hovered, setHovered := state.UseState(c, false)
 	view := state.Use(c, state.Select(element.WatchLayout(p.of), func(l element.Layout) scrollView {
 		return scrollView{scroll: l.Scroll.Y, most: l.ScrollMax.Y, page: l.Content.H}
@@ -390,9 +396,8 @@ func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 		if t.size == 0 {
 			return
 		}
-		// The thumb shows while the reader is at what scrolls, as that of a page does, and not all the time: a bar that
-		// stays would be taken for something that parts two regions. It stands out under the mouse, which can take
-		// hold of it.
+		// Show the thumb only while the container or bar is active so idle
+		// scrollbars are not mistaken for vertical dividers.
 		if !view.used && !hovered {
 			return
 		}
@@ -406,7 +411,7 @@ func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 	}})
 }
 
-// ScrollViewProps are the props of a component.ScrollView.
+// ScrollViewProps holds the props for component.ScrollView.
 type ScrollViewProps struct {
 	Props
 	FollowEnd      bool
@@ -414,7 +419,7 @@ type ScrollViewProps struct {
 	HorizontalStep int
 }
 
-// ScrollView is component.ScrollView.
+// ScrollView implements component.ScrollView.
 func ScrollView(p ScrollViewProps, children ...element.Node) *element.Element {
 	return Render("ScrollView", p.Key, renderScrollView, p, children...)
 }
@@ -429,7 +434,7 @@ func renderScrollView(c *state.Ctx, p ScrollViewProps) element.Node {
 	return s.Element(element.Children(c)...)
 }
 
-// SuffixID returns the ID of a part of a component with the ID base, which is none if that has none.
+// SuffixID returns base + "-" + part, or "" if base is empty.
 func SuffixID(base, part string) string {
 	if base == "" {
 		return ""

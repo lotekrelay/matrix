@@ -2,18 +2,20 @@ package gfx
 
 import "bytes"
 
-// WrapTmux puts every sequence in dst[from:] into an envelope that tmux passes on to the terminal outside of it, if
-// its option allow-passthrough is on. Each is up to a string terminator, so one ended by a bell shares its envelope
-// with the next.
+// WrapTmux wraps each escape sequence in dst[from:] in a tmux DCS passthrough
+// envelope, which tmux forwards to the outer terminal when allow-passthrough
+// is enabled. Sequences are split at ST ("\x1b\\"), so BEL-terminated sequences
+// share an envelope with the following sequence.
 //
-// It is for the Kitty graphics protocol and inline images of iTerm2, which tmux does not know. Sixel it draws itself.
-// The position of the cursor has to be in the envelope as well, since tmux leaves the real cursor elsewhere, and counts
-// from the corner of the outer terminal.
+// Use this for Kitty graphics and iTerm2 inline images, which tmux does not
+// interpret (tmux handles Sixel natively). Include cursor positioning inside
+// the wrapped range using outer-terminal coordinates, because tmux does not
+// synchronize the outer cursor position.
 func WrapTmux(dst []byte, from int) []byte {
 	seqs := bytes.Clone(dst[from:])
 	dst = dst[:from]
 	for len(seqs) > 0 {
-		// One envelope for all could be longer than what tmux takes.
+		// Split on ST so individual passthrough payloads stay within tmux's buffer limit.
 		n := len(seqs)
 		if i := bytes.Index(seqs, []byte(stringEnd)); i >= 0 {
 			n = i + len(stringEnd)

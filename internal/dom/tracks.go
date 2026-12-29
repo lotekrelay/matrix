@@ -8,27 +8,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// repeat says whether a track stands for as many as fit.
+// repeat specifies the auto-repetition mode of a grid track template entry.
 type repeat uint8
 
 const (
 	repeatNone repeat = iota
-	repeatFit         // The empty ones collapse.
-	repeatFill        // The empty ones stay.
+	repeatFit         // Collapse empty repeated tracks (auto-fit).
+	repeatFill        // Preserve empty repeated tracks (auto-fill).
 )
 
-// track is a grid track as a style defines it.
+// track is a parsed grid track definition from a style template.
 type track struct {
 	min, max style.Dimension
-	fr       float64 // Share of the free space, in place of max.
+	fr       float64 // Flexible weight replacing max when > 0.
 	repeat   repeat
 }
 
-// newTrack takes the track d apart.
+// newTrack unpacks style dimension d into a track definition.
 func newTrack(d style.Dimension) track {
 	switch u := pack.UnpackDim(int64(d)); u.Kind {
 	case pack.DimFr:
-		// Within these bounds a weight always counts as flexible, and sums stay finite.
+		// Clamp weights so flexible tracks stay positive and sums remain finite.
 		return track{fr: min(max(u.Weight, 1e-9), 1e9)}
 	case pack.DimMinMax:
 		lo, hi := newTrack(style.Dimension(u.Lo)), newTrack(style.Dimension(u.Hi))
@@ -47,25 +47,26 @@ func newTrack(d style.Dimension) track {
 
 func (t *track) isRelative() bool { return isRelative(t.min) || isRelative(t.max) }
 
-// indefinite returns t for a grid whose size is not known yet.
+// indefinite converts percentage bounds on t to indefinite dimensions for unsized grids.
 func (t track) indefinite() track {
 	t.min, t.max = indefinite(t.min), indefinite(t.max)
 	return t
 }
 
-// sizedTrack is a track with its lengths in cells.
+// sizedTrack holds a grid track's resolved sizing constraints in cells.
 type sizedTrack struct {
-	base      int     // Size before any content counts.
-	baseLimit int     // Most that the minimum of an item can make of base.
-	limit     int     // Most that content and, unless autoMax, free space can make of the track.
-	fr        float64 // Share of the free space, in place of limit.
-	autoMin   bool    // The minimum sizes of the items raise base.
-	autoMax   bool    // The track is as large as its items like it to be.
+	base      int     // Initial size before content sizing.
+	baseLimit int     // Maximum base size driven by item minimums.
+	limit     int     // Maximum size from content (and free space unless autoMax).
+	fr        float64 // Flexible weight replacing limit when > 0.
+	autoMin   bool    // Minimum track size grows from item minimums.
+	autoMax   bool    // Maximum track size grows to fit item preferred sizes.
 	collapsed bool
 }
 
-// size measures t in a grid of avail cells. What is a share of the grid is not set unless avail is its definite size.
-// Tracks that are nothing but a share are rounded together by shares, so that they fill what they should.
+// size resolves t's sizing constraints within avail cells. Percentage bounds
+// are treated as indefinite unless definite is true. Pure percentage tracks
+// share rounding error via shares so they sum cleanly.
 func (t track) size(avail int, definite bool, shares *rounder) sizedTrack {
 	if !definite {
 		t = t.indefinite()
@@ -93,7 +94,7 @@ func (t track) size(avail int, definite bool, shares *rounder) sizedTrack {
 	return st
 }
 
-// roundLimit is roundCells with [math.MaxInt] for no limit.
+// roundLimit converts length to cells, mapping +Inf to [math.MaxInt].
 func roundLimit(length float64) int {
 	if math.IsInf(length, 1) {
 		return math.MaxInt
@@ -101,9 +102,9 @@ func roundLimit(length float64) int {
 	return roundCells(length)
 }
 
-// repeatSize returns the size that t counts with when repeated tracks are fitted into the grid, which is its largest
-// one if that is definite but no less than its smallest, and the least that it takes of the grid. Both are 0 without a
-// definite size.
+// repeatSize returns t's sizing contributions for auto-repeat count calculation:
+// size is the larger of t's definite min and max bounds, and least is its
+// definite min (or size if min is indefinite). Both are 0 when neither is definite.
 func (t track) repeatSize(avail int, definite bool) (size, least int) {
 	if !definite {
 		t = t.indefinite()
@@ -117,16 +118,17 @@ func (t track) repeatSize(avail int, definite bool) (size, least int) {
 	return size, least
 }
 
-// maxTracks is the most columns or rows that a grid can have.
+// maxTracks caps the number of columns or rows a grid can expand to.
 const maxTracks = 10000
 
-// repeated is the tracks from start to end that one has been repeated as.
+// repeated records the expanded index range [start, end) of an auto-repeated track.
 type repeated struct {
 	start, end int
 	fit        bool
 }
 
-// appendTracks adds the tracks of a template to dst, with one that repeats as often as it fits in avail.
+// appendTracks appends parsed template tracks to dst, expanding any auto-repeat
+// track to fit within avail cells.
 func appendTracks(dst []track, template []style.Dimension, avail, gap int, definite bool) ([]track, repeated) {
 	for _, d := range template {
 		dst = append(dst, newTrack(d))
@@ -153,7 +155,7 @@ func appendTracks(dst []track, template []style.Dimension, avail, gap int, defin
 	}
 	r := repeated{start: at, end: at + count, fit: t.repeat == repeatFit}
 	if least, ok := whole(t.min, avail); ok && definite && avail > 0 && count == 1 && least > most {
-		// A single track that is too large for the grid gives way rather than go over its end.
+		// Shrink a single oversized repeat track to fit the remaining definite space.
 		if t.max == t.min {
 			t.max = style.Cells(most)
 		}
@@ -171,7 +173,8 @@ func appendTracks(dst []track, template []style.Dimension, avail, gap int, defin
 	return dst, r
 }
 
-// growTracks divides free cells among the tracks below their limit by weight, and hands on what one has no space for.
+// growTracks distributes free cells proportionally by weight among tracks below their limit,
+// redistributing any remainder capped by a track's limit.
 func growTracks(sizes []int, free int, rule func(i int) (limit int, weight float64)) {
 	for free > 0 {
 		total := 0.0

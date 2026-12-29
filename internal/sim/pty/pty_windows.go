@@ -13,27 +13,27 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// conDevice is a pseudo-console of Windows. Only programs that are started on it have its console, so there is no file
-// for that end.
+// conDevice implements [device] using a Windows Pseudo Console (ConPTY).
+// ConPTY does not expose a slave file descriptor; child processes attach via startup attributes.
 type conDevice struct {
 	console windows.Handle
 	input   *os.File
 	output  *os.File
 
 	mu      sync.Mutex
-	partial string          // Start of an escape sequence that the next output goes on with.
-	modes   map[string]bool // Private modes that the program has turned on.
+	partial string          // Incomplete escape sequence carried over to the next Read.
+	modes   map[string]bool // Active DEC private modes inferred from output.
 }
 
 func openDevice(size style.Size) (device, *os.File, error) {
-	// Package windows panics where a function is missing, as these are before Windows 10 1809.
+	// Probe ConPTY entry points first because x/sys/windows panics on missing procs (pre-Windows 10 1809).
 	kernel32 := windows.NewLazySystemDLL("kernel32.dll")
 	for _, name := range []string{"CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole"} {
 		if err := kernel32.NewProc(name).Find(); err != nil {
 			return nil, nil, err
 		}
 	}
-	// The ends that the console gets have to be plain, blocking pipes that no other program inherits.
+	// ConPTY requires non-inheritable blocking pipes.
 	var inRead, inWrite, outRead, outWrite windows.Handle
 	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
 		return nil, nil, err
@@ -43,7 +43,7 @@ func openDevice(size style.Size) (device, *os.File, error) {
 	}
 	var console windows.Handle
 	err := windows.CreatePseudoConsole(coord(size), inRead, outWrite, 0, &console)
-	// The console has its own handles of these ends, and the output only ends when no other is left.
+	// Close the console-side pipe ends now that ConPTY owns duplicates; otherwise output never hits EOF.
 	_, _ = windows.CloseHandle(inRead), windows.CloseHandle(outWrite)
 	if err != nil {
 		return nil, nil, errors.Join(err, windows.CloseHandle(inWrite), windows.CloseHandle(outRead))
@@ -70,20 +70,20 @@ func (c *conDevice) Write(p []byte) (int, error) {
 	return c.input.Write(p)
 }
 
-// setSize leaves out the size of a cell, which a pseudo-console does not have.
+// setSize resizes the pseudo-console; cell pixel dimensions are ignored because ConPTY has no cell-size API.
 func (c *conDevice) setSize(size style.Size, _ image.Point) error {
 	return windows.ResizePseudoConsole(c.console, coord(size))
 }
 
-// raw goes by the output, since a program outside of the console cannot read its mode: one that wants raw input turns
-// on some of the private modes that come with it, or hides the cursor.
+// raw infers raw-mode state from observed output sequences because external processes cannot
+// query a ConPTY's console mode directly.
 func (c *conDevice) raw() (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.modes) > 0, nil
 }
 
-// follow keeps track of the modes that the program turns on and off.
+// follow parses CSI private mode sequences from written output to track raw-mode indicators.
 func (c *conDevice) follow(written string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -102,7 +102,7 @@ func (c *conDevice) follow(written string) {
 			on := seq.Final == 'h'
 			switch mode {
 			case "25":
-				on = !on // The cursor shows unless the program hides it.
+				on = !on // Mode 25 (DECTCEM) is inverted: hiding the cursor (?25l) marks raw/TUI mode active.
 			case "1000", "1002", "1003", "1004", "1006", "1049", "2004", "9001":
 			default:
 				continue
@@ -117,7 +117,7 @@ func (c *conDevice) follow(written string) {
 	c.partial = rest
 }
 
-// hangUp closes the console while its output is still being read, since it waits for the last of that to be taken.
+// hangUp closes the ConPTY handle while the reader goroutine drains remaining output, preventing ClosePseudoConsole from deadlocking.
 func (c *conDevice) hangUp() {
 	windows.ClosePseudoConsole(c.console)
 }

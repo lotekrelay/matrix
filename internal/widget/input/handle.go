@@ -7,10 +7,10 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// mounted has the text field around its element, for a handle on that.
+// mounted provides the active [editor] to host handles via context.
 var mounted = state.NewContext[*editor](nil)
 
-// Caret is component.TextCaret, which converts to it.
+// Caret mirrors component.TextCaret for cross-package conversion.
 type Caret struct {
 	Line   int
 	Column int
@@ -19,7 +19,7 @@ type Caret struct {
 	Screen style.Rect
 }
 
-// CaretShape is what component.TextCaret looks like.
+// CaretShape constrains types structurally identical to [Caret] (such as component.TextCaret).
 type CaretShape interface {
 	~struct {
 		Line   int
@@ -30,7 +30,8 @@ type CaretShape interface {
 	}
 }
 
-// CaretFunc returns a function of the user that takes a component.TextCaret as one for a [Caret]. It is nil if fn is.
+// CaretFunc adapts a callback accepting a [CaretShape] type to accept [Caret].
+// It returns nil when fn is nil.
 func CaretFunc[C CaretShape](fn func(C)) func(Caret) {
 	if fn == nil {
 		return nil
@@ -38,35 +39,40 @@ func CaretFunc[C CaretShape](fn func(C)) func(Caret) {
 	return func(at Caret) { fn(C(at)) }
 }
 
-// do runs fn with the text field that h is the element of, on the goroutine that has the tree.
+// do runs fn with the [editor] mounted on h on the runtime tree goroutine.
 func do(h *element.Host, fn func(m *editor)) {
 	if m := h.Read(mounted); m != nil {
 		m.root.Do(func() { m.urgently(func() { fn(m) }) })
 	}
 }
 
-// CaretOf returns the caret of the text field that h is the element of. That of a nil h is zero.
+// CaretOf returns the current caret position of the text field mounted on h,
+// or the zero [Caret] if h is nil or unmounted.
 func CaretOf(h *element.Host) (at Caret) {
 	do(h, func(m *editor) { at = m.caret() })
 	return at
 }
 
-// Select selects the text between two bytes, and puts the caret at the second. A nil h does nothing.
+// Select sets the selection range from byte offset anchor to offset, placing
+// the caret at offset. It is a no-op if h is nil or unmounted.
 func Select(h *element.Host, anchor, offset int) {
 	do(h, func(m *editor) { m.act(func(e *edit.Editor) { e.Select(anchor, offset) }) })
 }
 
-// Insert puts content in place of what is selected, or at the caret. A nil h does nothing.
+// Insert replaces the current selection (or inserts at the caret) with content.
+// It is a no-op if h is nil or unmounted.
 func Insert(h *element.Host, content string) {
 	do(h, func(m *editor) { m.act(func(e *edit.Editor) { e.Insert(content) }) })
 }
 
-// Replace puts content in place of the bytes from start up to end. A nil h does nothing.
+// Replace replaces the byte range [start, end) with content.
+// It is a no-op if h is nil or unmounted.
 func Replace(h *element.Host, start, end int, content string) {
 	do(h, func(m *editor) { m.act(func(e *edit.Editor) { e.Replace(start, end, content) }) })
 }
 
-// caret returns where the caret is, also when that is not on the screen yet.
+// caret computes the current [Caret] from the live editor model, including its
+// clipped screen rectangle when laid out.
 func (m *editor) caret() Caret {
 	at := m.live.Caret()
 	caret := Caret{Line: at.Line, Column: at.Column, Offset: at.Offset, Anchor: at.Anchor}
@@ -78,8 +84,9 @@ func (m *editor) caret() Caret {
 	return caret
 }
 
-// tell reports the caret if it has moved since the last time. The text was laid out for the given size. If there is
-// another one by now, the next render is under way and will tell.
+// tell invokes OnCaretMove if the caret changed since the previous report.
+// It skips reporting if the viewport was resized since size was measured,
+// deferring to the pending re-render.
 func (m *editor) tell(size style.Size) {
 	if m.calls.moved == nil || size.Empty() || m.view.Current.Layout().Content.Size != size {
 		return

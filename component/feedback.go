@@ -7,33 +7,33 @@ import (
 	"github.com/lotekrelay/matrix/internal/widget"
 )
 
-// BadgeProps are the props of a [Badge].
+// BadgeProps configures a [Badge].
 type BadgeProps struct {
 	Props
-	Icon  Icon // Icon before the label.
-	Count int  // Number to show if there is no Label.
-	Max   int  // Highest number to show, with those above it as in "99+"; zero shows any.
+	Icon  Icon // Icon displayed before the label.
+	Count int  // Numeric count displayed when Label is empty.
+	Max   int  // Upper cap for Count before displaying a "+" suffix (for example, "99+"); zero means uncapped.
 }
 
-// Badge is a short label or a number in a capsule.
+// Badge renders a short label or count inside a pill capsule.
 func Badge(props BadgeProps) *element.Element {
 	return widget.Badge(widget.BadgeProps{
 		Props: widget.Props(props.Props), Icon: widget.Icon(props.Icon), Count: props.Count, Max: props.Max,
 	})
 }
 
-// ProgressProps are the props of a [Progress].
+// ProgressProps configures a [Progress] bar.
 type ProgressProps struct {
 	Props
-	Value         float64 // Progress so far, from 0 to Max.
-	Max           float64 // Value at which it is complete; zero is 1.
-	Buffer        float64 // Second value ahead of the first, such as what is loaded already.
-	Indeterminate bool    // Shows activity without saying how much is done.
-	ShowPercent   bool    // Shows the percentage after the bar.
-	SyncWindow    bool    // Shows it on the terminal's tab as well, as the [app.Status] of a window does.
+	Value         float64 // Current progress, from 0 to Max.
+	Max           float64 // Completion value; zero defaults to 1.
+	Buffer        float64 // Secondary buffered progress value ahead of Value.
+	Indeterminate bool    // Animates continuous activity without a known completion fraction.
+	ShowPercent   bool    // Displays the completion percentage after the bar.
+	SyncWindow    bool    // Mirrors progress to the terminal tab indicator via [app.Status].
 }
 
-// Progress is a bar that fills up as something gets done.
+// Progress renders a progress bar.
 func Progress(props ProgressProps) *element.Element {
 	return widget.Progress(widget.ProgressProps{
 		Props: widget.Props(props.Props), Value: props.Value, Max: props.Max, Buffer: props.Buffer,
@@ -41,13 +41,13 @@ func Progress(props ProgressProps) *element.Element {
 	})
 }
 
-// SpinnerFrames is an animation for a [Spinner].
+// SpinnerFrames defines the frame sequence and cadence for a [Spinner].
 type SpinnerFrames struct {
-	Glyphs []string      // Characters to show, one after the other.
-	Every  time.Duration // Time to show each; zero is 80ms.
+	Glyphs []string      // Frame strings cycled in order.
+	Every  time.Duration // Duration per frame; zero defaults to 80ms.
 }
 
-// Built-in animations.
+// Built-in spinner animations.
 var (
 	SpinnerDot      = SpinnerFrames{Glyphs: []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}}
 	SpinnerLine     = SpinnerFrames{Glyphs: []string{"|", "/", "-", "\\"}}
@@ -61,27 +61,27 @@ var (
 	SpinnerJump     = SpinnerFrames{Glyphs: []string{"⢄", "⢂", "⢁", "⡁", "⡈", "⡐", "⡠"}}
 )
 
-// SpinnerProps are the props of a [Spinner].
+// SpinnerProps configures a [Spinner].
 type SpinnerProps struct {
 	Props
-	Frames SpinnerFrames // Its animation; zero is [SpinnerDot].
+	Frames SpinnerFrames // Frame sequence to animate; zero defaults to [SpinnerDot].
 }
 
-// Spinner is a small animation that shows activity, with its Label beside it.
+// Spinner renders an animated activity indicator with an optional Label beside it.
 func Spinner(props SpinnerProps) *element.Element {
 	return widget.Spinner(widget.SpinnerProps{
 		Props: widget.Props(props.Props), Frames: widget.SpinnerFrames(props.Frames),
 	})
 }
 
-// LoadingMatrixProps are the props of a [LoadingMatrix].
+// LoadingMatrixProps configures a [LoadingMatrix].
 type LoadingMatrixProps struct {
 	Props
-	Size  int           // Tiles on each side; zero is 3.
-	Every time.Duration // Time between steps; zero is 50ms.
+	Size  int           // Grid width and height in tiles; zero defaults to 3.
+	Every time.Duration // Interval between animation steps; zero defaults to 50ms.
 }
 
-// LoadingMatrix shows activity as a wave across a square of tiles, with its Label below.
+// LoadingMatrix renders a wave animation across a square grid of tiles with an optional Label below.
 func LoadingMatrix(props LoadingMatrixProps) *element.Element {
 	return widget.LoadingMatrix(widget.LoadingMatrixProps{
 		Props: widget.Props(props.Props), Size: props.Size, Every: props.Every,

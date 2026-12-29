@@ -14,42 +14,44 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// Errors that [Run] and [Root.Run] return.
+// Sentinel errors returned by [Run] and [Root.Run].
 var (
-	ErrInterrupted = errors.New("app: interrupted")      // Ctrl+C or a signal has ended the program.
-	ErrPanic       = errors.New("app: program panicked") // The program has panicked. The terminal is restored.
+	ErrInterrupted = errors.New("app: interrupted")      // Stopped by Ctrl+C or a termination signal.
+	ErrPanic       = errors.New("app: program panicked") // Uncaught panic; the terminal has been restored.
 )
 
-// Options configures a [Root]. A field at its zero value has a default, and a nil *Options has all of them.
+// Options configures a [Root]. Zero-valued fields use defaults, and a nil
+// *Options uses all defaults.
 type Options struct {
-	WindowProps // The outermost [Window].
+	WindowProps // Default settings for the outermost [Window].
 
-	Theme style.Seed // What the theme grows from. If it has no Scheme, it follows the terminal between dark and light.
+	Theme style.Seed // Base theme seed; if Scheme is unset, follows the terminal light/dark preference.
 
-	Terminal     Terminal      // Terminal to run on. Nil is the one that the process was started from.
-	Size         style.Size    // Size to assume until the terminal reports one.
-	Env          []string      // Environment to learn about the terminal from. Nil is that of the process.
-	Capabilities *Capabilities // What the terminal can do. Nil finds out.
-	ColorProfile ColorProfile  // Colors that the terminal can show, whatever is found out.
-	ProbeTimeout time.Duration // Time for the terminal to answer what it can do. Zero is 120ms, and negative does not ask.
+	Terminal     Terminal      // Target terminal; nil uses the process controlling terminal.
+	Size         style.Size    // Initial size assumed until the terminal reports its dimensions.
+	Env          []string      // Environment variables used for capability detection; nil uses os.Environ.
+	Capabilities *Capabilities // Explicit terminal capabilities; nil triggers automatic detection and probing.
+	ColorProfile ColorProfile  // Overrides the detected terminal color profile when non-zero.
+	ProbeTimeout time.Duration // Timeout for terminal capability queries; 0 defaults to 120ms, negative disables probing.
 
-	FPS               int           // Most frames per second. Zero is 60.
-	TimeSlice         time.Duration // Time to render in the background before looking for input again.
-	Clock             Clock         // Clock to run on. Nil is that of the system.
-	SpatialNavigation bool          // Lets Alt and an arrow key move the focus in that direction.
-	IDPrefix          string        // Prefix for [state.UseID], for a process with several roots.
+	FPS               int           // Maximum frame rate; 0 defaults to 60.
+	TimeSlice         time.Duration // Time budget for background rendering before yielding to process input.
+	Clock             Clock         // Clock for timers and animations; nil uses the system clock.
+	SpatialNavigation bool          // Enables Alt+Arrow directional focus navigation.
+	IDPrefix          string        // Prefix for [state.UseID] to avoid collisions across multiple roots.
 
-	Filter func(event.Event) event.Event // Gets every event before the tree does, and returns the one to go on with, or nil for none.
+	Filter func(event.Event) event.Event // Intercepts every event before dispatch; returns the event to dispatch or nil to drop it.
 
-	// Called with errors. A nil OnUncaughtError prints the error once the terminal is restored.
+	// Error callbacks. If OnUncaughtError is nil, uncaught errors print after the terminal is restored.
 
-	OnCaughtError      func(err error, info element.ErrorInfo) // An ErrorBoundary has caught it.
-	OnUncaughtError    func(err error, info element.ErrorInfo) // Nothing has caught it, so the program ends.
-	OnRecoverableError func(err error, info element.ErrorInfo) // It was gone when the tree was rendered again.
-	Repanic            bool                                    // Panics again once the terminal is restored, instead of returning [ErrPanic].
+	OnCaughtError      func(err error, info element.ErrorInfo) // Called when an [element.ErrorBoundary] catches an error.
+	OnUncaughtError    func(err error, info element.ErrorInfo) // Called when an uncaught error terminates the application; if nil, prints after restoring the terminal.
+	OnRecoverableError func(err error, info element.ErrorInfo) // Called when a render error resolves on retry.
+	Repanic            bool                                    // Re-panics after restoring the terminal instead of returning [ErrPanic].
 }
 
-// Run shows node in the terminal, and returns when the program has quit or ctx has ended.
+// Run mounts node in the terminal and blocks until the application quits or ctx
+// is canceled.
 func Run(ctx context.Context, node element.Node, opts *Options) error {
 	r, err := CreateRoot(opts)
 	if err != nil {
@@ -59,12 +61,13 @@ func Run(ctx context.Context, node element.Node, opts *Options) error {
 	return r.Run(ctx)
 }
 
-// Root is an [App] for whoever starts it: with a tree to show, and a loop to run.
+// Root manages the lifecycle, component tree, and event loop of an [App].
 type Root struct {
 	App
 }
 
-// CreateRoot returns a root with nothing to show yet. [Run] does all that most programs need.
+// CreateRoot creates a new [Root] without an initial tree. Most callers should
+// use [Run] instead.
 func CreateRoot(opts *Options) (*Root, error) {
 	if opts == nil {
 		opts = new(Options)
@@ -89,48 +92,52 @@ func CreateRoot(opts *Options) (*Root, error) {
 	})}}, nil
 }
 
-// Render shows node, in place of what the root has shown before.
+// Render replaces the root's rendered component tree with node.
 func (r *Root) Render(node element.Node) {
 	r.rt.Render(node)
 }
 
-// Run handles input and draws until the program has quit or ctx has ended. A root can run only once.
+// Run starts the event and render loop until the application quits or ctx is
+// canceled. A Root can only be run once.
 func (r *Root) Run(ctx context.Context) error {
 	return r.rt.Run(ctx)
 }
 
-// Unmount ends the program, unmounts its components and restores the terminal.
+// Unmount stops the application, unmounts all components, and restores the
+// terminal.
 func (r *Root) Unmount() {
 	r.rt.Unmount()
 }
 
-// Dispatch handles ev as if it came from the terminal.
+// Dispatch injects ev into the event loop as if it came from the terminal.
 func (r *Root) Dispatch(ev event.Event) {
 	r.rt.Dispatch(ev)
 }
 
-// Screen returns a copy of what the terminal shows.
+// Screen returns a snapshot copy of the current terminal cell buffer.
 func (r *Root) Screen() *graphics.Buffer {
 	return r.rt.Screen()
 }
 
-// Image returns a picture of what the terminal shows, with cells of the given size in pixels.
+// Image renders the current screen into a [graphics.Framebuffer] using the
+// given pixel dimensions per cell.
 func (r *Root) Image(cell image.Point) *graphics.Framebuffer {
 	return r.rt.Image(cell)
 }
 
-// ReleaseTerminal stops reading input and puts the terminal back as it was before the program. Calling restore takes it
-// again.
+// ReleaseTerminal pauses input reading and restores the terminal to its prior
+// state. Call the returned restore function to resume.
 func (r *Root) ReleaseTerminal() (restore func() error, err error) {
 	return r.rt.Release()
 }
 
-// QueryCursorPosition asks the terminal which cell its cursor is in.
+// QueryCursorPosition queries the terminal for the current cursor cell
+// position.
 func (r *Root) QueryCursorPosition(ctx context.Context) (style.Point, error) {
 	return r.rt.CursorPosition(ctx)
 }
 
-// QueryCursorColor asks the terminal which color its cursor has.
+// QueryCursorColor queries the terminal for the current cursor color.
 func (r *Root) QueryCursorColor(ctx context.Context) (style.Color, error) {
 	return r.rt.CursorColor(ctx)
 }

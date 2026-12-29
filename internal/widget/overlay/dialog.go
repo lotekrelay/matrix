@@ -11,7 +11,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// DialogProps are the props of a component.Dialog.
+// DialogProps holds the properties for component.Dialog.
 type DialogProps struct {
 	widget.Props
 	widget.Parts
@@ -21,8 +21,9 @@ type DialogProps struct {
 	NoClose    bool
 }
 
-// Dialog is component.Dialog. The children scroll between the header and the footer if there is no room for all of
-// them. The ZIndex of its style is its place among the overlays.
+// Dialog implements component.Dialog. Children scroll between the header and
+// footer when content overflows, and Style.ZIndex controls stacking order among
+// overlays.
 func Dialog(p DialogProps, children ...element.Node) *element.Element {
 	return widget.Render("Dialog", p.Key, renderDialog, p, children...)
 }
@@ -30,8 +31,8 @@ func Dialog(p DialogProps, children ...element.Node) *element.Element {
 func renderDialog(c *state.Ctx, p DialogProps) element.Node {
 	binding := state.UseBinding(c, p.Open)
 	open := binding.Get() && !state.Use(c, around).leaving
-	shown := state.UseRef(c, false) // It is on the screen, or it is still on its way out.
-	still := state.UseRef(c, open)  // It was open from the start, so it is there at once.
+	shown := state.UseRef(c, false) // True while mounted or running the close slide animation.
+	still := state.UseRef(c, open)  // Skip the slide-in animation when initially mounted open.
 	_, gone := state.UseReducer(c, func(n, by int) int { return n + by }, 0)
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		shown.Current = open || shown.Current && p.Side != 0
@@ -51,13 +52,12 @@ func renderDialog(c *state.Ctx, p DialogProps) element.Node {
 	}, element.Children(c)...)
 }
 
-// sheet is the props of a dialog that is on the screen.
 type sheet struct {
 	DialogProps
 	open  bool
-	still bool   // It does not slide in.
-	close func() // Closes it.
-	gone  func() // Is called when it has slid out.
+	still bool // Skip the slide-in animation.
+	close func()
+	gone  func() // Invoked once the close animation finishes.
 }
 
 func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
@@ -74,7 +74,7 @@ func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
 		Surface: style.Surface{Material: surface.Material, Elevation: surface.Elevation, Shadow: style.On},
 		When: style.When{
 			style.MaxHeight(15): {Padding: style.Edges{Top: style.Zero, Bottom: style.Zero}},
-			// It has the focus only when nothing in it can, and then there is nothing to tell it from.
+			// Suppress the focus ring on the dialog border; the panel takes focus only when it has no focusable children.
 			style.FocusVisible: {Border: style.Border{Color: edge}},
 		},
 	}
@@ -112,17 +112,17 @@ func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
 	return widget.Render("Slide", "", renderSlide, of)
 }
 
-// arrived is the share of its way that a drawer has left when it counts as gone.
+// arrived is the spring progress threshold at which a closing drawer unmounts.
 const arrived = 0.02
 
-// slide is the props of a panel that comes out of its side of the screen, and goes back there. It renders for every
-// step of that, so that nothing around it and nothing in it has to.
+// slide holds props for the drawer slide wrapper. Isolating animation in its
+// own component avoids re-rendering the dialog or its children on every frame.
 type slide struct {
 	layer  layer
 	panel  widget.Props
 	inside element.Node
-	away   style.Point // How far it is from its place when it is out of the screen.
-	still  bool        // It begins at its place.
+	away   style.Point // Off-screen translation offset when fully closed.
+	still  bool        // Start at the resting position without animating in.
 	gone   func()
 }
 
@@ -157,9 +157,10 @@ func renderSlide(c *state.Ctx, p slide) element.Node {
 	return p.layer.element(widget.Host("Dialog", p.panel, p.inside))
 }
 
-// dock puts the panel to its side of the screen, and returns how far that is from where it is out of it. In that
-// direction it has a fixed size, so that nothing in it is laid out again on the way. Across it is as long as the
-// screen, unless it is in a corner.
+// dock positions a drawer against its configured screen edge and returns its
+// off-screen slide offset. It resolves a fixed size along the slide axis so
+// contents do not reflow during animation, and stretches across the perpendicular
+// axis unless docked to a corner.
 func (p *sheet) dock(look, box, veil *style.Style, screen style.Size) (away style.Point) {
 	const across, down = style.Left | style.Right, style.Top | style.Bottom
 	horizontal, corner := p.Side&across != 0, p.Side&across != 0 && p.Side&down != 0
@@ -200,7 +201,7 @@ func (p *sheet) dock(look, box, veil *style.Style, screen style.Size) (away styl
 	}
 	fit(box, style.Full, style.Full)
 
-	// It is flush with the sides of the screen, so it has an edge only where the page goes on.
+	// Flush drawers show a border only along the inward-facing edge.
 	look.Border = style.Border{Frame: style.FrameHairline, Sides: facing(p.Side)}
 	if box.Margin != (style.Edges{}) || veil.Padding != (style.Edges{}) || corner {
 		look.Border.Sides = across | down
@@ -208,7 +209,7 @@ func (p *sheet) dock(look, box, veil *style.Style, screen style.Size) (away styl
 	return away
 }
 
-// facing returns the side of a panel that faces the page if the panel is at side.
+// facing returns the inward-facing edge for a drawer docked at side.
 func facing(side style.Side) style.Side {
 	switch {
 	case side.Has(style.Left):
@@ -221,7 +222,7 @@ func facing(side style.Side) style.Side {
 	return style.Top
 }
 
-// cellsOf returns d in cells inside of a parent of the given length, or fallback if it leaves that open.
+// cellsOf resolves d against parent length in cells, returning fallback if d is unresolved.
 func cellsOf(d style.Dimension, parent, fallback int) int {
 	if n, ok := d.Resolve(parent); ok {
 		return n

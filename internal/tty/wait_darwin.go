@@ -6,8 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// waitReadable waits until in or wake can be read. It uses select, since poll on macOS does not wait for /dev/tty but
-// calls it invalid.
+// waitReadable blocks until in or wake is readable.
+// It uses select(2) because macOS poll(2) returns POLLNVAL for /dev/tty.
 func waitReadable(in, wake int) (readiness, error) {
 	if in < 0 || in >= unix.FD_SETSIZE || wake >= unix.FD_SETSIZE {
 		return pollReadable(in, wake)
@@ -29,7 +29,7 @@ func waitReadable(in, wake int) (readiness, error) {
 	}
 }
 
-// canRead reports whether fd can be read right now.
+// canRead reports whether fd is immediately readable without blocking.
 func canRead(fd int) bool {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {

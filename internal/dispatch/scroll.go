@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	notchRows    = 3 // Rows that a notch of the wheel scrolls.
-	notchColumns = 4 // Columns that it scrolls sideways.
+	notchRows    = 3 // Vertical cells scrolled per wheel notch.
+	notchColumns = 4 // Horizontal cells scrolled per wheel notch.
 )
 
-// Notches turns the Delta of ev from the notches that a terminal counts into cells. With Shift the wheel goes sideways.
+// Notches converts ev.Delta from terminal wheel notches into cells.
+// When Shift is held and ev.Delta.X is zero, vertical notches map to horizontal scrolling.
 func Notches(ev *event.WheelEvent) {
 	by := ev.Delta
 	if ev.Mod.Has(event.ModShift) && by.X == 0 {
@@ -21,14 +22,14 @@ func Notches(ev *event.WheelEvent) {
 	ev.Delta = style.Point{X: by.X * notchColumns, Y: by.Y * notchRows}
 }
 
-// page returns how many rows a page key scrolls n. One row stays in view for context.
+// page returns the vertical scroll step for PageUp/PageDown, keeping one row for context.
 func page(n *dom.Node) int { return max(1, n.Content().H-1) }
 
-// layOut brings the places and offsets of the nodes up to date with what was scrolled since the last layout.
+// layOut flushes pending scroll offsets into node geometry without moving any node.
 func (d *Dispatcher) layOut() { d.tree.ScrollBy(nil, style.Point{}) }
 
-// scrollAround scrolls the innermost node that can go that way, of n and those around it, by what the given function
-// returns for it. It reports whether there was one.
+// scrollAround scrolls the innermost ancestor of n (including n) that can move
+// using the delta returned by by, and reports whether scrolling occurred.
 func (d *Dispatcher) scrollAround(n *dom.Node, how manner, by func(n *dom.Node) style.Point) bool {
 	d.layOut()
 	for ; n != nil; n = n.Parent() {
@@ -39,7 +40,7 @@ func (d *Dispatcher) scrollAround(n *dom.Node, how manner, by func(n *dom.Node) 
 	return false
 }
 
-// scroll scrolls n by the given cells, or as far as it goes, and reports whether that moves anything.
+// scroll clamps and applies a scroll delta to n and reports whether its offset changed.
 func (d *Dispatcher) scroll(n *dom.Node, by style.Point, how manner) (moved bool) {
 	to, ok := scrolled(n, by)
 	if !ok {
@@ -52,7 +53,7 @@ func (d *Dispatcher) scroll(n *dom.Node, by style.Point, how manner) (moved bool
 	return moved
 }
 
-// scrolled returns the offset that n has after scrolling it by the given cells, and whether that is another one.
+// scrolled returns n's clamped scroll offset after applying delta by, and reports whether it changed.
 func scrolled(n *dom.Node, by style.Point) (to style.Point, ok bool) {
 	l := n.Layout()
 	to = style.Point{
@@ -62,9 +63,10 @@ func scrolled(n *dom.Node, by style.Point) (to style.Point, ok bool) {
 	return to, to != l.Scroll
 }
 
-// ScrollToward scrolls the innermost node around n, or n itself, that the cell lies past the edge of and that can go
-// that way, faster the further away it is. It is for a selection that is held past the edge, and to be called again
-// and again. It reports whether there is such a node. If dry is true that is all it does.
+// ScrollToward auto-scrolls the innermost scrollable ancestor of n (including n)
+// when cell lies past its content edge, scaling speed with distance from the edge.
+// Callers invoke it repeatedly while dragging a selection past an edge.
+// It reports whether a scrollable target exists; when dry is true it performs no scrolling.
 func (d *Dispatcher) ScrollToward(n *dom.Node, cell style.Point, dry bool) bool {
 	d.layOut()
 	screen := d.tree.Root().Bounds()
@@ -81,8 +83,9 @@ func (d *Dispatcher) ScrollToward(n *dom.Node, cell style.Point, dry bool) bool 
 	return false
 }
 
-// past returns how far at is outside of the range from lo up to hi, 4 at most. The mouse cannot leave the screen, so
-// its outermost cells count as past an edge that is there.
+// past returns the signed distance of at outside [lo, hi), clamped to [-4, 4].
+// Because the pointer cannot move past the screen boundary, cells at 0 or end-1
+// still trigger a 1-cell scroll.
 func past(at, lo, hi, end int) int {
 	switch {
 	case at < lo:
@@ -97,24 +100,24 @@ func past(at, lo, hi, end int) int {
 	return 0
 }
 
-// anchor is where the active node was when it was last looked at, counted from the outermost thing around it that
-// scrolls, as if nothing were scrolled. So it changes when the node moves or the room for it does, but not when the
-// user scrolls away from it.
+// anchor snapshots the active node's unscrolled position relative to its outermost
+// scroll ancestor, so layout or viewport changes trigger revealFocus while manual
+// scrolling away from the node does not.
 type anchor struct {
 	node  *dom.Node
 	place style.Rect
-	view  style.Size // The least room that anything around leaves.
+	view  style.Size // Minimum content dimensions across enclosing scroll containers.
 	caret style.Point
 }
 
-// revealFocus scrolls the active node into view, if the keyboard was used on it or if it has moved.
+// revealFocus scrolls the active node or its caret into view after keyboard focus or layout movement.
 func (d *Dispatcher) revealFocus() {
 	if d.active == nil || !d.active.Shown() || d.active.Bounds().Empty() {
 		d.anchor = anchor{}
 		return
 	}
 	if d.root.Next() == fiber.PriorityUrgent || d.tree.NeedsLayout() {
-		return // Where it is now is not where it is going to be.
+		return // Wait for pending urgent renders and layout to settle.
 	}
 	n := d.active
 	next, scrolls := anchorOf(n, d.tree.Root().Bounds().Size)
@@ -123,7 +126,7 @@ func (d *Dispatcher) revealFocus() {
 	if !scrolls {
 		return
 	}
-	// What the mouse has pressed must not move away from under it, but later on it is to stay in view.
+	// Do not scroll a newly mouse-focused node out from under the pointer, but track later moves.
 	settled := d.visible || prev.node == n
 	moved := false
 	switch same := prev.node == n && prev.place == next.place && prev.view == next.view; {
@@ -142,7 +145,7 @@ func (d *Dispatcher) revealFocus() {
 	}
 }
 
-// anchorOf returns the anchor of n on a screen of the given size, and whether anything around it scrolls.
+// anchorOf computes n's scroll-invariant anchor and reports whether n has any scroll ancestor.
 func anchorOf(n *dom.Node, screen style.Size) (a anchor, scrolls bool) {
 	a = anchor{node: n, place: n.Bounds(), view: screen}
 	if at := n.Attrs().CaretAt; at != nil {

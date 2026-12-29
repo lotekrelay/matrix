@@ -14,7 +14,7 @@ import (
 	"github.com/lotekrelay/matrix/text"
 )
 
-// CodeBlockProps are the props of a component.CodeBlock.
+// CodeBlockProps configures a [CodeBlock].
 type CodeBlockProps struct {
 	widget.Props
 	widget.Lines
@@ -23,7 +23,7 @@ type CodeBlockProps struct {
 	Header   element.Node
 }
 
-// CodeBlock is component.CodeBlock.
+// CodeBlock renders syntax-highlighted source code with an optional header, gutter, and line numbers.
 func CodeBlock(p CodeBlockProps) *element.Element {
 	return widget.Render("CodeBlock", p.Key, renderCodeBlock, p).Memo()
 }
@@ -58,7 +58,7 @@ func renderCodeBlock(c *state.Ctx, p CodeBlockProps) element.Node {
 	}
 	props := p.Dress(paperStyle(th, p.Surface)).As("code")
 	if props.Overflow == style.OverflowScroll {
-		// With the focus on it, the keys go through code that scrolls as they go through any other view.
+		// Forward scroll keys when focused so a scrollable code block navigates like other scroll views.
 		props.Ref = state.JoinRefs[*element.Host](props.Ref, host)
 		props.OnKeyDown = widget.Then(props.OnKeyDown, func(ev *event.KeyEvent) {
 			widget.ScrollKey(host.Current, ev, 0)
@@ -67,16 +67,15 @@ func renderCodeBlock(c *state.Ctx, p CodeBlockProps) element.Node {
 	return widget.Host("CodeBlock", props, header, body(th, lines))
 }
 
-// textStyle returns the style of the code itself.
 func (p *CodeBlockProps) textStyle() style.Style {
 	st := style.Style{TextWrap: cmp.Or(p.TextWrap, style.WrapNone), FlexGrow: 1, MinWidth: style.Zero}
 	if p.Overflow == style.OverflowScroll && !breaks(p.TextWrap) {
-		st.FlexShrink, st.MinWidth = style.Off, style.Auto // As wide as it is, to be scrolled to.
+		st.FlexShrink, st.MinWidth = style.Off, style.Auto // Preserve natural width for horizontal scrolling.
 	}
 	return st
 }
 
-// held returns the style of a column that stays at the left side while the code is scrolled sideways.
+// held pins st to the left edge during horizontal scrolling.
 func (p *CodeBlockProps) held(th *style.Theme, st style.Style) style.Style {
 	if p.Overflow == style.OverflowScroll {
 		st.Position, st.Left, st.ZIndex, st.BG = style.PositionSticky, style.Zero, 1, paperColor(th, &p.Style)
@@ -84,8 +83,8 @@ func (p *CodeBlockProps) held(th *style.Theme, st style.Style) style.Style {
 	return st
 }
 
-// whole returns the code as a single text, with the numbers of its lines in another one beside it. Any number of lines
-// is two elements, and what is selected of them is one text.
+// whole renders the code as a single rich-text element beside an optional line-number column.
+// Keeping the entire block in one element minimizes DOM nodes and keeps selection contiguous.
 func (p *CodeBlockProps) whole(th *style.Theme, lines [][]text.Span) element.Node {
 	var numbers element.Node
 	if p.LineNumbers {
@@ -105,7 +104,7 @@ func (p *CodeBlockProps) whole(th *style.Theme, lines [][]text.Span) element.Nod
 		numbers, widget.RichText(widget.Props{Style: p.textStyle()}, joinLines(lines)...))
 }
 
-// lineByLine returns the code as a grid with a row for each line, which can be of any height.
+// lineByLine renders the code as a grid with one row per line so wrapped lines align with gutters and line numbers.
 func (p *CodeBlockProps) lineByLine(th *style.Theme, lines [][]text.Span) element.Node {
 	grid := style.Style{Display: style.DisplayGrid, FlexShrink: style.Off}
 	if p.Gutter != nil {

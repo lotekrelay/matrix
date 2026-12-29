@@ -1,7 +1,8 @@
 package fiber
 
-// beforeViews tells the host which views go and which stay, if a commit of done is animated. It returns nil if not, or
-// if there are no views.
+// beforeViews collects exiting and staying view transitions and notifies the
+// host before an animated commit. It returns nil if the commit is not animated,
+// the root is static, or no view transitions are present.
 func (r *Root) beforeViews(finished *work, done lanes, types []string) *Views {
 	current := r.fiber.current
 	if !done.within(animatedLanes) || r.config.Static || (current.childFlags|finished.childFlags)&flagView == 0 {
@@ -28,7 +29,8 @@ func (r *Root) beforeViews(finished *work, done lanes, types []string) *Views {
 	return v
 }
 
-// afterViews tells the host what has become of the views, after the commit.
+// afterViews populates entering, outermost, and mutated flags after commit,
+// notifies the host, and clears per-commit view state.
 func (r *Root) afterViews(v *Views) {
 	if v == nil {
 		return
@@ -54,7 +56,8 @@ func (r *Root) afterViews(v *Views) {
 	}
 }
 
-// outermost reports whether the instance or view around f does not do what f does, as is tells.
+// outermost reports whether the nearest enclosing host instance, portal, or
+// view transition fails predicate is.
 func (r *Root) outermost(f *Fiber, is func(f *Fiber) bool) bool {
 	for p := f.parent; p != nil; p = p.parent {
 		switch p.kind {
@@ -65,7 +68,7 @@ func (r *Root) outermost(f *Fiber, is func(f *Fiber) bool) bool {
 	return true
 }
 
-// appeared reports whether the commit that is going on has brought f to the screen.
+// appeared reports whether f or any of its ancestors was mounted or unhidden in the current pass.
 func (r *Root) appeared(f *Fiber) bool {
 	for ; f != nil; f = f.parent {
 		if f.mountedIn == r.pass || f.shownIn == r.pass {
@@ -75,7 +78,7 @@ func (r *Root) appeared(f *Fiber) bool {
 	return false
 }
 
-// walkViews calls visit for every view transition in w that is not hidden, from the outside in.
+// walkViews visits every visible [KindViewTransition] work node in w in pre-order.
 func walkViews(w *work, visit func(w *work)) {
 	if w.hidden {
 		return

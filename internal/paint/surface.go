@@ -8,51 +8,50 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// shadowAlpha is how much of its color a shadow lays over what is under it, if the color does not say so.
+// shadowAlpha is the default opacity applied to opaque shadow colors.
 const shadowAlpha = 0.65
 
-// textContrast is the contrast by WCAG that the text on a surface has at the least.
+// textContrast is the minimum WCAG contrast ratio enforced for text on custom backgrounds.
 const textContrast = 4.5
 
-// surface is what a node or an [Overlay] is made of, with everything settled that its colors depend on. They are ready,
-// see [tones].
+// surface holds the resolved colors and geometry for painting a node or [Overlay].
+// All color fields are resolved via [tones].
 type surface struct {
 	bounds style.Rect
 	style  *style.Style
 	theme  *style.Theme
 	state  style.State
-	clip   style.Rect // What everything around it leaves of the screen.
+	clip   style.Rect // Ancestor clip bounds on screen.
 	dark   bool
-	data   *nodeData // Where to keep what takes work to draw, or nil.
+	data   *nodeData // Per-node cache storage, or nil for overlays.
 
 	rim   rim
-	fill  style.Color // What it is filled with, or none. It may let what is behind through.
-	veils bool        // It has no material: what is behind shows through its fill as it is, and not only in color.
+	fill  style.Color // Resolved surface fill color, or [style.NoColor]; may be translucent.
+	veils bool        // True for plain surfaces whose translucent fill tints underlying content directly.
 
-	line  style.Color    // Color of the border,
-	lines [4]style.Color // and of its sides, where they differ from that.
-	lined bool           // The style has a say in the color of the border.
+	line  style.Color    // Base border color.
+	lines [4]style.Color // Per-side border color overrides.
+	lined bool           // True when the style explicitly specifies a border color.
 
-	ink   style.Color // Text on it,
-	outer style.Color // and around it.
+	ink   style.Color // Foreground color inside the surface.
+	outer style.Color // Inherited foreground color outside the surface.
 
-	// What only a picture of it shows, see [brush.isPictured].
-
+	// Pixel Mode fields; see [brush.isPictured].
 	pictured bool
-	ground   style.Color // What is behind it.
-	cast     style.Color // Color that its style gives the shadow, or none.
-	level    float64     // Its elevation, in between two of them on its way through a transition.
+	ground   style.Color // Resolved backdrop color behind the surface.
+	cast     style.Color // Style shadow color override, or [style.NoColor].
+	level    float64     // Interpolated elevation during transitions.
 }
 
-// around is what a node takes from those that it is in.
+// around holds inherited foreground and backdrop colors from ancestor nodes.
 type around struct {
-	fg     style.Color // Color of text, or none for that of the theme.
-	ground style.Color // What the fills behind it come to, which is opaque or none.
-	onPage bool        // There are none but the page, so that is what counts as ground: see brush.behindOf.
+	fg     style.Color // Inherited text color, or [style.NoColor] to use the theme default.
+	ground style.Color // Composited opaque backdrop from ancestor fills, or [style.NoColor].
+	onPage bool        // True when no ancestor has a fill, deferring to brush.pageNow via [brush.behindOf].
 }
 
-// behindOf returns what is behind a node inside of in. A fill that covers all of the screen, such as the veil of a
-// dialog, changes that for what is painted later.
+// behindOf returns the effective backdrop color for in. Full-screen fills such
+// as dialog backdrops update brush.pageNow for subsequent elements.
 func (b *brush) behindOf(in around) style.Color {
 	if in.onPage {
 		return b.pageNow
@@ -60,10 +59,10 @@ func (b *brush) behindOf(in around) style.Color {
 	return in.ground
 }
 
-// isDark reports whether colors that depend on a scheme are dark under theme.
+// isDark reports whether theme resolves scheme-adaptive colors in dark mode.
 func isDark(theme *style.Theme) bool { return theme == nil || theme.Scheme != style.Light }
 
-// textColor returns the color of text that is given none, in a node inside of in.
+// textColor returns the default text foreground color for in under theme.
 func textColor(in around, theme *style.Theme) style.Color {
 	if in.fg == style.NoColor && theme != nil {
 		return theme.FG
@@ -73,7 +72,8 @@ func textColor(in around, theme *style.Theme) style.Color {
 
 func hasMaterial(s *style.Style) bool { return s.Material > style.Plain }
 
-// inkOf returns the color of the text on a surface with the colors c, or none if it does not have one of its own.
+// inkOf resolves the text foreground color for a surface, adjusting theme ink for
+// contrast when a custom background overrides the surface fill.
 func (b *brush) inkOf(c *dom.Colors, s *style.Style, state style.State, in around, dark bool) style.Color {
 	if c.FG != style.NoColor || c.Ink == style.NoColor {
 		return c.FG
@@ -81,7 +81,7 @@ func (b *brush) inkOf(c *dom.Colors, s *style.Style, state style.State, in aroun
 	if c.BG == style.NoColor || state.Has(style.Disabled) || s.Material == style.Skeleton {
 		return c.Ink
 	}
-	// The theme has the ink for its own fill. It takes another one to read on this background.
+	// Theme ink targets the theme fill; adjust it for legibility over a custom background.
 	ground := b.over(b.ground(c.Fill, dark), b.behindOf(in), b.bg)
 	ground = b.over(b.ground(c.BG, dark), ground, b.bg)
 	if ground == style.NoColor || ground == style.DefaultColor {
@@ -90,7 +90,7 @@ func (b *brush) inkOf(c *dom.Colors, s *style.Style, state style.State, in aroun
 	return style.Color(chroma.Legible(uint64(b.ink(c.Ink, dark)), uint64(ground), textContrast))
 }
 
-// lineOf returns the color of the border of a box with the colors c.
+// lineOf resolves the border color from c, theme, and interaction state.
 func lineOf(c *dom.Colors, theme *style.Theme, state style.State) style.Color {
 	switch {
 	case c.Border != style.NoColor:
@@ -105,18 +105,18 @@ func lineOf(c *dom.Colors, theme *style.Theme, state style.State) style.Color {
 	return theme.Border
 }
 
-// paints is what the colors of a surface come from.
+// paints holds the input style and color transition endpoints for resolving a [surface].
 type paints struct {
 	style *style.Style
 	theme *style.Theme
 	state style.State
 
-	colors dom.Colors // Where it is going,
-	from   dom.Colors // and where it comes from,
-	at     float64    // if this is less than 1.
+	colors dom.Colors // Target colors.
+	from   dom.Colors // Starting colors when at < 1.
+	at     float64    // Transition progress in [0, 1].
 }
 
-// settle puts the colors of p into s, and returns what the content of the surface takes from it.
+// settle populates s from p and in, returning the inherited [around] context for descendants.
 func (b *brush) settle(s *surface, p *paints, in around) (inside around) {
 	st, dark := p.style, isDark(p.theme)
 	s.style, s.theme, s.state, s.dark = st, p.theme, p.state, dark
@@ -141,7 +141,7 @@ func (b *brush) settle(s *surface, p *paints, in around) (inside around) {
 		if c.FG == style.NoColor {
 			c.FG = s.outer
 		}
-		for i := range c.Borders { // A side without a color of its own has that of the border.
+		for i := range c.Borders { // Fill missing per-side endpoints with the base border color before interpolating.
 			if from.Borders[i] == style.NoColor && c.Borders[i] != style.NoColor {
 				from.Borders[i] = from.Border
 			} else if c.Borders[i] == style.NoColor && from.Borders[i] != style.NoColor {
@@ -182,10 +182,11 @@ func (b *brush) settle(s *surface, p *paints, in around) (inside around) {
 	return inside
 }
 
-// shadowOf returns the color that a shadow lays over what is under it: c, or that of the theme if c is none.
+// shadowOf resolves the translucent shadow color from c or theme.
 //
-// The theme has its color for a shadow on the page. As it is, that would brighten what is darker than the page, such as
-// what is under the veil of a dialog. So it becomes as much black as comes to the same on the page.
+// Theme shadows are converted to an equivalent alpha of black that produces the
+// same darkening on the page background, preventing shadows from brightening
+// darker underlying surfaces (such as dimmed dialog backdrops).
 func (b *brush) shadowOf(c style.Color, theme *style.Theme, dark bool) style.Color {
 	if c != style.NoColor {
 		if c = b.ground(c, dark); isOpaque(c) {
@@ -205,8 +206,8 @@ func (b *brush) shadowOf(c style.Color, theme *style.Theme, dark bool) style.Col
 	return style.Black.Alpha(alpha)
 }
 
-// drawSurface draws s: the fill and the border. In cells, that is all that a surface is in Text Mode, where what it is
-// filled with sets it apart, and nothing stands in for a shadow. What is on it is drawn afterwards.
+// drawSurface renders s's fill and border, delegating to Pixel Mode images when
+// enabled. In Text Mode, surfaces render only fill and border without shadows.
 func (b *brush) drawSurface(s *surface) {
 	if s.bounds.Empty() {
 		return
@@ -219,7 +220,7 @@ func (b *brush) drawSurface(s *surface) {
 	b.drawBorder(s)
 }
 
-// drawFill fills s, but for those cells of the rim that show what is behind it.
+// drawFill paints s's fill, skipping border cells whose exterior reveals the backdrop.
 func (b *brush) drawFill(s *surface) {
 	if s.fill == style.NoColor || s.bounds.Intersect(b.clip).Empty() {
 		return
@@ -238,7 +239,7 @@ func (b *brush) drawFill(s *surface) {
 			lay(style.Rect{Point: style.Point{X: x, Y: y}, Size: style.Size{W: w, H: h}}, s.fill)
 		}
 	}
-	// The corners, the sides between them, and the middle are alike in all of their cells.
+	// Partition into a 3x3 grid (corners, edges, interior) where each patch shares one rim state.
 	xs := [...][2]int{{r.X, 1}, {r.X + 1, r.W - 2}, {r.Right() - 1, min(r.W-1, 1)}}
 	ys := [...][2]int{{r.Y, 1}, {r.Y + 1, r.H - 2}, {r.Bottom() - 1, min(r.H-1, 1)}}
 	for _, y := range ys {

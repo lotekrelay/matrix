@@ -1,24 +1,28 @@
-// Package widget is what the components of package component are made of. The public package declares the props and
-// hands them over in a single statement. Everything else happens here, and in the packages below for families of
-// components.
+// Package widget implements the shared internals for the public component package.
+// Package component defines the public props and delegates rendering here and to
+// sibling subpackages for component families.
 //
-// It cannot name the types of package component, so it has its own for each of them. A type whose fields are all of
-// packages below has the same fields here, and one converts to the other: Props(props.Props). Where a field is of a
-// type of package component, a constraint such as [ItemShape] tells what it looks like. What embeds another type of
-// package component is put together field by field.
+// Because widget cannot import component without creating a cycle, it defines
+// mirror types for component's structs. Types whose fields come only from lower
+// packages share identical layouts and convert directly (for example,
+// Props(props.Props)). Types that reference component types use structural
+// constraints such as [ItemShape], and types that embed other component types
+// are copied field by field.
 //
 // # Elements
 //
-// [Host], [HostWith], [Text], [RichText] and [Drawing] make elements on the screen. [Render] makes one of a component
-// of this package, with its name and its key.
+// [Host], [HostWith], [Text], [RichText], and [Drawing] construct host elements.
+// [Render] constructs a component element with an explicit name and key.
 //
-// # Looks
+// # Styles
 //
-// How a control shows its states is decided in one place: [ButtonStyle] for what is pressed, [WellStyle] for what is
-// typed into, [RowStyle] for one of many, and [CardStyle] for panels. They are styles with conditions, so the runtime
-// restyles a control under the mouse without rendering it. [Dress] puts the style of the caller over them.
+// Shared control styles centralize interactive states: [ButtonStyle] for buttons,
+// [WellStyle] for input wells, [RowStyle] for selectable rows, and [CardStyle]
+// for panels. Each uses conditional styles so the runtime updates hover, focus,
+// and pressed states without re-rendering. [Dress] layers caller styles on top.
 //
 // # Fields
 //
-// [UseField] is all that form controls have in common: the value, what is wrong with it, and the [Form] around.
+// [UseField] handles shared form-control behavior: value binding, validation,
+// error display, and registration with an enclosing [Form].
 package widget

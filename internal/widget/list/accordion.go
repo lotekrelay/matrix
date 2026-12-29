@@ -10,7 +10,7 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// AccordionProps are the props of a component.Accordion.
+// AccordionProps holds the properties for component.Accordion.
 type AccordionProps struct {
 	widget.Props
 	Panels   []Panel
@@ -18,7 +18,7 @@ type AccordionProps struct {
 	Multiple bool
 }
 
-// Accordion is component.Accordion.
+// Accordion implements component.Accordion.
 func Accordion(p AccordionProps) *element.Element {
 	return widget.Render("Accordion", p.Key, renderAccordion, p)
 }
@@ -76,16 +76,15 @@ func renderAccordion(c *state.Ctx, p AccordionProps) element.Node {
 		mark := widget.QuietIn(th, o.Disabled)
 		var content element.Node
 		if open {
-			indent := widget.Spaced(th, 1, 1, 2) + 2 // In line with the label.
+			indent := widget.Spaced(th, 1, 1, 2) + 2 // Align with the heading label.
 			content = widget.Host("Content", widget.Props{Role: "region", Label: o.Label, Style: style.Style{
 				Padding: style.Edges{
 					Left: style.Cells(indent), Right: 1,
 					Top: style.Cells(widget.Spaced(th, 0, 1, 1)), Bottom: style.Cells(widget.Spaced(th, 0, 1, 1)),
 				},
-				MinHeight: style.Zero, Overflow: style.OverflowHidden, // Where there is no room, the headings stay.
+				MinHeight: style.Zero, Overflow: style.OverflowHidden, // Shrink content before squeezing headings.
 			}}, o.Content)
 		}
-		// A thin line parts two sections, as on a page, where there is a row for it.
 		section := style.Style{MinHeight: 1}
 		if i < len(p.Panels)-1 && th.Density != style.Compact {
 			section.Border = style.Border{Frame: style.FrameSingle, Sides: style.Bottom, Color: th.Border}
@@ -97,8 +96,6 @@ func renderAccordion(c *state.Ctx, p AccordionProps) element.Node {
 	return widget.Host("Accordion", p.Dress(style.Style{}), sections...)
 }
 
-// sectionStyle returns how the heading of a section looks: a line of the page that lights up under the mouse, and has
-// the color of a selection while it has the focus.
 func sectionStyle(th *style.Theme, band style.Color) style.Style {
 	return style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1, Height: 1, FlexShrink: style.Off,

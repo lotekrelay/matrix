@@ -191,6 +191,7 @@ func (p *shownStack) rest(c *state.Ctx, th *style.Theme, count int) element.Node
 	}}
 	props.OnClick = func(*event.MouseEvent) { p.toaster.show(true, "") }
 	label := words.MoreNotifications(count) + separator + words.ClickToView
+	props.Label = label
 	return widget.Host("More", props, widget.Line(label, style.Ink{}))
 }
 

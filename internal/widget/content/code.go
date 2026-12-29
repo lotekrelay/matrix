@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/lotekrelay/matrix/element"
+	"github.com/lotekrelay/matrix/event"
 	"github.com/lotekrelay/matrix/internal/widget"
 	"github.com/lotekrelay/matrix/state"
 	"github.com/lotekrelay/matrix/style"
@@ -29,6 +30,7 @@ func CodeBlock(p CodeBlockProps) *element.Element {
 
 func renderCodeBlock(c *state.Ctx, p CodeBlockProps) element.Node {
 	th := widget.UseTheme(c)
+	host := state.UseRef[*element.Host](c, nil)
 	lines := state.UseMemo(c, func() [][]text.Span {
 		code := strings.TrimSuffix(strings.TrimSuffix(p.Code, "\n"), "\r")
 		return text.Highlight(code, p.Language, *th)
@@ -54,7 +56,15 @@ func renderCodeBlock(c *state.Ctx, p CodeBlockProps) element.Node {
 	if p.Gutter != nil || p.LineNumbers && breaks(p.TextWrap) {
 		body = p.lineByLine
 	}
-	return widget.Host("CodeBlock", p.Dress(paperStyle(th, p.Surface)).As("code"), header, body(th, lines))
+	props := p.Dress(paperStyle(th, p.Surface)).As("code")
+	if props.Overflow == style.OverflowScroll {
+		// With the focus on it, the keys go through code that scrolls as they go through any other view.
+		props.Ref = state.JoinRefs[*element.Host](props.Ref, host)
+		props.OnKeyDown = widget.Then(props.OnKeyDown, func(ev *event.KeyEvent) {
+			widget.ScrollKey(host.Current, ev, 0)
+		})
+	}
+	return widget.Host("CodeBlock", props, header, body(th, lines))
 }
 
 // textStyle returns the style of the code itself.

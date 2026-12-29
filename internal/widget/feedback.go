@@ -37,8 +37,8 @@ func Badge(p BadgeProps) *element.Element {
 		label = icon
 	}
 	props := p.Dress(style.Style{
-		Surface: style.Surface{Material: style.Tint}, Padding: style.XY(1, 0), FlexShrink: style.Off,
-		TextWrap: style.WrapTruncate, TextAlign: style.Center, Ink: style.Ink{Attrs: style.Bold},
+		Surface: style.Surface{Material: style.Tint, Tone: style.Primary}, Padding: style.XY(1, 0),
+		FlexShrink: style.Off, TextWrap: style.WrapTruncate, TextAlign: style.Center, Ink: style.Ink{Attrs: style.Bold},
 	})
 	return RichText(props, text.Span{Text: label})
 }

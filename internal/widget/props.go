@@ -16,9 +16,10 @@ type Props struct {
 	ID  string
 	Ref state.Ref[*element.Host]
 
-	Label   string
-	Role    string
-	Tooltip string
+	Label    string
+	Role     string
+	Tooltip  string
+	Shortcut string
 
 	State    style.State
 	Disabled bool
@@ -76,7 +77,7 @@ func hostOf(n *dom.Node) *element.Host { return n.Shell().(*element.Host) }
 func newHost(kind dom.Kind, tag string, p *Props) *host {
 	h := &host{style: p.Style, listeners: p.Listeners, key: p.Key, ref: p.Ref}
 	h.attrs = dom.Attrs{
-		Kind: kind, Tag: tag, ID: p.ID, Label: p.Label, Role: p.Role, Tooltip: p.Tooltip,
+		Kind: kind, Tag: tag, ID: p.ID, Label: p.Label, Role: p.Role, Tooltip: p.Tooltip, Shortcut: p.Shortcut,
 		State: p.State | style.Disabled.If(p.Disabled), Focusable: p.Focusable, AutoFocus: p.AutoFocus,
 		FocusTrap: p.FocusTrap, TabIndex: p.TabIndex, CaretAt: p.CaretAt, Drag: p.Drag,
 		Style: &h.style, Listeners: &h.listeners,

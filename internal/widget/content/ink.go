@@ -72,6 +72,8 @@ func joinLines(lines [][]text.Span) []text.Span {
 func breaks(wrap style.TextWrap) bool { return wrap == style.WrapWord || wrap == style.WrapChar }
 
 // paperStyle returns how a surface looks that code is on: sunk into the page, and without any reaction to the mouse.
+// It begins and ends half a row in, as a block of code on a page has space around it. Where space is short, it is the
+// lines of the code alone.
 func paperStyle(th *style.Theme, s style.Surface) style.Style {
 	if s.Material == style.MaterialAuto {
 		s.Material = style.Panel
@@ -79,10 +81,14 @@ func paperStyle(th *style.Theme, s style.Surface) style.Style {
 	if s.Elevation == 0 {
 		s.Elevation = -1
 	}
-	return style.Style{
+	look := style.Style{
 		Surface: s, When: widget.Still(th, s), Overflow: style.OverflowHidden,
-		Padding: style.XY(widget.Spaced(th, 1, 2, 2), widget.Spaced(th, 0, 0, 1)),
+		Padding: style.XY(1, widget.Spaced(th, 0, 0, 1)), Border: style.Border{Frame: style.FramePad},
 	}
+	if th.Density == style.Compact || s.Material == style.Plain {
+		look.Border = style.Border{}
+	}
+	return look
 }
 
 // paperColor returns what the surface of a component is filled with whose own style is given.
@@ -97,12 +103,9 @@ func paperColor(th *style.Theme, own *style.Style) style.Color {
 // numberInk returns the ink of line numbers.
 func numberInk(th *style.Theme) style.Ink { return style.Ink{FG: th.FGDisabled} }
 
-// rail returns the style of a column that has a line at its right side, and stands before text.
-func rail(th *style.Theme) style.Style {
-	return style.Style{
-		FlexShrink: style.Off, Padding: style.Edges{Right: 1}, Margin: style.Edges{Right: 1}, Ornament: style.On,
-		Border: style.Border{Frame: style.FrameSingle, Sides: style.Right, Color: th.Border},
-	}
+// rail returns the style of a column that stands before text, and keeps off it by its space alone.
+func rail(*style.Theme) style.Style {
+	return style.Style{FlexShrink: style.Off, Padding: style.Edges{Right: 2}, Ornament: style.On}
 }
 
 // digits returns how many characters the decimal n has.

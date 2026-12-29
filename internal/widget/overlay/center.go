@@ -254,6 +254,9 @@ func renderToastTrigger(c *state.Ctx, p widget.ButtonProps) element.Node {
 		}
 		return u
 	}))
+	if p.Label == "" {
+		p.Name = cmp.Or(p.Tooltip, widget.UseWords(c).Notifications)
+	}
 	icon := widget.Icon("○")
 	if news.count > 0 {
 		icon = "●"

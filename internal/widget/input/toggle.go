@@ -1,6 +1,8 @@
 package input
 
 import (
+	"cmp"
+
 	"github.com/lotekrelay/matrix/element"
 	"github.com/lotekrelay/matrix/event"
 	"github.com/lotekrelay/matrix/internal/widget"
@@ -43,8 +45,18 @@ func useToggle(c *state.Ctx, p *ToggleProps) widget.Control[bool] {
 	return k
 }
 
+// useKeyed reports whether the control has the focus from the keyboard, for what shows that inside of it.
+func useKeyed(c *state.Ctx, k *widget.Control[bool]) bool {
+	host := state.UseRef[*element.Host](c, nil)
+	k.Ref = state.JoinRefs[*element.Host](k.Ref, host)
+	return state.Use(c, state.Select(element.WatchState(host), func(s style.State) bool {
+		return s.Has(style.FocusVisible)
+	}))
+}
+
 func renderCheckbox(c *state.Ctx, p ToggleProps) element.Node {
 	k := useToggle(c, &p)
+	keyed := useKeyed(c, &k)
 	mark := " "
 	switch {
 	case k.State.Has(style.Mixed):
@@ -52,11 +64,12 @@ func renderCheckbox(c *state.Ctx, p ToggleProps) element.Node {
 	case k.State.Has(style.Selected):
 		mark = widget.IconCheck.Glyph()
 	}
-	return beside(&k, &p, "Checkbox", "checkbox", mark)
+	return beside(&k, &p, keyed, "Checkbox", "checkbox", true, mark)
 }
 
 func renderSwitch(c *state.Ctx, p ToggleProps) element.Node {
 	k := useToggle(c, &p)
+	keyed := useKeyed(c, &k)
 	knob := "○  "
 	switch {
 	case k.State.Has(style.Mixed):
@@ -64,7 +77,7 @@ func renderSwitch(c *state.Ctx, p ToggleProps) element.Node {
 	case k.State.Has(style.Selected):
 		knob = "  ●"
 	}
-	return beside(&k, &p, "Switch", "switch", knob)
+	return beside(&k, &p, keyed, "Switch", "switch", false, knob)
 }
 
 func renderToggle(c *state.Ctx, p ToggleProps) element.Node {
@@ -72,23 +85,23 @@ func renderToggle(c *state.Ctx, p ToggleProps) element.Node {
 	return k.FrameBare(widget.Button(widget.ButtonProps{Props: k.Props, Icon: p.Icon}))
 }
 
-// beside returns a control that is a small box with content, and its label beside it. The box is filled if the value is
-// on, or part of what it stands for is. The lines at its sides show where it is without colors.
-func beside(k *widget.Control[bool], p *ToggleProps, tag, role, content string) *element.Element {
+// beside returns a control that is a small box with content, and its label beside it. If it is not boxed, it is a track
+// with a knob in place of the box.
+//
+// If the control is keyed, its box takes the accent: the focus is on the box, as on a page, and the label stays as it
+// is.
+func beside(
+	k *widget.Control[bool], p *ToggleProps, keyed bool, tag, role string, boxed bool, content string,
+) *element.Element {
 	th := k.Theme
-	box := style.Surface{Material: style.Tint, Tone: style.Neutral, Elevation: -1}
-	ink := style.Ink{}
-	if k.State&(style.Selected|style.Mixed) != 0 {
-		box = style.Surface{Material: style.Solid, Tone: p.Tone}
-		if box.Tone <= style.Neutral {
-			box.Tone = style.Primary
-		}
-		ink.Attrs = style.Bold
+	indicator := drawnBox(k, p, keyed, content)
+	switch {
+	case th.Render == style.PixelMode:
+	case !boxed:
+		indicator = writtenTrack(k, p, keyed)
+	default:
+		indicator = writtenBox(k, p, keyed)
 	}
-	indicator := widget.Host("Box", widget.Props{State: k.State & style.Invalid, Style: style.Style{
-		Surface: box, Border: style.Border{Frame: style.FrameHairline, Sides: style.Left | style.Right},
-		Height: 1, FlexShrink: style.Off,
-	}}, widget.Fixed(content, ink))
 
 	var icon, label, must element.Node
 	if p.Icon != "" {
@@ -101,18 +114,49 @@ func beside(k *widget.Control[bool], p *ToggleProps, tag, role, content string) 
 		must = widget.Fixed("*", style.Ink{FG: th.Danger})
 	}
 
-	accent := widget.Accent(th, p.Tone, style.Primary)
 	props := k.Props.Dress(style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1, AlignSelf: style.Start, MaxWidth: style.Full,
-		MouseShape: style.MouseShapePointer, Border: style.Border{Frame: style.FrameHidden, Sides: style.Left},
+		MouseShape: style.MouseShapePointer,
 		When: style.When{
-			style.Hovered: {Ink: style.Ink{FG: th.FGHighlight}},
-			style.FocusVisible: {
-				Ink: style.Ink{FG: accent}, Border: style.Border{Frame: style.FrameBar, Color: accent},
-			},
+			style.Hovered:  {Ink: style.Ink{FG: th.FGHighlight}},
 			style.Disabled: {Ink: style.Ink{FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed},
 		},
 	}).As(role)
-	props.Focusable = true
+	props.Focusable, props.Label = true, cmp.Or(p.Label, p.Tooltip)
 	return k.FrameBare(widget.Host(tag, props, indicator, icon, label, must))
+}
+
+// writtenBox returns the box of a checkbox in Text Mode, see [widget.CheckBox].
+func writtenBox(k *widget.Control[bool], p *ToggleProps, keyed bool) *element.Element {
+	sign := widget.SignOff
+	switch {
+	case k.State.Has(style.Mixed):
+		sign = widget.SignMixed
+	case k.State.Has(style.Selected):
+		sign = widget.SignOn
+	}
+	return widget.CheckBox(k.Theme, p.Tone, sign, k.State&style.Invalid|style.FocusVisible.If(keyed))
+}
+
+// writtenTrack returns a switch in Text Mode, see [widget.SwitchTrack].
+func writtenTrack(k *widget.Control[bool], p *ToggleProps, keyed bool) *element.Element {
+	return widget.SwitchTrack(k.Theme, p.Tone, k.State|style.FocusVisible.If(keyed))
+}
+
+// drawnBox returns the box of a control in Pixel Mode. It is filled if the value is on, or part of what it stands for
+// is.
+func drawnBox(k *widget.Control[bool], p *ToggleProps, keyed bool, content string) *element.Element {
+	box := style.Surface{Material: style.Tint, Tone: style.Neutral, Elevation: -1}
+	ink := style.Ink{}
+	if k.State&(style.Selected|style.Mixed) != 0 {
+		box = style.Surface{Material: style.Solid, Tone: p.Tone}
+		if box.Tone <= style.Neutral {
+			box.Tone = style.Primary
+		}
+		ink.Attrs = style.Bold
+	}
+	return widget.Host("Box", widget.Props{State: k.State&style.Invalid | style.FocusVisible.If(keyed), Style: style.Style{
+		Surface: box, Border: style.Border{Frame: style.FrameHairline, Sides: style.Left | style.Right},
+		Height: 1, FlexShrink: style.Off,
+	}}, widget.Fixed(content, ink))
 }

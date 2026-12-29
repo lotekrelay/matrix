@@ -29,9 +29,10 @@ type Attrs struct {
 	Tag  string // Name of the component, such as "Box".
 	ID   string // Name to find it by.
 
-	Label   string // What it is called.
-	Role    string // What it is, as an ARIA role.
-	Tooltip string // Hint to show beside it.
+	Label    string // What it is called.
+	Role     string // What it is, as an ARIA role.
+	Tooltip  string // Hint to show beside it.
+	Shortcut string // Key that does what a press on it does, which the hint shows.
 
 	State style.State // States that the props set. Those that only the runtime knows are ignored.
 

@@ -287,7 +287,9 @@ func renderForm[T any](c *state.Ctx, p FormProps[T]) element.Node {
 	props := k.Props.As("form")
 	props.State |= style.Busy.If(pending)
 	props.Ref = state.JoinRefs[*element.Host](k.Ref, p.Handle, mount)
-	props.Style = Dress(style.Style{Gap: Gap(k.Theme)}, props.Style)
+	// The controls of a form are a row apart at any density. They are not the parts of one thing, and with nothing
+	// between them the hint of one would read as the label of the next, and a button be up against the field above it.
+	props.Style = Dress(style.Style{Gap: 1}, props.Style)
 	var label element.Node
 	if p.Label != "" {
 		label = Line(p.Label, style.Ink{Attrs: style.Bold, FG: k.Theme.FGHighlight})

@@ -166,6 +166,12 @@ func IsBound[T any](prop state.Prop[T]) bool {
 	return bound
 }
 
+// HasLabel reports whether the control has a label above it.
+func (k *Control[T]) HasLabel() bool { return k.label != "" }
+
+// HasMessage reports whether the control has a line below it, which says what is wrong with it or gives a hint.
+func (k *Control[T]) HasMessage() bool { return k.Err != nil || k.hint != "" }
+
 // Frame returns control, which is the element with the Props of k, with its label above it, and below it what is wrong
 // with it or else its hint. It is the same element whether or not it has any of them.
 func (k *Control[T]) Frame(control element.Node) *element.Element {

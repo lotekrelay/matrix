@@ -31,13 +31,14 @@ type Collection[T any, E widget.EntryShape[T]] struct {
 	Idle    func(item T) bool // Reports whether an item cannot be selected. Nil is none.
 	Passive bool              // Never has the focus. Its keys come through [Key], and are always on some item.
 	Wrap    bool              // Goes on from the other end after the last item.
+	Dense   bool              // Rows have no space above and below, whatever the theme leaves.
 }
 
 // pane returns the pane for p, without what depends on the rows.
 func (p *Collection[T, E]) pane(c *state.Ctx, tag string) *pane {
 	query := state.UseBinding(c, p.Filter.Query)
 	v := &pane{
-		Props: p.Props, handle: p.Handle, tag: tag, rowRole: "option",
+		Props: p.Props, handle: p.Handle, tag: tag, rowRole: "option", pad: rowPad(widget.UseTheme(c), p.Dense),
 		filter: p.Filter, query: query, selected: state.UseBinding(c, p.Selected),
 		follow: p.FollowEnd, margin: p.ScrollMargin, overscan: max(p.Overscan, 0), onRange: p.OnRange,
 		passive: p.Passive, wrap: p.Wrap, mem: useMemory(c),
@@ -47,6 +48,26 @@ func (p *Collection[T, E]) pane(c *state.Ctx, tag string) *pane {
 	}
 	return v
 }
+
+// rowPad returns the lines of space that a row has beside those of what is in it. A row on a page has space above and
+// below its text. Here that is half a line on each side: two rows next to each other share the line between them, so
+// it comes to one line a row. Where space is short there is none.
+func rowPad(th *style.Theme, dense bool) int {
+	if dense || th.Density == style.Compact {
+		return 0
+	}
+	return 1
+}
+
+// Lines returns how many lines a list has for rows of one line each, in a number of groups of which some have a
+// heading. Something that is as high as its list, or that has room for so many rows, sizes itself by it.
+func Lines(th *style.Theme, rows, headings, groups int) int {
+	pad := rowPad(th, false)
+	return rows*(1+pad) + pad + headings + max(groups-1, 0)*groupGap(th, pad)
+}
+
+// groupGap returns the lines between two groups of a list whose rows have pad lines of space.
+func groupGap(th *style.Theme, pad int) int { return widget.Spaced(th, 0, 1, 1) + pad }
 
 // arrangement is what the rows of a [pane] come from. Another one has other rows.
 type arrangement[T any] struct {
@@ -90,6 +111,7 @@ func (p *Collection[T, E]) entry(v *pane, item T, key string, i, depth int, s st
 
 // tell has v call the handlers of p.
 func (p *Collection[T, E]) tell(v *pane, entry func(row int, s style.State) widget.Entry[T]) {
+	v.name = func(row int) string { return textIn(p.ItemText, entry(row, 0).Item) }
 	v.chosen = func(row int) {
 		if p.OnSelect != nil {
 			p.OnSelect(widget.EntryAs[E](entry(row, style.Selected)))

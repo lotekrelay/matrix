@@ -221,6 +221,7 @@ func samePaint(a, b *style.Style) bool {
 		a.Border.Color == b.Border.Color && a.Border.Colors == b.Border.Colors &&
 		slices.Equal(a.Border.Gradient, b.Border.Gradient) && a.Border.GradientOffset == b.Border.GradientOffset &&
 		a.Border.Title == b.Border.Title && a.Border.TitleAlign == b.Border.TitleAlign &&
+		a.Border.TitleInset == b.Border.TitleInset &&
 		a.Surface == b.Surface && a.Ink == b.Ink && slices.Equal(a.Gradient, b.Gradient) &&
 		a.Ornament == b.Ornament && a.Caret == b.Caret && a.Pixel == b.Pixel
 }

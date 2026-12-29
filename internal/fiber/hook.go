@@ -359,8 +359,8 @@ func (q *Queue) Dispatch(action any) {
 func (q *Queue) overlay(action any) {
 	r, s := q.root, currentScope()
 	var revert lanes
-	if in := s.deciding(); in != nil && in.kind == scopeTransition {
-		revert = in.transition.lane(r)
+	if t := s.transitionOf(r); t != nil {
+		revert = t.lane(r)
 	} else {
 		r.mu.Lock()
 		revert = r.claimLane()

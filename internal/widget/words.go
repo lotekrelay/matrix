@@ -25,6 +25,7 @@ type Words struct {
 	General         string
 	NoFiles         string
 	EmptyFolder     string
+	ParentFolder    string
 	NoChanges       string
 	Image           string
 	Gap             string
@@ -71,6 +72,7 @@ var english = Words{
 	General:         "General",
 	NoFiles:         "No matching files",
 	EmptyFolder:     "Empty directory",
+	ParentFolder:    "Parent directory",
 	NoChanges:       "No changes",
 	Image:           "image",
 	Gap:             "Gap",

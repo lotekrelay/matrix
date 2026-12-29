@@ -39,11 +39,6 @@ func (b *brush) paintLayer(n *dom.Node, s *surface, inside around, depth int) {
 		data.layer = l
 	}
 	bounds := n.Bounds()
-	// The shadow goes outside of the bounds, or into a border that lets it through.
-	b.clipTo(n.Clip())
-	b.drawShadow(s)
-	s.shadow = style.NoColor
-
 	shows := n.Visible()
 	area := shows.Intersect(b.region)
 	if area.Empty() {

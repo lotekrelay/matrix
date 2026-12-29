@@ -14,11 +14,10 @@ import (
 	"github.com/lotekrelay/matrix/internal/widget/list"
 	"github.com/lotekrelay/matrix/state"
 	"github.com/lotekrelay/matrix/style"
-	"github.com/lotekrelay/matrix/text"
 )
 
-// multiRows is how many lines of options a multi-select shows where nothing says how high it is.
-const multiRows = 8
+// multiRows is how many options a multi-select shows where nothing says how high it is.
+const multiRows = 6
 
 // MultiSelectProps are the props of a component.MultiSelect.
 type MultiSelectProps[T comparable, C any, E widget.EntryShape[C]] struct {
@@ -162,8 +161,8 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 		top = find.line(th, &words)
 		around++
 	}
-	most := max(r.lines(th), 1)
-	if p.Min > 0 || p.Max > 0 || p.Filter.Show || most > multiRows {
+	most, room := max(r.lines(th), 1), list.Lines(th, multiRows, 0, 1)
+	if p.Min > 0 || p.Max > 0 || p.Filter.Show || most > room {
 		status = widget.Host("Status", widget.Props{Role: "status", Style: style.Style{
 			Padding: style.XY(1, 0), FlexShrink: style.Off,
 		}}, p.count(th, &words, len(chosen), k.Err != nil))
@@ -178,9 +177,9 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 	switch {
 	case k.Height != style.Auto || k.MaxHeight != style.Auto || panel.FlexGrow > 0:
 	case p.Render != nil:
-		panel.MaxHeight = style.Cells(multiRows + around)
+		panel.MaxHeight = style.Cells(room + around + edges(th))
 	default:
-		panel.Height = style.Cells(min(most, multiRows) + around)
+		panel.Height = style.Cells(min(most, room) + around + edges(th))
 	}
 	view := rowList{
 		Props: props.As("listbox"), handle: rowsRef, marked: shown, mark: mark, activate: take,
@@ -190,9 +189,9 @@ func renderMultiSelect[T comparable, C any, E widget.EntryShape[C]](
 				return optionLine(checkBox(th, p.Tone, "+", false, false),
 					p.content(th, &words, r, f, s, false, false, nil))
 			}
-			on, sign := is[p.Options[f.Index].Value], " "
+			on, sign := is[p.Options[f.Index].Value], widget.SignOff
 			if on {
-				sign = widget.IconCheck.Glyph()
+				sign = widget.SignOn
 			}
 			off := able && full && !on
 			line := optionLine(checkBox(th, p.Tone, sign, !able || off || s.Has(style.Disabled), k.Err != nil),
@@ -221,26 +220,40 @@ func (p *MultiSelectProps[T, C, E]) count(th *style.Theme, words *widget.Words, 
 	return widget.Line(words.Selected(n), widget.Quiet(th))
 }
 
-// checkBox returns a box with a sign in it, which reads as one without colors, also right below another one.
+// checkBox returns what an option has before it: sign in the tone, which is that of a checkbox, or what stands for
+// something else that choosing the option does. The options of a list are right below each other, where boxes would
+// run into a bar, so one that is chosen has the sign alone, as in a menu, and the others have its room.
 func checkBox(th *style.Theme, tone style.Tone, sign string, off, invalid bool) *element.Element {
-	side, mark := widget.Quiet(th), style.Ink{FG: widget.Accent(th, tone, style.Primary), Attrs: style.Bold}
+	ink := style.Ink{FG: widget.Accent(th, tone, style.Primary), Attrs: style.Bold}
 	switch {
 	case off:
-		side, mark = style.Ink{}, style.Ink{}
+		ink = style.Ink{}
 	case invalid:
-		side.FG = th.Danger
+		ink.FG = th.Danger
 	}
-	return widget.RichText(widget.Props{Style: style.Style{TextWrap: style.WrapNone, FlexShrink: style.Off}},
-		text.Span{Text: "[", Ink: side}, text.Span{Text: sign, Ink: mark}, text.Span{Text: "]", Ink: side})
+	return widget.Host("Box", widget.Props{Style: style.Style{Width: 1, Height: 1, FlexShrink: style.Off}},
+		widget.Fixed(sign, ink))
 }
 
 // panelOf takes the props of a control apart that has a list and more around it: panel is for all of it, and rows for
 // the list, which has the focus. With grows the panel takes the room that there is.
+// edges returns the lines that the panel of a control takes up around its rows.
+func edges(th *style.Theme) int {
+	if th.Density == style.Compact {
+		return 0
+	}
+	return 2
+}
+
 func panelOf(k *widget.Props, th *style.Theme, grows bool) (panel, rows widget.Props) {
 	look := style.Style{MinHeight: style.Zero}
 	if k.Material == style.MaterialAuto {
-		// The rows go up to the edges, so this is the color of a well without a surface that has a shape or lights up.
+		// This is the color of a well without a surface that lights up. As that of a text field, it begins and ends
+		// half a line from what is in it, where there is room for that.
 		look.BG, _, _ = th.Paint(style.Surface{Material: style.Panel, Elevation: -1}, 0)
+		if edges(th) > 0 {
+			look.Border = style.Border{Frame: style.FramePad}
+		}
 	}
 	inner := k.Style
 	if grows && inner.FlexGrow == 0 {

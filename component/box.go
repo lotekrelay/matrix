@@ -65,7 +65,10 @@ type SplitPaneProps struct {
 }
 
 // SplitPane shows two panes, side by side unless its FlexDirection is [style.Column]. The user moves the line between
-// them with the mouse or the arrow keys.
+// them with the mouse or the arrow keys. Panes that are side by side keep a cell of space toward the line, so that what
+// is in them is not up against it. With a Material of [style.Plain] there is only a cell of space between the panes,
+// and the line shows while the user is at it. A pane that is nil leaves the room to the other one, which keeps its
+// state.
 func SplitPane(props SplitPaneProps, first, second element.Node) *element.Element {
 	return widget.SplitPane(widget.SplitPaneProps{
 		Props: widget.Props(props.Props), Ratio: props.Ratio, MinFirst: props.MinFirst, MinSecond: props.MinSecond,

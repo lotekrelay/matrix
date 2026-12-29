@@ -15,6 +15,7 @@ const tooltipDelay = 250 * time.Millisecond
 type Tooltip struct {
 	Node   *dom.Node  // What it is about.
 	Text   string     // What it says.
+	Key    string     // The key that does what the node does, or none.
 	Anchor style.Rect // The part of the node that shows, to put it beside.
 }
 
@@ -75,6 +76,7 @@ func (d *Dispatcher) settleTooltip() {
 	}
 	if next.Node != nil {
 		next.Text, next.Anchor = next.Node.Attrs().Tooltip, next.Node.Visible()
+		next.Key = next.Node.Attrs().Shortcut
 	}
 	prev := t.Tooltip
 	t.Tooltip = next

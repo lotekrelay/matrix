@@ -33,7 +33,7 @@ type HelpBarProps struct {
 	Commands   []Command        // Commands to show; nil is [Commands].
 	Separator  string           // Text between two of them.
 	Expandable bool             // Lets the user expand it into a list of all commands by group, also with "?".
-	Expanded   state.Prop[bool] // Whether it is expanded.
+	Expanded   state.Prop[bool] // Whether it is that list. It can be without Expandable, as in a dialog of the keys.
 }
 
 // HelpBar shows commands with their keys, as many as fit in a row. A click on one runs it.
@@ -54,7 +54,7 @@ type CommandPaletteProps struct {
 	Commands []Command        // Commands to search; nil is [Commands].
 	Filter   Filter           // Its search field, which always shows.
 	Grouped  bool             // Lists commands on one line each below the heading of their group. Otherwise the description has a line of its own.
-	MaxRows  int              // Most rows of results to show; zero is 10, or 14 if Grouped.
+	MaxRows  int              // Most commands to show; zero is 8.
 }
 
 // CommandPalette is a dialog to search for a command and run it.

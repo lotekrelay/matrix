@@ -108,7 +108,7 @@ func (g *page) span(in *markdown.Inline) text.Span {
 	}
 	switch in.Kind {
 	case markdown.CodeSpan:
-		s.FG, s.BG = typeColor(g.th), g.th.BGInset
+		s.FG, s.BG = g.th.FGHighlight, g.band // A patch of its own, as code has on a page.
 	case markdown.HTMLTag:
 		s.FG = g.th.FGSecondary
 	case markdown.Image:

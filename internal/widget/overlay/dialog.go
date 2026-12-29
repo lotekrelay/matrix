@@ -27,25 +27,27 @@ func Dialog(p DialogProps, children ...element.Node) *element.Element {
 	return widget.Render("Dialog", p.Key, renderDialog, p, children...)
 }
 
-// arrived is the share of its way that a drawer has left when it counts as gone.
-const arrived = 0.02
-
 func renderDialog(c *state.Ctx, p DialogProps) element.Node {
 	binding := state.UseBinding(c, p.Open)
 	open := binding.Get() && !state.Use(c, around).leaving
-	target, motion := 0.0, style.Instant
-	if open {
-		target = 1
-	}
-	if p.Side != 0 {
-		motion = style.Smooth
-	}
-	out := app.UseSpring(c, target, motion)
-	if !open && (p.Side == 0 || out <= arrived) {
+	shown := state.UseRef(c, false) // It is on the screen, or it is still on its way out.
+	still := state.UseRef(c, open)  // It was open from the start, so it is there at once.
+	_, gone := state.UseReducer(c, func(n, by int) int { return n + by }, 0)
+	state.UseLayoutEffect(c, func() state.Cleanup {
+		shown.Current = open || shown.Current && p.Side != 0
+		still.Current = still.Current && open
+		return nil
+	}, state.On(open, p.Side))
+	if !open && (p.Side == 0 || !shown.Current) {
 		return nil
 	}
 	return widget.Render("DialogPanel", "", renderDialogPanel, sheet{
-		DialogProps: p, open: open, out: min(max(out, 0), 1), close: func() { binding.Set(false) },
+		DialogProps: p, open: open, still: still.Current || p.Side == 0,
+		close: func() { binding.Set(false) },
+		gone: func() {
+			shown.Current = false
+			gone(1)
+		},
 	}, element.Children(c)...)
 }
 
@@ -53,8 +55,9 @@ func renderDialog(c *state.Ctx, p DialogProps) element.Node {
 type sheet struct {
 	DialogProps
 	open  bool
-	out   float64 // Share of its way that it has come out of its side.
-	close func()
+	still bool   // It does not slide in.
+	close func() // Closes it.
+	gone  func() // Is called when it has slid out.
 }
 
 func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
@@ -75,27 +78,24 @@ func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
 			style.FocusVisible: {Border: style.Border{Color: edge}},
 		},
 	}
-	veil := style.Style{Padding: box.Margin}
+	veil, away := style.Style{Padding: box.Margin}, style.Point{}
 	box.Margin = style.Edges{}
 	if p.Side == 0 {
 		look.Width = style.Clamp(24, style.Full-6, 60)
 		veil.JustifyContent, veil.AlignItems = style.Center, style.Center
 		fit(&box, style.Full, style.Full)
 	} else {
-		p.slide(&look, &box, &veil, screen)
+		away = p.dock(&look, &box, &veil, screen)
 	}
 	if !p.NoBackdrop {
 		veil.BG = th.Backdrop
-		if p.out < 1 {
-			veil.BG = veil.BG.Alpha(p.out * float64(veil.BG.NRGBA().A) / math.MaxUint8)
-		}
 	}
 
 	level := box.ZIndex
 	box.ZIndex = 0
 	body, props := useBody(c, p.Props, content, box.Padding, true, nil)
 	props.Style = widget.Dress(look, box)
-	props.Ref = state.JoinRefs[*element.Host](p.Ref, ref)
+	props.Ref = state.JoinRefs(p.Ref, ref)
 	props.Label = cmp.Or(p.Label, p.Title)
 	props.Focusable, props.TabIndex = true, cmp.Or(p.TabIndex, -1)
 	card := widget.CardProps{Props: props.As("dialog"), Parts: p.Parts}
@@ -106,13 +106,61 @@ func renderDialogPanel(c *state.Ctx, p sheet) element.Node {
 	if children := element.Children(c); !widget.HasNothing(children) {
 		shown = body.element(children...)
 	}
-	return layer{style: veil, level: level, leaving: !p.open, onClose: p.close}.element(
-		widget.Panel(th, "Dialog", card, shown))
+	of := slide{away: away, still: p.still, gone: p.gone}
+	of.layer = layer{style: veil, level: level, leaving: !p.open, holds: true, onClose: p.close}
+	of.panel, of.inside = widget.PanelParts(th, card, shown)
+	return widget.Render("Slide", "", renderSlide, of)
 }
 
-// slide puts the panel to its side of the screen, as far out as it has come. In that direction it has a fixed size, so
-// that nothing in it is laid out again on the way. Across it is as long as the screen, unless it is in a corner.
-func (p *sheet) slide(look, box, veil *style.Style, screen style.Size) {
+// arrived is the share of its way that a drawer has left when it counts as gone.
+const arrived = 0.02
+
+// slide is the props of a panel that comes out of its side of the screen, and goes back there. It renders for every
+// step of that, so that nothing around it and nothing in it has to.
+type slide struct {
+	layer  layer
+	panel  widget.Props
+	inside element.Node
+	away   style.Point // How far it is from its place when it is out of the screen.
+	still  bool        // It begins at its place.
+	gone   func()
+}
+
+func renderSlide(c *state.Ctx, p slide) element.Node {
+	started, start := state.UseState(c, p.still)
+	target, motion := 0.0, style.Instant
+	if started && !p.layer.leaving {
+		target = 1
+	}
+	if p.away != (style.Point{}) {
+		motion = style.Smooth
+	}
+	out := min(max(app.UseSpring(c, target, motion), 0), 1)
+	state.UseLayoutEffect(c, func() state.Cleanup {
+		start(true)
+		return nil
+	}, state.OnMount)
+	left := p.layer.leaving && out <= arrived
+	state.UseLayoutEffect(c, func() state.Cleanup {
+		if left {
+			p.gone()
+		}
+		return nil
+	}, state.On(left))
+	if out < 1 {
+		if veil := &p.layer.style; veil.BG != style.NoColor {
+			veil.BG = veil.BG.Alpha(out * float64(veil.BG.NRGBA().A) / math.MaxUint8)
+		}
+		p.panel.Translate.X += int(math.Round(float64(p.away.X) * (1 - out)))
+		p.panel.Translate.Y += int(math.Round(float64(p.away.Y) * (1 - out)))
+	}
+	return p.layer.element(widget.Host("Dialog", p.panel, p.inside))
+}
+
+// dock puts the panel to its side of the screen, and returns how far that is from where it is out of it. In that
+// direction it has a fixed size, so that nothing in it is laid out again on the way. Across it is as long as the
+// screen, unless it is in a corner.
+func (p *sheet) dock(look, box, veil *style.Style, screen style.Size) (away style.Point) {
 	const across, down = style.Left | style.Right, style.Top | style.Bottom
 	horizontal, corner := p.Side&across != 0, p.Side&across != 0 && p.Side&down != 0
 
@@ -129,7 +177,7 @@ func (p *sheet) slide(look, box, veil *style.Style, screen style.Size) {
 	n = max(min(n, cellsOf(*most, room, n)), cellsOf(*least, room, 0))
 	n = max(min(n, room-margins), 0)
 	*length, *least, *most = style.Cells(n), style.Auto, style.Auto
-	away := int(math.Round(float64(n+margins) * (1 - p.out)))
+	far := n + margins
 
 	fromStart := p.Side.Has(style.Left)
 	veil.FlexDirection, veil.AlignItems = style.Row, style.Stretch
@@ -143,12 +191,12 @@ func (p *sheet) slide(look, box, veil *style.Style, screen style.Size) {
 	}
 	veil.JustifyContent = style.End
 	if fromStart {
-		veil.JustifyContent, away = style.Start, -away
+		veil.JustifyContent, far = style.Start, -far
 	}
 	if horizontal {
-		box.Translate.X += away
+		away.X = far
 	} else {
-		box.Translate.Y += away
+		away.Y = far
 	}
 	fit(box, style.Full, style.Full)
 
@@ -157,6 +205,7 @@ func (p *sheet) slide(look, box, veil *style.Style, screen style.Size) {
 	if box.Margin != (style.Edges{}) || veil.Padding != (style.Edges{}) || corner {
 		look.Border.Sides = across | down
 	}
+	return away
 }
 
 // facing returns the side of a panel that faces the page if the panel is at side.

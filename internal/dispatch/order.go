@@ -18,11 +18,14 @@ const (
 	inScope                 // It is where Tab leads.
 )
 
-// focusable is a node that can have the focus, but for traps.
+// focusable is a node that can have the focus, but for traps. While it is disabled it cannot get it, but keeps it if it
+// has it already.
 type focusable struct {
-	node  *dom.Node
-	layer int // The layer that it is in, counted from the root up.
-	reach reach
+	node     *dom.Node
+	layer    int // The layer that it is in, counted from the root up.
+	reach    reach
+	disabled bool
+	met      bool // It has been in sight without being disabled, so that its AutoFocus has had its turn.
 }
 
 // order is what can have the focus.
@@ -38,7 +41,7 @@ type order struct {
 	}
 }
 
-// canFocus reports whether n can have the focus, if no trap keeps it elsewhere.
+// canFocus reports whether n can get the focus, if no trap keeps it elsewhere.
 func canFocus(n *dom.Node) bool {
 	return n.Attrs().Focusable && n.Shown() && !isDisabled(n)
 }
@@ -68,9 +71,9 @@ func (d *Dispatcher) survey() {
 		if n.Attrs().FocusTrap {
 			o.trap, trapLayer = n, layer
 		}
-		if canFocus(n) {
+		if n.Attrs().Focusable {
 			o.index[n] = len(o.all)
-			o.all = append(o.all, focusable{node: n, layer: layer})
+			o.all = append(o.all, focusable{node: n, layer: layer, disabled: isDisabled(n)})
 		}
 		return true
 	}
@@ -87,19 +90,22 @@ func (d *Dispatcher) survey() {
 		switch {
 		case o.trap == nil || inTrap(o.trap, f.node):
 			f.reach = inScope
-			if f.node.Attrs().TabIndex >= 0 {
+			if f.node.Attrs().TabIndex >= 0 && !f.disabled {
 				o.stops = append(o.stops, f.node)
 			}
 		case f.layer > trapLayer:
 			f.reach = overTrap
 		}
-		if _, known := was[f.node]; !known && f.node.Attrs().AutoFocus {
+		at, known := was[f.node]
+		met := known && before[at].met
+		f.met = met || !f.disabled
+		if f.met && !met && f.node.Attrs().AutoFocus {
 			d.asks = append(d.asks, f.node)
 		}
 	}
-	slices.SortStableFunc(o.stops, compareTabIndex)
+	slices.SortStableFunc(o.stops, func(a, b *dom.Node) int { return cmp.Compare(tabRank(a), tabRank(b)) })
 
-	if i, ok := was[d.active]; ok && d.line == nil && !d.reachable(d.active) {
+	if i, ok := was[d.active]; ok && d.line == nil && !d.keeps(d.active) {
 		for _, f := range before[:i] {
 			d.line = append(d.line, f.node)
 		}
@@ -112,10 +118,13 @@ func (d *Dispatcher) survey() {
 // opens in a layer of its own is part of the dialog.
 func inTrap(trap, n *dom.Node) bool { return trap.Contains(n) || within(trap, n) }
 
-// compareTabIndex puts those with an index ahead of those without one.
-func compareTabIndex(a, b *dom.Node) int {
-	// An index of 0 wraps around to the largest value, past every positive one.
-	return cmp.Compare(uint(a.Attrs().TabIndex)-1, uint(b.Attrs().TabIndex)-1)
+// tabRank returns what the stops are sorted by, which puts those with an index ahead of those without one. What is no
+// stop has the rank of those without.
+func tabRank(n *dom.Node) int {
+	if i := n.Attrs().TabIndex; i > 0 {
+		return i
+	}
+	return math.MaxInt
 }
 
 func (o *order) reachOf(n *dom.Node) reach {
@@ -125,8 +134,12 @@ func (o *order) reachOf(n *dom.Node) reach {
 	return outOfReach
 }
 
-// reachable reports whether n, which may be nil, can have the focus.
-func (o *order) reachable(n *dom.Node) bool { return o.reachOf(n) != outOfReach }
+// reachable reports whether n, which may be nil, can get the focus.
+func (o *order) reachable(n *dom.Node) bool { return o.keeps(n) && !o.all[o.index[n]].disabled }
+
+// keeps reports whether n, which may be nil, can stay the active node. Being disabled does not take the focus away: a
+// key that the user presses again would go to a neighbor that it was never meant for.
+func (o *order) keeps(n *dom.Node) bool { return o.reachOf(n) != outOfReach }
 
 // first returns the first stop, or if there is none, something else that can have the focus, such as a container that
 // handles the keys for all that is in it. Keys should have somewhere to go.
@@ -135,7 +148,7 @@ func (o *order) first() *dom.Node {
 		return o.stops[0]
 	}
 	for _, f := range o.all {
-		if f.reach == inScope {
+		if f.reach == inScope && !f.disabled {
 			return f.node
 		}
 	}
@@ -149,7 +162,7 @@ func (d *Dispatcher) Cycle(back bool) bool {
 		return false
 	}
 	stops := d.stops
-	if d.reachOf(d.active) == inScope && d.active.Attrs().TabIndex < 0 {
+	if d.reachOf(d.active) == inScope && !slices.Contains(stops, d.active) {
 		stops = d.withActive()
 	}
 	at := slices.Index(stops, d.active)
@@ -168,12 +181,12 @@ func (d *Dispatcher) Cycle(back bool) bool {
 	return true
 }
 
-// withActive returns the stops together with the active node, which is none, at the place that it has in the tree, for
-// Tab to go on from there.
+// withActive returns the stops together with the active node, which is none, at the place that it would have among
+// them, for Tab to go on from there.
 func (d *Dispatcher) withActive() []*dom.Node {
 	at := len(d.stops)
 	for i, n := range d.stops {
-		if n.Attrs().TabIndex == 0 && d.index[n] > d.index[d.active] {
+		if c := cmp.Compare(tabRank(n), tabRank(d.active)); c > 0 || c == 0 && d.index[n] > d.index[d.active] {
 			at = i
 			break
 		}
@@ -188,7 +201,7 @@ func (d *Dispatcher) MoveFocus(toward style.Side) bool {
 	}
 	var able []*dom.Node
 	for _, f := range d.all {
-		if f.reach == inScope && f.node.Attrs().TabIndex >= 0 && !f.node.Visible().Empty() {
+		if f.reach == inScope && !f.disabled && f.node.Attrs().TabIndex >= 0 && !f.node.Visible().Empty() {
 			able = append(able, f.node)
 		}
 	}

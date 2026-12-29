@@ -13,6 +13,9 @@ const (
 	markContrast = 3.0 // Accents, which show as rules, rings, marks and large labels.
 )
 
+// whitish is the lightness from which on a page is too light for panels that are lighter.
+const whitish = 0.95
+
 // DefaultDepth is the Depth of a theme that does not set one.
 const DefaultDepth = 0.06
 
@@ -146,7 +149,10 @@ func grow(look Look, seed Seed) (c Colors) {
 	primary := drawnAs(c[Primary], fg)
 
 	if look.Light {
-		c[BGSecondary] = groundFor(fg, bg, chroma.Black, 0.05)
+		c[BGSecondary] = groundFor(fg, bg, chroma.White, 0.30)
+		if lightness(bg) > whitish {
+			c[BGSecondary] = groundFor(fg, bg, chroma.Black, 0.03) // Nothing can be lighter than the page.
+		}
 		c[BGInset] = groundFor(fg, bg, chroma.Black, 0.08)
 		c[Backdrop] = chroma.Alpha(fg, 0.46)
 		c[FGHighlight] = chroma.Flat(chroma.DeltaL(fg, -0.15))
@@ -155,7 +161,7 @@ func grow(look Look, seed Seed) (c Colors) {
 		c[ShadowDark] = chroma.Flat(chroma.DeltaL(bg, -look.Depth-0.03))
 	} else {
 		c[BGSecondary] = groundFor(fg, bg, chroma.White, 0.05)
-		c[BGInset] = groundFor(fg, bg, chroma.Black, 0.23)
+		c[BGInset] = groundFor(fg, bg, chroma.Black, 0.40) // A well has to show on the page by its fill alone.
 		c[Backdrop] = chroma.Alpha(bg, 0.76)
 		c[FGHighlight] = chroma.Flat(chroma.DeltaL(fg, 0.15))
 		c[FGSecondary] = chroma.Mix(fg, chroma.Black, 0.20)
@@ -165,9 +171,9 @@ func grow(look Look, seed Seed) (c Colors) {
 	c[FGSecondary] = chroma.Legible(c[FGSecondary], bg, textContrast)
 	c[FGDisabled] = chroma.Mix(bg, fg, disabledShare(look.Light))
 	c[Selection] = groundFor(fg, bg, primary, selectedWash(look.Light))
-	c[Border] = chroma.Alpha(fg, edgeAlpha)
-	c[BorderFocused] = focusEdge(c[Border], primary, look.Light)
-	c[Scrollbar] = chroma.Mix(c[FGSecondary], primary, 0.45)
+	c[Border] = chroma.Alpha(fg, lineAlpha)
+	c[BorderFocused] = focusEdge(chroma.Alpha(fg, edgeAlpha), primary, look.Light)
+	c[Scrollbar] = chroma.Mix(bg, fg, 0.16)
 	return c
 }
 

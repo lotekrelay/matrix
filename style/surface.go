@@ -8,7 +8,7 @@ type Surface struct {
 	Material    Material  // What fills the element.
 	Tone        Tone      // Meaning that its colors carry.
 	Elevation   Elevation // Level above the page. Below zero it is sunk in.
-	Shadow      Switch    // Whether it casts a shadow on what is behind it.
+	Shadow      Switch    // Whether it casts a shadow on what is behind it, in Pixel Mode. Text Mode has none.
 	ShadowColor Color     // Color of the shadow; not set, it is the theme's.
 }
 

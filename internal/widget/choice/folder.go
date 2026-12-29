@@ -16,7 +16,6 @@ type file struct {
 	path   string
 	name   string
 	isDir  bool // Also of a link to one.
-	up     bool // It is the directory around, which is listed first.
 	hidden bool
 	size   int64
 	mode   string
@@ -36,19 +35,15 @@ func readFolder(ctx context.Context, dir string) *folder {
 	if f.dir, f.err = filepath.Abs(cmp.Or(dir, ".")); f.err != nil {
 		return f
 	}
-	if parent := filepath.Dir(f.dir); parent != f.dir {
-		f.files = append(f.files, file{path: parent, name: "..", isDir: true, up: true})
-	}
 	var entries []fs.DirEntry
 	entries, f.err = os.ReadDir(f.dir)
-	from := len(f.files)
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			break // Nobody waits for it any more.
 		}
 		f.files = append(f.files, readFile(f.dir, entry))
 	}
-	slices.SortFunc(f.files[from:], func(a, b file) int {
+	slices.SortFunc(f.files, func(a, b file) int {
 		if a.isDir != b.isDir {
 			if a.isDir {
 				return -1

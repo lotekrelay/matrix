@@ -50,13 +50,16 @@ type faceKey struct {
 	size float64
 }
 
-// glyphCache draws characters with fonts, and remembers them. Go Mono is part of the program and comes first, so that a
-// picture looks the same on every machine. Characters that it does not have are drawn with the fonts of the system.
+// glyphCache draws characters with fonts, and remembers them. The main font is JetBrains Mono where it is installed, so
+// that a picture looks like the terminal that it stands for. Go Mono is part of the program and takes its place on a
+// machine without it. Characters that the main font does not have are drawn with other fonts of the system.
 type glyphCache struct {
 	mu      sync.Mutex
 	buf     sfnt.Buffer
 	regular *sfnt.Font
 	bold    *sfnt.Font
+	advance float64 // Width of the characters of the main font, as a part of its size.
+	height  float64 // Height of its lines.
 	faces   map[faceKey]font.Face
 	glyphs  map[glyphKey]glyph
 	bytes   int
@@ -81,13 +84,13 @@ func (g *glyphCache) get(key glyphKey) glyph {
 
 func (g *glyphCache) draw(key glyphKey) glyph {
 	if g.regular == nil {
-		g.regular, g.bold = mustParse(gomono.TTF), mustParse(gomonobold.TTF)
+		g.loadMain()
 	}
 	main := g.regular
 	if key.bold {
 		main = g.bold
 	}
-	size := fittingSize(key.cell)
+	size := g.fittingSize(key.cell)
 	metrics := g.face(main, size).Metrics()
 	ascent, descent := metrics.Ascent.Round(), metrics.Descent.Round()
 	out := glyph{baseline: (key.cell.Y + ascent - descent) / 2, capitals: metrics.CapHeight.Round()}
@@ -139,13 +142,33 @@ func (g *glyph) box(key glyphKey, size float64) {
 	}
 }
 
+// loadMain finds the main font in its two weights, and measures it.
+func (g *glyphCache) loadMain() {
+	for _, pair := range mainFonts() {
+		if regular, bold := pair[0].load(), pair[1].load(); regular != nil && bold != nil {
+			g.regular, g.bold = regular, bold
+			break
+		}
+	}
+	if g.regular == nil {
+		g.regular, g.bold = mustParse(gomono.TTF), mustParse(gomonobold.TTF)
+	}
+	// The measures of Go Mono, which stand unless the font says otherwise.
+	g.advance, g.height = 0.6, 1.168
+	em := fixed.I(int(g.regular.UnitsPerEm()))
+	if index, err := g.regular.GlyphIndex(&g.buf, 'M'); err == nil && index != 0 {
+		if wide, err := g.regular.GlyphAdvance(&g.buf, index, em, font.HintingNone); err == nil && wide > 0 {
+			g.advance = float64(wide) / float64(em)
+		}
+	}
+	if m, err := g.regular.Metrics(&g.buf, em, font.HintingNone); err == nil && m.Ascent+m.Descent > 0 {
+		g.height = float64(m.Ascent+m.Descent) / float64(em)
+	}
+}
+
 // fittingSize returns the size at which the characters of the main font fill a cell.
-func fittingSize(cell image.Point) float64 {
-	const (
-		advance = 0.6   // Width of its characters, as a part of its size.
-		height  = 1.168 // Height of its lines.
-	)
-	return max(4, min(float64(cell.X)/advance, float64(cell.Y)/height))
+func (g *glyphCache) fittingSize(cell image.Point) float64 {
+	return max(4, min(float64(cell.X)/g.advance, float64(cell.Y)/g.height))
 }
 
 // face returns f at a size in pixels.
@@ -238,6 +261,32 @@ func systemFonts(darwin, windows, unix []string) func() []*systemFont {
 		return fonts
 	})
 }
+
+// mainFonts returns where JetBrains Mono may be installed, in regular and in bold. It is the font that the pictures of
+// Matrix are made with, and that of most terminals whose font was chosen. With and without ligatures and the icons of
+// Nerd Fonts it draws text the same.
+var mainFonts = sync.OnceValue(func() (pairs [][2]*systemFont) {
+	home, _ := os.UserHomeDir()
+	var dirs []string
+	switch runtime.GOOS {
+	case "darwin":
+		dirs = []string{"/Library/Fonts/", home + "/Library/Fonts/"}
+	case "windows":
+		dirs = []string{`C:\Windows\Fonts\`, home + `\AppData\Local\Microsoft\Windows\Fonts\`}
+	default:
+		dirs = []string{
+			"/usr/share/fonts/TTF/", "/usr/share/fonts/truetype/jetbrains-mono/", "/usr/share/fonts/jetbrains-mono/",
+			"/usr/share/fonts/jetbrains-mono-fonts/", home + "/.local/share/fonts/", home + "/.fonts/",
+		}
+	}
+	names := [...]string{"JetBrainsMono", "JetBrainsMonoNL", "JetBrainsMonoNerdFont", "JetBrainsMonoNLNerdFont"}
+	for _, dir := range dirs {
+		for _, name := range names {
+			pairs = append(pairs, [2]*systemFont{{path: dir + name + "-Regular.ttf"}, {path: dir + name + "-Bold.ttf"}})
+		}
+	}
+	return pairs
+})
 
 var otherFonts = systemFonts(
 	[]string{

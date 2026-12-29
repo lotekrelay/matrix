@@ -37,9 +37,9 @@ func Fills(own *style.Style) bool {
 	return own.Width == style.Auto && own.Height == style.Auto && own.FlexBasis == style.Auto && own.FlexGrow == 0
 }
 
-// isSingle reports whether a control that has rows to spare is to be drawn in a single one: if it is given that height,
+// IsSingle reports whether a control that has rows to spare is to be drawn in a single one: if it is given that height,
 // or if it is given none and the theme is compact.
-func isSingle(th *style.Theme, own *style.Style) bool {
+func IsSingle(th *style.Theme, own *style.Style) bool {
 	return own.Height == 1 || own.Height == style.Auto && th.Density == style.Compact
 }
 
@@ -84,52 +84,56 @@ func ToneInk(th *style.Theme, s style.Surface) style.Color {
 // sides are the two sides of a control in a single row that its frame is on.
 const sides = style.Left | style.Right
 
-// frameOf returns the frame that a surface has in Text Mode. One that differs from what is around it has hairlines that
-// are flush with its fill, and in the same color if it has a full tone. One that does not differ has a line through the
-// middle of the cells.
+// frameOf returns the frame that a surface has in Text Mode, if it is to have one. One that differs from what is around
+// it has no lines: its fill is what shows it, and that begins and ends half a row in, as the padding of a box on a page
+// does. One that does not differ has a line through the middle of the cells.
 func frameOf(s style.Surface) style.Frame {
 	if s.Material == style.Plain || s.Elevation == style.Flat && s.Material != style.Solid {
 		return style.FrameRounded
 	}
-	return style.FrameHairline
+	return style.FramePad
 }
 
 // ButtonStyle returns how something looks that is pressed, on the surface s. The runtime gives it the colors of its
 // states. What is added here is what they need to show:
 //
-//   - With the focus from the keyboard it has bars at its sides, which can be seen without colors as well.
-//   - One without a material looks like text in its tone. It shows a surface only while it is used or selected.
-//   - It has a single row, or else three with a frame. Both are equally wide.
+//   - With the focus from the keyboard it takes on the accent, as the runtime has it. There is no mark beside it.
+//   - One without a material looks like text in its tone. It shows a surface only while it is used, at the level of s,
+//     or selected, which stands out at any level.
+//   - It has a single row, or else three, of which the first and the last are half ones of its fill. Both are equally
+//     wide.
 func ButtonStyle(th *style.Theme, s style.Surface, single bool) style.Style {
 	look := style.Style{
 		Surface: s, FlexDirection: style.Row, JustifyContent: style.Center, AlignItems: style.Center,
 		Gap: 1, MouseShape: style.MouseShapePointer,
 		Padding: style.XY(Spaced(th, 1, 1, 2), 0), Height: 3, Border: style.Border{Frame: frameOf(s)},
 	}
-	if single || s.Material == style.Plain {
+	if s.Material == style.Plain {
+		look.Border.Frame = style.FramePad // Of what fills it while it is used. Without that there is nothing to see.
+	}
+	if single {
 		look.Height, look.Border = 1, style.Border{Frame: style.FrameHidden, Sides: sides}
 	}
-	bars := style.Border{Frame: style.FrameBar}
 	busy := style.Style{MouseShape: style.MouseShapeProgress}
 	disabled := style.Style{MouseShape: style.MouseShapeNotAllowed}
-	look.When = style.When{style.FocusVisible: {Border: bars}, style.Busy: busy, style.Disabled: disabled}
+	look.When = style.When{style.Busy: busy, style.Disabled: disabled}
 	if s.Material == style.Plain {
-		shown := style.Style{Surface: style.Surface{Material: style.Panel}}
+		shown := style.Style{Surface: style.Surface{Material: style.Panel, Elevation: s.Elevation}}
 		if s.Tone > style.Neutral {
 			look.FG = th.Tone(s.Tone)
 		}
 		disabled.Material, disabled.FG = style.Plain, th.FGDisabled
 		look.When[style.Hovered], look.When[style.Pressed] = shown, shown
-		look.When[style.Selected] = style.Style{Surface: style.Surface{Material: style.Tint}}
-		look.When[style.FocusVisible] = style.Style{Surface: shown.Surface, Border: bars}
+		look.When[style.Selected] = style.Style{Surface: style.Surface{Material: style.Tint, Elevation: 1}}
+		look.When[style.FocusVisible] = shown
 		look.When[style.Disabled] = disabled
 	}
 	return look
 }
 
-// WellStyle returns how something looks that is typed into, or that holds a value: sunk into what is around it, with a
-// bar at its start that takes the accent with the focus. With rows it has a frame around it, and with a material of
-// [style.Plain] it is nothing but the value.
+// WellStyle returns how something looks that is typed into, or that holds a value: a box sunk into what is around it,
+// as high as a button. The runtime gives it the colors of its states: it takes on the accent with the focus, and the
+// color of what is wrong. With a material of [style.Plain] it is nothing but the value.
 func WellStyle(th *style.Theme, s style.Surface, framed bool) style.Style {
 	if s.Material == style.Plain {
 		return style.Style{
@@ -143,25 +147,18 @@ func WellStyle(th *style.Theme, s style.Surface, framed bool) style.Style {
 	s.Elevation = cmp.Or(s.Elevation, -1)
 	look := style.Style{
 		Surface: s, FlexDirection: style.Row, AlignItems: style.Center, Gap: 1, MouseShape: style.MouseShapeText,
-		Height: 1, Padding: style.XY(1, 0), Border: style.Border{Frame: style.FrameBar, Sides: style.Left},
+		Height: 1, Padding: style.XY(1, 0), Border: style.Border{Frame: style.FrameHidden, Sides: sides},
 	}
 	if framed {
-		look.Height, look.Border = 3, style.Border{Frame: style.FrameBar}
+		look.Height, look.Border = 3, style.Border{Frame: style.FramePad}
 	}
-	accent := Accent(th, s.Tone, style.Primary)
-	focused := style.Style{Border: style.Border{Color: accent}}
-	look.When = style.When{
-		style.FocusVisible: focused,
-		style.Editing:      focused,
-		style.Invalid:      {Border: style.Border{Color: th.Danger}},
-		style.Disabled:     {MouseShape: style.MouseShapeNotAllowed},
-	}
+	look.When = style.When{style.Disabled: {MouseShape: style.MouseShapeNotAllowed}}
 	return look
 }
 
 // RowStyle returns how one of many looks, such as an option or a row of a list: a line that lights up under the mouse,
-// with the color of a selection where it is [style.Selected]. A list that has the focus itself puts the row that the
-// keys are on into [style.Selected] as well.
+// for which a component has the color of its [Band], and with that of a selection where it is [style.Selected]. A list
+// that has the focus itself puts the row that the keys are on into [style.Selected] as well.
 func RowStyle(th *style.Theme) style.Style {
 	selected := style.Style{Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}}
 	return style.Style{
@@ -180,13 +177,17 @@ func RowStyle(th *style.Theme) style.Style {
 }
 
 // CardStyle returns how a panel looks whose own style is given, at the level raised unless that has another one. What
-// it is made of shows a tone, and so do its edge and its title, but the text in it is there to be read.
+// it is made of shows a tone, and so do its edge and its title, but the text in it is there to be read. A panel that is
+// [style.Plain] has nothing around it either, so that it is in line with what is above and below.
 func CardStyle(th *style.Theme, own *style.Style, raised style.Elevation) style.Style {
 	s := own.Surface
 	s.Material, s.Elevation = cmp.Or(s.Material, style.Panel), cmp.Or(s.Elevation, raised)
 	look := style.Style{
 		Surface: s, Border: style.Border{Frame: frameOf(s)}, Gap: Gap(th),
 		Padding: style.XY(Spaced(th, 1, 2, 3), Spaced(th, 0, 1, 2)), When: Still(th, s),
+	}
+	if s.Material == style.Plain {
+		look.Border, look.Padding = style.Border{}, style.Edges{}
 	}
 	if s.Tone > style.Neutral && s.Material != style.Solid && own.BG == style.NoColor {
 		look.FG = th.FG

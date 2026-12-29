@@ -40,7 +40,7 @@ func (b *brush) isPictured(s *surface) bool {
 	}
 	switch st.Border.Frame {
 	case style.FrameRounded, style.FrameSingle, style.FrameHalfBlock, style.FrameInnerHalfBlock, style.FrameBar,
-		style.FrameHairline:
+		style.FrameHairline, style.FramePad:
 		return s.rim.sides == allSides && st.Pixel.Rim != style.Off && len(st.Border.Gradient) == 0 &&
 			s.lines == [4]style.Color{}
 	}

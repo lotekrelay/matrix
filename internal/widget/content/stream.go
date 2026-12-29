@@ -213,7 +213,8 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 	if !p.Search.Show {
 		return scrolled
 	}
-	search := widget.Props{Ref: field, Style: style.Style{FlexGrow: 1, MinWidth: style.Zero}}
+	words := widget.UseWords(c)
+	search := widget.Props{Ref: field, Label: words.Search, Style: style.Style{FlexGrow: 1, MinWidth: style.Zero}}
 	search.OnKeyDown = func(ev *event.KeyEvent) {
 		switch {
 		case widget.IsKey(ev, event.KeyEnter):
@@ -232,7 +233,6 @@ func renderStream[R RangeShape](c *state.Ctx, p StreamProps[R]) element.Node {
 			}
 		}
 	}
-	words := widget.UseWords(c)
 	hint := cmp.Or(p.Search.Placeholder, words.Search)
 	bar := []element.Node{input.Search(search, query, hint)}
 	bar = append(bar, s.count(c, &p.Search, found, searching && sought != "", picked.to-log.first)...)

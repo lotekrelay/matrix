@@ -40,6 +40,7 @@ func Markdown(p MarkdownProps) *element.Element {
 // not render again.
 type page struct {
 	th      *style.Theme
+	band    style.Color // Behind the headings of a table.
 	base    string
 	numbers bool
 	wraps   bool
@@ -82,13 +83,13 @@ func renderMarkdown(c *state.Ctx, p MarkdownProps) element.Node {
 		return nil
 	}, state.OnCommit)
 
-	word := widget.UseWords(c).Image
+	word, band := widget.UseWords(c).Image, widget.Band(c, th)
 	g := state.UseMemo(c, func() *page {
 		return &page{
-			th: th, base: p.BaseURL, numbers: p.LineNumbers, wraps: p.WrapCode, loads: p.LoadImage != nil,
+			th: th, band: band, base: p.BaseURL, numbers: p.LineNumbers, wraps: p.WrapCode, loads: p.LoadImage != nil,
 			image: word, calls: shared,
 		}
-	}, state.On(*th, p.BaseURL, p.LineNumbers, p.WrapCode, p.LoadImage != nil, word))
+	}, state.On(*th, band, p.BaseURL, p.LineNumbers, p.WrapCode, p.LoadImage != nil, word))
 
 	props := p.Dress(style.Style{Gap: 1}).As("document")
 	props.Ref = state.JoinRefs[*element.Host](p.Ref, host)
@@ -129,7 +130,7 @@ func renderBlock(_ *state.Ctx, b block) element.Node {
 	case markdown.HTMLBlock:
 		return widget.Text(b.Code, style.Style{Ink: widget.Quiet(th)})
 	case markdown.Quote:
-		accents := [...]style.Color{th.Primary, th.Secondary, typeColor(th)}
+		accents := [...]style.Color{th.Border, th.FGDisabled, th.FGSecondary}
 		return widget.Host("Quote", widget.Props{Role: "blockquote", Style: style.Style{
 			Gap: 1, Padding: style.Edges{Left: 1}, Ink: widget.Quiet(th), Border: style.Border{
 				Frame: style.FrameHeavy, Sides: style.Left, Color: accents[b.nest.quotes%len(accents)],
@@ -145,29 +146,21 @@ func renderBlock(_ *state.Ctx, b block) element.Node {
 	return g.text(b.Text, style.Style{})
 }
 
-// typeColor returns a third accent, which is that of types in code as well.
-func typeColor(th *style.Theme) style.Color { return style.Mix(th.Primary, th.Success, 0.45) }
-
 // headingTag is the name of a heading on the screen, for links to find it by.
 const headingTag = "Heading"
 
-// heading returns a heading. The two highest levels have a line below them.
+// heading returns a heading. Its weight is what sets it apart, as text has no sizes here: the highest level has a line
+// below it, and the lowest ones are of less weight than the text.
 func (b *block) heading() element.Node {
 	th := b.page.th
-	ink := style.Ink{Attrs: style.Bold}
+	ink := style.Ink{Attrs: style.Bold, FG: th.FGHighlight}
 	box := style.Style{FlexShrink: style.Off}
 	switch b.Level {
 	case 1:
-		ink.FG = th.Primary
-		box.Border = style.Border{Frame: style.FrameHeavy, Sides: style.Bottom, Color: th.Primary}
-	case 2:
-		ink.FG = th.Secondary
 		box.Border = style.Border{Frame: style.FrameSingle, Sides: style.Bottom, Color: th.Border}
-	case 3:
-		ink.FG = typeColor(th)
+	case 2, 3:
 	case 4:
-		ink.FG = th.FGHighlight
-	case 5:
+		ink.FG = style.NoColor
 	default:
 		ink.FG = th.FGSecondary
 	}
@@ -250,7 +243,7 @@ func (b *block) list() element.Node {
 
 func renderItem(_ *state.Ctx, i item) element.Node {
 	th := i.page.th
-	mark, ink := i.mark, style.Ink{FG: th.Primary, Attrs: style.Bold}
+	mark, ink := i.mark, widget.Quiet(th)
 	switch i.Task {
 	case markdown.Todo:
 		mark, ink = "☐", widget.Quiet(th)
@@ -274,7 +267,7 @@ func (b *block) table() element.Node {
 	columns := len(b.Header)
 	grid := style.Style{
 		Display: style.DisplayGrid, AlignSelf: style.Start, MaxWidth: style.Full, FlexShrink: style.Off,
-		Border: style.Border{Frame: style.FrameRounded, Color: th.Border}, Overflow: style.OverflowHidden,
+		Overflow: style.OverflowHidden, // There is no frame: the band of the headings shows where the table is.
 	}
 	cells := make([]element.Node, 0, columns*(len(b.Rows)+1))
 	widest, least := make([]int, columns), make([]int, columns)
@@ -293,15 +286,15 @@ func (b *block) table() element.Node {
 			cells = append(cells, widget.Render("Cell", name+strconv.Itoa(i), renderCell, props).Memo())
 		}
 	}
-	row("h", b.Header, style.Style{Ink: style.Ink{FG: th.FGHighlight, BG: th.BGSecondary, Attrs: style.Bold}})
+	row("h", b.Header, style.Style{Ink: style.Ink{FG: th.FGHighlight, BG: b.page.band, Attrs: style.Bold}})
 	for i, contents := range b.Rows {
 		var st style.Style
 		if i%2 == 1 {
-			st.BG = style.Mix(th.BG, th.BGSecondary, 0.5) // Where text wraps this tells the rows apart.
+			st.BG = b.page.band.Alpha(0.5) // Where text wraps this tells the rows apart.
 		}
 		row(strconv.Itoa(i)+".", contents, st)
 	}
-	broken, whole, room := make([]style.Dimension, columns), make([]style.Dimension, columns), 2
+	broken, whole, room := make([]style.Dimension, columns), make([]style.Dimension, columns), 0
 	for i, w := range widest {
 		broken[i] = style.MinMax(style.Cells(min(w, leastColumn)), style.Cells(w))
 		whole[i] = style.MinMax(style.Cells(least[i]), style.Cells(w))

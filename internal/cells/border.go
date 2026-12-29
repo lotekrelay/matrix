@@ -49,7 +49,12 @@ func Border[C ~Cell](size style.Size, cells *[]C, r style.Rect, border style.Bor
 	}
 }
 
-// writeTitle writes the title of border into the top side of r, with a space before and after it.
+// defaultTitleInset is how far a title is from the side of its frame if nothing says so: a cell of the line, and the
+// space before the title.
+const defaultTitleInset = 2
+
+// writeTitle writes the title of border into the top side of r, with a space before and after it. Its text keeps the
+// inset of the border from the side that it is aligned to, as far as there is room.
 func writeTitle[C ~Cell](size style.Size, cells *[]C, r style.Rect, border *style.Border) {
 	left, right := r.X, r.Right() // Between the corners.
 	if border.Sides&style.Left != 0 {
@@ -71,12 +76,16 @@ func writeTitle[C ~Cell](size style.Size, cells *[]C, r style.Rect, border *styl
 	spans, dir := text.Reorder([]text.Span{{Text: title, Ink: ink}}, style.DirAuto)
 
 	width := uni.Width(title)
-	x := left + 1
+	inset, ok := border.TitleInset.Resolve(right - left)
+	if !ok {
+		inset = defaultTitleInset
+	}
+	x := left + inset - 1
 	switch {
 	case border.TitleAlign == style.Center:
 		x = left + (right-left-width)/2
 	case border.TitleAlign == style.End, border.TitleAlign == style.AlignAuto && dir == style.DirRTL:
-		x = right - 1 - width
+		x = right - inset - width + 1
 	}
 	Write(size, cells, style.Point{X: max(left, min(x, right-width)), Y: r.Y}, spans)
 }

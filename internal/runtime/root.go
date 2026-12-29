@@ -28,6 +28,7 @@ type Root struct {
 	clock  Clock
 	static bool         // The tree is drawn once, and no program is running.
 	app    any          // The value of app.Current.
+	origin fiber.Origin // Where r was made, which may be inside of an action.
 	caps   session.Caps // What the terminal can do, as long as there is none to ask.
 
 	turns
@@ -114,6 +115,7 @@ func newRoot(opts Options, caps session.Caps, static bool) *Root {
 		opts:   opts,
 		clock:  opts.Clock,
 		static: static,
+		origin: fiber.Here(),
 		caps:   caps,
 		seed:   opts.Theme,
 		queue:  newQueue(),
@@ -166,6 +168,7 @@ func (r *Root) mounted() *fiber.Root {
 			OnUncaught:    r.uncaught,
 			OnRecoverable: told(r.opts.OnRecoverableError),
 			Owner:         r,
+			Origin:        r.origin,
 		})
 		if !r.static {
 			r.events = r.newDispatcher(r.fibers)

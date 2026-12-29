@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	paletteRows   = 10 // Commands that show at the most,
-	groupedRows   = 14 // and lines if the palette is grouped.
+	paletteRows   = 8  // Commands that show at the most,
+	groupedExtra  = 4  // and lines for their headings if the palette is grouped.
 	leastNameCell = 12 // Cells for the names of commands, where their descriptions are beside them.
 	mostNameCell  = 28
 )
@@ -76,7 +76,7 @@ func renderPalette(c *state.Ctx, p palette) element.Node {
 		state.FlushSync(func() { p.open.Set(false) })
 		k.Run()
 	}
-	in := widget.Props{ID: widget.SuffixID(p.ID, "search"), AutoFocus: true}
+	in := widget.Props{ID: widget.SuffixID(p.ID, "search"), Label: words.Search, AutoFocus: true}
 	in.OnKeyDown = func(ev *event.KeyEvent) {
 		switch {
 		case widget.IsKey(ev, event.KeyEscape) && query.Get() != "":
@@ -128,13 +128,14 @@ func renderPalette(c *state.Ctx, p palette) element.Node {
 		}.element(r)
 	}
 	return element.Fragment(input.SearchBar{
-		Props: in, Tone: p.Tone, Query: field, Loading: p.Filter.Loading,
+		Props: in, Tone: p.Tone, Query: field, Loading: p.Filter.Loading, Framed: true,
 		Placeholder: cmp.Or(p.Filter.Placeholder, words.TypeCommand),
 	}.Element(th, words), shown)
 }
 
 // lines returns how many lines the rows get. They keep them while the user types, so that nothing jumps.
 func (p *palette) lines(th *style.Theme, r *rows, height func(i int) int, general string) int {
+	most := cmp.Or(max(p.MaxRows, 0), paletteRows)
 	if p.Grouped {
 		n := r.lines(th)
 		if general != "" {
@@ -145,13 +146,14 @@ func (p *palette) lines(th *style.Theme, r *rows, height func(i int) int, genera
 				}
 			}
 		}
-		return min(max(n, 1), cmp.Or(max(p.MaxRows, 0), groupedRows))
+		return min(max(n, 1), list.Lines(th, most, 0, 1)+groupedExtra)
 	}
-	n := 0
-	for i := range min(r.count, cmp.Or(max(p.MaxRows, 0), paletteRows)) {
-		n += height(i)
+	// A row may have a second line, and each has the space of a row.
+	shown, more := min(r.count, most), 0
+	for i := range shown {
+		more += height(i) - 1
 	}
-	return max(n, 1)
+	return max(list.Lines(th, shown, 0, 1)+more, 1)
 }
 
 // line returns the row of a command, with its key at the end.
@@ -165,7 +167,7 @@ func (p *palette) line(th *style.Theme, r *rows, k *widget.Command, f list.Ranke
 		badge = widget.Fixed(k.Badge, quiet)
 	}
 	if len(k.Keys) > 0 {
-		key = widget.Fixed(k.Keys[0], quiet)
+		key = widget.Fixed(event.KeyName(k.Keys[0]), quiet)
 	}
 	name := style.Style{TextWrap: style.WrapTruncate}
 	row := style.Style{FlexDirection: style.Row, Gap: 1, FlexGrow: 1, MinWidth: style.Zero}

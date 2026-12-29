@@ -17,6 +17,7 @@ type view struct {
 	top, left int  // The first row and column in view.
 	origin    int  // The first row in view before the last change.
 	scrolled  bool // The user has scrolled, so the caret can be out of view.
+	resting   bool // Nobody is editing, so the view does not go with the caret.
 }
 
 func (e *Editor) reader() reader {
@@ -52,7 +53,8 @@ func (e *Editor) show() {
 func (e *Editor) follow() {
 	rows, height := e.layout.rows, e.height()
 	y := e.layout.find(e.caret)
-	if e.scrolled {
+	held := e.scrolled || e.resting // The view stays where it is, within the text.
+	if held {
 		e.top = min(max(e.top, 0), max(0, len(rows)-height))
 	} else {
 		// A field that grows with its text gets the room for a new row only after that is there. So the view moves
@@ -66,14 +68,14 @@ func (e *Editor) follow() {
 	r := e.reader()
 	x := r.column(rows[y], e.caret)
 	widest := 0
-	if !e.scrolled {
+	if !held {
 		widest = x
 	}
 	for _, in := range rows[e.top:min(len(rows), e.top+height)] {
 		widest = max(widest, r.width(in))
 	}
 	// One column more is for the caret at the end.
-	if e.scrolled {
+	if held {
 		e.left = min(max(e.left, 0), max(0, widest+1-e.size.Width))
 		return
 	}
@@ -86,6 +88,20 @@ func (e *Editor) follow() {
 // reveal returns the start of a view of size out of total that has at in it, as close to start as can be.
 func reveal(start, at, size, total int) int {
 	return max(0, min(total-size, max(at-size+1, min(start, at))))
+}
+
+// Rest has the text show from its start while resting is true, as a field does that nobody is editing: the view does
+// not go with the caret then, and a new text shows from its start as well. It can still be scrolled. When it no longer
+// rests, the caret comes back into view.
+func (e *Editor) Rest(resting bool) {
+	if resting == e.resting {
+		return
+	}
+	e.resting = resting
+	if resting {
+		e.top, e.left = 0, 0
+	}
+	e.show()
 }
 
 // Scroll moves the view down by a number of rows, away from the caret if need be, and reports whether it has moved. The

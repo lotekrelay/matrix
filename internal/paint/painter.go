@@ -21,6 +21,9 @@ type Options struct {
 
 	Images ImageKind   // Where images can be shown. Without it, all is drawn as in Text Mode, whatever the theme says.
 	Cell   image.Point // Size of a cell in pixels; not set, it is 10 by 20.
+	// Colorless is for a terminal that shows no colors. What a surface is filled with does not show there, so a line
+	// stands in for the half cells at its edge.
+	Colorless bool
 	// Rejected reports whether the terminal does not take an image, which is then drawn in cells. It is only asked when
 	// the image is painted. Nil is for a terminal that takes all.
 	Rejected func(img *screen.Image) bool
@@ -65,13 +68,13 @@ type Painter struct {
 func (p *Painter) Paint(t *dom.Tree, size style.Size, f *screen.Frame, o *Options) Result {
 	theme := t.Root().Theme()
 	pulse, phase, fg, bg := p.pulse, p.phase, p.fg, p.bg
-	kind, cell := p.kind, p.cell
+	kind, cell, colorless := p.kind, p.cell, p.colorless
 	p.begin(o, theme)
 	p.keeps = true
 	page := p.ground(o.Page, isDark(theme))
 	size.W, size.H = max(size.W, 0), max(size.H, 0)
 	full := o.Full || !p.painted || p.tree != t || p.Size != size || p.page != page || p.fg != fg || p.bg != bg ||
-		p.kind != kind || p.cell != cell
+		p.kind != kind || p.cell != cell || p.colorless != colorless
 
 	p.collect(t, o, pulse, phase)
 	if full {

@@ -3,6 +3,7 @@ package fiber
 import (
 	"bytes"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -89,11 +90,38 @@ func (s *scope) deciding() *scope {
 
 // lane returns the lane for an update of r that is made in s, which may be nil.
 func (s *scope) lane(r *Root) lanes {
-	s = s.deciding()
-	if s != nil && s.kind == scopeTransition {
-		return s.transition.lane(r)
+	if t := s.transitionOf(r); t != nil {
+		return t.lane(r)
 	}
 	return s.urgentLane()
+}
+
+// transitionOf returns the transition that an update of r is part of when it is made in s, or nil. With a nil r it is
+// whatever transition s is in.
+//
+// A root is no part of the transitions that it was made in. Nothing of it is on the screen that could stay there until
+// they end, and an action may well wait for what it shows, or run it as a program.
+func (s *scope) transitionOf(r *Root) *Transition {
+	s = s.deciding()
+	if s == nil || s.kind != scopeTransition || r != nil && slices.Contains(r.outside, s.transition) {
+		return nil
+	}
+	return s.transition
+}
+
+// Origin is where a root was made.
+type Origin struct {
+	transitions []*Transition // All that the goroutine was in.
+}
+
+// Here returns the origin of what this goroutine makes now.
+func Here() (o Origin) {
+	for s := currentScope(); s != nil; s = s.outer {
+		if s.kind == scopeTransition && !slices.Contains(o.transitions, s.transition) {
+			o.transitions = append(o.transitions, s.transition)
+		}
+	}
+	return o
 }
 
 // urgentLane returns the lane for an update that must show before the transition that s may be in.

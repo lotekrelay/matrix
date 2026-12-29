@@ -18,6 +18,12 @@ const printedRows = 4096
 // window is a range of rows: those from start up to end.
 type window struct{ start, end int }
 
+// view is the rows that are drawn. Until the pane has been laid out that is a guess.
+type view struct {
+	window
+	laid bool
+}
+
 // renderRows returns the rows of p that show, in a box as high as all of them.
 func renderRows(c *state.Ctx, p *pane) element.Node {
 	m := p.mem
@@ -27,7 +33,7 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 	width := 0
 	if p.custom {
 		width = state.Use(c, state.Select(element.WatchLayout(m.host), func(l element.Layout) int {
-			return l.Content.W
+			return max(l.Content.W-barCells, 0)
 		}))
 		if width == 0 {
 			width = screen.W
@@ -40,18 +46,18 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 	}
 
 	head := state.Use(c, state.Select(element.WatchLayout(m.stuck), func(l element.Layout) int { return l.Bounds.H }))
-	var shown window
+	var shown view
 	if p.Height == style.Auto && runtime.Of(c).Static() {
 		shown.end = min(p.rows, printedRows)
 	} else {
-		shown = state.Use(c, state.Select(element.WatchLayout(m.host), func(l element.Layout) window {
+		shown = state.Use(c, state.Select(element.WatchLayout(m.host), func(l element.Layout) view {
 			if l.Bounds.Empty() {
-				return at.window(0, screen.H, p.overscan)
+				return view{window: p.guess(&at, screen)}
 			}
 			// Only what nothing around the pane cuts off is in view.
 			start := l.Content.Y + m.stuck.Current.Layout().Bounds.H
 			top, bottom := max(l.Visible.Y-start, 0), min(l.Visible.Bottom(), l.Content.Bottom())-start
-			return at.window(l.Scroll.Y+top, bottom-top, p.overscan)
+			return view{at.window(l.Scroll.Y+top, bottom-top, p.overscan), true}
 		}))
 	}
 
@@ -59,7 +65,7 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 		if m.width != width {
 			clear(m.known)
 		}
-		m.places, m.plain, m.width, m.shown = at, p.plain, width, shown
+		m.places, m.plain, m.width, m.shown = at, p.plain, width, shown.window
 		if m.first, m.last = "", ""; p.rows > 0 {
 			m.first, m.last = p.key(0), p.key(p.rows-1)
 		}
@@ -74,7 +80,8 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 		return nil
 	}, state.OnCommit)
 	state.UseEffect(c, func() state.Cleanup {
-		if p.onRange != nil {
+		if p.onRange != nil && shown.laid && shown != m.told {
+			m.told = shown
 			p.onRange(shown.start, shown.end)
 		}
 		return nil
@@ -97,14 +104,15 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 	}
 	defer func() { p.made = made }()
 
+	// The half line that ends the last row is one more than the rows count for.
 	if len(at.groups) == 0 {
 		return widget.Host("Rows", widget.Props{Style: style.Style{FlexShrink: style.Off, Padding: style.Edges{
-			Top: style.Cells(at.line(shown.start)), Bottom: style.Cells(at.total() - at.start(shown.end)),
+			Top: style.Cells(at.line(shown.start)), Bottom: style.Cells(at.total() - at.start(shown.end) + p.pad),
 		}}}, rows(shown.start, shown.end)...)
 	}
 	if shown.start == shown.end {
 		return widget.Host("Rows", widget.Props{Style: style.Style{
-			FlexShrink: style.Off, Height: style.Cells(at.total()),
+			FlexShrink: style.Off, Height: style.Cells(at.total() + p.pad),
 		}})
 	}
 	first, last := at.groupOf(shown.start), at.groupOf(shown.end-1)
@@ -120,7 +128,7 @@ func renderRows(c *state.Ctx, p *pane) element.Node {
 		}, rows(start, end)))
 	}
 	return widget.Host("Rows", widget.Props{Style: style.Style{FlexShrink: style.Off, Padding: style.Edges{
-		Top: style.Cells(at.top(first)), Bottom: style.Cells(at.total() - at.top(last+1)),
+		Top: style.Cells(at.top(first)), Bottom: style.Cells(at.total() - at.top(last+1) + p.pad),
 	}}}, sections...)
 }
 
@@ -132,7 +140,8 @@ func (p *pane) section(g, head int, space style.Edges, rows []element.Node) elem
 	if title != "" {
 		heading = widget.Host("Heading", widget.Props{Style: style.Style{
 			Position: style.PositionSticky, Top: style.Cells(head), ZIndex: 1,
-			Height: 1, FlexShrink: style.Off, Padding: style.XY(1, 0), Ink: style.Ink{BG: p.theme.BGSecondary},
+			Height: 1, FlexShrink: style.Off, Padding: style.Edges{Left: style.Cells(1 + p.pad), Right: 1 + barCells},
+			Ink: style.Ink{BG: p.ground},
 		}}, widget.Line(title, style.Ink{FG: p.theme.FGSecondary, Attrs: style.Bold}))
 	}
 	look := style.Style{FlexShrink: style.Off}
@@ -141,6 +150,22 @@ func (p *pane) section(g, head int, space style.Edges, rows []element.Node) elem
 	}
 	return widget.Host("Group", widget.Props{Key: strconv.Itoa(g), Role: "group", Label: title, Style: look}, heading,
 		widget.Host("Rows", widget.Props{Style: style.Style{FlexShrink: style.Off, Padding: space}}, rows...))
+}
+
+// guess returns the rows to draw while nobody knows how high the pane is: as many as it can have at the most, from
+// where it starts.
+func (p *pane) guess(at *places, screen style.Size) window {
+	height := screen.H
+	for _, d := range [...]style.Dimension{p.Height, p.MaxHeight} {
+		if n, ok := d.Resolve(screen.H); ok {
+			height = min(height, max(n, 1))
+		}
+	}
+	top := 0
+	if p.follow {
+		top = at.total() - height
+	}
+	return at.window(top, height, p.overscan)
 }
 
 // window returns the rows in the given lines, and overscan more on both sides.
@@ -156,18 +181,19 @@ func (p *places) window(top, height, overscan int) window {
 
 // measure returns the heights of the rows of p in the given width, as far as they are known.
 func (m *memory) measure(p *pane, width int) *heights {
+	unit := 1 + p.pad
 	if !p.custom {
-		return newHeights(p.rows)
+		return newHeights(p.rows, unit)
 	}
-	was, h, from := m.places.heights, newHeights(p.rows), 0
-	known := was != nil && m.width == width
+	was, h, from := m.places.heights, newHeights(p.rows, unit), 0
+	known := was != nil && m.width == width && was.unit == unit
 	if known && p.plain && m.plain && was.count > 0 && was.count <= p.rows &&
 		p.key(0) == m.first && p.key(was.count-1) == m.last {
 		h, from = was.grow(p.rows), was.count // Rows were added at the end, if any.
 	}
 	if p.estimate != nil {
 		for i := from; i < p.rows; i++ {
-			if n := max(p.estimate(i, width), 1); n != 1 {
+			if n := max(p.estimate(i, width), 1) + p.pad; n != unit {
 				h.set(i, n)
 			}
 		}
@@ -220,34 +246,47 @@ func (m *memory) keepPlace(p *pane) {
 	}
 }
 
-// looks is how the rows of a pane look.
+// looks is how the rows of a pane look. The row that is selected is filled with the color of a selection, as on a
+// page: there is no mark beside it. With space around the rows, what fills one begins and ends half a line from its
+// text.
 type looks struct {
 	rest style.Style
-	mark style.Border // At the start of the row that is selected, which shows it without colors as well.
-	used style.Border // The same while the keys go to the pane.
-	none style.Border
+	edge style.Border // Around a row: the cell before it, which keeps its text off the edge, and its half lines.
+	none style.Border // The cell before what is drawn in a row that has such cells itself, as a table has.
+	hint style.Style  // Over rest, for the row that the keys begin on while nothing is selected.
 }
 
 func newLooks(p *pane) looks {
 	th := p.theme
 	look := widget.RowStyle(th)
+	look.When[style.Hovered] = style.Style{Ink: style.Ink{BG: p.band}}
 	look.FlexDirection, look.AlignItems, look.Gap = style.Column, style.AlignAuto, 0
-	look.MinHeight = 1
+	look.MinHeight = style.Cells(1 + 2*p.pad)
 	if !p.custom {
-		look.Height = 1
+		look.Height = look.MinHeight
 	}
-	look.Padding = style.All(0)
+	look.Margin.Bottom = style.Cells(-p.pad) // The line that ends it is the one that the next row begins in.
+	look.Padding = style.Edges{}
+	right := barCells
 	if !p.marks {
-		look.Padding.Right = style.Cells(widget.Spaced(th, 1, 1, 2))
-		look.Padding.Left = style.Cells(widget.Spaced(th, 0, 0, 1)) // Behind the mark.
+		right += widget.Spaced(th, 1, 1, 2)
+		look.Padding.Left = style.Cells(p.pad) // After the cell that the row keeps before its text.
 	}
+	if p.pad > 0 {
+		// The half lines of a row are characters, which the scrollbar that is drawn over the end of the pane would
+		// take away. So the row ends before it.
+		look.Margin.Right, right = barCells, right-barCells
+	}
+	look.Padding.Right = style.Cells(right)
 	l := looks{rest: style.Merge(look, p.look)}
-	mark := func(frame style.Frame, color style.Color) style.Border {
-		return style.Border{Frame: frame, Sides: style.Left, Color: color}
+	l.none = style.Border{Frame: style.FrameHidden, Sides: style.Left}
+	if !p.marks {
+		l.edge = l.none
 	}
-	l.none = mark(style.FrameHidden, style.NoColor)
-	l.mark = mark(style.FrameBar, th.FGSecondary)
-	l.used = mark(style.FrameBar, widget.Accent(th, p.Tone, style.Primary))
+	if p.pad > 0 {
+		l.edge = style.Border{Frame: style.FramePad, Sides: l.edge.Sides | style.Top | style.Bottom}
+	}
+	l.hint = style.Style{Ink: style.Ink{BG: p.band}}
 	return l
 }
 
@@ -262,6 +301,7 @@ func renderRow(c *state.Ctx, r rowProps) element.Node {
 	p := r.pane
 	host := state.UseRef[*element.Host](c, nil)
 	look, mark := p.looks.rest, p.looks.none
+	look.Border = p.looks.edge
 	s := style.Selected.If(r.selected) | style.Disabled.If(p.isIdle(r.row))
 	if r.selected || r.hint {
 		around := state.Use(c, state.Select(element.WatchState(p.mem.host), func(s style.State) style.State {
@@ -269,12 +309,10 @@ func renderRow(c *state.Ctx, r rowProps) element.Node {
 		}))
 		switch {
 		case r.selected && (p.passive || around.Has(style.FocusWithin)):
-			mark = p.looks.used
 			s |= style.Focused
 		case r.selected:
-			mark = p.looks.mark
 		case around.Has(style.FocusVisible):
-			mark = p.looks.used
+			look = style.Merge(look, p.looks.hint)
 		}
 	}
 	states := s
@@ -282,13 +320,12 @@ func renderRow(c *state.Ctx, r rowProps) element.Node {
 		states |= state.Use(c, element.WatchState(host))
 	}
 
-	if !p.marks {
-		look.Border = mark
+	props := widget.Props{
+		Ref: host, Role: p.rowRole, Label: p.name(r.row), State: s & (style.Selected | style.Disabled), Style: look,
 	}
-	props := widget.Props{Ref: host, Role: p.rowRole, State: s & (style.Selected | style.Disabled), Style: look}
 	props.OnClick = func(*event.MouseEvent) { p.click(r.row) }
 	if p.custom {
-		props.OnLayout = func(l element.Layout) { p.mem.measured(p, r.row, max(l.Bounds.H, 1)) }
+		props.OnLayout = func(l element.Layout) { p.mem.measured(p, r.row, max(l.Bounds.H-p.pad, 1+p.pad)) }
 	}
 	return widget.Host("Row", props, p.draw(r.row, states, mark)...)
 }

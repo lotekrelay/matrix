@@ -45,7 +45,7 @@ func (a *actionQueue) dispatch(do action) {
 		}
 	}
 	run.action = do
-	run.transition = s.joinTransition()
+	run.transition = s.joinTransition(a.owner.root)
 	a.pending.count(s, run.transition)
 
 	a.mu.Lock()

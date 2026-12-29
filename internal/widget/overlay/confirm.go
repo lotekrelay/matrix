@@ -21,7 +21,7 @@ type ConfirmProps struct {
 	OnSubmit func(yes bool)
 }
 
-// Confirm is component.Confirm.
+// Confirm is component.Confirm. In a dialog or a popover it is a part of that, unless it is given a surface of its own.
 func Confirm(p ConfirmProps, children ...element.Node) *element.Element {
 	return widget.Render("Confirm", p.Key, renderConfirm, p, children...)
 }
@@ -83,7 +83,7 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 		button(false, "no", cmp.Or(p.No, words.No), noTone, no))
 
 	props := p.Props
-	props.Ref = state.JoinRefs[*element.Host](p.Ref, ref)
+	props.Ref = state.JoinRefs(p.Ref, ref)
 	props.Label = cmp.Or(p.Label, p.Title)
 	props.TabIndex, props.AutoFocus = 0, false // Those are for the answers.
 	props.OnKeyDown = widget.Then(p.OnKeyDown, func(ev *event.KeyEvent) {
@@ -112,6 +112,9 @@ func renderConfirm(c *state.Ctx, p ConfirmProps) element.Node {
 	}
 	parts := p.Parts
 	parts.Actions = answers
+	if state.Use(c, around).holds && p.Surface == (style.Surface{Tone: p.Tone}) && p.BG == style.NoColor {
+		props.Material = style.Plain
+	}
 	return widget.Panel(th, "Confirm", widget.CardProps{Props: props, Parts: parts}, children...)
 }
 

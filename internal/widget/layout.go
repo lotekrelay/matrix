@@ -49,10 +49,10 @@ func isVertical(d style.Direction) bool { return d == style.Column || d == style
 // Divider is component.Divider.
 func Divider(p Props) *element.Element {
 	switch {
-	case isVertical(p.FlexDirection):
-		return Host("Divider", p.Dress(rule(style.Left)).As("separator"))
 	case p.Label != "":
 		return Render("Divider", p.Key, renderDivider, p)
+	case isVertical(p.FlexDirection):
+		return Host("Divider", p.Dress(rule(style.Left)).As("separator"))
 	}
 	return Host("Divider", p.Dress(rule(style.Top)).As("separator"))
 }
@@ -69,15 +69,19 @@ func rule(side style.Side) style.Style {
 	return st
 }
 
+// renderDivider draws a line with its label in the middle: two lines with a text between them, in either direction.
 func renderDivider(c *state.Ctx, p Props) element.Node {
-	part := rule(style.Top)
+	part, look := rule(style.Top), style.Style{FlexDirection: style.Row, Gap: 1}
+	if isVertical(p.FlexDirection) {
+		part, look = rule(style.Left), style.Style{FlexDirection: style.Column, AlignItems: style.Center}
+		part.AlignSelf = style.Center // The label can be wider than the line.
+	}
 	part.FlexGrow, part.FlexBasis, part.FlexShrink = 1, style.Zero, style.On
 	part.Border = Dress(part, style.Style{Border: p.Border}).Border
 	p.Border = style.Border{}
+	look.AlignSelf, look.FlexShrink = style.Stretch, style.Off
 	line := func() element.Node { return Host("Line", Props{Style: part}) }
-	return Host("Divider", p.Dress(style.Style{
-		FlexDirection: style.Row, Gap: 1, AlignSelf: style.Stretch, FlexShrink: style.Off,
-	}).As("separator"), line(), Line(p.Label, Quiet(UseTheme(c))), line())
+	return Host("Divider", p.Dress(look).As("separator"), line(), Line(p.Label, Quiet(UseTheme(c))), line())
 }
 
 // ResponsiveProps are the props of a component.Responsive.
@@ -175,6 +179,8 @@ type SplitPaneProps struct {
 	Ratio     state.Prop[float64]
 	MinFirst  int
 	MinSecond int
+
+	without [2]bool // The panes that are nothing.
 }
 
 const (
@@ -185,6 +191,7 @@ const (
 
 // SplitPane is component.SplitPane.
 func SplitPane(p SplitPaneProps, first, second element.Node) *element.Element {
+	p.without = [2]bool{IsNothing(first), IsNothing(second)}
 	return Render("SplitPane", p.Key, renderSplitPane, p, element.Fragment(first), element.Fragment(second))
 }
 
@@ -212,7 +219,16 @@ func renderSplitPane(c *state.Ctx, p SplitPaneProps) element.Node {
 	}
 
 	vertical := isVertical(p.FlexDirection)
-	leastFirst, leastSecond := max(p.MinFirst, leastPane), max(p.MinSecond, leastPane)
+	// A split pane that is plain has no line: the panes are set apart by what they are themselves, and by the cell
+	// between them. The line is there while the user is at it.
+	plain := p.Material == style.Plain
+	// A line between panes that are beside each other has a cell of space on both of its sides, or what is in them
+	// would be up against it. The panes have it, so the least that they are given is for what is in them.
+	clear := 0
+	if !vertical && !plain && p.without == [2]bool{} {
+		clear = 1
+	}
+	leastFirst, leastSecond := max(p.MinFirst, leastPane)+clear, max(p.MinSecond, leastPane)+clear
 	// place returns the cell that the line is in and how many there are for both panes.
 	place := func() (line, total int) {
 		in, l := ref.Current.Layout().Content, handle.Current.Layout().Bounds
@@ -230,15 +246,18 @@ func renderSplitPane(c *state.Ctx, p SplitPaneProps) element.Node {
 		docked.set(p.ID, next)
 	}
 
-	pane := func(share float64, least int, content element.Node) element.Node {
+	pane := func(share float64, least int, space style.Edges, content element.Node) element.Node {
 		st := style.Style{
 			FlexGrow: share * paneShares, FlexBasis: style.Zero, Overflow: style.OverflowHidden,
-			MinWidth: style.Cells(least), MinHeight: style.Zero,
+			MinWidth: style.Cells(least), MinHeight: style.Zero, Padding: space,
 			When: style.When{style.MaxWidth(leastFirst + leastSecond): {MinWidth: style.Zero}},
 		}
 		if vertical {
 			st.MinWidth, st.MinHeight = style.Zero, style.Cells(least)
 			st.When = style.When{style.MaxHeight(leastFirst + leastSecond): {MinHeight: style.Zero}}
+		}
+		if p.without != [2]bool{} {
+			st.MinWidth, st.MinHeight, st.When = style.Zero, style.Zero, nil // It is the only one, and has all the room.
 		}
 		return Host("Pane", Props{Style: st}, content)
 	}
@@ -256,6 +275,10 @@ func renderSplitPane(c *state.Ctx, p SplitPaneProps) element.Node {
 	// The line is what has the focus, so it is what goes by the name and in the order of Tab.
 	outer.Focusable, outer.AutoFocus, outer.TabIndex, outer.Label = false, false, 0, ""
 
+	held := state.Use(c, state.Select(element.WatchState(handle), func(s style.State) bool {
+		return s&(style.Hovered|style.Pressed|style.FocusVisible) != 0
+	}))
+	revision := UseRevision(c, state.On(vertical, plain, held))
 	line := Props{
 		ID: p.ID, Ref: handle, Label: p.Label, Role: "separator", Focusable: true, AutoFocus: p.AutoFocus,
 		TabIndex: p.TabIndex, Style: splitLine(th, vertical, Accent(th, p.Tone, style.Primary)),
@@ -293,9 +316,19 @@ func renderSplitPane(c *state.Ctx, p SplitPaneProps) element.Node {
 			move(cell+by*max(1, total/paneSteps), total)
 		}
 	}
-	return Host("SplitPane", outer,
-		pane(at, leastFirst, children[0]), Drawing("Divider", line, splitPicture(vertical)),
-		pane(1-at, leastSecond, children[1]))
+	// A pane that is nothing leaves the room to the other one. That one stays where it is among the children, so it
+	// keeps its state while the pane beside it comes and goes.
+	var first, divider, second element.Node
+	if !p.without[0] {
+		first = pane(at, leastFirst, style.Edges{Right: style.Cells(clear)}, children[0])
+	}
+	if !p.without[1] {
+		second = pane(1-at, leastSecond, style.Edges{Left: style.Cells(clear)}, children[1])
+	}
+	if p.without == [2]bool{} {
+		divider = Drawing("Divider", line, splitPicture(vertical, plain && !held, revision))
+	}
+	return Host("SplitPane", outer, first, divider, second)
 }
 
 // splitLine returns the style of the line between two panes, whose color is that of its state.
@@ -314,28 +347,23 @@ func splitLine(th *style.Theme, vertical bool, accent style.Color) style.Style {
 	return st
 }
 
-// splitPicture draws the line between two panes: with a grip in its middle, if there is room for one.
-func splitPicture(vertical bool) dom.Picture {
-	line, heavy, size := "│", "┃", 3
+// splitPicture draws the line between two panes: a thin one, as between the parts of a page. With hidden there is
+// none.
+func splitPicture(vertical, hidden bool, revision uint64) dom.Picture {
+	line := "│"
 	if vertical {
-		line, heavy, size = "─", "━", 5
+		line = "─"
 	}
-	return dom.Picture{Cells: func(b *graphics.Buffer) {
-		length := max(b.W, b.H)
-		grip := size
-		if length < size+2 {
-			grip = 0
+	return dom.Picture{Revision: revision, Cells: func(b *graphics.Buffer) {
+		if hidden {
+			return
 		}
-		before := (length - grip) / 2
-		for i := range length {
-			cell, at := graphics.Cell{Text: line, Width: 1}, style.Point{Y: i}
-			if i >= before && i < before+grip {
-				cell.Text = heavy
-			}
+		for i := range max(b.W, b.H) {
+			at := style.Point{Y: i}
 			if vertical {
 				at = style.Point{X: i}
 			}
-			b.Set(at, cell)
+			b.Set(at, graphics.Cell{Text: line, Width: 1})
 		}
 	}}
 }

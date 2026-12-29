@@ -19,7 +19,8 @@ type ButtonProps struct {
 	Command *Command
 	Action  state.Action
 	Submit  bool
-	NoFocus bool // It never takes the focus, for a button on something that has only come up.
+	Name    string // What it is called if that is not its Label, which shows, or else its Tooltip.
+	NoFocus bool   // It never takes the focus, for a button on something that has only come up.
 }
 
 // Button is component.Button.
@@ -29,7 +30,8 @@ func Button(p ButtonProps, children ...element.Node) *element.Element {
 
 func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 	th := UseTheme(c)
-	grouped := state.Use(c, groupContext)
+	in := state.Use(c, groupContext)
+	grouped := in.is
 	pending, start := state.UseTransition(c)
 	running := state.UseMemo(c, func() *atomic.Bool { return new(atomic.Bool) }, state.OnMount)
 	if k := p.Command; k != nil {
@@ -38,10 +40,10 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 	}
 	var around *form
 	if p.Submit {
-		in := state.Use(c, state.Select(formScope, func(s scope) scope {
+		at := state.Use(c, state.Select(formScope, func(s scope) scope {
 			return scope{form: s.form, pending: s.pending}
 		}))
-		around, pending = in.form, pending || in.pending
+		around, pending = at.form, pending || at.pending
 	}
 	busy := pending || p.State.Has(style.Busy)
 
@@ -82,7 +84,10 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 			surface.Tone = style.Primary
 		}
 	}
-	single := grouped || isSingle(th, &p.Style)
+	if !p.State.Has(style.Selected) { // That stands out by itself.
+		surface.Elevation = cmp.Or(surface.Elevation, Above(c, th))
+	}
+	single := grouped || IsSingle(th, &p.Style) || surface.Material == style.Plain && p.Height == style.Auto
 	look := *state.UseMemo(c, func() *style.Style {
 		look := ButtonStyle(th, surface, single)
 		return &look
@@ -112,13 +117,22 @@ func renderButton(c *state.Ctx, p ButtonProps) element.Node {
 	}
 
 	props := p.Dress(look).As("button")
+	props.Label = cmp.Or(p.Name, p.Label, p.Tooltip)
+	if props.Shortcut == "" && p.Command != nil && len(p.Command.Keys) > 0 {
+		props.Shortcut = p.Command.Keys[0]
+	}
 	props.Focusable = !p.NoFocus
 	props.State |= style.Busy.If(busy)
 	return Host("Button", props, append([]element.Node{mark, label}, children...)...)
 }
 
-// groupContext is whether a button is in a [ButtonGroup], which has the frame then.
-var groupContext = state.NewContext(false)
+// group is what a [ButtonGroup] tells the buttons in it, which has the surface for all of them then.
+type group struct {
+	is    bool
+	lined bool // There are lines between the buttons.
+}
+
+var groupContext = state.NewContext(group{})
 
 // ButtonGroup is component.ButtonGroup.
 func ButtonGroup(p Props, children ...element.Node) *element.Element {
@@ -137,7 +151,7 @@ func separate(children []element.Node, vertical bool) []element.Node {
 			continue
 		}
 		if started {
-			all[2*i] = Divider(Props{Style: style.Style{FlexDirection: style.Column}})
+			all[2*i] = Render("Divider", "", renderGroupLine, groupLine{})
 		}
 		all[2*i+1], started = child, true
 	}
@@ -155,19 +169,40 @@ func HasNothing(nodes []element.Node) bool {
 	return !slices.ContainsFunc(nodes, func(node element.Node) bool { return !IsNothing(node) })
 }
 
+// groupLine is the props of the line between two parts of a group.
+type groupLine struct{}
+
+func renderGroupLine(c *state.Ctx, _ groupLine) element.Node {
+	if in := state.Use(c, groupContext); !in.lined {
+		return nil // The button that is in use is a surface of its own on that of the group, and shows where it ends.
+	}
+	return Divider(Props{Style: style.Style{FlexDirection: style.Column}})
+}
+
 func renderButtonGroup(c *state.Ctx, p Props) element.Node {
 	th := UseTheme(c)
 	surface := p.Surface
+	pictured := th.Render == style.PixelMode
+	if !pictured && surface.Material == style.MaterialAuto {
+		// In Text Mode the group is a well, as a row of choices on a page is: the buttons in it are text, and the one
+		// in use is raised from it.
+		surface.Material, surface.Elevation = style.Panel, cmp.Or(surface.Elevation, -1)
+	}
 	surface.Material, surface.Tone = cmp.Or(surface.Material, style.Tint), cmp.Or(surface.Tone, style.Neutral)
+	surface.Elevation = cmp.Or(surface.Elevation, Above(c, th))
+	vertical := isVertical(p.FlexDirection)
 	look := style.Style{
 		Surface: surface, FlexDirection: style.Row, AlignItems: style.Center,
 		AlignSelf: style.Start, When: Still(th, surface),
 	}
-	if isVertical(p.FlexDirection) {
+	if vertical {
 		look.AlignItems = style.Stretch
 	}
-	if !isSingle(th, &p.Style) || isVertical(p.FlexDirection) {
+	if !IsSingle(th, &p.Style) || vertical {
 		look.Border.Frame = frameOf(surface)
 	}
-	return Host("ButtonGroup", p.Dress(look).As("toolbar"), element.Provide(groupContext, true, element.Children(c)...))
+	in := group{is: true, lined: pictured || p.Border.Frame != ""}
+	props := p.Dress(look).As("toolbar")
+	return Host("ButtonGroup", props, OnSurface(th, &props.Style,
+		element.Provide(groupContext, in, element.Children(c)...)))
 }

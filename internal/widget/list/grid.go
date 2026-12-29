@@ -65,7 +65,7 @@ func gridOf(th *style.Theme, border *style.Border) *grid {
 		g.color = border.Color
 	}
 	if g.lines != (lines{}) {
-		g.space = widget.Spaced(th, 0, 1, 1)
+		g.space = 1 // At any density, or what is in a cell would be up against its lines.
 	}
 	return g
 }

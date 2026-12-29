@@ -41,5 +41,9 @@ func renderThemeProvider(c *state.Ctx, p ThemeProviderProps) element.Node {
 		page.Ink = style.Ink{BG: theme.BG, FG: theme.FG}
 	}
 	box := HostWith("ThemeProvider", p.Dress(page), func(a *dom.Attrs) { a.Theme = theme }, element.Children(c)...)
-	return element.Provide(app.Theme, *theme, element.Provide(app.ThemeSeed, seed, box))
+	provided := element.Provide(app.Theme, *theme, element.Provide(app.ThemeSeed, seed, box))
+	if page.Ink != (style.Ink{}) {
+		return element.Provide(groundContext, ground{}, provided)
+	}
+	return provided
 }

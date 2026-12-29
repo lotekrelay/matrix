@@ -206,6 +206,9 @@ func renderBranches[T any, E widget.EntryShape[T]](c *state.Ctx, p *TreeProps[T,
 	expanded := state.UseBinding(c, p.Expanded)
 	v := p.pane(c, "Tree")
 	v.Props, v.rowRole = v.As("tree"), "treeitem"
+	if p.Branches != "" && p.Branches != style.FrameHidden && p.Branches != style.FrameNone {
+		v.pad = 0 // The lines go from one row to the next, so there is no space between the rows.
+	}
 	if widget.Fills(&p.Style) {
 		v.FlexGrow = 1
 	}
@@ -326,10 +329,10 @@ type branches struct {
 func branchesOf(frame style.Frame, open, closed widget.Icon) *branches {
 	b := &branches{open: open.Glyph(), closed: closed.Glyph()}
 	if b.open == "" {
-		b.open = "▾"
+		b.open = widget.IconChevronDown.Glyph()
 	}
 	if b.closed == "" {
-		b.closed = "▸"
+		b.closed = widget.IconChevronRight.Glyph()
 	}
 	b.step = max(text.Width(b.open), text.Width(b.closed)) + 1
 	glyphs := []rune(string(frame))

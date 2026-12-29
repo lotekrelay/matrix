@@ -92,6 +92,9 @@ func (e *Editor) Settle(value string, rules Rules) {
 			pending = &ahead
 		} else {
 			e.replace(value)
+			if e.resting {
+				e.top, e.left = 0, 0 // Another text, which nobody has scrolled.
+			}
 		}
 		e.pending, e.run, e.aiming = pending, runNone, false
 	} else if changed {

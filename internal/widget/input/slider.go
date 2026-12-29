@@ -82,9 +82,10 @@ func (s scale) format(value float64) (content string, width int) {
 func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 	k := widget.UseField(c, p.Field, nil)
 	host, track := state.UseRef[*element.Host](c, nil), state.UseRef[*element.Host](c, nil)
-	off := state.Use(c, state.Select(element.WatchState(host), func(s style.State) bool {
-		return s.Has(style.Disabled)
+	around := state.Use(c, state.Select(element.WatchState(host), func(s style.State) style.State {
+		return s & (style.Disabled | style.FocusVisible)
 	}))
+	off := around.Has(style.Disabled)
 	s := scaleOf(&p)
 	value := s.Clamp(k.Value.Get())
 	if math.IsNaN(value) {
@@ -118,7 +119,7 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 
 	line := rail{
 		share: s.share(value), ticks: p.Ticks, vertical: vertical, backward: backward,
-		color: color, rest: k.Theme.Border,
+		keyed: around.Has(style.FocusVisible), color: color, rest: k.Theme.Border,
 	}
 	revision := widget.UseRevision(c, state.On(line))
 	bar := widget.Props{Ref: track, Style: style.Style{
@@ -155,12 +156,10 @@ func renderSlider(c *state.Ctx, p SliderProps) element.Node {
 		shown = widget.Text(content, st)
 	}
 
+	// The track begins in the column of the label above it, so the focus from the keyboard shows in the thumb.
 	look := style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1,
-		Border: style.Border{Frame: style.FrameHidden, Sides: style.Left | style.Right},
-		When: style.When{style.FocusVisible: {
-			Ink: style.Ink{FG: color}, Border: style.Border{Frame: style.FrameBar, Color: color},
-		}},
+		When: style.When{style.FocusVisible: {Ink: style.Ink{FG: color}}},
 	}
 	if vertical {
 		look.AlignItems, look.AlignSelf, look.Gap = style.Center, style.Start, style.Zero
@@ -213,16 +212,18 @@ type rail struct {
 	ticks    int
 	vertical bool
 	backward bool // It starts at the right, or at the bottom.
+	keyed    bool // It has the focus from the keyboard.
 	color    style.Color
 	rest     style.Color // Color of the part past the thumb.
 }
 
-// draw draws the line up to the thumb heavier than the rest, so that the value shows without colors as well. The thumb
-// has the color of the element.
+// draw draws the line up to the thumb heavier than the rest, so that the value shows without colors as well. A tick is
+// a mark at one side of the line, as below the track of a slider on a page, and does not cross it. The thumb has the
+// color of the element, and a ring around it with the focus from the keyboard.
 func (r rail) draw(b *graphics.Buffer) {
-	length, line, heavy, tick, heavyTick := b.W, "─", "━", "┼", "╋"
+	length, line, heavy, tick, heavyTick := b.W, "─", "━", "┬", "┳"
 	if r.vertical {
-		length, line, heavy = b.H, "│", "┃"
+		length, line, heavy, tick, heavyTick = b.H, "│", "┃", "├", "┣"
 	}
 	at := func(share float64) int { return int(math.Round(share * float64(length-1))) }
 	thumb := at(r.share)
@@ -252,5 +253,9 @@ func (r rail) draw(b *graphics.Buffer) {
 			}
 		}
 	}
-	put(thumb, "●", style.NoColor)
+	knob := "●"
+	if r.keyed {
+		knob = "◉"
+	}
+	put(thumb, knob, style.NoColor)
 }

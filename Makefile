@@ -1,4 +1,4 @@
-.PHONY: test vet lint fuzz examples check tidy
+.PHONY: test vet lint fuzz examples guide check tidy
 
 test:
 	go test -race -count=1 ./...
@@ -22,6 +22,10 @@ check: vet lint test examples
 
 examples:
 	cd examples && go vet ./... && go test -race -count=1 ./... && go build ./...
+
+# guide runs the interactive guide: "make guide", or "make guide PAGE=button" to open it at a page.
+guide:
+	cd examples && go run ./guide $(PAGE)
 
 tidy:
 	go mod tidy

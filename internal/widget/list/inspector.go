@@ -46,6 +46,7 @@ func renderInspector(c *state.Ctx, p InspectorProps) element.Node {
 		Render:   func(e widget.Entry[*part]) element.Node { return e.Item.line(th) },
 	}
 	props.Props, props.Items = p.Props, []*part{in.part(nil, name, reflect.ValueOf(p.Value))}
+	props.Dense = true // It is a listing of values, as tight as code.
 	props.ItemKey = func(o *part) string { return o.key }
 	props.ItemText = func(o *part) string { return o.name }
 	return Tree(props)

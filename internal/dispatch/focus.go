@@ -70,7 +70,7 @@ func (d *Dispatcher) Focus(n *dom.Node) bool {
 		return false
 	}
 	if !canFocus(n) {
-		return false
+		return d.active == n
 	}
 	if !d.reachable(n) {
 		d.wish, d.unsettled = n, true
@@ -220,7 +220,7 @@ func (d *Dispatcher) showActive() {
 	}
 	d.setState(d.active, style.Focused, true)
 	d.setState(d.active, style.FocusVisible, d.visible)
-	d.setState(d.active, style.Editing, d.active.Attrs().CaretAt != nil)
+	d.setState(d.active, style.Editing, d.active.Attrs().CaretAt != nil && !isDisabled(d.active))
 }
 
 // showFocus has the focus show after the user has used the keyboard on the active node, even if the mouse has put it
@@ -297,12 +297,12 @@ func (d *Dispatcher) settleFocus() {
 	if d.trap == nil {
 		waiting := d.waiting
 		d.waiting = nil
-		if n := d.newestOf(waiting); n != nil && !d.reachable(d.active) {
+		if n := d.newestOf(waiting); n != nil && !d.keeps(d.active) {
 			d.place(n, d.keyboard, true)
 			return
 		}
 	}
-	if d.reachable(d.active) || d.active == nil && d.trap == nil && !d.vacant {
+	if d.keeps(d.active) || d.active == nil && d.trap == nil && !d.vacant {
 		return
 	}
 	next := d.nextInLine()

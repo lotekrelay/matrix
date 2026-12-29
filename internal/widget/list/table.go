@@ -120,7 +120,8 @@ func renderTable[T any, E widget.EntryShape[T], S SortShape](c *state.Ctx, p Tab
 		headings[i] = v.heading(th, col.Title, mark, look, func(*event.MouseEvent) { sort.Set(S(by.next(col.Title))) })
 	}
 	line := g.style()
-	line.BG, line.FG, line.FlexShrink = th.BGSecondary, th.FGSecondary, style.Off
+	line.Padding.Right = barCells
+	line.BG, line.FG, line.FlexShrink = widget.Band(c, th), th.FGSecondary, style.Off
 	v.head = widget.Host("Header", widget.Props{Role: "row", Style: line}, headings...)
 	if g.lines == (lines{}) {
 		return v.render(c)
@@ -145,10 +146,8 @@ func (p *pane) heading(
 		}
 		props.Focusable, props.MouseShape = true, style.MouseShapePointer
 		props.When = style.When{
-			style.Hovered: {Ink: style.Ink{FG: widget.Accent(th, p.Tone, style.Primary)}},
-			style.FocusVisible: {Border: style.Border{
-				Frame: style.FrameBar, Color: widget.Accent(th, p.Tone, style.Primary),
-			}},
+			style.Hovered:      {Ink: style.Ink{FG: widget.Accent(th, p.Tone, style.Primary)}},
+			style.FocusVisible: {Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}},
 		}
 		props.OnClick = sort
 		props.OnMouseDown = func(ev *event.MouseEvent) {

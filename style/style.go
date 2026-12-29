@@ -135,6 +135,7 @@ func Merge(styles ...Style) Style {
 		overlay.Set(&merged.Border.GradientOffset, s.Border.GradientOffset)
 		overlay.Set(&merged.Border.Title, s.Border.Title)
 		overlay.Set(&merged.Border.TitleAlign, s.Border.TitleAlign)
+		overlay.Set(&merged.Border.TitleInset, s.Border.TitleInset)
 		overlay.Set(&merged.Material, s.Material)
 		overlay.Set(&merged.Tone, s.Tone)
 		overlay.Set(&merged.Elevation, s.Elevation)

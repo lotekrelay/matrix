@@ -230,9 +230,9 @@ func renderHunk(c *state.Ctx, h hunk) element.Node {
 				hide(!hidden)
 			}
 		}
-		glyph := "▾"
+		glyph := widget.IconChevronDown.Glyph()
 		if hidden {
-			glyph = "▸"
+			glyph = widget.IconChevronRight.Glyph()
 			summary = widget.Line("("+widget.UseWords(c).Hunk(h.Added, h.Deleted, len(h.Lines))+")", widget.Quiet(th))
 		}
 		mark = widget.Fixed(glyph, style.Ink{})

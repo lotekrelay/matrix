@@ -115,9 +115,13 @@ func useEditor(c *state.Ctx, o options) *field {
 		}
 		next.Fit(size)
 	}
+	// A field that nobody is editing shows its text from the start, not the end where the caret is.
+	resting := !states.Has(style.Focused)
+	next.Rest(resting)
 	state.UseLayoutEffect(c, func() state.Cleanup {
 		m.live.Settle(o.value, o.rules)
 		m.live.Fit(size)
+		m.live.Rest(resting)
 		m.calls = o.calls
 		m.tell(where.size)
 		return nil

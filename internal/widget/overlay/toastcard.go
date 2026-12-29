@@ -87,7 +87,7 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 		props.Focusable = p.Focusable || !t.Active
 	}
 	props.Style = widget.Dress(look, p.Style)
-	props.Ref = state.JoinRefs[*element.Host](p.Ref, card)
+	props.Ref = state.JoinRefs(p.Ref, card)
 	props.Label = cmp.Or(p.Label, t.Title, t.Body)
 	props.State |= style.Expanded.If(opened)
 	props.OnLayout = func(l element.Layout) {
@@ -102,7 +102,7 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 	}
 	props = props.As(role)
 	if single {
-		return widget.Host("ToastCard", props, parts.head(parts.line()))
+		return widget.Host("ToastCard", props, widget.OnSurface(th, &props.Style, parts.head(parts.line())))
 	}
 
 	// The text is in a view as high as it is to be, which gives way before anything else does.
@@ -132,8 +132,8 @@ func renderToastCard(c *state.Ctx, p ToastCardProps) element.Node {
 	} else {
 		head = widget.Host("Message", widget.Props{Ref: view, OnLayout: measure, Style: window}, message)
 	}
-	return widget.Host("ToastCard", props, parts.head(head), below, parts.detail(all),
-		parts.hint(widget.UseWords(c), folds, opened, fits.hidden), parts.action())
+	return widget.Host("ToastCard", props, widget.OnSurface(th, &props.Style, parts.head(head), below,
+		parts.detail(all), parts.hint(widget.UseWords(c), folds, opened, fits.hidden), parts.action()))
 }
 
 // toastParts makes the parts of a card, each with the inks that its text has on it.
@@ -260,14 +260,14 @@ func (p *toastParts) hint(words widget.Words, folds, opened bool, hidden int) el
 	if !folds {
 		return nil
 	}
-	label := words.Details + " ▸"
+	label := words.Details + " " + widget.IconChevronRight.Glyph()
 	switch {
 	case opened:
 		label = words.ShowLess + " ▴"
 	case hidden > 0 && p.props.Toast.Detail != "":
 		label = words.MoreLines(hidden) + separator + label
 	case hidden > 0:
-		label = words.MoreLines(hidden) + " ▸"
+		label = words.MoreLines(hidden) + " " + widget.IconChevronRight.Glyph()
 	}
 	return widget.Text(label, style.Style{
 		Ink:      style.Ink{FG: p.accent()},

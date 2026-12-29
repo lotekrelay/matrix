@@ -37,6 +37,7 @@ type pane struct {
 	sorted any    // How they were sorted.
 
 	key  func(row int) string // Returns the identity of a row.
+	name func(row int) string // Returns what a row is called: the text of its item.
 	find func(key string) int // Returns the row with an identity, or -1.
 	idle func(row int) bool   // Reports whether a row cannot be selected. Nil is none.
 
@@ -51,8 +52,14 @@ type pane struct {
 	activate func(row int)                         // Nil if Enter and a click do nothing.
 	keys     func(ev *event.KeyEvent, at int) bool // Takes keys for a row ahead of the pane. It may be nil.
 
+	// pad is the lines of space that a row has beside its content, see [rowPad]. A row with it is drawn a line higher
+	// than it counts for, and the line after it is the first one of the next row as well.
+	pad int
+
 	mem    *memory
 	theme  *style.Theme
+	band   style.Color // Behind the row under the mouse.
+	ground style.Color // What the pane is on, which is behind a heading that stays in place.
 	looks  looks
 	settle func(by int)             // Renders the rows again, as one of them has another height.
 	made   map[int]*element.Element // The rows that were drawn last. They stay the same while the view moves.
@@ -76,13 +83,18 @@ type memory struct {
 	first   string         // Keys of the first and the last row in places.
 	last    string
 	shown   window
-	top     int // Row at the top of the view in the last frame.
-	shift   int // Lines that have come between the start and that row since.
+	told    view // The last one that the user was told about.
+	top     int  // Row at the top of the view in the last frame.
+	shift   int  // Lines that have come between the start and that row since.
 	goal    goal
 	near    int    // Row that the user has gone to last.
 	pointed string // Key of the row that a click has selected, which does not move the view.
 	mounted bool
 }
+
+// barCells is the cells at the end of a pane that the scrollbar has. What is filled goes on below it, up to the edge of
+// the pane, whether or not there is anything to scroll, and has a padding of as many cells to keep its content clear.
+const barCells = 1
 
 // goal is a row that the view was brought to. It goes there again if rows on the way turn out to be higher.
 type goal struct {
@@ -126,6 +138,7 @@ func useMemory(c *state.Ctx) *memory {
 func (p *pane) render(c *state.Ctx) element.Node {
 	m := p.mem
 	p.theme = widget.UseTheme(c)
+	p.band, p.ground = widget.Band(c, p.theme), widget.Ground(c, p.theme)
 	p.looks = newLooks(p)
 	p.made = make(map[int]*element.Element)
 	key := p.selected.Get()
@@ -144,7 +157,7 @@ func (p *pane) render(c *state.Ctx) element.Node {
 		props.OnMouseDown = widget.Then(p.OnMouseDown, func(ev *event.MouseEvent) { ev.PreventDefault() })
 	}
 	s := widget.UseScroller(c, props, widget.ScrollOptions{
-		Tag: p.tag, FollowEnd: p.follow, KeepKeys: true, NoFocus: p.passive,
+		Tag: p.tag, FollowEnd: p.follow, KeepKeys: true, UnderBar: true, NoFocus: p.passive,
 	})
 	m.host = s.Ref // The same in every render.
 
@@ -184,11 +197,16 @@ func (p *pane) nothing(c *state.Ctx) element.Node {
 		return nil
 	}
 	if !widget.IsNothing(p.filter.Empty) {
-		return p.filter.Empty
+		return widget.Host("Empty", widget.Props{Style: style.Style{
+			FlexGrow: 1, Padding: style.Edges{Right: barCells},
+		}}, p.filter.Empty)
 	}
+	space := style.Cells(widget.Spaced(p.theme, 0, 1, 1))
 	line := widget.Line(widget.UseWords(c).NoMatches, widget.Quiet(p.theme))
 	return widget.Host("Empty", widget.Props{Role: "status", Style: style.Style{
-		AlignItems: style.Center, Padding: style.XY(1, widget.Spaced(p.theme, 0, 1, 1)), FlexShrink: style.Off,
+		AlignItems: style.Center, FlexShrink: style.Off, Padding: style.Edges{
+			Left: 1, Right: 1 + barCells, Top: space, Bottom: space,
+		},
 	}}, line)
 }
 
@@ -198,7 +216,7 @@ func (p *pane) more(c *state.Ctx) element.Node {
 		return nil
 	}
 	s := widget.SpinnerProps{Props: widget.Props{Label: widget.UseWords(c).Loading}}
-	s.Padding, s.FlexShrink = style.XY(1, 0), style.Off
+	s.Padding, s.FlexShrink = style.Edges{Left: 1, Right: 1 + barCells}, style.Off
 	return widget.Spinner(s)
 }
 
@@ -219,7 +237,8 @@ func (m *memory) reveal(row, margin int, align style.Align) {
 	if len(m.places.groups) > 0 && m.places.groups[m.places.groupOf(row)].title != "" {
 		covered++ // The heading of its group is in the line above it.
 	}
-	offset := widget.Reveal(m.host.Current, start, start+m.places.of(row), covered, margin, align)
+	// With space around its rows, the half line that ends a row is in the line after it.
+	offset := widget.Reveal(m.host.Current, start, start+m.places.of(row)+m.pane.pad, covered, margin, align)
 	m.goal = goal{key: m.pane.key(row), margin: margin, align: align, offset: offset}
 }
 

@@ -26,6 +26,7 @@ type Words struct {
 	General         string
 	NoFiles         string
 	EmptyFolder     string
+	ParentFolder    string
 	NoChanges       string
 	Image           string
 	Gap             string

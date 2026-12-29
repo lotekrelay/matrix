@@ -99,9 +99,12 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 
 	content, box := widget.SplitContent(k.Style)
 	across := content.FlexDirection == style.Row || content.FlexDirection == style.RowReverse
-	look := style.Style{Gap: style.Cells(widget.Spaced(th, 0, 0, 1)), FlexShrink: style.Off}
+	// Options below each other have a line between them, as those of a form on a page have space, where there is
+	// room for that. So does the label above them, and the heading of a group.
+	room := style.Cells(widget.Spaced(th, 0, 1, 1))
+	look := style.Style{FlexShrink: style.Off, Gap: room}
 	if across {
-		look = style.Style{FlexWrap: style.On, ColumnGap: 2, FlexShrink: style.Off}
+		look, room = style.Style{FlexWrap: style.On, ColumnGap: 3, FlexShrink: style.Off}, style.Zero
 	}
 	look = style.Merge(look, content)
 
@@ -117,7 +120,7 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 			title = widget.Line(heading, style.Ink{FG: th.FGSecondary, Attrs: style.Bold})
 		}
 		sections = append(sections, widget.Host("Group", widget.Props{Label: heading, Style: style.Style{
-			FlexShrink: style.Off,
+			FlexShrink: style.Off, Gap: room,
 		}}, title, widget.Host("Options", widget.Props{Style: look}, options...)))
 		options = nil
 	}
@@ -153,10 +156,17 @@ func renderRadioGroup[T comparable, C any, E widget.EntryShape[C]](
 	props := k.Props.As("radiogroup")
 	props.Focusable = true
 	props.Ref = state.JoinRefs[*element.Host](k.Ref, group)
-	props.Style = widget.Dress(style.Style{Gap: style.Cells(widget.Spaced(th, 0, 0, 1))}, box)
+	own := style.Style{Gap: style.Cells(widget.Spaced(th, 0, 0, 1))}
+	if k.HasLabel() {
+		own.Padding.Top = room
+	}
+	if k.HasMessage() {
+		own.Padding.Bottom = room
+	}
+	props.Style = widget.Dress(own, box)
 	return k.Frame(widget.Host("RadioGroup", props,
 		top, widget.Host("Groups", widget.Props{Style: style.Style{
-			Gap: style.Cells(widget.Spaced(th, 0, 1, 1)), FlexShrink: style.Off,
+			Gap: style.Cells(widget.Spaced(th, 0, 2, 2)), FlexShrink: style.Off,
 		}}, sections...), last))
 }
 
@@ -198,17 +208,18 @@ func renderRadio(c *state.Ctx, p radio) element.Node {
 	}
 	look := style.Style{
 		FlexDirection: style.Row, Gap: 1, MaxWidth: style.Full, AlignSelf: style.Start,
-		MouseShape: style.MouseShapePointer, Border: style.Border{Frame: style.FrameHidden, Sides: style.Left},
+		MouseShape: style.MouseShapePointer,
 		When: style.When{
 			style.Hovered:  {Ink: style.Ink{FG: th.FGHighlight}},
 			style.Disabled: {Ink: style.Ink{FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed},
 		},
 	}
+	// The option that the keys are on shows it in its mark, as the focus is on the circle of a radio button on a page
+	// and not on its label.
 	if idle {
 		ink = style.Ink{}
 	} else if keyed {
-		look.Border.Frame, look.Border.Color = style.FrameBar, accent
-		look.FG = accent
+		ink = style.Ink{FG: accent, Attrs: style.Bold}
 	}
 	s := style.Selected.If(p.chosen) | style.Disabled.If(p.idle)
 	return widget.Host("Radio", widget.Props{

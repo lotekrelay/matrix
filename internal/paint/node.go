@@ -17,11 +17,12 @@ type brush struct {
 	pulse float64 // How strong a placeholder is right now,
 	phase float64 // and how far the waves of a ripple have got.
 
-	cell     image.Point // Size of a cell in pixels.
-	rejected func(img *screen.Image) bool
-	probe    screen.Image // The image that rejected is asked about.
-	pageNow  style.Color  // What is behind all that has no fill behind it.
-	behind   graphics.Buffer
+	cell      image.Point // Size of a cell in pixels.
+	colorless bool        // The terminal shows no colors.
+	rejected  func(img *screen.Image) bool
+	probe     screen.Image // The image that rejected is asked about.
+	pageNow   style.Color  // What is behind all that has no fill behind it.
+	behind    graphics.Buffer
 
 	// keeps says that the canvas has the last frame, and that nodes are told what has changed since. Without it nothing
 	// is remembered about them but what they look like.
@@ -68,7 +69,7 @@ func dataOf(n *dom.Node) *nodeData {
 func (b *brush) begin(o *Options, theme *style.Theme) {
 	b.fg, b.bg = o.tones(theme)
 	b.pulse, b.phase = pulseAt(o.Now), rippleAt(o.Now)
-	b.kind, b.cell, b.rejected = o.Images, o.Cell, o.Rejected
+	b.kind, b.cell, b.rejected, b.colorless = o.Images, o.Cell, o.Rejected, o.Colorless
 	if b.cell.X <= 0 || b.cell.Y <= 0 {
 		b.cell = image.Pt(10, 20)
 	}

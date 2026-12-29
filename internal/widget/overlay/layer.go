@@ -18,6 +18,7 @@ const toastLevel = 1 << 20
 type surroundings struct {
 	level   int  // The ZIndex of its layer. What opens inside is not below that.
 	leaving bool // It is on its way out, and all that is open inside closes with it.
+	holds   bool // Its panel is a card already for what is in it.
 }
 
 var around = state.NewContext(surroundings{})
@@ -28,6 +29,7 @@ type layer struct {
 	level   int                             // Place among the layers.
 	lets    bool                            // Lets the focus and the mouse go to what is behind it.
 	leaving bool                            // It only shows. Nothing in it takes any input.
+	holds   bool                            // What is in it is on a panel with a surface.
 	ref     *state.RefObject[*element.Host] // Gets hold of the box, if it is not nil.
 	resized func(element.Layout)            // Called when the box has another size.
 	onClose func()                          // Called by Escape and a click beside the panel.
@@ -41,7 +43,7 @@ func (p layer) element(panel element.Node) *element.Element {
 func renderLayer(c *state.Ctx, p layer) element.Node {
 	in := state.Use(c, around)
 	pressed := state.UseRef(c, false)
-	is := surroundings{level: max(p.level, in.level), leaving: p.leaving}
+	is := surroundings{level: max(p.level, in.level), leaving: p.leaving, holds: p.holds}
 
 	look := style.Style{Width: style.Full, Height: style.Full, Overflow: style.OverflowHidden}
 	if p.lets || p.leaving {

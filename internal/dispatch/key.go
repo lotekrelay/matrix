@@ -104,9 +104,9 @@ func sideOf(key event.Key) style.Side {
 }
 
 // pressKey has Enter or Space click the active node, if something around it listens for clicks. Where the keys are
-// text, they are not for what is around the text.
+// text, they are not for what is around the text, and those on something disabled are for nobody.
 func (d *Dispatcher) pressKey(ev *event.KeyEvent, focused *dom.Node) bool {
-	if focused.Attrs().CaretAt != nil {
+	if focused.Attrs().CaretAt != nil || isDisabled(focused) {
 		return false
 	}
 	path := ancestry(focused)

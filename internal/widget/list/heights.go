@@ -8,25 +8,27 @@ const blockSize = 1024
 // block is the heights of some rows next to each other.
 type block struct {
 	total int
-	each  []int32 // Nil if each has one line.
+	each  []int32 // Nil if each has as many lines as the unit.
 }
 
-// heights is how many lines each of many rows has. The rows are in blocks, so that a million rows of one line take no
-// memory of their own, and a row can get another height without the others being looked at.
+// heights is how many lines each of many rows has. The rows are in blocks, so that a million rows of the same height
+// take no memory of their own, and a row can get another height without the others being looked at.
 type heights struct {
 	count  int
+	unit   int // Lines of a row that nothing else is known about.
 	blocks []block
 }
 
-func newHeights(count int) *heights { return new(heights).grow(count) }
+// newHeights returns the heights of count rows, each of unit lines.
+func newHeights(count, unit int) *heights { return (&heights{unit: max(unit, 1)}).grow(count) }
 
-// grow returns h with rows of one line added up to count. The two share the heights that they have in common.
+// grow returns h with rows of its unit added up to count. The two share the heights that they have in common.
 func (h *heights) grow(count int) *heights {
-	next := &heights{count: count, blocks: make([]block, (count+blockSize-1)/blockSize)}
+	next := &heights{count: count, unit: h.unit, blocks: make([]block, (count+blockSize-1)/blockSize)}
 	copy(next.blocks, h.blocks)
 	for i := h.count / blockSize; i < len(next.blocks); i++ {
 		b := &next.blocks[i]
-		b.total += min(count, (i+1)*blockSize) - max(h.count, i*blockSize)
+		b.total += (min(count, (i+1)*blockSize) - max(h.count, i*blockSize)) * h.unit
 	}
 	return next
 }
@@ -43,7 +45,7 @@ func (h *heights) start(i int) (line int) {
 	}
 	each := h.blocks[at].each
 	if each == nil {
-		return line + rest
+		return line + rest*h.unit
 	}
 	for _, n := range each[:rest] {
 		line += int(n)
@@ -56,7 +58,7 @@ func (h *heights) of(i int) int {
 	if each := h.blocks[i/blockSize].each; each != nil {
 		return int(each[i%blockSize])
 	}
-	return 1
+	return h.unit
 }
 
 // set gives row i another height.
@@ -65,7 +67,7 @@ func (h *heights) set(i, lines int) {
 	if b.each == nil {
 		b.each = make([]int32, blockSize)
 		for j := range b.each {
-			b.each[j] = 1
+			b.each[j] = int32(h.unit)
 		}
 	}
 	b.total += lines - int(b.each[i%blockSize])
@@ -81,7 +83,7 @@ func (h *heights) at(line int) int {
 			continue
 		}
 		if b.each == nil {
-			return i*blockSize + line
+			return i*blockSize + line/h.unit
 		}
 		for j, n := range b.each {
 			if line -= int(n); line < 0 {

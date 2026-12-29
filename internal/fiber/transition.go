@@ -7,7 +7,8 @@ import (
 )
 
 // Transition is work that gives way to anything urgent. It has a lane of its own in every root that it updates, which
-// is not rendered while the function that started it or one of its actions still runs. So all of it shows at once.
+// is not rendered while the function that started it or one of its actions still runs. So all of it shows at once. Only
+// the roots that are made in the meantime are no part of it.
 type Transition struct {
 	mu      sync.Mutex
 	running int
@@ -56,11 +57,12 @@ func (t *Transition) release() {
 	}
 }
 
-// joinTransition returns the transition that s is in, or a new one, with a hold on it.
-func (s *scope) joinTransition() *Transition {
-	t := new(Transition)
-	if s = s.deciding(); s != nil && s.kind == scopeTransition {
-		t = s.transition
+// joinTransition returns the transition that s is in, or a new one, with a hold on it. It is for something in r, or in
+// no root in particular if that is nil.
+func (s *scope) joinTransition(r *Root) *Transition {
+	t := s.transitionOf(r)
+	if t == nil {
+		t = new(Transition)
 	}
 	t.hold()
 	return t
@@ -71,7 +73,11 @@ func (s *scope) joinTransition() *Transition {
 // Both may be nil.
 func StartTransition(owner *Fiber, pending *Queue, update func()) {
 	outer := currentScope()
-	t := outer.joinTransition()
+	var root *Root
+	if owner != nil {
+		root = owner.root
+	}
+	t := outer.joinTransition(root)
 	defer t.release()
 	if pending != nil {
 		pending.count(outer, t)

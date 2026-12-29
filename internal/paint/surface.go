@@ -25,10 +25,9 @@ type surface struct {
 	dark   bool
 	data   *nodeData // Where to keep what takes work to draw, or nil.
 
-	rim    rim
-	fill   style.Color // What it is filled with, or none. It may let what is behind through.
-	veils  bool        // It has no material: what is behind shows through its fill as it is, and not only in color.
-	shadow style.Color // Color of its shadow, or none.
+	rim   rim
+	fill  style.Color // What it is filled with, or none. It may let what is behind through.
+	veils bool        // It has no material: what is behind shows through its fill as it is, and not only in color.
 
 	line  style.Color    // Color of the border,
 	lines [4]style.Color // and of its sides, where they differ from that.
@@ -172,9 +171,6 @@ func (b *brush) settle(s *surface, p *paints, in around) (inside around) {
 	if st.Material == style.Skeleton && !isStill(p.theme) {
 		s.fill, s.line = faded(s.fill, b.pulse), faded(b.ink(s.line, dark), b.pulse)
 	}
-	if st.Shadow == style.On && p.theme != nil {
-		s.shadow = b.shadowOf(c.Shadow, p.theme, dark)
-	}
 	if s.fill != style.NoColor {
 		inside.ground, inside.onPage = b.over(s.fill, s.ground, b.bg), false
 		if s.bounds.Intersect(s.clip).Intersect(b.whole()) == b.whole() {
@@ -209,8 +205,8 @@ func (b *brush) shadowOf(c style.Color, theme *style.Theme, dark bool) style.Col
 	return style.Black.Alpha(alpha)
 }
 
-// drawSurface draws s: the shadow, the fill and the border. In cells, that is all that a surface is in Text Mode. What
-// is on it is drawn afterwards.
+// drawSurface draws s: the fill and the border. In cells, that is all that a surface is in Text Mode, where what it is
+// filled with sets it apart, and nothing stands in for a shadow. What is on it is drawn afterwards.
 func (b *brush) drawSurface(s *surface) {
 	if s.bounds.Empty() {
 		return
@@ -219,49 +215,8 @@ func (b *brush) drawSurface(s *surface) {
 		return
 	}
 	s.pictured = false
-	b.drawShadow(s)
 	b.drawFill(s)
 	b.drawBorder(s)
-}
-
-// drawShadow tints a row and a column of cells next to the body of s, on the sides away from the light.
-func (b *brush) drawShadow(s *surface) {
-	body := s.rim.body(s.bounds)
-	if s.shadow == style.NoColor || body.Empty() {
-		return
-	}
-	light := s.theme.Light
-	if light == 0 {
-		light = style.Top | style.Left
-	}
-	away := func(near, far style.Side) int {
-		switch {
-		case light.Has(near) == light.Has(far):
-			return 0
-		case light.Has(near):
-			return 1
-		}
-		return -1
-	}
-	dx, dy := away(style.Left, style.Right), away(style.Top, style.Bottom)
-	if dx != 0 {
-		column := body.Add(style.Point{Y: dy})
-		column.W = 1
-		if column.X = body.Right(); dx < 0 {
-			column.X = body.X - 1
-		}
-		b.veil(column, s.shadow)
-	}
-	if dy != 0 {
-		row := body.Add(style.Point{X: dx}).Intersect(style.Rect{
-			Point: style.Point{X: body.X, Y: body.Y}, Size: body.Size,
-		})
-		row.H = 1
-		if row.Y = body.Bottom(); dy < 0 {
-			row.Y = body.Y - 1
-		}
-		b.veil(row, s.shadow)
-	}
 }
 
 // drawFill fills s, but for those cells of the rim that show what is behind it.

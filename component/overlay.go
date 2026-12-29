@@ -24,7 +24,9 @@ type CardProps struct {
 	OnClose func() // Called by the close button. Nil has none.
 }
 
-// Card is a panel around children. It is raised unless its Elevation is [style.Flat].
+// Card is a panel around children. In Text Mode one that nothing else is said about is a region of the page, with a
+// thin line around it and room inside. With a Material, an Elevation or a Tone, or with an OnClick, it is filled. In
+// Pixel Mode it is raised unless its Elevation is [style.Flat].
 func Card(props CardProps, children ...element.Node) *element.Element {
 	return widget.Card(widget.CardProps{
 		Props: widget.Props(props.Props), Parts: widget.Parts(props.Parts), OnClose: props.OnClose,

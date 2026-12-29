@@ -66,8 +66,8 @@ type InputProps struct {
 // NoEcho is the Mask that shows nothing, so that not even the length of the value can be seen.
 const NoEcho rune = -1
 
-// Input edits a line of text, and submits it on Enter. It has no box around it if its Material is [style.Plain], and a
-// frame if its Height is 3.
+// Input edits a line of text, and submits it on Enter. It is a box as high as a [Button], a single row if its Height is
+// 1, and has no box around it if its Material is [style.Plain].
 func Input(props InputProps) *element.Element {
 	return input.Input(input.InputProps{
 		TextProps: input.TextProps{

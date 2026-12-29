@@ -23,6 +23,10 @@ type Props struct {
 	Role    string // What it is, as an ARIA role such as "button". The components of this package set it by themselves.
 	Tooltip string // Hint to show beside it while the mouse rests on it or it has the focus.
 
+	// Shortcut is the key that does what a press on it does, such as "ctrl+k". The hint shows it. It does not make the
+	// key work: a [Command] with [UseCommands] does.
+	Shortcut string
+
 	State    style.State // States to add, such as [style.Busy]. Those that only the runtime knows, such as Hovered, are ignored.
 	Disabled bool        // Adds [style.Disabled]: it takes no input, and neither does anything inside it.
 

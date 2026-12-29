@@ -1,21 +1,31 @@
 package runtime
 
 import (
+	"github.com/lotekrelay/matrix/event"
 	"github.com/lotekrelay/matrix/internal/dispatch"
 	"github.com/lotekrelay/matrix/internal/paint"
 	"github.com/lotekrelay/matrix/style"
 	"github.com/lotekrelay/matrix/text"
 )
 
-// tooltipStyle is what a tooltip looks like. Its padding is also the least space between its text and the edge of the
-// screen.
+// tooltipStyle is what a tooltip looks like: a small box above the page, with the room around its text that any box
+// has. Its padding is also the least space between its text and the edge of the screen.
 var tooltipStyle = style.Style{
-	Padding: style.XY(1, 0),
+	Padding: style.XY(1, 0), Border: style.Border{Frame: style.FramePad},
 	Surface: style.Surface{Material: style.Panel, Elevation: 3, Shadow: style.On},
 }
 
+// Columns and rows that the border and the padding of a tooltip take up.
+const (
+	tooltipAcross = 4
+	tooltipDown   = 2
+)
+
 // maxTooltip is how many columns the text of a tooltip can have.
 const maxTooltip = 60
+
+// capShare is how much of the color of its text the cap of a key takes on over the tooltip.
+const capShare = 0.14
 
 // overlays returns what is drawn above the tree.
 func (r *Root) overlays() []paint.Overlay {
@@ -24,12 +34,22 @@ func (r *Root) overlays() []paint.Overlay {
 		return nil
 	}
 	area := r.area()
-	lines := text.Wrap(tip.Text, max(1, min(area.W-2, maxTooltip)), style.WrapWord)
-	o := paint.Overlay{Style: &tooltipStyle, Theme: tip.Node.Theme()}
-	size := style.Size{H: len(lines)}
-	for _, line := range lines {
-		size.W = max(size.W, text.Width(line)+2)
-		o.Lines = append(o.Lines, []text.Span{{Text: line}})
+	theme := tip.Node.Theme()
+	lines := text.Wrap(tip.Text, max(1, min(area.W-tooltipAcross, maxTooltip)), style.WrapWord)
+	o := paint.Overlay{Style: &tooltipStyle, Theme: theme}
+	size := style.Size{H: len(lines) + tooltipDown}
+	for i, line := range lines {
+		spans, width := []text.Span{{Text: line}}, text.Width(line)
+		if tip.Key != "" && i == len(lines)-1 {
+			// The key that does the same stands after what the tooltip says, on a cap as a key has one.
+			fill, ink, _ := theme.Paint(tooltipStyle.Surface, 0)
+			key := " " + event.KeyName(tip.Key) + " "
+			spans = append(spans, text.Span{Text: "  "},
+				text.Span{Text: key, Ink: style.Ink{FG: ink, BG: style.Mix(fill, ink, capShare)}})
+			width += 2 + text.Width(key)
+		}
+		size.W = max(size.W, width+tooltipAcross)
+		o.Lines = append(o.Lines, spans)
 	}
 	at, ok := beside(tip, size, area)
 	if !ok {

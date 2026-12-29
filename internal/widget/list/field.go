@@ -21,6 +21,7 @@ func (p *pane) field(c *state.Ctx) element.Node {
 	}
 	bar := input.SearchBar{
 		Props: props, Tone: p.Tone, Query: p.query, Placeholder: p.filter.Placeholder, Loading: p.filter.Loading,
+		Under: barCells, Framed: true,
 	}
 	if p.query.Get() != "" {
 		bar.Counts, bar.Found = true, p.found

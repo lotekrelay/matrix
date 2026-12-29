@@ -1,6 +1,8 @@
 package widget
 
 import (
+	"cmp"
+
 	"github.com/lotekrelay/matrix/element"
 	"github.com/lotekrelay/matrix/event"
 	"github.com/lotekrelay/matrix/state"
@@ -21,16 +23,42 @@ func Card(p CardProps, children ...element.Node) *element.Element {
 
 func renderCard(c *state.Ctx, p CardProps) element.Node {
 	th := UseTheme(c)
+	if th.Render != style.PixelMode && p.isRegion() {
+		// A card that nothing else is said about is a region of the page, as on the web: it has the fill of what it is
+		// on, a thin line around it, and room between that and what is in it. A card with a material, a level or a tone
+		// is filled, and so is one to press, which has to show that.
+		p.Material = style.Plain
+		if p.Border.Frame == "" {
+			p.Border.Frame = style.FrameRounded
+			p.Border.Color = cmp.Or(p.Border.Color, th.Border)
+		}
+		if p.Padding == (style.Edges{}) {
+			p.Padding = style.XY(Spaced(th, 1, 2, 3), Spaced(th, 0, 1, 1))
+		}
+	}
 	return Panel(th, "Card", p, element.Children(c)...)
 }
 
-// raised is the level of a card that nothing is said about.
+// isRegion reports whether nothing says what the card is made of.
+func (p *CardProps) isRegion() bool {
+	return p.Material == style.MaterialAuto && p.Elevation == 0 && p.Tone <= style.Neutral &&
+		p.BG == style.NoColor && p.OnClick == nil
+}
+
+// raised is the level of a card that is filled, where nothing says which it has.
 const raised = 2
 
 // Panel returns the element of a card: a surface with the parts of p around children. A dialog is one as well.
 func Panel(th *style.Theme, tag string, p CardProps, children ...element.Node) *element.Element {
+	props, inside := PanelParts(th, p, children...)
+	return Host(tag, props, inside)
+}
+
+// PanelParts returns a [Panel] in two parts: the props of its element, and all that is in it. What only moves the panel
+// can go on with the same inside, which does not render again then.
+func PanelParts(th *style.Theme, p CardProps, children ...element.Node) (props Props, inside element.Node) {
 	content, box := SplitContent(p.Style)
-	props := p.Props
+	props = p.Props
 	look := CardStyle(th, &box, raised)
 	if p.OnClick != nil {
 		look.When, look.MouseShape = nil, style.MouseShapePointer // It is something to press itself.
@@ -42,7 +70,7 @@ func Panel(th *style.Theme, tag string, p CardProps, children ...element.Node) *
 		grows := style.Style{FlexGrow: 1, MinHeight: style.Zero}
 		body = Host("Content", Props{Style: Dress(grows, content)}, children...)
 	}
-	return Host(tag, props, p.header(th), body, p.footer())
+	return props, OnSurface(th, &props.Style, p.header(th), body, p.footer())
 }
 
 // header returns the row above the content of a card, or nil.
@@ -99,8 +127,19 @@ func (p *CardProps) footer() element.Node {
 // CloseButton returns the button that closes what has the ID of, or anything if that is empty. With noFocus it is for
 // the mouse alone. A click on it is none on what it closes.
 func CloseButton(of string, onClose func(), noFocus bool) *element.Element {
-	p := ButtonProps{Icon: iconClose, NoFocus: noFocus}
-	p.ID = SuffixID(of, "close")
+	return Render("CloseButton", "", renderCloseButton, closeButton{of, onClose, noFocus})
+}
+
+// closeButton is the props of a [CloseButton].
+type closeButton struct {
+	of      string
+	onClose func()
+	noFocus bool
+}
+
+func renderCloseButton(c *state.Ctx, b closeButton) element.Node {
+	p := ButtonProps{Icon: iconClose, NoFocus: b.noFocus, Name: UseWords(c).CloseHint}
+	p.ID = SuffixID(b.of, "close")
 	p.Style = style.Style{
 		Surface: style.Surface{Material: style.Plain}, Height: 1, AlignSelf: style.Start, FlexShrink: style.Off,
 		Padding: style.All(0), Margin: style.Edges{Right: -1}, // The bars at its sides are in the padding of the card.
@@ -108,7 +147,7 @@ func CloseButton(of string, onClose func(), noFocus bool) *element.Element {
 	}
 	p.OnClick = func(ev *event.MouseEvent) {
 		ev.StopPropagation()
-		onClose()
+		b.onClose()
 	}
 	return Button(p)
 }

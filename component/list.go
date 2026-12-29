@@ -127,8 +127,8 @@ type TreeProps[T any] struct {
 	Expanded   state.Prop[[]string]        // Keys of the items that show what is below them.
 	Render     func(Entry[T]) element.Node // Draws an item. Nil draws its text.
 	Branches   style.Frame                 // Characters of the lines between items. Without one there are no lines.
-	OpenIcon   Icon                        // Icon of an item that is expanded. If it is empty, that is "▾".
-	ClosedIcon Icon                        // Icon of an item that is not, but could be. If it is empty, that is "▸".
+	OpenIcon   Icon                        // Icon of an item that is expanded. If it is empty, that is [IconChevronDown].
+	ClosedIcon Icon                        // Icon of an item that is not, but could be. If it is empty, that is [IconChevronRight].
 }
 
 // Tree shows items of any type with other items below them, which the user can show and hide.

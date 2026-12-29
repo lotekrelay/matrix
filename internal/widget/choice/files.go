@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	pickerRows = 13 // Lines of a file picker where nothing says how high it is: ten entries and what is around them.
+	pickerRows = 6  // Entries of a file picker where nothing says how high it is.
+	pickerMore = 3  // Lines around them: the folder, the search and what is chosen.
 	modeCells  = 10 // Cells of the permissions of a file.
 )
 
@@ -79,10 +80,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 
 	extensions := extensionsOf(p.Extensions)
 	picks := func(f *file) bool {
-		switch {
-		case f.up:
-			return false
-		case f.isDir:
+		if f.isDir {
 			return p.Pick != pickFiles
 		}
 		return p.Pick != pickDirs && hasExtension(f.name, extensions)
@@ -91,17 +89,15 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	type listing struct {
 		files []file
 		items []widget.Item
-		usual int // The first entry that is not the directory around, or else that.
+		usual int // The first entry, or -1 if there is none.
 	}
 	seen := state.UseMemo(c, func() *listing {
 		l := &listing{usual: -1}
 		for _, f := range now.files {
-			if f.hidden && !hidden.shown || f.up && searching {
+			if f.hidden && !hidden.shown {
 				continue
 			}
-			if !f.up && l.usual < 0 {
-				l.usual = len(l.files)
-			}
+			l.usual = 0
 			l.files = append(l.files, f)
 			l.items = append(l.items, widget.Item{ID: f.path, Label: f.name})
 		}
@@ -137,13 +133,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 			open(parent, here)
 		}
 	}
-	enter := func(f *file) {
-		if f.up {
-			up()
-		} else {
-			open(f.path, "")
-		}
-	}
+	enter := func(f *file) { open(f.path, "") }
 	take := func(row list.Ranked) {
 		switch f := &seen.files[row.Index]; {
 		case pending:
@@ -191,7 +181,7 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 	// The panel is the control as a whole, which is what the user leaves. The list in it has the focus.
 	panel, view := panelOf(&k.Props, th, grows)
 	if k.Height == style.Auto && k.MaxHeight == style.Auto && panel.FlexGrow == 0 {
-		panel.Height = pickerRows
+		panel.Height = style.Cells(list.Lines(th, pickerRows, 0, 1) + pickerMore + edges(th))
 	}
 	view.OnKeyDown = widget.Then(p.OnKeyDown, keys) // What the list does with Enter comes after that.
 
@@ -219,9 +209,17 @@ func renderFilePicker(c *state.Ctx, p FilePickerProps) element.Node {
 		spinner = widget.Spinner(widget.SpinnerProps{})
 	}
 	line := style.Style{FlexDirection: style.Row, Gap: 1, Height: 1, Padding: style.XY(1, 0), FlexShrink: style.Off}
+	// The directory around is not an entry of the list: the button before the path goes there, as in a file dialog.
+	back := widget.ButtonProps{Icon: widget.IconUp, Name: words.ParentFolder, NoFocus: true}
+	back.ID = widget.SuffixID(p.ID, "up")
+	back.Style = style.Style{
+		Surface: style.Surface{Material: style.Plain}, Height: 1, Padding: style.All(0), FlexShrink: style.Off,
+	}
+	back.Disabled = here == "" || filepath.Dir(here) == here
+	back.OnClick = func(*event.MouseEvent) { up() }
 	header := widget.Host("Header", widget.Props{Style: style.Merge(line, style.Style{
 		Ink: style.Ink{FG: th.FGHighlight, Attrs: style.Bold},
-	})}, widget.Apart(input.Input(path)), spinner)
+	})}, widget.Button(back), widget.Apart(input.Input(path)), spinner)
 
 	// What there is to say about the directory is in the space that its entries leave, so that nothing moves for it.
 	var note element.Node
@@ -283,11 +281,8 @@ func (p *FilePickerProps) line(
 	}
 	name := text.Mark(text.Strip(f.name), style.Ink{}, matches...)
 	sign := " "
-	switch {
-	case f.up:
-		sign = "↑"
-	case f.isDir:
-		sign, name = "▸", append(name, text.Span{Text: "/", Ink: quiet})
+	if f.isDir {
+		sign, name = widget.IconChevronRight.Glyph(), append(name, text.Span{Text: "/", Ink: quiet})
 	}
 	var mode, size element.Node
 	if p.ShowPermissions {

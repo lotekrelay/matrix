@@ -7,7 +7,8 @@ import (
 
 // Alpha of the lines around things, which are drawn in the color of the text.
 const (
-	edgeAlpha         = 0.20
+	lineAlpha         = 0.14 // Of a line on the page: between two regions, around a card, below a heading.
+	edgeAlpha         = 0.20 // Of the edge of something with a tone.
 	edgeAlphaDisabled = 0.10
 	edgeAlphaDark     = 0.30 // Under the mouse, in a dark theme.
 	edgeAlphaLight    = 0.40 // Under the mouse, in a light theme.
@@ -21,6 +22,8 @@ const (
 	hoverWash        = 0.08 // Under the mouse, with a tone.
 	hoverWashNeutral = 0.09 // Under the mouse, without one, of the color of the text.
 	maxWash          = 0.45
+	lightWash        = 1.6  // How much more of each a panel takes that is lighter than a light page.
+	idleWash         = 0.06 // On the page, of the color of the text, for a full tone that takes no input.
 )
 
 // Surface is what an element is made of, in the numbers of package style.
@@ -157,17 +160,47 @@ func (p *painter) fill() uint64 {
 	return 0
 }
 
-// panel returns the neutral color of a surface at its level above the page.
+// Shares of the depth of the theme that lie between two levels of a surface.
+const (
+	upStep   = 0.35 // Above the page, toward the light. A level has to show by its fill alone.
+	pastStep = 0.15 // The same on a page that is too light for that, where they get darker.
+	downStep = 0.25 // Below the page.
+)
+
+// panel returns the neutral color of a surface at its level above the page. The lowest is that of any panel on the
+// page, which one without a level has as well, and the others go on from there, away from the page. The highest well is
+// that of a text field, and the others are darker.
 func (p *painter) panel() uint64 {
-	switch level := p.level(); {
-	case level > 0:
-		return chroma.Mix(p.bg, p.color(ShadowLight), 0.10*float64(level))
-	case level < 0:
-		return chroma.Mix(p.color(BGInset), p.color(ShadowDark), 0.14*float64(-level))
-	case p.surface.Elevation == flat:
+	level := int(p.level())
+	if p.surface.Elevation == flat {
 		return p.bg
 	}
-	return drawnAs(p.color(BGSecondary), p.bg)
+	page, lowest := lightness(p.bg), drawnAs(p.color(BGSecondary), p.bg)
+	well, fall := drawnAs(p.color(BGInset), p.bg), lightness(drawnAs(p.color(ShadowDark), p.bg))-page
+	climb := (lightness(drawnAs(p.color(ShadowLight), p.bg)) - page) * upStep
+	if lightness(lowest) < page {
+		climb = fall * pastStep
+		if below := moved(lowest, maxElevation*climb); lightness(below) < lightness(well) {
+			well = below // What is sunk stays darker than all that is raised.
+		}
+	}
+	if level < 0 {
+		return moved(well, float64(-level-1)*fall*downStep)
+	}
+	return moved(lowest, float64(max(level, 1)-1)*climb)
+}
+
+func lightness(c uint64) float64 {
+	l, _, _, _ := chroma.ToOKLCH(c)
+	return l
+}
+
+// moved returns c with its lightness moved by dl, and c itself if that is nothing.
+func moved(c uint64, dl float64) uint64 {
+	if dl == 0 {
+		return c
+	}
+	return chroma.Flat(chroma.DeltaL(c, dl))
 }
 
 // level returns the elevation of the surface as it is drawn.
@@ -183,11 +216,15 @@ func (p *painter) level() int8 {
 func (p *painter) washed(ground uint64, share float64) uint64 {
 	alpha := float64(pack.Opacity(ground)) / 255
 	ground = chroma.Opaque(ground)
+	more := 1.0
+	if p.light && p.surface.Material != materialGlass && lightness(ground) > lightness(p.bg) {
+		more = lightWash // It sets off from the other side of the page, which it has to get away from all the same.
+	}
 	if p.any(hovered) && !p.any(held|ringed) {
 		if p.toned {
-			ground = chroma.Mix(ground, p.accent, hoverWash)
+			ground = chroma.Mix(ground, p.accent, hoverWash*more)
 		} else {
-			ground = chroma.Mix(ground, p.fg, hoverWashNeutral)
+			ground = chroma.Mix(ground, p.fg, hoverWashNeutral*more)
 		}
 	}
 	accent := p.accent
@@ -201,10 +238,16 @@ func (p *painter) washed(ground uint64, share float64) uint64 {
 	case p.any(mixed):
 		share += selectedWash(p.light) / 2
 	}
-	if p.any(held | ringed) {
+	switch {
+	case p.any(ringed) && p.surface.Tone == toneNeutral && !p.any(invalid):
+		// What has no tone shows the focus in the main accent all the same, as a field does: that is what the focus
+		// looks like, whatever has it.
+		ground = chroma.Mix(ground, accent, min(share*more, maxWash))
+		accent, share = p.tone(tonePrimary), activeWash
+	case p.any(held | ringed):
 		share += activeWash
 	}
-	return chroma.Alpha(chroma.Mix(ground, accent, min(share, maxWash)), alpha)
+	return chroma.Alpha(chroma.Mix(ground, accent, min(share*more, maxWash)), alpha)
 }
 
 // selectedWash returns the share of the main accent that Theme.Selection has.
@@ -212,13 +255,13 @@ func selectedWash(light bool) float64 {
 	if light {
 		return 0.115
 	}
-	return 0.20
+	return 0.13
 }
 
 // solid returns the tone at full strength. Without a tone it is that of the text.
 func (p *painter) solid() uint64 {
 	if p.any(disabled) {
-		return drawnAs(p.color(BGSecondary), p.bg)
+		return chroma.Mix(p.bg, p.fg, idleWash)
 	}
 	tone := p.surface.Tone
 	if p.any(invalid) {

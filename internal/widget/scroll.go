@@ -28,6 +28,7 @@ type ScrollOptions struct {
 	HideBar   bool   // Leaves out the scrollbar.
 	Step      int    // Cells to scroll sideways at a time; zero is 4.
 	KeepKeys  bool   // Leaves the keys to the component, which can call Scroller.Key.
+	UnderBar  bool   // Goes on below the scrollbar, and keeps its last cell clear for that by itself.
 	NoFocus   bool   // Never takes the focus, as something around it or beside it has it.
 }
 
@@ -132,10 +133,12 @@ func UseScroller(c *state.Ctx, p Props, o ScrollOptions) Scroller {
 		}
 	}
 	if !o.HideBar {
-		right := s.props.Padding.Right
-		s.props.Padding.Right = right + 1
-		if right == style.Zero {
+		switch right := s.props.Padding.Right; {
+		case o.UnderBar:
+		case right == style.Zero:
 			s.props.Padding.Right = 1
+		default:
+			s.props.Padding.Right = right + 1
 		}
 		s.bar = Render("Scrollbar", "", renderScrollbar, scrollbar{of: ref, tone: p.Tone})
 	}
@@ -161,9 +164,16 @@ func (s *Scroller) Element(children ...element.Node) *element.Element {
 // Key scrolls by the keys that go through a view, and reports whether that moves anything. If not, the key is for what
 // is around.
 func (s *Scroller) Key(ev *event.KeyEvent) bool {
-	l := s.Ref.Current.Layout()
+	return ScrollKey(s.Ref.Current, ev, s.options.Step)
+}
+
+// ScrollKey scrolls host by the keys that go through a view: the arrows, the page keys, Home and End. Sideways it goes
+// by step cells at a time, or by 4 if that is zero. It reports whether that moves anything, and takes the key then.
+// It is for an element that scrolls without being a [Scroller].
+func ScrollKey(host *element.Host, ev *event.KeyEvent, step int) bool {
+	l := host.Layout()
 	by := style.Point{}
-	step := cmp.Or(max(s.options.Step, 0), columnStep)
+	step = cmp.Or(max(step, 0), columnStep)
 	switch {
 	case ev.Mod != 0:
 	case ev.Key == event.KeyLeft:
@@ -173,7 +183,7 @@ func (s *Scroller) Key(ev *event.KeyEvent) bool {
 	default:
 		by.Y = NavKey(ev, l.ScrollMax.Y, l.Content.H, true)
 	}
-	return s.by(by, ev)
+	return scrollBy(host, by, ev)
 }
 
 // wheel scrolls sideways by the step of the caller.
@@ -185,11 +195,12 @@ func (s *Scroller) wheel(ev *event.WheelEvent) {
 	case ev.Delta.X < 0:
 		by.X = -by.X
 	}
-	s.by(by, ev)
+	scrollBy(s.Ref.Current, by, ev)
 }
 
-func (s *Scroller) by(by style.Point, ev event.Event) bool {
-	l := s.Ref.Current.Layout()
+// scrollBy scrolls host by the given cells, as far as it goes. If that moves it, the event that asked for it is taken.
+func scrollBy(host *element.Host, by style.Point, ev event.Event) bool {
+	l := host.Layout()
 	to := style.Point{
 		X: min(max(l.Scroll.X+by.X, 0), l.ScrollMax.X),
 		Y: min(max(l.Scroll.Y+by.Y, 0), l.ScrollMax.Y),
@@ -197,7 +208,7 @@ func (s *Scroller) by(by style.Point, ev event.Event) bool {
 	if to == l.Scroll {
 		return false
 	}
-	s.Ref.Current.ScrollTo(to)
+	host.ScrollTo(to)
 	Take(ev)
 	return true
 }
@@ -311,7 +322,7 @@ func thumbOf(l *element.Layout, length int) thumb {
 // scrollView is what a scrollbar has to know about what it belongs to.
 type scrollView struct {
 	scroll, most, page int
-	focused            bool
+	used               bool // The mouse is over it, or it has the focus from the keyboard.
 }
 
 func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
@@ -322,8 +333,8 @@ func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 	view := state.Use(c, state.Select(element.WatchLayout(p.of), func(l element.Layout) scrollView {
 		return scrollView{scroll: l.Scroll.Y, most: l.ScrollMax.Y, page: l.Content.H}
 	}))
-	view.focused = state.Use(c, state.Select(element.WatchState(p.of), func(s style.State) bool {
-		return s.Has(style.FocusVisible)
+	view.used = state.Use(c, state.Select(element.WatchState(p.of), func(s style.State) bool {
+		return s&(style.Hovered|style.FocusVisible) != 0
 	}))
 	revision := UseRevision(c, state.On(view, hovered))
 
@@ -344,7 +355,7 @@ func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 		Ref: bar,
 		Style: style.Style{
 			Position: style.PositionAbsolute, Top: style.Zero, Right: style.Zero, Bottom: style.Zero, Width: 1,
-			ZIndex: 1, MouseShape: style.MouseShapeGrab, Ornament: style.On,
+			ZIndex: 3, MouseShape: style.MouseShapeGrab, Ornament: style.On,
 			When: style.When{style.Pressed: {MouseShape: style.MouseShapeGrabbing}},
 		},
 	}
@@ -379,16 +390,18 @@ func renderScrollbar(c *state.Ctx, p scrollbar) element.Node {
 		if t.size == 0 {
 			return
 		}
-		mark, color := "▐", th.Scrollbar
-		if hovered || view.focused {
-			color = Accent(th, p.tone, style.Primary)
+		// The thumb shows while the reader is at what scrolls, as that of a page does, and not all the time: a bar that
+		// stays would be taken for something that parts two regions. It stands out under the mouse, which can take
+		// hold of it.
+		if !view.used && !hovered {
+			return
 		}
-		for y := range b.H {
-			cell := graphics.Cell{Text: "▕", Width: 1, Ink: style.Ink{FG: th.Border}}
-			if y >= t.start && y < t.start+t.size {
-				cell.Text, cell.FG = mark, color
-			}
-			b.Set(style.Point{Y: y}, cell)
+		color := th.Scrollbar
+		if hovered {
+			color = th.FGSecondary
+		}
+		for y := t.start; y < min(t.start+t.size, b.H); y++ {
+			b.Set(style.Point{Y: y}, graphics.Cell{Text: "▐", Width: 1, Ink: style.Ink{FG: color}})
 		}
 	}})
 }

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	selectRows  = 10 // Lines of the list of a select at the most.
+	selectRows  = 7  // Options of a select that show at the most.
 	valueCells  = 20 // Cells for the label in a select at the least, where it does not get all there is,
 	valueLimit  = 40 // and at the most.
 	optionExtra = 7  // Cells that a row has around its item: the frame, two marks, the padding and the scrollbar.
@@ -81,7 +81,8 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 	}
 	menu := selectMenu{
 		rows: r, filter: &p.Filter, field: field, query: query, marked: r.key(at), mark: mark, handle: rowsRef,
-		measured: p.Render == nil, tone: p.Tone, id: p.ID, close: func() { show(false) },
+		measured: p.Render == nil, tone: p.Tone, id: p.ID, label: cmp.Or(p.Label, words.Select),
+		close: func() { show(false) },
 		enter: func() {
 			if at >= 0 && !r.isIdle(at) {
 				take(r.found[at])
@@ -98,7 +99,7 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 	var popover widget.Props
 	if open {
 		panel = widget.Render("SelectMenu", "", renderSelectMenu, menu)
-		popover = menu.panel(c, well, cmp.Or(p.Label, words.Select))
+		popover = menu.panel(c, well)
 	}
 
 	keys := func(ev *event.KeyEvent) {
@@ -145,15 +146,11 @@ func renderSelect[T comparable, C any, E widget.EntryShape[C]](c *state.Ctx, p S
 		k.OnClick = widget.Then(k.OnClick, func(ev *event.MouseEvent) { ev.PreventDefault() })
 	}
 
-	look := widget.WellStyle(th, k.Surface, k.Height == 3)
+	look := widget.WellStyle(th, k.Surface, !widget.IsSingle(th, &k.Style))
 	look.MouseShape = style.MouseShapePointer
-	accent := widget.Accent(th, p.Tone, style.Primary)
-	look.When[style.Expanded] = style.Style{Border: style.Border{Color: accent}}
-	quiet, arrow := widget.Quiet(th), style.Ink{FG: accent}
+	quiet, arrow := widget.Quiet(th), widget.Quiet(th)
 	if k.Disabled || k.State.Has(style.Disabled) {
 		quiet, arrow = style.Ink{}, style.Ink{}
-	} else if k.ReadOnly {
-		arrow = quiet
 	}
 
 	width := state.UseMemo(c, func() int {
@@ -204,6 +201,7 @@ type selectMenu struct {
 	measured bool // Every option has a single line.
 	tone     style.Tone
 	id       string
+	label    string
 	close    func()
 	enter    func() // Takes the row that is marked.
 	take     func(f list.Ranked)
@@ -211,8 +209,8 @@ type selectMenu struct {
 }
 
 // panel returns the props of the popover with the menu, which is as wide as the select or as its widest option.
-func (m *selectMenu) panel(c *state.Ctx, well *state.RefObject[*element.Host], label string) (p widget.Props) {
-	p.ID, p.Label = widget.SuffixID(m.id, "menu"), label
+func (m *selectMenu) panel(c *state.Ctx, well *state.RefObject[*element.Host]) (p widget.Props) {
+	p.ID, p.Label = widget.SuffixID(m.id, "menu"), m.label
 	p.Padding, p.Tone = style.XY(0, 0), m.tone
 	p.MinWidth = style.Cells(state.Use(c, state.Select(element.WatchLayout(well), func(l element.Layout) int {
 		return l.Bounds.W
@@ -255,24 +253,27 @@ func renderSelectMenu(c *state.Ctx, m selectMenu) element.Node {
 		}
 		search = input.SearchBar{
 			Props: p, Tone: m.tone, Query: m.field, Placeholder: m.filter.Placeholder, Loading: m.filter.Loading,
+			Framed: true,
 		}.Element(th, words)
 	}
 
-	look := style.Style{MaxHeight: selectRows, FlexGrow: -1}
+	room := list.Lines(th, selectRows, 0, 1)
+	look := style.Style{MaxHeight: style.Cells(room), FlexGrow: -1}
 	if m.measured {
 		// The panel keeps its height while the user types, so that nothing jumps.
 		lines := m.lines(th)
 		if m.filter.Loading && !m.filter.Show {
 			lines++
 		}
-		look = style.Style{Height: style.Cells(min(max(lines, 1), selectRows))}
+		look = style.Style{Height: style.Cells(min(max(lines, 1), room))}
 	}
 	var shown element.Node
 	if len(m.found) == 0 && !m.filter.Loading {
 		shown = widget.Host("Rows", widget.Props{Style: look}, nothing(th, m.filter.Empty, words.NoMatches))
 	} else {
 		shown = rowList{
-			Props: widget.Props{Style: look}, handle: m.handle, marked: m.marked, mark: m.mark, passive: true,
+			Props: widget.Props{Label: m.label, Style: look}, handle: m.handle,
+			marked: m.marked, mark: m.mark, passive: true,
 			loading: m.filter.Loading && (search == nil || len(m.found) == 0), draw: m.draw, activate: m.take,
 		}.element(m.rows)
 	}

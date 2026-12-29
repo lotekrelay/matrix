@@ -6,9 +6,9 @@ import (
 	"github.com/lotekrelay/matrix/style"
 )
 
-// caretOf returns the text caret of n, which is hidden if anything is in front of it.
+// caretOf returns the text caret of n, which is hidden if anything is in front of it or if n is disabled.
 func (b *brush) caretOf(t *dom.Tree, n *dom.Node, o *Options) (caret screen.Caret) {
-	if n == nil || !n.Shown() || n.Attrs().CaretAt == nil {
+	if n == nil || !n.Shown() || n.Attrs().CaretAt == nil || n.State().Has(style.Disabled) {
 		return caret
 	}
 	scroll := n.Layout().Scroll

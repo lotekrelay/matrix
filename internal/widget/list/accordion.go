@@ -33,6 +33,7 @@ func renderAccordion(c *state.Ctx, p AccordionProps) element.Node {
 		*headings = append(*headings, new(state.RefObject[*element.Host]))
 	}
 
+	band := widget.Band(c, th)
 	sections := make([]element.Node, len(p.Panels))
 	shown := false
 	for i := range p.Panels {
@@ -44,7 +45,7 @@ func renderAccordion(c *state.Ctx, p AccordionProps) element.Node {
 		heading := widget.Props{
 			ID: widget.SuffixID(p.ID, "section-"+key), Ref: (*headings)[i], Role: "button", Label: o.Label,
 			State: style.Expanded.If(open), Disabled: o.Disabled, Focusable: true,
-			Style: sectionStyle(th, p.Tone),
+			Style: sectionStyle(th, band),
 		}
 		heading.OnClick = func(*event.MouseEvent) {
 			expanded.Update(func(keys []string) []string {
@@ -68,46 +69,45 @@ func renderAccordion(c *state.Ctx, p AccordionProps) element.Node {
 				(*headings)[to].Current.Focus()
 			}
 		}
-		icon := "▸"
+		icon := widget.IconChevronRight.Glyph()
 		if open {
-			icon = "▾"
+			icon = widget.IconChevronDown.Glyph()
 		}
-		mark := style.Ink{FG: widget.Accent(th, p.Tone, style.Primary)}
-		if o.Disabled {
-			mark = style.Ink{}
-		}
+		mark := widget.QuietIn(th, o.Disabled)
 		var content element.Node
 		if open {
 			indent := widget.Spaced(th, 1, 1, 2) + 2 // In line with the label.
 			content = widget.Host("Content", widget.Props{Role: "region", Label: o.Label, Style: style.Style{
 				Padding: style.Edges{
 					Left: style.Cells(indent), Right: 1,
-					Top: style.Cells(widget.Spaced(th, 0, 0, 1)), Bottom: style.Cells(widget.Spaced(th, 0, 1, 1)),
+					Top: style.Cells(widget.Spaced(th, 0, 1, 1)), Bottom: style.Cells(widget.Spaced(th, 0, 1, 1)),
 				},
 				MinHeight: style.Zero, Overflow: style.OverflowHidden, // Where there is no room, the headings stay.
 			}}, o.Content)
 		}
-		sections[i] = widget.Host("Section", widget.Props{Key: key, Style: style.Style{MinHeight: 1}},
+		// A thin line parts two sections, as on a page, where there is a row for it.
+		section := style.Style{MinHeight: 1}
+		if i < len(p.Panels)-1 && th.Density != style.Compact {
+			section.Border = style.Border{Frame: style.FrameSingle, Sides: style.Bottom, Color: th.Border}
+		}
+		sections[i] = widget.Host("Section", widget.Props{Key: key, Style: section},
 			widget.Host("Heading", heading, widget.Fixed(icon, mark), itemContent(th, &o.Item, true),
 				widget.ItemEnd(th, &o.Item)), content)
 	}
-	return widget.Host("Accordion", p.Dress(style.Style{Gap: style.Cells(widget.Spaced(th, 0, 0, 1))}), sections...)
+	return widget.Host("Accordion", p.Dress(style.Style{}), sections...)
 }
 
-// sectionStyle returns how the heading of a section looks: a band that lights up under the mouse, with a mark at its
-// start while it has the focus.
-func sectionStyle(th *style.Theme, tone style.Tone) style.Style {
-	bar := style.Border{Frame: style.FrameBar, Color: widget.Accent(th, tone, style.Primary)}
+// sectionStyle returns how the heading of a section looks: a line of the page that lights up under the mouse, and has
+// the color of a selection while it has the focus.
+func sectionStyle(th *style.Theme, band style.Color) style.Style {
 	return style.Style{
 		FlexDirection: style.Row, AlignItems: style.Center, Gap: 1, Height: 1, FlexShrink: style.Off,
 		Padding: style.Edges{Left: style.Cells(widget.Spaced(th, 0, 0, 1)), Right: 1}, Border: noMark,
-		Ink: style.Ink{BG: th.BGSecondary}, MouseShape: style.MouseShapePointer,
+		MouseShape: style.MouseShapePointer,
 		When: style.When{
-			style.Hovered:      {Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}},
-			style.FocusVisible: {Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}, Border: bar},
-			style.Disabled: {
-				Ink: style.Ink{BG: th.BGSecondary, FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed,
-			},
+			style.Hovered:      {Ink: style.Ink{BG: band, FG: th.FGHighlight}},
+			style.FocusVisible: {Ink: style.Ink{BG: th.Selection, FG: th.FGHighlight}},
+			style.Disabled:     {Ink: style.Ink{FG: th.FGDisabled}, MouseShape: style.MouseShapeNotAllowed},
 		},
 	}
 }

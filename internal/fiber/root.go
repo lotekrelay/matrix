@@ -41,6 +41,9 @@ type Config struct {
 	OnRecoverable func(err error, info ErrorInfo)
 
 	Owner any // Whatever drives the root, for [Root.Owner].
+
+	// Origin is where Owner was made, if the root is made later than that. Where NewRoot is called counts as well.
+	Origin Origin
 }
 
 // Root is a mounted tree.
@@ -53,6 +56,8 @@ type Root struct {
 	tree   *Queue
 	nextID int
 	render Render // The render of whatever component it is the turn of.
+
+	outside []*Transition // Transitions that r was made in, and is no part of.
 
 	// What any goroutine may touch, under mu.
 
@@ -150,6 +155,7 @@ func NewRoot(config Config) *Root {
 		config.Sync = func(fn func()) { fn() }
 	}
 	r := &Root{config: config, host: config.Host, waits: make(map[wait]lanes)}
+	r.outside = slices.Concat(config.Origin.transitions, Here().transitions)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.render.root = r
 	r.fiber = &Fiber{root: r, kind: kindRoot}

@@ -1,6 +1,12 @@
 package event
 
-import "github.com/lotekrelay/matrix/internal/keys"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/lotekrelay/matrix/internal/keys"
+)
 
 // ModMask is a set of modifier keys.
 type ModMask uint8
@@ -79,6 +85,26 @@ type KeyEvent struct {
 	Repeat      bool    // Whether it repeats because it is held.
 	Release     bool    // Whether it came up.
 	Propagation
+}
+
+// KeyName returns the pattern of a key, such as "ctrl+k", as the key is written on a keyboard: Ctrl K. That is how a
+// key is shown to the user.
+func KeyName(pattern string) string {
+	var parts []string
+	for rest := pattern; rest != ""; {
+		// A plus at the start is the key itself.
+		i := strings.IndexByte(rest[1:], '+')
+		if i < 0 {
+			parts = append(parts, rest)
+			break
+		}
+		parts, rest = append(parts, rest[:i+1]), rest[i+2:]
+	}
+	for i, part := range parts {
+		first, size := utf8.DecodeRuneInString(part)
+		parts[i] = string(unicode.ToUpper(first)) + part[size:]
+	}
+	return strings.Join(parts, " ")
 }
 
 // Matches reports whether k is the key that pattern stands for, such as "ctrl+k", "shift+tab" or "?".

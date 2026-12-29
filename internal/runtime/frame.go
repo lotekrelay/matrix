@@ -7,6 +7,7 @@ import (
 	"github.com/lotekrelay/matrix/internal/fiber"
 	"github.com/lotekrelay/matrix/internal/paint"
 	"github.com/lotekrelay/matrix/internal/screen"
+	"github.com/lotekrelay/matrix/internal/session"
 	"github.com/lotekrelay/matrix/style"
 )
 
@@ -198,6 +199,7 @@ func (r *Root) paintOptions(full bool) *paint.Options {
 	o := &paint.Options{
 		FG: caps.Foreground, BG: caps.Background, Full: full, Now: r.clock.Now().Sub(r.start),
 		Images: imagesOf(r.writer.Graphics()), Cell: caps.Cell, Rejected: r.rejects,
+		Colorless: caps.ColorProfile >= session.ProfileNone,
 	}
 	if !r.inline && !r.static {
 		o.Page = r.tree.Root().Theme().BG

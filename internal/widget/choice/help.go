@@ -39,7 +39,7 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 	if commands == nil {
 		commands = state.Use(c, widget.Commands)
 	}
-	open := p.Expandable && expanded.Get()
+	open := expanded.Get()
 
 	app.UseEvents(c, event.Listeners{Handlers: event.Handlers{OnKeyDown: func(ev *event.KeyEvent) {
 		if !p.Expandable || p.Disabled || ev.DefaultPrevented() || !ev.Matches(helpKey) {
@@ -61,11 +61,11 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 	var chip element.Node
 	if p.Expandable {
 		chip = widget.Host("Hint", widget.Props{
-			Role: "button", Label: helpKey, State: style.Expanded.If(open), Style: hintStyle(th),
+			Role: "button", Label: helpKey, State: style.Expanded.If(open), Style: hintStyle(c, th),
 			Listeners: event.Listeners{Handlers: event.Handlers{
 				OnClick: func(*event.MouseEvent) { expanded.Set(!open) },
 			}},
-		}, widget.Fixed(helpKey, keyInk(th, p.Tone)))
+		}, keyCap(c, th, helpKey, 0, false))
 	}
 	if open {
 		return widget.Host("HelpBar", props.Dress(style.Style{
@@ -83,7 +83,7 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 		room = state.Use(c, app.Viewport).W
 	}
 	if chip != nil {
-		room -= text.Width(helpKey) + 2
+		room -= text.Width(helpKey) + capSpace + 2
 	}
 	hints := slices.DeleteFunc(slices.Clone(commands), func(k widget.Command) bool {
 		return k.Disabled || len(k.Keys) == 0
@@ -95,7 +95,7 @@ func renderHelpBar(c *state.Ctx, p HelpBarProps) element.Node {
 		if i > 0 {
 			row = append(row, widget.Fixed(separator, style.Ink{FG: th.Border}))
 		}
-		row = append(row, p.hint(th, &hints[i], 0))
+		row = append(row, p.hint(c, th, &hints[i], 0))
 	}
 	if rest != "" {
 		row = append(row, widget.Fixed("  "+rest, widget.Quiet(th)))
@@ -149,31 +149,41 @@ func fitting(hints []widget.Command, room, gap int) (n int, rest string) {
 func restOf(n int) string { return "+" + strconv.Itoa(n) }
 
 func hintWidth(k *widget.Command) int {
-	n := text.Width(k.Keys[0])
+	n := text.Width(k.Keys[0]) + capSpace
 	if k.Label != "" {
 		n += 1 + text.Width(k.Label)
 	}
 	return n
 }
 
-func keyInk(th *style.Theme, tone style.Tone) style.Ink {
-	return style.Ink{FG: widget.Accent(th, tone, style.Primary), Attrs: style.Bold}
+// capSpace is the cells that the cap of a key has around what is written on it.
+const capSpace = 2
+
+// keyCap returns a key as the cap that it has on a keyboard: what is written on it, on a patch that stands out from
+// what the bar is on. It is at least cells wide before its space, and without a patch if it is off.
+func keyCap(c *state.Ctx, th *style.Theme, key string, cells int, off bool) *element.Element {
+	look := style.Style{
+		Ink: style.Ink{FG: th.FG, BG: widget.Band(c, th)}, Padding: style.XY(capSpace/2, 0),
+		TextWrap: style.WrapNone, FlexShrink: style.Off, MinWidth: style.Cells(cells + capSpace),
+	}
+	if off {
+		look.Ink = style.Ink{}
+	}
+	return widget.Text(key, look)
 }
 
-func hintStyle(th *style.Theme) style.Style {
+func hintStyle(c *state.Ctx, th *style.Theme) style.Style {
 	return style.Style{
 		FlexDirection: style.Row, Gap: 1, Ink: widget.Quiet(th), MouseShape: style.MouseShapePointer,
-		When: style.When{style.Hovered: {Ink: style.Ink{FG: th.FGHighlight, BG: th.BGSecondary}}},
+		When: style.When{style.Hovered: {Ink: style.Ink{FG: th.FGHighlight, BG: widget.Band(c, th)}}},
 	}
 }
 
 // hint returns a command with its key, which has at least the given number of cells. A click runs the command.
-func (p *HelpBarProps) hint(th *style.Theme, k *widget.Command, cells int) *element.Element {
-	ink := keyInk(th, p.Tone)
-	props := widget.Props{Label: k.Label, Tooltip: k.Description, Style: hintStyle(th), Disabled: k.Disabled}
+func (p *HelpBarProps) hint(c *state.Ctx, th *style.Theme, k *widget.Command, cells int) *element.Element {
+	props := widget.Props{Label: k.Label, Tooltip: k.Description, Style: hintStyle(c, th), Disabled: k.Disabled}
 	switch {
 	case k.Disabled:
-		ink = style.Ink{}
 		props.Style = style.Style{FlexDirection: style.Row, Gap: 1, Ink: style.Ink{FG: th.FGDisabled}}
 	case k.Run == nil:
 		props.Style = style.Style{FlexDirection: style.Row, Gap: 1, Ink: widget.Quiet(th)}
@@ -187,9 +197,7 @@ func (p *HelpBarProps) hint(th *style.Theme, k *widget.Command, cells int) *elem
 		if len(k.Keys) > 0 {
 			first = k.Keys[0]
 		}
-		key = widget.Text(first, style.Style{
-			Ink: ink, TextWrap: style.WrapNone, FlexShrink: style.Off, MinWidth: style.Cells(cells),
-		})
+		key = keyCap(c, th, event.KeyName(first), cells, k.Disabled)
 	}
 	if k.Label != "" {
 		label = widget.Line(k.Label, style.Ink{})
@@ -212,12 +220,12 @@ func (p *HelpBarProps) sections(c *state.Ctx, th *style.Theme, commands []widget
 			keys = max(keys, text.Width(k.Keys[0]))
 		}
 	}
-	column := style.MinMax(style.Cells(keys+1+labels), style.Fr(1))
+	column := style.MinMax(style.Cells(keys+capSpace+1+labels), style.Fr(1))
 	sections := make([]element.Node, 0, len(titles)+1)
 	for _, title := range titles {
 		hints := make([]element.Node, len(groups[title]))
 		for i, k := range groups[title] {
-			hints[i] = p.hint(th, k, keys)
+			hints[i] = p.hint(c, th, k, keys)
 		}
 		var heading element.Node
 		if title != "" || len(titles) > 1 {

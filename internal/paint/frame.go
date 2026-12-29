@@ -188,26 +188,6 @@ func (r *rim) at(box style.Rect, x, y int) (side style.Side) {
 	return side
 }
 
-// body returns what the surface at box fills, less the rows and columns of the rim that show what is behind it.
-func (r *rim) body(box style.Rect) style.Rect {
-	if r.sides == 0 {
-		return box
-	}
-	if r.sides&style.Top != 0 && r.behind[style.Top] {
-		box.Y, box.H = box.Y+1, box.H-1
-	}
-	if r.sides&style.Bottom != 0 && r.behind[style.Bottom] {
-		box.H--
-	}
-	if r.sides&style.Left != 0 && r.behind[style.Left] {
-		box.X, box.W = box.X+1, box.W-1
-	}
-	if r.sides&style.Right != 0 && r.behind[style.Right] {
-		box.W--
-	}
-	return box
-}
-
 // drawBorder draws the border of s and its title.
 func (b *brush) drawBorder(s *surface) {
 	r := s.bounds
@@ -217,6 +197,9 @@ func (b *brush) drawBorder(s *surface) {
 	}
 	border := s.style.Border
 	border.Color, border.Colors = s.line, s.lines
+	if border.Title != "" && border.TitleInset == style.Auto {
+		border.TitleInset = titleInset(s)
+	}
 	if s.rim.sides&style.Top != 0 && visible.Y == r.Y {
 		b.drawTopLine(s, &border, visible)
 	}
@@ -249,6 +232,17 @@ func (b *brush) drawBorder(s *surface) {
 	}
 }
 
+// titleInset returns how far from the side of its frame the title of s is where its style does not say: as far as what
+// is in the frame, so that the two start in one column. A title is never up against the corner.
+func titleInset(s *surface) style.Dimension {
+	side := s.style.Padding.Left
+	if s.style.Border.TitleAlign == style.End {
+		side = s.style.Padding.Right
+	}
+	cells, _ := side.Resolve(s.bounds.W)
+	return style.Cells(max(cells, 1))
+}
+
 // drawLine draws the part of border that is in the row or column at line.
 func (b *brush) drawLine(s *surface, border *style.Border, line style.Rect) {
 	b.setLine(s, border, line)
@@ -271,7 +265,8 @@ type topLine struct {
 
 func sameBorder(a, b *style.Border) bool {
 	return a.Frame == b.Frame && a.Sides == b.Sides && a.Color == b.Color && a.Colors == b.Colors &&
-		a.Title == b.Title && a.TitleAlign == b.TitleAlign && a.GradientOffset == b.GradientOffset &&
+		a.Title == b.Title && a.TitleAlign == b.TitleAlign && a.TitleInset == b.TitleInset &&
+		a.GradientOffset == b.GradientOffset &&
 		slices.Equal(a.Gradient, b.Gradient)
 }
 
@@ -333,6 +328,9 @@ func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, a
 			ink := cell.Ink
 			behind := s.rim.behind[side]
 			title := ink.Attrs.Has(style.Bold) // Nothing else in a border is.
+			if s.fill == style.NoColor && s.style.Border.Frame == style.FramePad && blockQuadrants(glyph) != 0 {
+				continue // The half cells are a part of the fill, and there is none.
+			}
 			if s.pictured {
 				if !title {
 					continue
@@ -352,6 +350,12 @@ func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, a
 			}
 			if behind {
 				ink.BG = b.beside(x, y, glyph)
+				if !title && s.fill != style.NoColor && blockQuadrants(glyph) != 0 && s.fillsBlocks(side) {
+					ink.FG = b.over(s.fill, ink.BG, b.bg) // It is the part of the surface that reaches into the cell.
+					if b.colorless {
+						glyph = edgeOf(glyph) // A fill does not show, so its edge does.
+					}
+				}
 			}
 			b.put(x, y, glyph, width, &ink)
 			if width == 2 {
@@ -359,6 +363,46 @@ func (b *brush) stampLine(s *surface, drawn *graphics.Buffer, line style.Rect, a
 			}
 		}
 	}
+}
+
+// edgeOf returns the line that stands in for a half cell of a fill where colors do not show: one along the side of the
+// cell that the fill is on. A corner has none, as the lines of the sides end there.
+func edgeOf(glyph string) string {
+	switch glyph {
+	case "▄":
+		return "▁"
+	case "▀":
+		return "▔"
+	case "▐":
+		return "▕"
+	case "▌":
+		return "▏"
+	}
+	return " "
+}
+
+// fillsBlocks reports whether the half cells of the border of s on side are a part of what s is filled with. Those of
+// [style.FramePad] always are, as it has no lines that a color could be for. Those of another frame are a line if the
+// border has a color there.
+func (s *surface) fillsBlocks(side style.Side) bool {
+	return s.style.Border.Frame == style.FramePad || !s.isLined(side)
+}
+
+// isLined reports whether the style of s gives the border a color on side. A corner belongs to its row.
+func (s *surface) isLined(side style.Side) bool {
+	border := &s.style.Border
+	if border.Color != style.NoColor || len(border.Gradient) > 0 {
+		return true
+	}
+	if side&downSides != 0 {
+		side &= downSides
+	}
+	for i, c := range border.Colors {
+		if side&(1<<i) != 0 && c != style.NoColor {
+			return true
+		}
+	}
+	return false
 }
 
 // beside returns the background for glyph at (x, y) that goes with what is there now. The edge of a surface may run

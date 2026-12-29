@@ -119,7 +119,7 @@ func renderPopoverPanel(c *state.Ctx, p popup) element.Node {
 
 	look.PointerEvents = style.PointerHit
 	props.Style = widget.Dress(look, box)
-	props.Ref = state.JoinRefs[*element.Host](p.Ref, panel)
+	props.Ref = state.JoinRefs(p.Ref, panel)
 	props.OnLayout = func(l element.Layout) {
 		measure(l)
 		if p.OnLayout != nil {
@@ -132,9 +132,10 @@ func renderPopoverPanel(c *state.Ctx, p popup) element.Node {
 		props.Focusable, props.TabIndex = true, cmp.Or(p.TabIndex, -1)
 	}
 	return layer{
-		level: level, lets: p.NonModal, ref: veil, resized: measure, onClose: func() { p.leave(panel.Current) },
+		level: level, lets: p.NonModal, holds: true, ref: veil,
+		resized: measure, onClose: func() { p.leave(panel.Current) },
 	}.element(
-		widget.Host("Popover", props.As("dialog"), body.element(p.Content)))
+		widget.Host("Popover", props.As("dialog"), widget.OnSurface(th, &props.Style, body.element(p.Content))))
 }
 
 // keepFocus leaves the focus where it is on a press in the panel, unless that is on something that is

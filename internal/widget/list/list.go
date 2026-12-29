@@ -29,7 +29,8 @@ func renderList[T any, E widget.EntryShape[T]](c *state.Ctx, p Props[T, E]) elem
 	}
 	o := f.filter(v.search, p.ItemText)
 	if p.Group != nil {
-		v.gap = widget.Spaced(th, 0, 0, 1)
+		// With space around the rows, the line after a group is the half line that ends its last row.
+		v.gap = groupGap(th, v.pad)
 		o = f.group(o, v.gap, p.Group)
 	}
 	entry := p.arrange(v, f, o)

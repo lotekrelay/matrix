@@ -138,18 +138,18 @@ func (r *rows) rowOf(i int) int {
 	return slices.IndexFunc(r.found, func(f list.Ranked) bool { return f.Index == i })
 }
 
-// lines returns how many lines all items take up in a list, each of them one, with their headings.
+// lines returns how many lines all items take up in a list, with their headings and the space of the rows.
 func (r *rows) lines(th *style.Theme) int {
 	groups := make(map[string]bool)
-	n := r.count
+	headings := 0
 	for i := range r.count {
 		group := r.item(i).Group
 		if !groups[group] && group != "" {
-			n++
+			headings++
 		}
 		groups[group] = true
 	}
-	return n + widget.Spaced(th, 0, 0, 1)*max(len(groups)-1, 0)
+	return list.Lines(th, r.count, headings, len(groups))
 }
 
 // rowList is how a list shows [rows].
@@ -183,6 +183,12 @@ func (p rowList) element(r *rows) *element.Element {
 			return typedKey
 		}
 		return r.keys[f.Index]
+	}
+	l.ItemText = func(f list.Ranked) string {
+		if r.isTyped(f) {
+			return r.typed
+		}
+		return r.item(f.Index).Label
 	}
 	l.Idle = func(f list.Ranked) bool { return !r.isTyped(f) && r.item(f.Index).Disabled }
 	l.Selected = state.Bind(p.marked, p.mark)
